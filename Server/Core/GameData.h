@@ -1,0 +1,816 @@
+#pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include "../Platform/Platform.h"
+#include <cstring>
+#include <Protocol.h>
+#include <GameTypes.h>
+#include <Constants.h>
+#include <MovementRules.h>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <mutex>
+#include <memory>
+#include <functional>
+#include <algorithm>
+#include <chrono>
+
+struct ItemData;
+bool GetItemData(uint32_t itemId, ItemData& out);
+
+struct PlayerStats
+{
+    int32_t maxHp;
+    int32_t maxMp;
+    int32_t attack;
+    int32_t defense;
+    float critChance;
+    float critDamage;
+
+    PlayerStats()
+        : maxHp(100), maxMp(50), attack(10), defense(5)
+        , critChance(CRIT_CHANCE_BASE), critDamage(CRIT_DAMAGE_MULTIPLIER)
+    {}
+};
+
+struct InventorySlot
+{
+    uint32_t itemId;
+    uint32_t quantity;
+
+    InventorySlot() : itemId(0), quantity(0) {}
+};
+
+struct EquipSlot
+{
+    uint32_t itemId;
+
+    EquipSlot() : itemId(0) {}
+};
+
+struct SkillInfo
+{
+    uint32_t skillId;
+    uint64_t lastUsedTime;
+    uint32_t level;
+
+    SkillInfo() : skillId(0), lastUsedTime(0), level(1) {}
+};
+
+struct PlayerEntity
+{
+    uint32_t sessionId;
+    uint32_t accountId;      // legacy in-memory id (unused for persistence)
+    int64_t accountDbId = 0;   // persistent account id (Persistence)
+    int64_t dataVersion = 0;    // characters.data_version of the loaded/last-merged DB state
+    int64_t characterDbId = 0; // persistent character id, 0 until selected/created
+    char name[MAX_NAME_LENGTH];
+    CharacterClass characterClass;
+    uint16_t level;
+    uint32_t exp;
+    uint32_t gold;
+    float x;
+    float y;
+    int32_t hp;
+    int32_t mp;
+    PlayerStats baseStats;
+    PlayerStats currentStats;
+    InventorySlot inventory[MAX_INVENTORY_SLOTS];
+    EquipSlot equipment[MAX_EQUIP_SLOTS];
+    std::vector<SkillInfo> skills;
+    uint32_t guildId;
+    uint64_t lastAttackTime;
+    MovementRules::Budget movement;
+    bool characterCreated;
+    bool isInDungeon;
+    uint8_t dungeonType;
+
+    PlayerEntity()
+        : sessionId(0), accountId(0), characterClass(CharacterClass::Warrior)
+        , level(1), exp(0), gold(0), x(50), y(50)
+        , guildId(0), lastAttackTime(0), characterCreated(false), isInDungeon(false), dungeonType(0)
+    {
+        std::memset(name, 0, sizeof(name));
+        hp = baseStats.maxHp;
+        mp = baseStats.maxMp;
+    }
+
+    uint32_t GetRequiredExp() const
+    {
+        return (uint32_t)(EXP_BASE * pow(EXP_MULTIPLIER, level - 1));
+    }
+
+    void RecalculateStats()
+    {
+        currentStats = baseStats;
+        currentStats.maxHp = baseStats.maxHp + (level - 1) * HP_PER_LEVEL;
+        currentStats.maxMp = baseStats.maxMp + (level - 1) * MP_PER_LEVEL;
+        currentStats.attack = baseStats.attack + (level - 1) * ATK_PER_LEVEL;
+        currentStats.defense = baseStats.defense + (level - 1) * DEF_PER_LEVEL;
+
+        for (int i = 0; i < MAX_EQUIP_SLOTS; i++)
+        {
+            if (equipment[i].itemId > 0)
+            {
+                ApplyItemBonus(equipment[i].itemId);
+            }
+        }
+
+        if (hp > currentStats.maxHp) hp = currentStats.maxHp;
+        if (mp > currentStats.maxMp) mp = currentStats.maxMp;
+    }
+
+    void ApplyItemBonus(uint32_t itemId);
+
+    bool CanAttack() const
+    {
+        return (mmo::platform::NowMs() - lastAttackTime) >= PLAYER_ATTACK_COOLDOWN_MS;
+    }
+
+    int32_t CalculateDamage(bool& isCritical)
+    {
+        isCritical = ((float)rand() / RAND_MAX) < currentStats.critChance;
+        float multiplier = isCritical ? currentStats.critDamage : 1.0f;
+        float variance = 0.9f + ((float)rand() / RAND_MAX) * 0.2f;
+        return (int32_t)(currentStats.attack * multiplier * variance);
+    }
+
+    void GainExp(uint32_t amount)
+    {
+        exp += amount;
+        while (exp >= GetRequiredExp() && level < MAX_LEVEL)
+        {
+            exp -= GetRequiredExp();
+            level++;
+            RecalculateStats();
+            hp = currentStats.maxHp;
+            mp = currentStats.maxMp;
+        }
+    }
+
+    int FindEmptyInventorySlot() const
+    {
+        for (int i = 0; i < MAX_INVENTORY_SLOTS; i++)
+        {
+            if (inventory[i].itemId == 0)
+                return i;
+        }
+        return -1;
+    }
+};
+
+struct MonsterEntity
+{
+    uint32_t id;
+    MonsterType type;
+    float x;
+    float y;
+    uint16_t level;
+    int32_t hp;
+    int32_t maxHp;
+    int32_t attack;
+    int32_t defense;
+    uint32_t expReward;
+    uint32_t goldReward;
+    bool isAlive;
+    uint64_t lastAttackTime;
+    uint64_t respawnTime;
+    uint32_t aggroTarget;
+    float aggroX;
+    float aggroY;
+    float patrolX;
+    float patrolY;
+    uint64_t lastMoveTime;
+
+    MonsterEntity()
+        : id(0), type(MonsterType::Slime), x(0), y(0), level(1)
+        , hp(50), maxHp(50), attack(5), defense(2)
+        , expReward(10), goldReward(5), isAlive(true)
+        , lastAttackTime(0), respawnTime(0), aggroTarget(0)
+        , aggroX(0), aggroY(0), patrolX(0), patrolY(0)
+        , lastMoveTime(0)
+    {}
+
+    bool CanAttack() const
+    {
+        return (mmo::platform::NowMs() - lastAttackTime) >= MONSTER_ATTACK_COOLDOWN_MS;
+    }
+
+    void Reset(uint32_t newId)
+    {
+        id = newId;
+        hp = maxHp;
+        isAlive = true;
+        lastAttackTime = 0;
+        respawnTime = 0;
+        aggroTarget = 0;
+    }
+};
+
+struct DroppedItem
+{
+    uint32_t id;
+    uint32_t itemId;
+    float x;
+    float y;
+    uint64_t dropTime;
+    bool isPicked;
+
+    DroppedItem() : id(0), itemId(0), x(0), y(0), dropTime(0), isPicked(false) {}
+};
+
+struct GuildMember
+{
+    int64_t characterDbId = 0;  // persistent identity
+    uint32_t playerId;          // session id while online, 0 when offline
+    char name[MAX_NAME_LENGTH];
+    GuildRank rank;
+    uint16_t level;
+    bool isOnline;
+
+    GuildMember() : playerId(0), rank(GuildRank::Member), level(1), isOnline(false)
+    {
+        std::memset(name, 0, sizeof(name));
+    }
+};
+
+struct Guild
+{
+    uint32_t id;
+    char name[MAX_NAME_LENGTH];
+    uint32_t masterId;
+    std::vector<GuildMember> members;
+    uint16_t level;
+    uint32_t exp;
+    uint64_t createTime;
+
+    Guild() : id(0), masterId(0), level(1), exp(0), createTime(0)
+    {
+        std::memset(name, 0, sizeof(name));
+    }
+
+    bool IsFull() const { return members.size() >= MAX_GUILD_MEMBERS; }
+
+    bool AddMember(const GuildMember& member)
+    {
+        if (IsFull()) return false;
+        members.push_back(member);
+        return true;
+    }
+
+    void RemoveMember(uint32_t playerId)
+    {
+        members.erase(
+            std::remove_if(members.begin(), members.end(),
+                [playerId](const GuildMember& m) { return m.playerId == playerId; }),
+            members.end());
+    }
+
+    GuildMember* FindMember(uint32_t playerId)
+    {
+        for (auto& m : members)
+        {
+            if (m.playerId == playerId) return &m;
+        }
+        return nullptr;
+    }
+};
+
+class PlayerManager
+{
+public:
+    static PlayerManager& GetInstance()
+    {
+        static PlayerManager instance;
+        return instance;
+    }
+
+    PlayerEntity* GetPlayer(uint32_t sessionId)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        auto it = players.find(sessionId);
+        if (it != players.end())
+            return &it->second;
+        return nullptr;
+    }
+
+    PlayerEntity* CreatePlayer(uint32_t sessionId, uint32_t accountId)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        players[sessionId] = PlayerEntity();
+        players[sessionId].sessionId = sessionId;
+        players[sessionId].accountId = accountId;
+        return &players[sessionId];
+    }
+
+    void RemovePlayer(uint32_t sessionId)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        players.erase(sessionId);
+    }
+
+    void ForEachPlayer(std::function<void(uint32_t, PlayerEntity&)> callback)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        for (auto& pair : players)
+        {
+            callback(pair.first, pair.second);
+        }
+    }
+
+    size_t GetPlayerCount()
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        return players.size();
+    }
+
+    void ForEachPlayerInRange(float x, float y, float range,
+        std::function<void(uint32_t, PlayerEntity&)> callback, uint32_t excludeId = 0)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        for (auto& pair : players)
+        {
+            if (pair.first == excludeId) continue;
+            float dx = pair.second.x - x;
+            float dy = pair.second.y - y;
+            if (dx * dx + dy * dy <= range * range)
+            {
+                callback(pair.first, pair.second);
+            }
+        }
+    }
+
+private:
+    std::unordered_map<uint32_t, PlayerEntity> players;
+    std::recursive_mutex mutex;
+
+    PlayerManager() {}
+};
+
+// Runtime world size (server side). Defaults to the legacy client map (MAP_WIDTH x MAP_HEIGHT); load tests
+// may enlarge it with --map-size. Set once at startup before any entity exists; read-only afterwards.
+namespace world {
+inline int g_width = MAP_WIDTH;
+inline int g_height = MAP_HEIGHT;
+inline float W() { return (float)g_width; }
+inline float H() { return (float)g_height; }
+}
+
+class MonsterManager
+{
+public:
+    static MonsterManager& GetInstance()
+    {
+        static MonsterManager instance;
+        return instance;
+    }
+
+    // maxMonsters < 0: full spawn table; otherwise at most that many (test fixtures, e.g. 0 = no monsters).
+    void Initialize(int maxMonsters = -1)
+    {
+        nextMonsterId = 1;
+        SpawnInitialMonsters(maxMonsters);
+        printf("[MONSTER] Spawned %zu initial monsters\n", monsters.size());
+    }
+
+    // Spawn safe zone: monsters never aggro on, chase into, or attack players inside it, and never walk into it.
+    static constexpr float SAFE_ZONE_X = 50.0f, SAFE_ZONE_Y = 50.0f, SAFE_ZONE_RADIUS = 10.0f;
+    // Speeds in tiles per second (scaled by the real elapsed time, not by tick count).
+    static constexpr float MONSTER_CHASE_SPEED = 3.0f, MONSTER_PATROL_SPEED = 1.5f;
+
+    static bool InSafeZone(float x, float y)
+    {
+        float dx = x - SAFE_ZONE_X, dy = y - SAFE_ZONE_Y;
+        return dx * dx + dy * dy < SAFE_ZONE_RADIUS * SAFE_ZONE_RADIUS;
+    }
+
+    // Only players that are in the world, alive, not in a dungeon and outside the safe zone can be targeted.
+    static bool Targetable(const PlayerEntity& p)
+    {
+        return p.characterCreated && p.hp > 0 && !p.isInDungeon && !InSafeZone(p.x, p.y);
+    }
+
+    void Update()
+    {
+        uint64_t now = mmo::platform::NowMs();
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        // Elapsed seconds since the last AI step, clamped so a stall cannot teleport monsters.
+        float dt = lastAiTick == 0 ? 0.1f : (float)(now - lastAiTick) / 1000.0f;
+        dt = (std::min)((std::max)(dt, 0.0f), 0.25f);
+        lastAiTick = now;
+
+        for (auto& monster : monsters)
+        {
+            if (!monster.isAlive)
+            {
+                if (now >= monster.respawnTime)
+                {
+                    monster.Reset(monster.id);
+                    monster.x = monster.patrolX;
+                    monster.y = monster.patrolY;
+                }
+                continue;
+            }
+
+            UpdateMonsterAI(monster, now, dt);
+        }
+    }
+
+    MonsterEntity* GetMonster(uint32_t monsterId)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        for (auto& monster : monsters)
+        {
+            if (monster.id == monsterId)
+                return &monster;
+        }
+        return nullptr;
+    }
+
+    std::vector<MonsterEntity>& GetMonsters() { return monsters; }
+
+    void DamageMonster(uint32_t monsterId, int32_t damage, uint32_t attackerId)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        for (auto& monster : monsters)
+        {
+            if (monster.id == monsterId && monster.isAlive)
+            {
+                int32_t actualDamage = std::max(1, damage - monster.defense / 2);
+                monster.hp -= actualDamage;
+                monster.aggroTarget = attackerId;
+
+                if (monster.hp <= 0)
+                {
+                    monster.isAlive = false;
+                    monster.respawnTime = mmo::platform::NowMs() + RESPAWN_TIME_MS;
+                }
+                break;
+            }
+        }
+    }
+
+private:
+    std::vector<MonsterEntity> monsters;
+    uint32_t nextMonsterId;
+    uint64_t lastAiTick = 0;
+    std::recursive_mutex mutex;
+
+    // Moves toward (tx, ty) by at most step tiles; refuses steps that would enter the safe zone.
+    static void StepToward(MonsterEntity& m, float tx, float ty, float step)
+    {
+        float dx = tx - m.x, dy = ty - m.y;
+        float dist = sqrt(dx * dx + dy * dy);
+        if (dist <= 0.01f) return;
+        float s = (std::min)(step, dist);
+        float nx = m.x + dx / dist * s, ny = m.y + dy / dist * s;
+        if (InSafeZone(nx, ny)) return;
+        m.x = nx;
+        m.y = ny;
+    }
+
+    void SpawnInitialMonsters(int maxMonsters)
+    {
+        struct MonsterSpawnInfo
+        {
+            MonsterType type;
+            uint16_t level;
+            int32_t hp;
+            int32_t attack;
+            int32_t defense;
+            uint32_t exp;
+            uint32_t gold;
+            int count;
+        };
+
+        MonsterSpawnInfo spawns[] = {
+            { MonsterType::Slime, 1, 50, 5, 2, 10, 5, 20 },
+            { MonsterType::Goblin, 5, 100, 12, 6, 30, 15, 15 },
+            { MonsterType::Skeleton, 10, 200, 25, 12, 80, 40, 12 },
+            { MonsterType::Orc, 20, 500, 50, 25, 200, 100, 10 },
+            { MonsterType::Demon, 40, 1500, 120, 60, 800, 400, 8 },
+            { MonsterType::Dragon, 60, 5000, 300, 150, 3000, 1500, 5 },
+            { MonsterType::Boss, 80, 20000, 800, 400, 10000, 5000, 2 }
+        };
+
+        for (auto& spawn : spawns)
+        {
+            for (int i = 0; i < spawn.count; i++)
+            {
+                if (maxMonsters >= 0 && (int)monsters.size() >= maxMonsters) return;
+                MonsterEntity monster;
+                monster.id = nextMonsterId++;
+                monster.type = spawn.type;
+                monster.level = spawn.level;
+                monster.maxHp = spawn.hp;
+                monster.hp = spawn.hp;
+                monster.attack = spawn.attack;
+                monster.defense = spawn.defense;
+                monster.expReward = spawn.exp;
+                monster.goldReward = spawn.gold;
+
+                do  // never spawn inside the safe zone
+                {
+                    monster.x = 10.0f + ((float)rand() / RAND_MAX) * (world::W() - 20);
+                    monster.y = 10.0f + ((float)rand() / RAND_MAX) * (world::H() - 20);
+                } while (InSafeZone(monster.x, monster.y));
+                monster.patrolX = monster.x;
+                monster.patrolY = monster.y;
+
+                monsters.push_back(monster);
+            }
+        }
+    }
+
+    void UpdateMonsterAI(MonsterEntity& monster, uint64_t now, float dt)
+    {
+        if (monster.aggroTarget > 0)
+        {
+            auto player = PlayerManager::GetInstance().GetPlayer(monster.aggroTarget);
+            if (player && Targetable(*player))
+            {
+                float dx = player->x - monster.x;
+                float dy = player->y - monster.y;
+                float dist = sqrt(dx * dx + dy * dy);
+
+                if (dist <= ATTACK_RANGE)
+                {
+                    if (monster.CanAttack())
+                    {
+                        monster.lastAttackTime = now;
+                        int32_t damage = std::max(1, monster.attack - player->currentStats.defense / 2);
+                        player->hp = std::max(0, player->hp - damage);
+                    }
+                }
+                else if (dist < MONSTER_DEAGGRO_RANGE)
+                {
+                    StepToward(monster, player->x, player->y, MONSTER_CHASE_SPEED * dt);
+                }
+                else
+                {
+                    monster.aggroTarget = 0;
+                    monster.patrolX = monster.x;
+                    monster.patrolY = monster.y;
+                }
+            }
+            else
+            {
+                monster.aggroTarget = 0;  // gone, dead, in a dungeon, or reached the safe zone
+            }
+        }
+        else
+        {
+            if (now - monster.lastMoveTime > 2000)
+            {
+                monster.lastMoveTime = now;
+                float offsetX = ((float)rand() / RAND_MAX - 0.5f) * 5;
+                float offsetY = ((float)rand() / RAND_MAX - 0.5f) * 5;
+                monster.patrolX = std::max(1.0f, std::min(world::W() - 1, monster.patrolX + offsetX));
+                monster.patrolY = std::max(1.0f, std::min(world::H() - 1, monster.patrolY + offsetY));
+            }
+
+            StepToward(monster, monster.patrolX, monster.patrolY, MONSTER_PATROL_SPEED * dt);
+
+            auto& playerMgr = PlayerManager::GetInstance();
+            playerMgr.ForEachPlayerInRange(monster.x, monster.y, MONSTER_AGGRO_RANGE,
+                [&](uint32_t id, PlayerEntity& player) {
+                    if (monster.aggroTarget == 0 && Targetable(player))
+                    {
+                        monster.aggroTarget = id;
+                    }
+                });
+        }
+    }
+};
+
+class GuildManager
+{
+public:
+    static GuildManager& GetInstance()
+    {
+        static GuildManager instance;
+        return instance;
+    }
+
+    // Cache of guilds loaded from the database (Persistence is authoritative; the game thread owns this cache).
+    // members: (characterDbId, name, rank, sessionId or 0 if offline).
+    struct CachedMember { int64_t characterDbId; std::string name; GuildRank rank; uint32_t sessionId; };
+
+    void Upsert(uint32_t guildId, const char* name, uint32_t masterSessionId, const std::vector<CachedMember>& members)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        Guild& guild = guilds[guildId];
+        guild.id = guildId;
+        std::memset(guild.name, 0, sizeof(guild.name));
+        mmo::platform::CopyStr(guild.name, name);
+        guild.masterId = masterSessionId;
+        guild.members.clear();
+        for (const auto& m : members)
+        {
+            GuildMember gm;
+            gm.characterDbId = m.characterDbId;
+            gm.playerId = m.sessionId;
+            mmo::platform::CopyStr(gm.name, m.name.c_str());
+            gm.rank = m.rank;
+            gm.isOnline = m.sessionId != 0;
+            guild.members.push_back(gm);
+        }
+    }
+
+    void Erase(uint32_t guildId)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        guilds.erase(guildId);
+    }
+
+    Guild* GetGuild(uint32_t guildId)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        auto it = guilds.find(guildId);
+        if (it != guilds.end())
+            return &it->second;
+        return nullptr;
+    }
+
+    // Marks a member online (sessionId) or offline (0) in its cached guild.
+    void SetMemberSession(uint32_t guildId, int64_t characterDbId, uint32_t sessionId)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        auto it = guilds.find(guildId);
+        if (it == guilds.end()) return;
+        for (auto& m : it->second.members)
+        {
+            if (m.characterDbId != characterDbId) continue;
+            m.playerId = sessionId;
+            m.isOnline = sessionId != 0;
+            if (m.rank == GuildRank::Master) it->second.masterId = sessionId;
+        }
+    }
+
+    void ForEachGuild(std::function<void(Guild&)> callback)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        for (auto& pair : guilds)
+        {
+            callback(pair.second);
+        }
+    }
+
+    std::vector<Guild*> GetGuildsForLeaderboard()
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        std::vector<Guild*> result;
+        for (auto& pair : guilds)
+        {
+            result.push_back(&pair.second);
+        }
+        std::sort(result.begin(), result.end(), [](Guild* a, Guild* b) {
+            return a->level > b->level || (a->level == b->level && a->exp > b->exp);
+        });
+        return result;
+    }
+
+private:
+    std::unordered_map<uint32_t, Guild> guilds;
+    uint32_t nextGuildId;
+    std::recursive_mutex mutex;
+
+    GuildManager() : nextGuildId(1) {}
+};
+
+class ItemDatabase
+{
+public:
+    static ItemDatabase& GetInstance()
+    {
+        static ItemDatabase instance;
+        return instance;
+    }
+
+    void Initialize()
+    {
+        ItemData items[] = {
+            { 1, "Rusty Sword", (uint8_t)ItemType::Weapon, (uint8_t)ItemRarity::Common, 5, 0, 0, 0, 50 },
+            { 2, "Iron Sword", (uint8_t)ItemType::Weapon, (uint8_t)ItemRarity::Uncommon, 12, 0, 0, 0, 150 },
+            { 3, "Steel Blade", (uint8_t)ItemType::Weapon, (uint8_t)ItemRarity::Rare, 25, 0, 0, 0, 500 },
+            { 4, "Flame Sword", (uint8_t)ItemType::Weapon, (uint8_t)ItemRarity::Epic, 50, 0, 20, 0, 2000 },
+            { 5, "Dragon Slayer", (uint8_t)ItemType::Weapon, (uint8_t)ItemRarity::Legendary, 100, 0, 50, 20, 10000 },
+            { 6, "Leather Armor", (uint8_t)ItemType::Armor, (uint8_t)ItemRarity::Common, 0, 5, 10, 0, 80 },
+            { 7, "Chain Mail", (uint8_t)ItemType::Armor, (uint8_t)ItemRarity::Uncommon, 0, 12, 25, 0, 250 },
+            { 8, "Plate Armor", (uint8_t)ItemType::Armor, (uint8_t)ItemRarity::Rare, 0, 25, 60, 0, 800 },
+            { 9, "Dragon Scale", (uint8_t)ItemType::Armor, (uint8_t)ItemRarity::Legendary, 0, 60, 200, 50, 15000 },
+            { 10, "Wooden Shield", (uint8_t)ItemType::Shield, (uint8_t)ItemRarity::Common, 0, 3, 5, 0, 40 },
+            { 11, "Iron Shield", (uint8_t)ItemType::Shield, (uint8_t)ItemRarity::Uncommon, 0, 8, 15, 0, 120 },
+            { 12, "Healing Potion", (uint8_t)ItemType::Potion, (uint8_t)ItemRarity::Common, 0, 0, 0, 0, 20 },
+            { 13, "Greater Heal Potion", (uint8_t)ItemType::Potion, (uint8_t)ItemRarity::Uncommon, 0, 0, 0, 0, 80 },
+            { 14, "Mana Potion", (uint8_t)ItemType::Potion, (uint8_t)ItemRarity::Common, 0, 0, 0, 0, 30 },
+            { 15, "Scroll of Power", (uint8_t)ItemType::Scroll, (uint8_t)ItemRarity::Rare, 10, 0, 0, 0, 300 },
+        };
+
+        for (auto& item : items)
+        {
+            itemDatabase[item.id] = item;
+        }
+
+        SkillData warriorSkills[] = {
+            { 1, "Slash", (uint8_t)SkillType::Attack, 5, 1000, 120, 2.0f },
+            { 2, "Whirlwind", (uint8_t)SkillType::Attack, 15, 5000, 180, 3.0f },
+            { 3, "War Cry", (uint8_t)SkillType::Buff, 20, 10000, 0, 0 },
+            { 4, "Execute", (uint8_t)SkillType::Ultimate, 50, 30000, 350, 2.5f },
+        };
+
+        SkillData mageSkills[] = {
+            { 5, "Fireball", (uint8_t)SkillType::Attack, 10, 1500, 150, 5.0f },
+            { 6, "Ice Storm", (uint8_t)SkillType::Attack, 25, 8000, 200, 6.0f },
+            { 7, "Heal", (uint8_t)SkillType::Heal, 15, 3000, 0, 0 },
+            { 8, "Meteor", (uint8_t)SkillType::Ultimate, 80, 45000, 500, 8.0f },
+        };
+
+        SkillData archerSkills[] = {
+            { 9, "Arrow Shot", (uint8_t)SkillType::Attack, 5, 800, 110, 6.0f },
+            { 10, "Multi Shot", (uint8_t)SkillType::Attack, 15, 4000, 150, 6.0f },
+            { 11, "Eagle Eye", (uint8_t)SkillType::Buff, 10, 15000, 0, 0 },
+            { 12, "Rain of Arrows", (uint8_t)SkillType::Ultimate, 40, 25000, 300, 10.0f },
+        };
+
+        SkillData assassinSkills[] = {
+            { 13, "Backstab", (uint8_t)SkillType::Attack, 8, 1200, 180, 1.5f },
+            { 14, "Shadow Step", (uint8_t)SkillType::Buff, 15, 8000, 0, 0 },
+            { 15, "Poison Blade", (uint8_t)SkillType::Debuff, 12, 6000, 100, 1.5f },
+            { 16, "Death Mark", (uint8_t)SkillType::Ultimate, 60, 40000, 400, 2.0f },
+        };
+
+        for (auto& skill : warriorSkills) classSkills[(uint8_t)CharacterClass::Warrior].push_back(skill);
+        for (auto& skill : mageSkills) classSkills[(uint8_t)CharacterClass::Mage].push_back(skill);
+        for (auto& skill : archerSkills) classSkills[(uint8_t)CharacterClass::Archer].push_back(skill);
+        for (auto& skill : assassinSkills) classSkills[(uint8_t)CharacterClass::Assassin].push_back(skill);
+    }
+
+    bool GetItemData(uint32_t itemId, ItemData& out) const
+    {
+        auto it = itemDatabase.find(itemId);
+        if (it != itemDatabase.end())
+        {
+            out = it->second;
+            return true;
+        }
+        return false;
+    }
+
+    std::vector<SkillData> GetClassSkills(CharacterClass charClass) const
+    {
+        auto it = classSkills.find((uint8_t)charClass);
+        if (it != classSkills.end())
+            return it->second;
+        return {};
+    }
+
+    uint32_t RollDrop(const MonsterEntity& monster)
+    {
+        float roll = (float)rand() / RAND_MAX;
+        float dropChance = 0.3f;
+
+        if (roll < dropChance)
+        {
+            std::vector<uint32_t> possibleItems;
+            for (auto& pair : itemDatabase)
+            {
+                if (pair.second.rarity <= (uint8_t)ItemRarity::Rare)
+                    possibleItems.push_back(pair.first);
+            }
+            if (!possibleItems.empty())
+                return possibleItems[rand() % possibleItems.size()];
+        }
+        return 0;
+    }
+
+private:
+    std::unordered_map<uint32_t, ItemData> itemDatabase;
+    std::unordered_map<uint8_t, std::vector<SkillData>> classSkills;
+
+    ItemDatabase() {}
+};
+
+bool GetItemData(uint32_t itemId, ItemData& out)
+{
+    return ItemDatabase::GetInstance().GetItemData(itemId, out);
+}
+
+inline void PlayerEntity::ApplyItemBonus(uint32_t itemId)
+{
+    ItemData itemData;
+    if (GetItemData(itemId, itemData))
+    {
+        currentStats.maxHp += itemData.hpBonus;
+        currentStats.maxMp += itemData.mpBonus;
+        currentStats.attack += itemData.attackBonus;
+        currentStats.defense += itemData.defenseBonus;
+    }
+}

@@ -1,0 +1,184 @@
+// PostgreSQL WorldStore contract tests (owner: Claude).
+// Env MMO_PG_CONNINFO = libpq conninfo WITHOUT password (password via PGPASSWORD / PGPASSFILE).
+// Unset -> exit 77 (CTest SKIP_RETURN_CODE): a skip is never counted as a pass. Set but unreachable -> FAIL.
+// Each run uses its own schema mmo_test_<pid>_<ms> and drops only that schema.
+#include "PgWorldStore.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <thread>
+
+#ifdef _WIN32
+#include <process.h>
+#define MMO_GETPID _getpid
+#else
+#include <unistd.h>
+#define MMO_GETPID getpid
+#endif
+
+using namespace mmo;
+using namespace mmo::store;
+using pg::Param;
+
+static int g_fail = 0, g_pass = 0;
+#define CHECK(c) do { if (c) ++g_pass; else { ++g_fail; std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+
+template <typename T> static bool Ok(const WResult<T>& r) { return std::holds_alternative<T>(r); }
+template <typename T> static WErr Err(const WResult<T>& r) { return Ok(r) ? WErr::Ok : std::get<WErr>(r); }
+template <typename T> static const T& V(const WResult<T>& r) { return std::get<T>(r); }
+
+struct Char { int64_t exp = 0, gold = 0, dataVersion = 0; std::vector<std::pair<int, std::pair<int, int>>> inv; };
+
+static int64_t NewCharacter(pg::Conn& c, const std::string& name)
+{
+    auto a = c.Exec("INSERT INTO accounts(username, password_hash) VALUES($1, 'x') RETURNING id", {Param::T("acc_" + name)});
+    if (!a.Ok() || a.Rows() != 1) return 0;
+    auto r = c.Exec("INSERT INTO characters(account_id, name, class_id) VALUES($1, $2, 0) RETURNING id",
+                    {Param::I(a.I(0, 0)), Param::T(name)});
+    return (r.Ok() && r.Rows() == 1) ? r.I(0, 0) : 0;
+}
+
+static Char Load(pg::Conn& c, int64_t id)
+{
+    Char out;
+    auto r = c.Exec("SELECT exp, gold, data_version FROM characters WHERE id=$1", {Param::I(id)});
+    if (r.Ok() && r.Rows() == 1) { out.exp = r.I(0, 0); out.gold = r.I(0, 1); out.dataVersion = r.I(0, 2); }
+    auto i = c.Exec("SELECT slot, item_id, count FROM inventory WHERE character_id=$1 ORDER BY slot", {Param::I(id)});
+    for (int k = 0; i.Ok() && k < i.Rows(); k++) out.inv.push_back({int(i.I(k, 0)), {int(i.I(k, 1)), int(i.I(k, 2))}});
+    return out;
+}
+
+static void Run(PgWorldStore& A, PgWorldStore& B)
+{
+    pg::Conn& c = A.Connection();
+    const int64_t hero = NewCharacter(c, "Looter"), rival = NewCharacter(c, "Rival");
+    CHECK(hero > 0 && rival > 0);
+    const RegionKey R{1, 1, 7};
+    const NodeIdentity nA{100, 1}, nB{200, 1};
+
+    // leases
+    auto la = A.Acquire(R, nA, 1500);
+    CHECK(Ok(la) && V(la).epoch == 1 && V(la).committedSeq == 0);
+    CHECK(Err(B.Acquire(R, nB, 1500)) == WErr::LeaseHeld);
+    CHECK(Ok(A.Acquire(R, nA, 1500)) && V(A.Acquire(R, nA, 1500)).epoch == 1);
+    Fence fA{R, nA, 1};
+    CHECK(Ok(A.Renew(fA, 1500)));
+    CHECK(Err(B.Renew(Fence{R, nB, 1}, 1500)) == WErr::NotOwner);
+    CHECK(Err(A.Renew(Fence{R, nA, 9}, 1500)) == WErr::StaleEpoch);
+
+    // append / idempotency / regression
+    EntityState mob{5001, 2, 1, 1, true, "hp=100"};
+    CHECK(Ok(A.Append(fA, {1, 1}, 0, {{0, 0, 10, "spawn"}}, {mob})));
+    auto again = A.Append(fA, {1, 1}, 0, {{0, 0, 10, "spawn"}}, {mob});
+    CHECK(Ok(again) && V(again) == 1);
+    CHECK(Err(A.Append(fA, {1, 1}, 0, {{0, 0, 10, "different"}}, {mob})) == WErr::Conflict);
+    CHECK(Err(A.Append(fA, {1, 2}, 0, {{0, 0, 11, "x"}}, {})) == WErr::Conflict);
+    CHECK(Err(A.Append(fA, {1, 3}, 1, {{0, 0, 11, "x"}}, {mob})) == WErr::Conflict);  // version not increased
+    mob.version = 2; mob.state = "hp=40";
+    CHECK(Ok(A.Append(fA, {1, 4}, 1, {{0, 0, 11, "dmg"}}, {mob})));
+    auto ev = B.ReadEvents(R, 0, 10);
+    CHECK(Ok(ev) && V(ev).size() == 2 && V(ev)[1].payload == "dmg" && V(ev)[1].seq == 2);
+
+    // kill
+    KillRequest k;
+    k.request = {2, 1}; k.entityId = 5001; k.generation = 1; k.killerCharacterId = hero;
+    k.expReward = 50; k.goldReward = 30; k.drops = {{9001, 1, 7, 2}}; k.eventPayload = "kill"; k.finalState = "hp=0";
+    auto ko = A.CommitKill(fA, 2, k);
+    CHECK(Ok(ko) && V(ko).seq == 3 && !V(ko).replayed);
+    auto kr = A.CommitKill(fA, 2, k);
+    CHECK(Ok(kr) && V(kr).replayed);
+    KillRequest k2 = k; k2.request = {2, 2}; k2.killerCharacterId = rival;
+    CHECK(Err(A.CommitKill(fA, 3, k2)) == WErr::Conflict);
+    Char h = Load(c, hero);
+    CHECK(h.exp == 50 && h.gold == 30 && h.dataVersion == 1);
+
+    // pickup
+    PickupRequest p{{3, 1}, 9001, 1, hero, 40, "pickup"};
+    auto po = A.CommitPickup(fA, 3, p);
+    CHECK(Ok(po) && V(po).slot == 0 && V(po).seq == 4);
+    CHECK(Err(A.CommitPickup(fA, 4, PickupRequest{{3, 2}, 9001, 1, rival, 40, ""})) == WErr::AlreadyTaken);
+    CHECK(Ok(A.CommitPickup(fA, 2, p)) && V(A.CommitPickup(fA, 2, p)).replayed);
+    h = Load(c, hero);
+    CHECK(h.inv.size() == 1 && h.inv[0].second.first == 7 && h.inv[0].second.second == 2 && h.dataVersion == 2);
+
+    // respawn (same id, gen 2), kill with two drops, inventory full consumes nothing
+    EntityState g2 = mob; g2.generation = 2; g2.version = 1; g2.alive = true;
+    CHECK(Ok(A.Append(fA, {1, 5}, 4, {{0, 0, 12, "respawn"}}, {g2})));
+    KillRequest k3 = k; k3.request = {2, 9}; k3.generation = 2; k3.drops = {{9002, 1, 8, 1}, {9003, 1, 8, 1}};
+    CHECK(Ok(A.CommitKill(fA, 5, k3)));
+    KillRequest stale = k; stale.request = {2, 8};
+    CHECK(Err(A.CommitKill(fA, 6, stale)) == WErr::Conflict);
+    CHECK(Ok(A.CommitPickup(fA, 6, PickupRequest{{3, 3}, 9002, 1, rival, 40, ""})));
+    CHECK(Err(A.CommitPickup(fA, 7, PickupRequest{{3, 4}, 9003, 1, hero, 1, ""})) == WErr::InventoryFull);
+    CHECK(Err(A.Append(fA, {1, 20}, 7, {{0, 0, 15, "r"}}, {EntityState{5001, 2, 2, 9, true, ""}})) == WErr::Conflict);  // revive
+    CHECK(Err(A.Append(fA, {1, 21}, 7, {{0, 0, 15, "c"}}, {EntityState{9003, 2, 1, 1, true, ""}})) == WErr::Conflict);  // id of item
+
+    // concurrent pickup from two connections: exactly one winner
+    {
+        KillRequest k4 = k; k4.request = {2, 40}; k4.generation = 3; k4.drops = {{9100, 1, 9, 1}};
+        EntityState g3 = mob; g3.generation = 3; g3.version = 1; g3.alive = true;
+        CHECK(Ok(A.Append(fA, {1, 40}, 7, {{0, 0, 12, "respawn3"}}, {g3})));
+        CHECK(Ok(A.CommitKill(fA, 8, k4)));
+        // B shares the lease identity (same node/boot/epoch) to race inside the store; the row lock must serialize.
+        WResult<PickupOutcome> ra = WErr::Io, rb = WErr::Io;
+        std::thread ta([&] { ra = A.CommitPickup(fA, 9, PickupRequest{{5, 1}, 9100, 1, hero, 40, ""}); });
+        std::thread tb([&] { rb = B.CommitPickup(fA, 9, PickupRequest{{5, 2}, 9100, 1, rival, 40, ""}); });
+        ta.join();
+        tb.join();
+        CHECK(Ok(ra) != Ok(rb));
+        const WErr loser = Ok(ra) ? Err(rb) : Err(ra);
+        CHECK(loser == WErr::Conflict || loser == WErr::AlreadyTaken);  // seq moved on, or item gone
+    }
+
+    // failover by DB clock
+    std::this_thread::sleep_for(std::chrono::milliseconds(1700));
+    auto lb = B.Acquire(R, nB, 5000);
+    CHECK(Ok(lb) && V(lb).epoch == 2 && V(lb).committedSeq == 10);
+    CHECK(Err(A.Append(fA, {1, 6}, 10, {{0, 0, 13, "zombie"}}, {})) == WErr::NotOwner);
+    auto snap = B.LoadRegion(R);
+    CHECK(Ok(snap) && V(snap).lease.epoch == 2 && V(snap).entities.size() == 1 && !V(snap).entities[0].alive &&
+          V(snap).entities[0].state == "hp=0");
+    CHECK(Ok(snap) && V(snap).items.size() == 1 && V(snap).items[0].entityId == 9003);
+    auto sb = B.Append(Fence{R, nB, 2}, {1, 7}, 10, {{0, 0, 14, "resume"}}, {});
+    CHECK(Ok(sb) && V(sb) == 11);
+
+    // expired owner without successor; restart new boot; release
+    const RegionKey R2{1, 1, 8};
+    CHECK(Ok(A.Acquire(R2, nA, 200)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    CHECK(Err(A.Append(Fence{R2, nA, 1}, {4, 1}, 0, {{0, 0, 1, "late"}}, {})) == WErr::ExpiredLease);
+    CHECK(Err(A.Renew(Fence{R2, nA, 1}, 200)) == WErr::ExpiredLease);
+    auto re = A.Acquire(R2, {100, 2}, 200);
+    CHECK(Ok(re) && V(re).epoch == 2);
+    CHECK(Ok(A.Release(Fence{R2, {100, 2}, 2})));
+    auto after = B.Acquire(R2, nB, 1000);
+    CHECK(Ok(after) && V(after).epoch == 3);
+}
+
+int main()
+{
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    const char* base = std::getenv("MMO_PG_CONNINFO");
+    if (!base || !*base) {
+        std::printf("SKIP: MMO_PG_CONNINFO not set (PostgreSQL contract tests not run)\n");
+        return 77;
+    }
+    const std::string schema = "mmo_test_" + std::to_string(MMO_GETPID()) + "_" +
+        std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    std::string err;
+    auto admin = pg::Conn::Open(base, err);
+    if (!admin) { std::printf("FAIL: cannot connect: %s\n", err.c_str()); return 1; }
+    if (!admin->Run("CREATE SCHEMA " + schema)) { std::printf("FAIL: create schema: %s\n", admin->LastError().c_str()); return 1; }
+    const std::string conninfo = std::string(base) + " options='-csearch_path=" + schema + "'";
+    {
+        auto A = PgWorldStore::Open(conninfo, err);
+        auto B = A ? PgWorldStore::Open(conninfo, err) : nullptr;
+        if (!A || !B) { std::printf("FAIL: open store: %s\n", err.c_str()); g_fail++; }
+        else Run(*A, *B);
+    }
+    admin->Run("DROP SCHEMA " + schema + " CASCADE");
+    std::printf("pg_world_store_tests: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

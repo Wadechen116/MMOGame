@@ -1,0 +1,90 @@
+#pragma once
+
+#include <Constants.h>
+#include <PacketValidation.h>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+
+namespace mmo::net::detail {
+struct SessionData;
+struct TransportCore;
+}
+
+class AsioNetworkSession
+{
+public:
+    const uint32_t sessionId;
+    std::atomic<bool> isConnected{true};
+    std::atomic<bool> closeRequested{false};
+    std::atomic<uint64_t> lastHeartbeat{0};
+
+    ~AsioNetworkSession();
+    bool IsLive() const;
+    void MarkAuthenticated();
+    void QueueSend(const void* data, size_t size);
+    // Immediately changes public state; only the IO thread touches the socket.
+    void Disconnect();
+    size_t QueuedSendBytes() const;
+
+private:
+    friend struct mmo::net::detail::TransportCore;
+    friend class AsioNetworkManager;
+    AsioNetworkSession(uint32_t id, std::shared_ptr<mmo::net::detail::SessionData> data);
+    std::shared_ptr<mmo::net::detail::SessionData> data_;
+};
+
+class AsioNetworkManager
+{
+public:
+    struct Config
+    {
+        size_t maxConnections = MAX_PLAYERS;
+        size_t maxPendingEvents = 4096;
+        size_t maxPendingEventBytes = 4 * 1024 * 1024;
+        size_t maxSessionEvents = 256;
+        size_t maxSessionEventBytes = 256 * 1024;
+        size_t maxQueuedSendBytes = NetworkPolicy::MaxQueuedSendBytes;
+        uint64_t loginTimeoutMs = NetworkPolicy::LoginTimeoutMs;
+        uint64_t idleTimeoutMs = NetworkPolicy::IdleTimeoutMs;
+        uint64_t partialFrameTimeoutMs = NetworkPolicy::PartialFrameTimeoutMs;
+        uint32_t timerIntervalMs = 10;
+    };
+
+    struct Metrics
+    {
+        size_t sessions = 0;
+        size_t pendingEvents = 0;
+        size_t pendingEventBytes = 0;
+    };
+
+    static AsioNetworkManager& GetInstance();
+    AsioNetworkManager();
+    explicit AsioNetworkManager(Config config);
+    ~AsioNetworkManager();
+    AsioNetworkManager(const AsioNetworkManager&) = delete;
+    AsioNetworkManager& operator=(const AsioNetworkManager&) = delete;
+
+    // Owner/game-thread API. Callbacks run only inside Update, never on the IO
+    // thread. Shutdown is idempotent and callback-free, including destruction.
+    bool Initialize(uint16_t port);
+    void Update();
+    // Wait for activity since Update began, or for timeout; never dispatches callbacks.
+    void WaitForEvents(uint32_t timeoutMs);
+    void Shutdown();
+    void Broadcast(const void* data, size_t size, uint32_t excludeId = 0);
+    void SendTo(uint32_t sessionId, const void* data, size_t size);
+    std::shared_ptr<AsioNetworkSession> GetSession(uint32_t sessionId);
+    uint16_t BoundPort() const;
+    Metrics GetMetrics() const;
+
+    std::function<void(std::shared_ptr<AsioNetworkSession>)> onConnect;
+    std::function<void(std::shared_ptr<AsioNetworkSession>, PacketType, const char*, size_t)> onReceive;
+    std::function<void(std::shared_ptr<AsioNetworkSession>)> onDisconnect;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};

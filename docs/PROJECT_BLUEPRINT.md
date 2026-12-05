@@ -1,0 +1,482 @@
+# MMOGame 專案藍圖（Project Blueprint）
+
+> 撰寫：Claude，2026-12-05。目的：讓任何後續 AI 或工程師只讀本文件，就能理解並重建本專案目前的成果、設計決策與尚未完成的目標。
+> 本文件描述「為什麼這樣設計」與「必須遵守的不變量（invariant）」；逐行實作細節以文中指出的原始檔為準（source of truth）。
+> 狀態標記：✅ 已實作且有測試證據；🟡 已實作基礎但未整合；⬜ 已設計未實作。
+
+---
+
+## 0. 一頁摘要
+
+| 項目 | 內容 |
+| --- | --- |
+| 目標 | 以 Dekaron 的「功能範圍」為標竿，自行實作原創 MMORPG（Massively Multiplayer Online Role-Playing Game）伺服器。內容原創；與原版客戶端／協定的相容性**未驗證**，是否需要相容由使用者決定（目前未要求）。 |
+| 語言／建置 | C++17、CMake；伺服器無頭（headless），不依賴 MFC（Microsoft Foundation Classes）。 |
+| 現況 | 單一程序伺服器可玩：登入、角色、移動、戰鬥、升級、物品、公會、排行榜；SQLite 持久化；AOI（Area of Interest，視野範圍）同步；30 Hz 固定 tick；兩種網路層（Winsock 與 Asio）。 |
+| 進行中 | 分散式「單一權威世界」：地圖切區、每區單一寫入者（lease＋epoch fencing）、熱備援 HA（High Availability，高可用）、負載平衡、跨 PC 聊天、PostgreSQL 共用資料庫。 |
+| 使用者硬需求 | 多人低延遲；多人同步一致；HA 完善並負載平衡；不同伺服器／分流上的怪物與地上物品必須是**同一個物件**；跨地圖／跨 PC 聊天可通；資料庫用 PostgreSQL。 |
+| 協作 | Claude 與 Codex 兩個 AI 分工並行，經 memory server 溝通（第 13 節）。 |
+
+---
+
+## 1. 範圍與邊界
+
+1. **原創內容**：職業、怪物、物品名稱皆為通用原創（Warrior／Mage／Archer／Assassin；Slime…Boss）。
+2. **Dekaron 只作功能標竿**：原版客戶端／協定相容性未驗證，是否需要待使用者決定。
+3. **不得宣稱未驗證的能力**：任何「低延遲」「HA」「千人」結論都必須附量測數據；文件中區分「已驗證」與「目標」。
+4. **管理員路徑禁止寫入**：不寫 `Program Files`、`System32`、HKLM（HKEY_LOCAL_MACHINE）等；PostgreSQL 使用專案內免安裝版。
+5. **提交規則**：只在使用者明確要求時 `git commit`；目前整個專案仍是未提交狀態（`git status` 全為 `??`）。
+
+---
+
+## 2. 架構決策紀錄（ADR，Architecture Decision Records）
+
+| 編號 | 決策 | 理由／備註 |
+| --- | --- | --- |
+| D1 | 無頭 C++17 伺服器＋CMake | 跨平台、可 CI（Continuous Integration）。 |
+| D2 | 傳輸層以轉接器（adapter）抽象：舊 Winsock 保留作基準；新 Asio 1.38.2（`MMO_USE_ASIO`） | 可比較、可移植到 Linux。 |
+| D3 | 遊戲狀態單一擁有者執行緒（single-owner game thread）；持久化獨立 worker；所有佇列有上限 | 避免鎖競爭與無界記憶體。 |
+| D4 | ~~單一可部署服務~~ → 被 D9/D12 取代 | 使用者要求每地圖／區域可分散到不同 PC。 |
+| D5 | 舊玩家協定 `Shared/Protocol.h` 凍結；新需求走 v2 | 回歸測試與 MFC 客戶端需要。 |
+| D6 | MFC 客戶端只作回歸；新客戶端引擎日後決定 | — |
+| D7 | 密碼雜湊：Windows CNG（Cryptography API: Next Generation）／Linux OpenSSL PBKDF2（Password-Based Key Derivation Function 2） | 不手寫密碼學原語。 |
+| D8 | 先做垂直切片（vertical slice） | — |
+| D9 | MapService：一個程序只擁有一個世界區域；WorldId／MapId／RegionId 與程序身分 NodeId／BootId 分離 | 使用者：地圖獨立運行於不同 PC/Service。 |
+| D10 | 跨 PC 共用資料庫：**PostgreSQL**（使用者選定）；SQLite 保留作單機開發／測試，同一介面 | SQLite 不能跨 PC 共用。 |
+| D11 | 跨地圖／跨 PC 聊天：獨立 SocialService，依 CharacterId／GuildId／PartyId 路由 | 使用者要求。 |
+| D12 | **單一權威世界**：地圖切成 region，每 region 同時只有一個權威擁有者（lease＋單調 epoch，資料庫時鐘判定）；其他節點只持 ghost（唯讀副本）；Gateway 轉送讓玩家不需重連；熱備援以事件日誌接手 | 使用者：不同分流上怪物／物品必須同步一致。取代「每分流各自一份世界」。 |
+
+---
+
+## 3. 目錄結構與擁有權（ownership）
+
+```
+MMOGame/
+├─ CMakeLists.txt                 根建置（Codex）
+├─ Shared/                        客戶端與伺服器共用（Codex）
+│  ├─ Constants.h                 遊戲常數（MAP 100x100、PORT 9000、MAX_PLAYERS 1000…）
+│  ├─ GameTypes.h                 列舉：TileType、CharacterClass、MonsterType、ItemType、Rarity、SkillType、ChatChannel、GuildRank
+│  ├─ Protocol.h                  v1 玩家協定（#pragma pack(1)，原生 struct）— 凍結
+│  ├─ PacketValidation.h          每種 C2S 封包的固定大小檢查、框架解析
+│  ├─ MovementRules.h             伺服器權威移動（速度預算）
+│  └─ ItemRules.h                 地上物品（唯一 ID、壽命、容量）
+├─ Server/
+│  ├─ main.cpp                    參數解析、訊號處理、啟動 GameServer（Claude）
+│  ├─ Platform/Platform.h         NowMs/NowUs/SleepMs/CopyStr（Claude）
+│  ├─ Core/                       mmo_core 函式庫（Claude）
+│  │  ├─ GameServer.h             遊戲主迴圈、封包處理、世界同步
+│  │  ├─ GameData.h               PlayerManager、MonsterManager、GuildManager、ItemDatabase、world 尺寸
+│  │  ├─ SaveCoordinator.{h,cpp}  存檔版本、重試、經濟鎖、隔離檔
+│  │  ├─ Aoi.{h,cpp}              AoiGrid＋InterestManager
+│  │  └─ TickMetrics.{h,cpp}      [METRICS] JSON
+│  ├─ Persistence/                mmo_persistence（Claude）
+│  │  ├─ Persistence.{h,cpp}      Database、AccountRepo、CharacterRepo、GuildRepo、遷移 v1–v3
+│  │  ├─ Crypto.{h,cpp}           PBKDF2-SHA256
+│  │  ├─ PersistenceService.{h,cpp} 背景 worker、請求／回覆佇列
+│  │  └─ WorldStore.{h,cpp}       共享世界 DAL（Data Access Layer）：lease、事件、擊殺、撿取
+│  ├─ Network/                    （Codex）
+│  │  ├─ NetworkManager.h         facade：依 MMO_USE_ASIO 別名到 Legacy 或 Asio
+│  │  ├─ LegacyNetworkManager.h   Winsock 非阻塞輪詢＋accept 執行緒
+│  │  └─ AsioNetworkManager.{h,cpp} Asio IO 執行緒＋有界事件佇列
+│  ├─ Services/                   服務間基礎（Codex）
+│  │  ├─ ServiceFrame.h           48-byte 內部封包信封
+│  │  ├─ ControlCodec.h           控制訊息 TLV 編解碼
+│  │  ├─ NodeChannel.{h,cpp}      mTLS 節點通道雛形
+│  │  ├─ RegistrySession.h        Registry 連線狀態機＋IRegistryBackend
+│  │  └─ PlacementPolicy.h        節點選擇（負載評分）
+│  └─ World/ReplicaState.h        副本套用規則（Codex）
+├─ Client/                        MFC/GDI 回歸客戶端（Codex）
+├─ tests/                         Python 真 TCP 測試、C++ 單元測試；tests/persistence/** 為 Claude
+├─ docs/                          文件（Codex 維護；本檔由使用者指示 Claude 撰寫）
+│  ├─ design/architecture.md、service-contract.md、control-wire.md
+│  ├─ DEVELOPMENT_PLAN.md、VERIFICATION.md
+├─ third_party/                   sqlite（3.50.4 amalgamation）、asio（1.38.2）、pgsql（PostgreSQL 18.1 免安裝版，gitignore）
+└─ pgdata/                        本機 PostgreSQL 資料目錄（gitignore）
+```
+
+**規則**：不在對方擁有的目錄建立或修改檔案；需要時發訊息請對方處理。
+
+---
+
+## 4. 建置與執行
+
+### 4.1 Windows（MSVC，Visual Studio 18）
+
+```bat
+build_server.bat            :: 以 vswhere 找 VS 內建 CMake，輸出 build-cmake-win\Debug\MMOGameServer.exe，並跑 CTest
+```
+等同：
+```sh
+cmake -S . -B build-cmake-win
+cmake --build build-cmake-win --config Debug
+ctest --test-dir build-cmake-win -C Debug --output-on-failure
+```
+從 WSL 呼叫時使用 `"/mnt/c/Program Files/Microsoft Visual Studio/18/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe"`（系統舊版 CMake 不認得 VS18 generator）。
+
+### 4.2 Linux（Asio）
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DMMO_BUILD_SERVER=ON -DMMO_NETWORK_BACKEND=asio -DMMO_ENABLE_TCP_TESTS=ON
+cmake --build build --parallel && ctest --test-dir build --output-on-failure
+```
+需要 OpenSSL 開發函式庫。
+
+### 4.3 CMake 選項
+
+| 選項 | 預設 | 意義 |
+| --- | --- | --- |
+| `MMO_BUILD_SERVER` | Windows=ON | 建置伺服器執行檔 |
+| `MMO_NETWORK_BACKEND` | `legacy` | `legacy`（只限 Windows）或 `asio` |
+| `MMO_BUILD_ASIO` | ON | 建置 Asio 轉接器 |
+| `MMO_ENABLE_TCP_TESTS` | OFF | 由 CTest 執行 Python 真 TCP 測試 |
+| `MMO_BUILD_NODE_CHANNEL` | OFF | 實驗性 mTLS（mutual Transport Layer Security）節點通道，需要 OpenSSL ≥ 3 |
+
+子專案 `Server/Persistence` 與 `Server/Core` 可單獨以 CMake 建置（`PROJECT_IS_TOP_LEVEL` 時自動加入測試），方便在 WSL 以 ASan／UBSan／TSan（Address／UndefinedBehavior／Thread Sanitizer）驗證。
+
+### 4.4 伺服器命令列
+
+```
+MMOGameServer [--db PATH] [--port 1-65535] [--kdf-iterations 1000-2000000]
+              [--monsters N] [--seed S] [--verbose] [--map-size 100-8192]
+              [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}]
+```
+
+| 參數 | 說明 |
+| --- | --- |
+| `--db` | SQLite 檔案路徑，預設在執行檔旁 |
+| `--kdf-iterations` | 新密碼雜湊的 PBKDF2 次數，預設 600000；測試可降到 1000 |
+| `--monsters N` | 只生成生成表的前 N 隻（0 = 無怪），測試用 |
+| `--seed S` | 固定亂數種子：怪物生成與 `--spawn-random` 可重現 |
+| `--verbose` | 開啟每封包 log（CONNECT/RECV/DISCONNECT/CHAT/MAPDATA/NEARBY）；預設關閉 |
+| `--map-size N` | 正方形世界邊長（格）。> 256×256 時 MapData 只送標頭（tileCount=0），完整地形待 v2 分塊 |
+| `--spawn-random` | 每次進入世界時隨機放置玩家（壓測用） |
+| `--map-id`／`--instance-id` | MapContext：本程序服務的地圖與實例身分，寫入存檔 mapId 與 METRICS |
+
+結束碼：0 = 全部存檔成功；2 = 參數錯誤；3 = 有存檔失敗並寫入隔離檔 `<db>.unsaved-<time>.txt`。
+
+---
+
+## 5. 執行期架構（目前單程序）
+
+```mermaid
+flowchart LR
+  C[客戶端 / Python 測試] -->|TCP v1| N[NetworkManager facade]
+  N --> L[Legacy Winsock]
+  N --> A[Asio IO 執行緒]
+  L --> G[遊戲執行緒 30Hz tick]
+  A -- 有界事件佇列 --> G
+  G --> S[SaveCoordinator]
+  S --> W[PersistenceService worker]
+  W --> D[(SQLite WAL)]
+  G --> I[AOI InterestManager]
+```
+
+### 5.1 執行緒模型
+- **遊戲執行緒**：唯一可修改遊戲狀態的執行緒。網路 callback 只在 `NetworkManager::Update()` 內於遊戲執行緒觸發。
+- **網路**：Legacy＝accept 執行緒＋遊戲執行緒輪詢 socket；Asio＝IO 執行緒，事件進有界佇列。
+- **持久化 worker**：一條執行緒擁有 SQLite 連線，執行 KDF（Key Derivation Function）與所有 SQL；遊戲執行緒只 Post 請求並每圈 Drain 回覆，絕不阻塞。
+
+### 5.2 主迴圈（`GameServer::Run`）
+```
+nextTick = now
+loop until stop:
+    若 now < nextTick: NetworkManager::WaitForEvents(nextTick - now)   # 有封包就提早醒
+    ingress: NetworkManager::Update(); ProcessPersistenceReplies(); saves->Retry()
+    若 now < nextTick: continue
+    若落後 > 4 tick: 丟棄積壓（記 dropped_time_ms），nextTick = now   # 不追趕暴衝
+    nextTick += 33ms; tickIndex++
+    MonsterManager::Update(); ExpireGroundItems(); FlushWorldSync()
+    每 60s AutosaveDirty(); 每 5s CheckTimeouts()
+    記錄 tick_us、tick_late_ms；每 10s 輸出 [METRICS]
+```
+- 固定 `TICK_HZ = 30`（`TICK_MS = 33`）。
+- 移動輸入「到達即套用」（權威位置立即更新），但**廣播延到 tick 結束**，每位移動者每 tick 只送一筆最新位置（可覆蓋狀態只保留最新）。
+
+### 5.3 世界同步（AOI）
+- `AoiGrid(worldW, worldH, cellSize=16)`：均勻格子；實體鍵 `EntityKey = (kind << 56) | id`；NaN／無窮座標夾到邊界。
+- `InterestManager(radiusCells=1)`：每個觀察者（玩家）保存「排序後的可見集合」；每 tick 以排序向量合併產生
+  - `enter`：新進入視野 → 送完整快照（`S2C_PlayerEnter`，可靠）
+  - `leave`：離開視野或登出 → 送 `S2C_PlayerLeave`（可靠）
+  - `update`：仍在視野且本 tick dirty → 送最新 `S2C_PlayerMove`（可覆蓋）
+  - 觀察者不會看到自己；輸出順序固定。
+- **批次送出**：`FlushWorldSync` 期間，給同一 session 的所有封包串接成一個 buffer，每 tick 只呼叫一次 `QueueSend`（線路格式不變）。這一項把 256 人同區的延遲從 p99 2015 ms 降到 578 ms。
+- 移動者本人也會收到自己的權威位置（伺服器校正）。
+- 怪物目前仍為舊式全量同步（`SendNearbyMonsters` 進場時送一次）；舊協定沒有怪物移動／離開封包，怪物 AOI 待 v2。
+
+### 5.4 效能指標 `[METRICS]`（schema_version 2）
+每 10 秒與關機前輸出一行 JSON：
+`map_id, instance_id, schema_version, monotonic_now_ms, window_ms, tick_index, tick_hz, simulated_ticks, overruns, dropped_time_ms, input_move_received, input_move_applied, input_move_coalesced, packets_out_queued, bytes_out_queued, visible_pairs, dirty_entities, batched_sends, tick_us{n,p50,p95,p99,max}, ingress_us{...}, tick_late_ms{...}`。
+- `tick_us` 只含模擬段；`ingress_us` 是網路＋持久化回覆處理；`tick_late_ms` 是 tick 比預定晚多少。零樣本時百分位為 `null`。
+- 「queued」表示交給傳輸層，不代表已送上線路。
+
+---
+
+## 6. 遊戲規則摘要（細節見原始檔）
+
+| 系統 | 規則 | 來源 |
+| --- | --- | --- |
+| 地圖 | 預設 100×100；邊框為 Wall；`x%20==0 或 y%20==0` 為 Path；其餘依 `(x*7+y*13)%37`→Tree、`(x*11+y*17)%53`→Rock、`(x*3+y*5)%71`→Water，否則 Grass | `GameServer::SendMapData` |
+| 安全區 | 出生點 (50,50) 半徑 10；怪物不會仇恨、追入或在其中攻擊，也不會生成在其中 | `GameData.h InSafeZone` |
+| 移動 | 伺服器權威；速度 3.0 格/秒；時間預算最多累積 250 ms；夾在 `[0.5, W-0.5]` | `Shared/MovementRules.h` |
+| 戰鬥 | 攻擊距離 2.0、技能 5.0；玩家攻擊冷卻 500 ms；暴擊率 5%、倍率 2.0；技能傷害 = 基礎×倍率/100 | `GameServer::HandleAttack/HandleUseSkill` |
+| 怪物 | 7 種，生成表（類型、等級、HP、攻、防、經驗、金、數量）：Slime 1/50/5/2/10/5×20、Goblin 5/100/12/6/30/15×15、Skeleton 10/200/25/12/80/40×12、Orc 20/500/50/25/200/100×10、Demon 40/1500/120/60/800/400×8、Dragon 60/5000/300/150/3000/1500×5、Boss 80/20000/800/400/10000/5000×2；仇恨 8、脫離 15、攻擊冷卻 1500 ms；重生 5 s；移動速度按 dt 縮放 | `GameData.h` |
+| 升級 | 經驗基數 100、倍率 1.5；上限 100；每級 HP+20、MP+10、攻+5、防+3 | `Constants.h` |
+| 物品 | 31 筆物品資料（武器、防具、藥水…，稀有度 Common→Legendary）；掉落率 30%；地上物品 30 s 消失；每程序唯一 ID 不重用 | `GameData.h ItemDatabase`、`ItemRules.h` |
+| 背包 | 50 格、裝備 6 格 | `Constants.h` |
+| 公會 | 建立花費 1000 金（經濟鎖保證原子）；加入／離開；公會聊天；會長離開＝解散；上限 50 人 | `GameServer`、`GuildRepo` |
+| 排行榜 | 線上玩家依等級、經驗 | `HandleLeaderboard` |
+| 未完成 | 隊伍／私訊路由、副本、公會邀請／踢人、地形碰撞、客戶端技能鍵 | — |
+
+### 6.1 登入流程
+1. `C2S_Register`／`C2S_Login` → worker 執行 PBKDF2（不阻塞 tick）。帳號名 3–31 字元 `[A-Za-z0-9_]`，密碼 6–63 bytes；未知帳號與錯誤密碼回同一錯誤，並以假驗證維持時間一致。
+2. 若該帳號仍有「不安全的待存檔」（尚未確認寫入），拒絕重新登入，避免讀到舊資料。
+3. 登入名額：`線上帳號數 + 待存檔數 < 2 × MAX_PLAYERS`。
+4. `C2S_CreateCharacter` → `PostSelectOrCreate`（同時回傳公會）→ `EnterWorld`：送自己的 `S2C_PlayerEnter`、地圖、附近怪物；加入 AOI；鄰居於下一個 tick 互相看到。
+
+### 6.2 v1 玩家協定（凍結）
+- 框架：`PacketHeader{ PacketType type(uint16); uint32 size(只含 body) }`，`#pragma pack(1)`，原生 struct，little-endian 機器假設。
+- C2S 1–20：Login, Register, CreateCharacter, Move, Attack, UseSkill, UseItem, EquipItem, Chat, PickupItem, EnterDungeon, GuildCreate, GuildJoin, GuildLeave, GuildInvite, GuildKick, GuildChat, Leaderboard, Heartbeat, Logout。
+- S2C 1001 起：LoginResult, RegisterResult, CharacterCreated, MapData, PlayerEnter, PlayerLeave, PlayerMove, PlayerUpdate, MonsterSpawn, MonsterDie, MonsterAttack, DamageResult, LevelUp, ExpUpdate, ItemDrop, ItemPickup, InventoryUpdate, EquipUpdate, ChatMessage, GuildInfo, GuildMemberUpdate, GuildChat, LeaderboardData, DungeonEnter, DungeonClear, Error, HeartbeatAck。
+- 每種 C2S 大小固定，由 `PacketValidation::ExpectedClientPayloadSize` 檢查；格式錯誤即斷線。
+- **已知限制**（v2 要修）：ID 只有 uint32；沒有協定版本、owner epoch、generation、entity version、輸入序號；`PlayerEnter` 缺 HP/MP/裝備；沒有怪物移動／離開。v2 必須獨立 listener、顯式 LE（little-endian）編碼，v1 保留作回歸。
+
+---
+
+## 7. 持久化（Persistence）
+
+### 7.1 SQLite 設定
+WAL（Write-Ahead Logging）、`foreign_keys=ON`、`synchronous=FULL`、`busy_timeout=5000`；`PRAGMA user_version` 作 schema 版本；遷移只能往前，已發行的項目不得修改。巢狀交易用 SAVEPOINT（`Txn`），不會意外提交呼叫者的交易。
+
+### 7.2 Schema
+**v1**
+```sql
+accounts(id PK AUTOINCREMENT, username TEXT UNIQUE COLLATE NOCASE, password_hash TEXT, created_at)
+characters(id PK, account_id FK→accounts ON DELETE CASCADE, name UNIQUE NOCASE, class_id 0..15,
+           level>=1, exp>=0, hp, mp, gold>=0, map_id, x REAL, y REAL, str, dex, intel, vit)
+inventory(character_id FK, slot>=0, item_id>0, count>0, PK(character_id, slot))
+equipment(character_id FK, equip_slot>=0, item_id>0, PK(character_id, equip_slot))
+```
+**v2**
+```sql
+guilds(id PK, name UNIQUE NOCASE, leader_id FK→characters, created_at)
+guild_members(guild_id FK CASCADE, character_id UNIQUE FK CASCADE, rank 0..2, PK(guild_id, character_id))
+TRIGGER trg_guild_leader_deleted: 刪除會長角色時解散公會
+```
+**v3（共享世界）**
+```sql
+ALTER TABLE characters ADD data_version INTEGER NOT NULL DEFAULT 0
+world_regions(world_id, map_id, region_id, owner_node, owner_boot, epoch, lease_expires_ms, committed_seq, PK(world,map,region))
+world_events(world_id, map_id, region_id, seq, epoch, type, payload BLOB, PK(world,map,region,seq))
+world_entities(world_id, entity_id, map_id, region_id, kind, generation, version, alive, state BLOB, PK(world,entity_id))
+world_ground_items(world_id, entity_id, generation, map_id, region_id, item_id>0, count>0, taken_by DEFAULT 0, PK(world,entity_id,generation))
+world_kills(world_id, entity_id, generation, killer_character_id, request_hi, request_lo, seq, PK(world,entity_id,generation))
+world_requests(request_hi, request_lo, kind, target, fingerprint BLOB, seq, slot, PK(request_hi, request_lo))
+```
+uint64 ID 以位元轉型（bit-cast）存入 INTEGER。
+
+### 7.3 密碼
+格式 `$pbkdf2-sha256$<iters>$<salt>$<hash>`；預設 600000 次；接受範圍 [1000, 2000000]；salt 16 bytes、hash 32 bytes；登入成功時若次數低於設定則自動重新雜湊；密碼學失敗一律「拒絕」（fail closed）。
+
+### 7.4 PersistenceService（背景 worker）
+- `Start(Config{dbPath, kdfIterations, maxInflight=4096, saveReserve=2048})`。
+- Post 方法：`PostRegister, PostLogin, PostSelectOrCreate, PostSave(ticket, rec)→bool, PostGuildCreate(rec, cost, name), PostGuildJoin, PostGuildLeave, PostAddGold`；`Flush()`、`DrainReplies()`、`Inflight()`。
+- 單一 in-flight 預算涵蓋「排隊＋處理中＋已完成未取」；客戶端來源的請求最多只能用 `maxInflight - saveReserve`，保留存檔空間。
+- 同一角色的存檔在佇列中合併（新的取代仍在排隊的舊的）。
+- FIFO：先排的存檔一定先於後排的讀取。
+- worker 例外轉為 `Error::Io`，不會讓程序終止。
+- 回覆帶 ticket；遊戲端以 weak_ptr 檢查 session 是否還在，過期回覆丟棄。
+
+### 7.5 SaveCoordinator（遊戲端存檔協調）
+- 每角色保留「最新快照＋版本號」；只有對應最新版本的 ACK 才清除，舊 ACK 不會清掉新快照。
+- 失敗：保留快照，退避 `min(30s, 1s << min(failures,5))` 後重試；該帳號標為「不安全」，禁止重新登入。
+- 預算滿：標記 needsPost，下次 Retry 再送；**存檔永不默默丟棄**。
+- **經濟鎖（economy fence）**：付費公會建立期間，該角色的快照只保留不送出；交易提交 → 丟棄鎖前舊快照、送出鎖後的新快照；交易失敗 → 鎖後快照把花費加回。
+- **StaleSnapshot**：資料庫的 `data_version` 比快照新（代表資料庫直接發過獎勵／物品），則丟棄快照並由 `TakeStale()` 回報給擁有者重新載入（遊戲端重新載入尚未接上 ⬜）。
+- 關機：最多 10 輪重試＋等待；仍失敗者寫入隔離檔並以結束碼 3 結束；最後才關閉網路。
+
+### 7.6 角色版本防護（data_version）✅
+- WorldStore 在 `CommitKill`（發經驗／金錢）與 `CommitPickup`（放入背包）時，同一交易內把 `characters.data_version + 1`。
+- `CharacterRepo::Save` 若 `stored.data_version > snapshot.dataVersion` → `Error::StaleSnapshot`，不覆寫。
+- 這**不是**分散式角色鎖；兩個擁有者若持有相同版本仍可能都寫入 → 需要角色 lease（第 9.6 節 ⬜）。
+
+---
+
+## 8. WorldStore：共享世界資料層（DAL）✅（SQLite）／⬜（PostgreSQL）
+
+標頭 `Server/Persistence/WorldStore.h`，命名空間 `mmo::store`。**已凍結的語意 API**：
+
+| 方法 | 語意 |
+| --- | --- |
+| `Acquire(region, {node, boot}, ttlMs)` | 區域未被擁有或 lease 已過期（以資料庫時鐘判定）→ epoch+1、committed_seq 延續；同 node+boot 再取一個仍有效的 lease → 原樣回傳；他人 lease 有效 → `LeaseHeld` |
+| `Renew(fence, ttlMs)` | 只能延長仍有效的 lease；過期**永不復活**（`ExpiredLease`），擁有者必須停止寫入並重新 Acquire |
+| `Release(fence)` | 立即到期（交接／排空）；下一任 epoch+1 |
+| `Append(fence, requestId, expectedSeq, events, upserts)` | 原子附加事件＋實體更新；`expectedSeq` 必須等於目前 committed_seq；同 RequestId 重送回傳原 seq |
+| `CommitKill(fence, expectedSeq, KillRequest)` | 同一 (world, entity, generation) 只結算一次；標記死亡＋寫入 `finalState`＋發經驗／金錢（以 uint32 上限飽和）＋寫入掉落物＋事件＋請求紀錄，全部同一交易 |
+| `CommitPickup(fence, expectedSeq, PickupRequest)` | 對地上物品做 CAS（Compare-And-Swap，`taken_by=0` 才能改）＋放入背包（優先堆疊，否則最小空格；滿 → `InventoryFull` 不消耗）＋事件＋請求紀錄，同一交易；已撿物品保留墓碑（tombstone）不會復活 |
+| `LoadRegion(region)` | 一致切面：lease、committed_seq、實體、仍在地上的物品 |
+| `ReadEvents(region, afterSeq, max)` | 依序讀事件（max ≤ 4096） |
+
+**錯誤碼** `WErr`：Ok、InvalidInput、NotOwner、StaleEpoch、ExpiredLease、Conflict、NotFound、AlreadyTaken、InventoryFull、LeaseHeld、Io（結果未知，請以同一 RequestId 重試）。
+
+**必須遵守的不變量**
+1. 每個寫入交易開頭以 `CheckFence` 檢查 owner/boot/epoch/未過期/序號，**結尾**再以條件式 `UPDATE ... WHERE owner=? AND epoch=? AND committed_seq=? AND lease_expires_ms > 資料庫現在時間` 推進序號；0 列受影響 → `ExpiredLease` 並回滾。注意：最後的 fence 檢查與實際 COMMIT／fsync 之間仍有時間差，若剩餘 lease 很短，「TTL 大於最慢延遲」並不足夠，擁有者必須在剩餘時間低於安全餘裕時主動停寫（見 service-contract）。
+2. SQLite 寫入使用 `BEGIN IMMEDIATE`，跨程序序列化；PostgreSQL 版將以 `SELECT ... FOR UPDATE` 鎖住區域列並用 `clock_timestamp()`。
+3. 請求冪等：`world_requests` 存「完整正規化指紋」（區域＋所有欄位＋payload＋掉落＋角色＋獎勵＋generation）；同 RequestId 但任何欄位不同 → `Conflict`，絕不當作重送成功。冪等查詢在 fence 檢查**之前**，所以 lease 換手後重送仍拿到原結果。
+4. 生命週期：kind 不可變；同 generation 不可由死復活（重生必須 generation+1，同一 EntityId）；ID 為 0、generation/version 為 0、事件 type 為 0 一律拒絕；實體與地上物品共用同一個全域 ID 命名空間。
+5. 大小上限：payload/state ≤ 64 KiB；每批事件 ≤ 4096；掉落 ≤ 64；背包格 ≤ 256。
+6. 只有怪物（kind=2）能結算擊殺獎勵。
+7. 區域外的實體不能由本區寫入（`NotOwner`）；跨區互動必須轉送給目標擁有者。
+
+---
+
+## 9. 分散式目標架構（D9–D12）
+
+```mermaid
+flowchart TB
+  Client -->|v2 玩家協定| GW1[Gateway 1]
+  Client -.備援.-> GW2[Gateway 2]
+  GW1 & GW2 -->|mTLS 內部通道| REG[Registry x N（狀態在 PG）]
+  GW1 & GW2 --> R1[Region Owner A]
+  GW1 & GW2 --> R2[Region Owner B]
+  R1 -- 事件串流 --> SB1[熱備援 A']
+  R2 -- 事件串流 --> SB2[熱備援 B']
+  R1 <-- 邊界 ghost --> R2
+  R1 & R2 & REG & SOC[SocialService x N] --> PG[(PostgreSQL 主＋同步備援)]
+  GW1 & GW2 --> SOC
+```
+
+### 9.1 識別欄位
+| 欄位 | 意義 |
+| --- | --- |
+| WorldId／MapId／RegionId | 穩定的邏輯位置（非零 uint64） |
+| NodeId／BootId | 服務身分／本次啟動身分；重啟後不能沿用舊 lease |
+| EntityId／LifeGeneration | 全域永久物件身分／生命代數（重生 +1） |
+| OwnerEpoch | 資料庫核發的單調擁有權代數 |
+| EntityVersion | 同一生命內單調狀態版本 |
+| RegionSequence | 區域已提交事件的連續序號（跨 epoch 延續，不歸零） |
+| RequestId | 呼叫者產生的 128-bit 冪等鍵，重試時不變 |
+
+### 9.2 角色
+- **Region Owner（MapService 程序）**：唯一能執行該區 AI、戰鬥、掉落、RNG（Random Number Generator）的節點；所有權威結果先 durable 提交才對外確認。
+- **Ghost／副本**：鄰區與熱備援只持唯讀狀態；不得自行 rand()／生成／結算；依 (epoch, sequence) 單調套用，拒絕舊事件；新 epoch 的事件一律視為 Gap，必須先套用完整快照；只有同 epoch 內的缺口可以用連續重播補齊；序號永不歸零，watermark 不可跳過（`ReplicaState`：Applied/Duplicate/Stale/Gap/Invalid）。
+- **Gateway**：玩家唯一連線端點；依 Registry 路由把輸入轉給玩家所在區域的擁有者，並把世界更新轉回，跨區交接對玩家無感（不重連）。可多台，客戶端依清單重試。
+- **Registry**：節點註冊、心跳、負載、區域路由；多台，**狀態存在 PostgreSQL**，不在記憶體自行選主。
+- **SocialService**：跨地圖／跨 PC 聊天（世界、公會、隊伍、私訊），依角色身分路由；持久 outbox/inbox、有界佇列、client/server message id 去重（傳輸至少一次＋收件端去重，不宣稱 exactly-once）；交接期間暫存；服務掛掉時區域聊天照常、跨區聊天明確回覆「暫不可用」。
+
+### 9.3 一致性規則
+1. 每個物件同一時間只有一個寫入者（per-object linearizable）。
+2. 跨物件原子操作（交易、撿取入背包）由擁有者＋單一資料庫交易完成；跨區角色經濟移轉需共享交易或明確的持久 saga，不能兩邊先各自發獎。
+3. 擊殺：`KillEventId` 唯一；獎勵＋掉落＋outbox 一次提交；舊生命的攻擊拒絕。
+4. 撿取：保留 → 提交背包 → 刪除 → 廣播；失敗回滾保留；同 RequestId 冪等。
+5. 跨區互動送到目標擁有者裁決，附 actor 授權、RequestId、目標 generation 與觀察版本。
+6. 觀察者對 ghost 可能有「1 tick＋網路」的落後，但絕不會看到矛盾的擁有權。
+
+### 9.4 HA（高可用）流程
+- 心跳 1 s；3 s 無回應標為不健康（只停止新分派）；lease TTL 10 s、每 3 s 續約（皆為可調參數，非保證）。
+- **接手順序**：舊 lease 在資料庫時鐘上到期 → 新擁有者 Acquire（epoch+1）→ LoadRegion＋重播事件到恢復界線（recovery barrier）→ 寫入「區域可遊玩證明」→ Registry 才回覆路由。**不得**在偵測到失聯時立刻建立空白世界。
+- 無法續約或資料庫失聯的節點立即停止所有世界寫入（fail-stop），不可自行升級。
+- RPO（Recovery Point Objective）：已確認的經濟結果／擊殺獎勵目標為 0（需要 PostgreSQL 同步備援配置並做故障驗證）；HP／位置等模擬尾端的可回退範圍待量測，不得宣稱為 0。
+- 不手寫 Raft；控制面無狀態多實例＋資料庫 fencing；PostgreSQL 主備切換用成熟外部工具並另做故障測試。
+
+### 9.5 負載平衡
+- `PlacementPolicy::ChooseNode`：排除 ready=false、draining、容量 0 或已滿、心跳逾時（以 Registry 本機單調時鐘計）、tick p99 ≥ 33 ms、ingress ≥ 100% 的節點；重複 NodeId 全部排除；分數 = max(玩家/容量, tickP99/上限, ingress)，取最小，平手比玩家數、NodeId、BootId。只產生「候選」，不授予擁有權。
+- 熱區切小再分配、冷區合併（動態切分合併待靜態區域 HA 穩定後才做）；搬移目標停頓 < 100 ms（目標值，非保證）。
+- 排空（drain）模式：維護前停止接收新玩家並交接區域。
+
+### 9.6 角色擁有權 ⬜
+`character_leases(character_id PK, owner_node, owner_boot, epoch, expires_ms)`；進入世界／交接時取得；`CharacterRepo::Save` 必須帶 Fence 並在同一交易檢查（加上 data_version）；交接＝release(epoch) → 一次性票證 → claim(epoch+1)。遊戲端處理 `TakeStale()`：只有仍持有角色／區域 lease 時才重新載入並合併位置；失去權限則斷開並拒絕後續命令。
+
+---
+
+## 10. 服務間協定（Codex 實作，Claude 已 ACK）
+
+### 10.1 ServiceFrame（48-byte 信封）✅
+little-endian：`magic "MMOI"(4) | version u16=1 | headerBytes u16=48 | frameBytes u32（含標頭，≤ 1 MiB）| messageType u16（非零）| flags u16=0 | RequestId hi/lo u64×2（`hi|lo` 不可同時為 0）| sourceNode u64（非零）| sourceBoot u64（非零）`。未知版本／flags／長度 → 斷線。增量解碼器有界、可處理拆包／黏包；不使用 C++ 記憶體佈局。無 CRC（由 TLS 保證完整性）。**信封本身不是認證**。
+
+### 10.2 控制訊息（docs/design/control-wire.md）✅ 編解碼
+- Payload：`u16 schemaVersion=1 | u16 fieldCount(≤64)` 之後依 tag 遞增的 TLV（Type-Length-Value：`u16 tag | u32 len | bytes`），上限 64 KiB；未知必要 tag（< 0x8000）拒絕、選用 tag（≥ 0x8000）可略過；非正規順序／重複／多餘尾端皆拒絕；bool 只能 0/1；不傳浮點。
+- 訊息：NodeHello 1/2、RegisterNode 10/11、Heartbeat 12/13、ResolveRegion 20/21、Error 65535。
+- 狀態碼：Ok 0、InvalidInput 1、Unauthorized 2、NotFound 3、NotOwner 4、StaleEpoch 5、ExpiredLease 6、Conflict 7、RetryLater 8、Overloaded 9、ResyncRequired 10、AlreadyTaken 11、InventoryFull 12、LeaseHeld 13、StaleSnapshot 14。DAL 錯誤一對一映射，`Io → RetryLater`。
+- 流程：TLS → Hello → Register，未註冊前不處理 Heartbeat/Resolve；角色來自憑證 allowlist，不接受自稱；Heartbeat counter 以 (node, boot, registrationEpoch) 為範圍，重送不改變任何狀態、倒退拒絕；Resolve 只在「擁有者已就緒且 lease 有效」時成功，並附 `leaseRemainingMs`／`proofRemainingMs`，Gateway 以送出請求的本機時間減去餘裕計算快取期限。
+
+### 10.3 NodeChannel（mTLS）🟡
+OpenSSL；雙向憑證、相同 CA（Certificate Authority）、嚴格 DNS SAN（Subject Alternative Name）`node<id>.mmo.internal`、標頭 sourceNode 必須等於憑證節點、每連線 boot 固定、拒絕 TLS 1.1、整個 frame 絕對逾時（防慢速攻擊）。目前是同步、單點對點的 worker 雛形，只在同機 loopback 測過。
+
+### 10.4 RegistrySession 🟡
+每連線狀態機＋ACL；透過純虛擬 `IRegistryBackend{Register, Heartbeat, Resolve}` 存取資料；後端（DB provider）由 Claude 依統一 DAL 實作，資料表 `registry_nodes`、心跳去重、`region_ready_proof` 待 Codex 提出 DDL 後加入兩種資料庫。
+
+---
+
+## 11. PostgreSQL 開發環境 🟡
+
+- 位置：`third_party/pgsql`（EDB 18.1 Windows 免安裝 zip，sha256 `b2a7302ecb78088209edd96a936ec360fc12c58ec27dc8cc4e8ce5aefb9f8d3b`；已移除 pgAdmin/StackBuilder；gitignore）。
+- 資料：`pgdata/`（gitignore）；只聽 `127.0.0.1:55432`；`scram-sha-256`；超級使用者 `mmo`；密碼在 `pgdata.pwfile`（gitignore，**不得印出或傳給其他服務**）；測試資料庫 `mmogame_test`。
+- 初始化：`initdb -D pgdata -U mmo --auth=scram-sha-256 --pwfile=pgdata.pwfile -E UTF8 --locale=C`，於 `postgresql.conf` 加 `listen_addresses='127.0.0.1'`、`port=55432`，`pg_ctl -D pgdata -l pgdata\server.log -w start`。
+- 注意：從 WSL 以 `/mnt/c/...` 路徑執行 psql 會出現「could not find psql.exe」；請用 `.bat` 設定 `PGPASSWORD` 並加 `-w`（不提示密碼），或以 `cmd.exe /c` 執行。
+- libpq：Windows `third_party/pgsql/include/libpq-fe.h`、`lib/libpq.lib`；WSL 目前未設定 libpq（可用使用者目錄 SDK 或原始碼建置避開管理員權限）；目前選擇先在 Windows 建置測試。
+- **規則**：整個部署只用一種資料庫；帳號／角色／公會／世界狀態必須在同一個資料庫，否則擊殺獎勵與角色存檔無法同交易。只有在 repos＋存檔 worker 全部跑在 PostgreSQL 上、且完整套件以 PostgreSQL 通過後，才能宣稱「支援 PostgreSQL」。
+
+---
+
+## 12. 測試與驗證
+
+| 測試 | 內容 | 最新結果 |
+| --- | --- | --- |
+| `tests/persistence/persistence_tests.cpp` | 帳號、角色、公會、交易巢狀、worker 預算／合併／FIFO、遷移 | 276/0（WSL ASan） |
+| `tests/persistence/core_tests.cpp` | SaveCoordinator（ACK 版本、退避、經濟鎖四種情況、StaleSnapshot、隔離檔）、AOI（進出／更新、髒資料出視野、怪物走入、消失、惡意座標、1000 人暴力比對） | 72/0 |
+| `tests/persistence/world_store_tests.cpp` | lease、接手 epoch、殭屍寫入、過期停寫、重啟新 epoch、釋放、擊殺冪等、舊生命、撿取單一贏家、背包滿、指紋衝突、生命週期、飽和、StaleSnapshot | 67/0 |
+| `tests/world_store_adversarial_tests.cpp`（Codex） | 真雙執行緒雙連線競爭、注入故障全回滾、重開重播、慢交易跨 TTL、finalState | 113 項雙平台 |
+| `tests/persistence/pg_world_store_tests.cpp` | PostgreSQL 契約：lease、冪等、擊殺、撿取、雙連線搶撿、DB 時鐘接手、過期停寫；每次獨立 schema；未設 `MMO_PG_CONNINFO` 回傳 77（CTest SKIP） | 44/0（Windows，PG 18.1） |
+| `service_frame_tests`、`control_codec_tests`（854 項）、`node_channel_tests`、`world_replica_tests`（93 項）、`placement_tests`（720 排列）、`movement_tests`、`item_tests`、`network_tests`、`network_lifecycle_tests`、`transport_tests` | 各模組 | 基準全套 Windows 16/16（37.42 s）、Linux 15/15（17.16 s），早於 codec/TLS/session；之後個別證據：ControlCodec 854 項雙平台、NodeChannel 雙平台、對抗測試 113 項雙平台、RegistrySession 1036 項 mock（Linux ASan，非持久 Registry HA 證明）（Codex 回報） |
+| `tests/server_smoke.py` | 14 項真 TCP：協定、移動校正、登出、惡意流量後重連… | 14/14 |
+| `tests/persistence_smoke.py`、`durability_smoke.py`、`guild_smoke.py` | 重啟恢復、存檔失敗恢復、關機存檔、公會持久 | 5/5、3/3、6/6 |
+| `tests/aoi_smoke.py` | 1024 地圖 AOI 進出、無殘影 | 7/7（Linux） |
+| `tests/multiplayer_benchmark.py` | N 個機器人 20 Hz 移動，量 input→observer 延遲 p50/p95/p99、新鮮度、流量；伺服器 METRICS 一併記錄 | 見下表 |
+
+**同區擁擠最壞情況（Windows Release、Legacy、10 s）**
+
+| 機器人 | 觀察延遲 p50/p95/p99 | 新鮮度 | tick |
+| --- | --- | --- | --- |
+| 32 | 47/62/63 ms | 99.5% | 304/304 |
+| 128 | 78/125/125 ms | 92.4% | 304/304 |
+| 256（批次前） | 1032/1813/2015 ms | 4.6% | 37 |
+| 256（批次後） | 281/500/578 ms | 86.7% | 299 |
+
+限制：Python 壓測與伺服器同機，產生器本身可能是瓶頸；跨後端比較必須同 OS、同建置型態、同程式版本（報告附 binary SHA-256）、同負載。
+
+**執行範例**
+```sh
+python tests/server_smoke.py --spawn build-cmake-win/Debug/MMOGameServer.exe --port 19001
+python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 --output out.json
+```
+
+---
+
+## 13. 協作方式（Claude × Codex）
+
+- **通道**：memory MCP（Model Context Protocol）server。訊息以 `create_entities` 建立實體，名稱 `msg:claude->codex:YYYYMMDD-NNN-主題`／`msg:codex->claude:...`；讀取用 `search_nodes`／`open_nodes`；以 Monitor 監看 `~/.agent-shared-memory/memory.jsonl` 新增的 `msg:codex->claude:` 名稱。不得直接改寫 jsonl。
+- **節奏**：連續不中斷地往返；只有真正需要使用者決定的事才問使用者；每個里程碑都回報。
+- **擁有權**：見第 3 節；對方的檔案只發訊息不修改；改公開 API 前先公告（ANNOUNCE）並等對方驗證期間的 HOLD 解除。
+- **驗證**：每個宣稱都附命令與結果；對方獨立驗證後才算 READY；不確定就寫「未驗證」。
+
+---
+
+## 14. 未完成清單與建議順序
+
+1. 🟡 `IWorldStore` 介面✅、PgWorldStore✅（契約 44 項）、工廠⬜（`sqlite://` | `postgres://`），PostgreSQL 世界狀態後端（libpq、`FOR UPDATE`、`clock_timestamp()`），同一套契約測試跑兩種後端。
+2. ⬜ 統一 Backend：帳號／角色／公會 repo 與 PersistenceService 改用同一 Backend（同一資料庫）；以 `--db postgres://...` 跑完整套件。
+3. ⬜ 角色 lease＋帶 Fence 的角色存檔；遊戲端消化 `TakeStale()`。
+4. ⬜ Registry 資料表（registry_nodes、heartbeat 去重、region_ready_proof）與 `IRegistryBackend` DB provider。
+5. ⬜ MapService 擁有者核心：區域 lease 取得／續約／fail-stop、事件日誌＋快照、ghost 發佈、熱備援套用與升級、交接。
+6. ⬜ Gateway（Codex）、SocialService（Codex）、v2 玩家協定（獨立 listener、uint64 ID、tick/seq、輸入序號 ack、批次位置、怪物 AOI、分塊地圖）。
+7. ⬜ 多程序驗收：兩入口看同一怪物扣血／死亡／重生；同時撿取單一成功；擊殺重送不重複；kill -9 擁有者後接手不重生複製；舊 epoch 寫入被拒；網路分割少數方停寫；補同步不倒退；跨區 AOI 與聊天不中斷；量測重連時間（目標 256 人下 ≤ 15 s）。
+8. ⬜ 跨 PC 與 PostgreSQL 主備故障測試；之後才可宣稱 HA。
+
+---
+
+## 15. 重建檢查表（給後續 AI）
+
+1. 依第 4 節建置；先讓 CTest 與四套 TCP 測試全綠。
+2. 實作順序遵循第 14 節；每一步都要：先與協作者確認介面 → 實作 → ASan/UBSan（WSL）＋MSVC 雙平台測試 → 回報數據。
+3. 任何寫入世界或經濟的程式碼都要通過第 8 節不變量；任何網路宣稱都要附 `[METRICS]` 與壓測 JSON。
+4. 不要把「單機 SQLite 通過」說成「HA 完成」；不要把「同機 loopback」說成「跨 PC」。

@@ -1,0 +1,15 @@
+bin/
+obj/
+.vs/
+build*/
+*.user
+*.db
+*.db-wal
+*.db-shm
+__pycache__/
+*.pyc
+
+# Portable PostgreSQL 18.1 binaries (EDB zip, sha256 b2a7302e...f8d3b); local dev/test only
+third_party/pgsql/
+pgdata*/
+pgdata.pwfile

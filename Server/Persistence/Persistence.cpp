@@ -1,0 +1,636 @@
+#include "Persistence.h"
+#include "Crypto.h"
+
+#include "sqlite3.h"
+
+#include <bitset>
+#include <cctype>
+#include <cmath>
+
+namespace mmo::persist {
+
+const char* ToString(Error e)
+{
+    switch (e) {
+    case Error::Ok: return "Ok";
+    case Error::InvalidInput: return "InvalidInput";
+    case Error::UsernameTaken: return "UsernameTaken";
+    case Error::InvalidCredentials: return "InvalidCredentials";
+    case Error::NameTaken: return "NameTaken";
+    case Error::NotFound: return "NotFound";
+    case Error::ForeignKey: return "ForeignKey";
+    case Error::AlreadyInGuild: return "AlreadyInGuild";
+    case Error::NotInGuild: return "NotInGuild";
+    case Error::GuildFull: return "GuildFull";
+    case Error::StaleSnapshot: return "StaleSnapshot";
+    case Error::Io: return "Io";
+    }
+    return "Unknown";
+}
+
+namespace {
+
+// RAII prepared statement.
+class Stmt {
+public:
+    Stmt(sqlite3* db, const char* sql)
+    {
+        if (sqlite3_prepare_v2(db, sql, -1, &s_, nullptr) != SQLITE_OK) s_ = nullptr;
+    }
+    ~Stmt() { sqlite3_finalize(s_); }
+    Stmt(const Stmt&) = delete;
+    Stmt& operator=(const Stmt&) = delete;
+    bool valid() const { return s_ != nullptr; }
+    sqlite3_stmt* get() const { return s_; }
+    void Bind(int i, int64_t v) { sqlite3_bind_int64(s_, i, v); }
+    void Bind(int i, double v) { sqlite3_bind_double(s_, i, v); }
+    void Bind(int i, const std::string& v) { sqlite3_bind_text(s_, i, v.data(), int(v.size()), SQLITE_TRANSIENT); }
+    int Step() { return sqlite3_step(s_); }
+    int64_t Int(int c) const { return sqlite3_column_int64(s_, c); }
+    double Real(int c) const { return sqlite3_column_double(s_, c); }
+    std::string Text(int c) const
+    {
+        auto* p = reinterpret_cast<const char*>(sqlite3_column_text(s_, c));
+        return p ? std::string(p, size_t(sqlite3_column_bytes(s_, c))) : std::string();
+    }
+
+private:
+    sqlite3_stmt* s_ = nullptr;
+};
+
+bool Exec(sqlite3* db, const char* sql) { return sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK; }
+
+// Scoped transaction built on SAVEPOINT so it nests safely inside a caller's transaction:
+// Commit() releases only this level (outermost level commits); destruction without Commit()
+// rolls back only the work done inside this scope and never commits the caller's pending writes.
+class Txn {
+public:
+    explicit Txn(sqlite3* db) : db_(db), active_(Exec(db, "SAVEPOINT mmo_txn")) {}
+    ~Txn()
+    {
+        if (active_) {
+            Exec(db_, "ROLLBACK TO mmo_txn");
+            Exec(db_, "RELEASE mmo_txn");
+        }
+    }
+    bool begun() const { return active_; }
+    bool Commit()
+    {
+        if (!active_) return false;
+        if (!Exec(db_, "RELEASE mmo_txn")) return false;  // destructor will roll back
+        active_ = false;
+        return true;
+    }
+
+private:
+    sqlite3* db_;
+    bool active_;
+};
+
+Error MapConstraint(sqlite3* db, Error uniqueErr)
+{
+    int ext = sqlite3_extended_errcode(db);
+    if (ext == SQLITE_CONSTRAINT_UNIQUE || ext == SQLITE_CONSTRAINT_PRIMARYKEY) return uniqueErr;
+    if (ext == SQLITE_CONSTRAINT_FOREIGNKEY) return Error::ForeignKey;
+    if ((ext & 0xff) == SQLITE_CONSTRAINT) return Error::InvalidInput;
+    return Error::Io;
+}
+
+bool ValidIdent(const std::string& s, size_t minLen, size_t maxLen)
+{
+    if (s.size() < minLen || s.size() > maxLen) return false;
+    for (unsigned char c : s)
+        if (!(std::isalnum(c) || c == '_')) return false;
+    return true;
+}
+
+// Forward-only migrations. Index i upgrades schema version i -> i+1. Never edit a shipped entry.
+const char* const kMigrations[] = {
+    // v1: accounts, characters, inventory, equipment
+    "CREATE TABLE accounts ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  username TEXT NOT NULL UNIQUE COLLATE NOCASE,"
+    "  password_hash TEXT NOT NULL,"
+    "  created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))"
+    ");"
+    "CREATE TABLE characters ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,"
+    "  name TEXT NOT NULL UNIQUE COLLATE NOCASE,"
+    "  class_id INTEGER NOT NULL CHECK (class_id BETWEEN 0 AND 15),"
+    "  level INTEGER NOT NULL DEFAULT 1 CHECK (level >= 1),"
+    "  exp INTEGER NOT NULL DEFAULT 0 CHECK (exp >= 0),"
+    "  hp INTEGER NOT NULL DEFAULT 0, mp INTEGER NOT NULL DEFAULT 0,"
+    "  gold INTEGER NOT NULL DEFAULT 0 CHECK (gold >= 0),"
+    "  map_id INTEGER NOT NULL DEFAULT 0, x REAL NOT NULL DEFAULT 0, y REAL NOT NULL DEFAULT 0,"
+    "  str INTEGER NOT NULL DEFAULT 0, dex INTEGER NOT NULL DEFAULT 0,"
+    "  intel INTEGER NOT NULL DEFAULT 0, vit INTEGER NOT NULL DEFAULT 0"
+    ");"
+    "CREATE INDEX idx_characters_account ON characters(account_id);"
+    "CREATE TABLE inventory ("
+    "  character_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,"
+    "  slot INTEGER NOT NULL CHECK (slot >= 0),"
+    "  item_id INTEGER NOT NULL CHECK (item_id > 0),"
+    "  count INTEGER NOT NULL CHECK (count > 0),"
+    "  PRIMARY KEY (character_id, slot)"
+    ");"
+    "CREATE TABLE equipment ("
+    "  character_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,"
+    "  equip_slot INTEGER NOT NULL CHECK (equip_slot >= 0),"
+    "  item_id INTEGER NOT NULL CHECK (item_id > 0),"
+    "  PRIMARY KEY (character_id, equip_slot)"
+    ");",
+    // v2: guilds
+    "CREATE TABLE guilds ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  name TEXT NOT NULL UNIQUE COLLATE NOCASE,"
+    "  leader_id INTEGER NOT NULL REFERENCES characters(id),"
+    "  created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))"
+    ");"
+    "CREATE TABLE guild_members ("
+    "  guild_id INTEGER NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,"
+    "  character_id INTEGER NOT NULL UNIQUE REFERENCES characters(id) ON DELETE CASCADE,"
+    "  rank INTEGER NOT NULL CHECK (rank BETWEEN 0 AND 2),"
+    "  PRIMARY KEY (guild_id, character_id)"
+    ");"
+    // A deleted leader character disbands the guild.
+    "CREATE TRIGGER trg_guild_leader_deleted BEFORE DELETE ON characters "
+    "BEGIN DELETE FROM guilds WHERE leader_id = OLD.id; END;",
+    // v3: shared authoritative world (WorldStore). uint64 ids are stored bit-cast into INTEGER.
+    // data_version: bumped by every grant committed directly in the DB (WorldStore kill rewards / pickups).
+    // A character snapshot taken before such a grant carries an older version and is rejected (StaleSnapshot).
+    "ALTER TABLE characters ADD COLUMN data_version INTEGER NOT NULL DEFAULT 0;"
+    "CREATE TABLE world_regions ("
+    "  world_id INTEGER NOT NULL, map_id INTEGER NOT NULL, region_id INTEGER NOT NULL,"
+    "  owner_node INTEGER NOT NULL DEFAULT 0, owner_boot INTEGER NOT NULL DEFAULT 0,"
+    "  epoch INTEGER NOT NULL DEFAULT 0 CHECK (epoch >= 0),"
+    "  lease_expires_ms INTEGER NOT NULL DEFAULT 0,"
+    "  committed_seq INTEGER NOT NULL DEFAULT 0 CHECK (committed_seq >= 0),"
+    "  PRIMARY KEY (world_id, map_id, region_id)"
+    ");"
+    "CREATE TABLE world_events ("
+    "  world_id INTEGER NOT NULL, map_id INTEGER NOT NULL, region_id INTEGER NOT NULL,"
+    "  seq INTEGER NOT NULL, epoch INTEGER NOT NULL, type INTEGER NOT NULL, payload BLOB NOT NULL,"
+    "  PRIMARY KEY (world_id, map_id, region_id, seq)"
+    ");"
+    "CREATE TABLE world_entities ("
+    "  world_id INTEGER NOT NULL, entity_id INTEGER NOT NULL,"
+    "  map_id INTEGER NOT NULL, region_id INTEGER NOT NULL, kind INTEGER NOT NULL,"
+    "  generation INTEGER NOT NULL, version INTEGER NOT NULL, alive INTEGER NOT NULL, state BLOB NOT NULL,"
+    "  PRIMARY KEY (world_id, entity_id)"
+    ");"
+    "CREATE INDEX idx_world_entities_region ON world_entities(world_id, map_id, region_id);"
+    "CREATE TABLE world_ground_items ("
+    "  world_id INTEGER NOT NULL, entity_id INTEGER NOT NULL, generation INTEGER NOT NULL,"
+    "  map_id INTEGER NOT NULL, region_id INTEGER NOT NULL,"
+    "  item_id INTEGER NOT NULL CHECK (item_id > 0), count INTEGER NOT NULL CHECK (count > 0),"
+    "  taken_by INTEGER NOT NULL DEFAULT 0,"
+    "  PRIMARY KEY (world_id, entity_id, generation)"
+    ");"
+    "CREATE TABLE world_kills ("
+    "  world_id INTEGER NOT NULL, entity_id INTEGER NOT NULL, generation INTEGER NOT NULL,"
+    "  killer_character_id INTEGER NOT NULL, request_hi INTEGER NOT NULL, request_lo INTEGER NOT NULL,"
+    "  seq INTEGER NOT NULL,"
+    "  PRIMARY KEY (world_id, entity_id, generation)"
+    ");"
+    "CREATE TABLE world_requests ("
+    "  request_hi INTEGER NOT NULL, request_lo INTEGER NOT NULL, kind INTEGER NOT NULL,"
+    "  target INTEGER NOT NULL, fingerprint BLOB NOT NULL, seq INTEGER NOT NULL, slot INTEGER NOT NULL,"
+    "  PRIMARY KEY (request_hi, request_lo)"
+    ");",
+};
+constexpr int kLatestVersion = int(sizeof(kMigrations) / sizeof(kMigrations[0]));
+
+} // namespace
+
+// ---------------- Database ----------------
+
+Result<std::unique_ptr<Database>> Database::Open(const std::string& path)
+{
+    sqlite3* raw = nullptr;
+    int rc = sqlite3_open_v2(path.c_str(), &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr);
+    std::unique_ptr<Database> db(new Database(raw));
+    if (rc != SQLITE_OK) return Error::Io;
+    sqlite3_busy_timeout(raw, 5000);
+    if (!Exec(raw, "PRAGMA foreign_keys = ON") || !Exec(raw, "PRAGMA synchronous = FULL")) return Error::Io;
+    if (path != ":memory:") {
+        Stmt wal(raw, "PRAGMA journal_mode = WAL");
+        if (!wal.valid() || wal.Step() != SQLITE_ROW || wal.Text(0) != "wal") return Error::Io;
+    }
+    Error e = db->Migrate();
+    if (e != Error::Ok) return e;
+    return db;
+}
+
+Database::~Database() { sqlite3_close_v2(db_); }
+
+std::string Database::LastErrorMessage() const { return db_ ? sqlite3_errmsg(db_) : "no database"; }
+
+int Database::SchemaVersion() const
+{
+    Stmt s(db_, "PRAGMA user_version");
+    if (!s.valid() || s.Step() != SQLITE_ROW) return -1;
+    return int(s.Int(0));
+}
+
+Error Database::Migrate()
+{
+    for (;;) {
+        Txn t(db_);
+        if (!t.begun()) return Error::Io;
+        int v = SchemaVersion();
+        if (v < 0) return Error::Io;
+        if (v > kLatestVersion) return Error::Io;  // database from a newer server build: refuse
+        if (v == kLatestVersion) return t.Commit() ? Error::Ok : Error::Io;
+        if (!Exec(db_, kMigrations[v])) return Error::Io;
+        std::string bump = "PRAGMA user_version = " + std::to_string(v + 1);
+        if (!Exec(db_, bump.c_str())) return Error::Io;
+        if (!t.Commit()) return Error::Io;
+    }
+}
+
+// ---------------- AccountRepo ----------------
+
+Result<AccountId> AccountRepo::Create(const std::string& username, const std::string& password)
+{
+    if (!ValidIdent(username, 3, 31) || password.size() < 6 || password.size() > 63) return Error::InvalidInput;
+    std::string hash;
+    try { hash = crypto::HashPassword(password, iterations_); } catch (const crypto::CryptoError&) { return Error::Io; }
+    Stmt s(db_.Handle(), "INSERT INTO accounts(username, password_hash) VALUES(?1, ?2)");
+    if (!s.valid()) return Error::Io;
+    s.Bind(1, username);
+    s.Bind(2, hash);
+    if (s.Step() != SQLITE_DONE) return MapConstraint(db_.Handle(), Error::UsernameTaken);
+    return AccountId(sqlite3_last_insert_rowid(db_.Handle()));
+}
+
+Result<AccountId> AccountRepo::VerifyLogin(const std::string& username, const std::string& password)
+{
+    try {
+        // Dummy verify keeps timing similar for unknown users (no username enumeration by timing).
+        // Built lazily and cached per repo instance' work factor; only used on the failure paths.
+        auto dummy = [this]() -> const std::string& {
+            if (dummyHash_.empty()) dummyHash_ = crypto::HashPassword("dummy-password-for-timing", iterations_);
+            return dummyHash_;
+        };
+        if (!ValidIdent(username, 3, 31) || password.size() > 63) {
+            crypto::VerifyPassword(password, dummy());
+            return Error::InvalidCredentials;
+        }
+        Stmt s(db_.Handle(), "SELECT id, password_hash FROM accounts WHERE username = ?1");
+        if (!s.valid()) return Error::Io;
+        s.Bind(1, username);
+        int rc = s.Step();
+        if (rc == SQLITE_DONE) {
+            crypto::VerifyPassword(password, dummy());
+            return Error::InvalidCredentials;
+        }
+        if (rc != SQLITE_ROW) return Error::Io;
+        AccountId id = s.Int(0);
+        std::string stored = s.Text(1);
+        if (!crypto::VerifyPassword(password, stored)) return Error::InvalidCredentials;
+        if (crypto::NeedsRehash(stored, iterations_)) {
+            Stmt u(db_.Handle(), "UPDATE accounts SET password_hash = ?2 WHERE id = ?1");
+            if (u.valid()) {
+                u.Bind(1, id);
+                u.Bind(2, crypto::HashPassword(password, iterations_));
+                u.Step();  // best effort: login still succeeds if the upgrade write fails
+            }
+        }
+        return id;
+    } catch (const crypto::CryptoError&) {
+        return Error::Io;
+    }
+}
+
+// ---------------- CharacterRepo ----------------
+
+namespace {
+constexpr const char* kCharCols =
+    "id, account_id, name, class_id, level, exp, hp, mp, gold, map_id, x, y, str, dex, intel, vit, data_version";
+
+CharacterRecord ReadCharRow(const Stmt& s)
+{
+    CharacterRecord r;
+    r.id = s.Int(0); r.accountId = s.Int(1); r.name = s.Text(2); r.classId = int32_t(s.Int(3));
+    r.level = int32_t(s.Int(4)); r.exp = s.Int(5); r.hp = int32_t(s.Int(6)); r.mp = int32_t(s.Int(7));
+    r.gold = s.Int(8); r.mapId = int32_t(s.Int(9)); r.x = float(s.Real(10)); r.y = float(s.Real(11));
+    r.str = int32_t(s.Int(12)); r.dex = int32_t(s.Int(13)); r.intel = int32_t(s.Int(14)); r.vit = int32_t(s.Int(15));
+    r.dataVersion = s.Int(16);
+    return r;
+}
+} // namespace
+
+Result<CharacterId> CharacterRepo::Create(AccountId account, const std::string& name, int32_t classId)
+{
+    if (!ValidIdent(name, 2, 15) || classId < 0 || classId > 15) return Error::InvalidInput;
+    Stmt s(db_.Handle(), "INSERT INTO characters(account_id, name, class_id) VALUES(?1, ?2, ?3)");
+    if (!s.valid()) return Error::Io;
+    s.Bind(1, account);
+    s.Bind(2, name);
+    s.Bind(3, int64_t(classId));
+    if (s.Step() != SQLITE_DONE) return MapConstraint(db_.Handle(), Error::NameTaken);
+    return CharacterId(sqlite3_last_insert_rowid(db_.Handle()));
+}
+
+Result<std::vector<CharacterRecord>> CharacterRepo::ListByAccount(AccountId account)
+{
+    std::string sql = std::string("SELECT ") + kCharCols + " FROM characters WHERE account_id = ?1 ORDER BY id";
+    Stmt s(db_.Handle(), sql.c_str());
+    if (!s.valid()) return Error::Io;
+    s.Bind(1, account);
+    std::vector<CharacterRecord> out;
+    int rc;
+    while ((rc = s.Step()) == SQLITE_ROW) out.push_back(ReadCharRow(s));
+    if (rc != SQLITE_DONE) return Error::Io;
+    return out;
+}
+
+Result<CharacterRecord> CharacterRepo::Load(CharacterId id)
+{
+    sqlite3* h = db_.Handle();
+    Txn snapshot(h);  // consistent snapshot across the three reads; nests inside a caller's txn
+    if (!snapshot.begun()) return Error::Io;
+
+    std::string sql = std::string("SELECT ") + kCharCols + " FROM characters WHERE id = ?1";
+    Stmt s(h, sql.c_str());
+    if (!s.valid()) return Error::Io;
+    s.Bind(1, id);
+    int rc = s.Step();
+    if (rc == SQLITE_DONE) return Error::NotFound;
+    if (rc != SQLITE_ROW) return Error::Io;
+    CharacterRecord r = ReadCharRow(s);
+
+    Stmt inv(h, "SELECT slot, item_id, count FROM inventory WHERE character_id = ?1 ORDER BY slot");
+    if (!inv.valid()) return Error::Io;
+    inv.Bind(1, id);
+    while ((rc = inv.Step()) == SQLITE_ROW) r.inventory.push_back({int32_t(inv.Int(0)), int32_t(inv.Int(1)), int32_t(inv.Int(2))});
+    if (rc != SQLITE_DONE) return Error::Io;
+
+    Stmt eq(h, "SELECT equip_slot, item_id FROM equipment WHERE character_id = ?1 ORDER BY equip_slot");
+    if (!eq.valid()) return Error::Io;
+    eq.Bind(1, id);
+    while ((rc = eq.Step()) == SQLITE_ROW) r.equipment.push_back({int32_t(eq.Int(0)), int32_t(eq.Int(1))});
+    if (rc != SQLITE_DONE) return Error::Io;
+    return r;
+}
+
+namespace {
+bool ValidRecord(const CharacterRecord& r)
+{
+    if (!std::isfinite(r.x) || !std::isfinite(r.y)) return false;
+    if (r.level < 1 || r.level > 1000 || r.exp < 0 || r.gold < 0 || r.hp < 0 || r.mp < 0) return false;
+    if (r.str < 0 || r.dex < 0 || r.intel < 0 || r.vit < 0) return false;
+    if (r.inventory.size() > 256 || r.equipment.size() > 32) return false;
+    std::bitset<256> inv;
+    for (const auto& s : r.inventory) {
+        if (s.slot < 0 || s.slot > 255 || inv.test(size_t(s.slot)) || s.itemId <= 0 || s.count < 1 || s.count > 1000000) return false;
+        inv.set(size_t(s.slot));
+    }
+    std::bitset<32> eq;
+    for (const auto& s : r.equipment) {
+        if (s.equipSlot < 0 || s.equipSlot > 31 || eq.test(size_t(s.equipSlot)) || s.itemId <= 0) return false;
+        eq.set(size_t(s.equipSlot));
+    }
+    return true;
+}
+} // namespace
+
+Result<Unit> CharacterRepo::Save(const CharacterRecord& r)
+{
+    if (!ValidRecord(r)) return Error::InvalidInput;
+    sqlite3* h = db_.Handle();
+    Txn t(h);
+    if (!t.begun()) return Error::Io;
+
+    {
+        // Fencing against DB-side grants: a snapshot older than the stored data_version would erase them.
+        Stmt v(h, "SELECT data_version FROM characters WHERE id=?1");
+        if (!v.valid()) return Error::Io;
+        v.Bind(1, r.id);
+        int rc = v.Step();
+        if (rc == SQLITE_DONE) return Error::NotFound;
+        if (rc != SQLITE_ROW) return Error::Io;
+        if (v.Int(0) > r.dataVersion) return Error::StaleSnapshot;
+    }
+    Stmt u(h, "UPDATE characters SET level=?2, exp=?3, hp=?4, mp=?5, gold=?6, map_id=?7, x=?8, y=?9,"
+              " str=?10, dex=?11, intel=?12, vit=?13 WHERE id=?1");
+    if (!u.valid()) return Error::Io;
+    u.Bind(1, r.id); u.Bind(2, int64_t(r.level)); u.Bind(3, r.exp); u.Bind(4, int64_t(r.hp)); u.Bind(5, int64_t(r.mp));
+    u.Bind(6, r.gold); u.Bind(7, int64_t(r.mapId)); u.Bind(8, double(r.x)); u.Bind(9, double(r.y));
+    u.Bind(10, int64_t(r.str)); u.Bind(11, int64_t(r.dex)); u.Bind(12, int64_t(r.intel)); u.Bind(13, int64_t(r.vit));
+    if (u.Step() != SQLITE_DONE) return MapConstraint(h, Error::InvalidInput);
+    if (sqlite3_changes(h) != 1) return Error::NotFound;
+
+    Stmt di(h, "DELETE FROM inventory WHERE character_id = ?1");
+    Stmt de(h, "DELETE FROM equipment WHERE character_id = ?1");
+    if (!di.valid() || !de.valid()) return Error::Io;
+    di.Bind(1, r.id); de.Bind(1, r.id);
+    if (di.Step() != SQLITE_DONE || de.Step() != SQLITE_DONE) return Error::Io;
+
+    Stmt ii(h, "INSERT INTO inventory(character_id, slot, item_id, count) VALUES(?1, ?2, ?3, ?4)");
+    if (!ii.valid()) return Error::Io;
+    for (const auto& it : r.inventory) {
+        sqlite3_reset(ii.get());
+        ii.Bind(1, r.id); ii.Bind(2, int64_t(it.slot)); ii.Bind(3, int64_t(it.itemId)); ii.Bind(4, int64_t(it.count));
+        if (ii.Step() != SQLITE_DONE) return MapConstraint(h, Error::InvalidInput);
+    }
+    Stmt ie(h, "INSERT INTO equipment(character_id, equip_slot, item_id) VALUES(?1, ?2, ?3)");
+    if (!ie.valid()) return Error::Io;
+    for (const auto& it : r.equipment) {
+        sqlite3_reset(ie.get());
+        ie.Bind(1, r.id); ie.Bind(2, int64_t(it.equipSlot)); ie.Bind(3, int64_t(it.itemId));
+        if (ie.Step() != SQLITE_DONE) return MapConstraint(h, Error::InvalidInput);
+    }
+    if (!t.Commit()) return Error::Io;
+    return Unit{};
+}
+
+Result<Unit> CharacterRepo::AddGold(CharacterId id, int64_t delta)
+{
+    sqlite3* h = db_.Handle();
+    Stmt s(h, "UPDATE characters SET gold = gold + ?2 WHERE id = ?1");
+    if (!s.valid()) return Error::Io;
+    s.Bind(1, id);
+    s.Bind(2, delta);
+    if (s.Step() != SQLITE_DONE) return MapConstraint(h, Error::InvalidInput);  // CHECK gold >= 0
+    if (sqlite3_changes(h) != 1) return Error::NotFound;
+    return Unit{};
+}
+
+// ---------------- GuildRepo ----------------
+
+namespace {
+// Returns guild id of character, 0 if none, -1 on error.
+int64_t GuildOf(sqlite3* h, CharacterId c)
+{
+    Stmt s(h, "SELECT guild_id FROM guild_members WHERE character_id = ?1");
+    if (!s.valid()) return -1;
+    s.Bind(1, c);
+    int rc = s.Step();
+    if (rc == SQLITE_ROW) return s.Int(0);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
+bool CharacterExists(sqlite3* h, CharacterId c, bool& exists)
+{
+    Stmt s(h, "SELECT 1 FROM characters WHERE id = ?1");
+    if (!s.valid()) return false;
+    s.Bind(1, c);
+    int rc = s.Step();
+    exists = rc == SQLITE_ROW;
+    return rc == SQLITE_ROW || rc == SQLITE_DONE;
+}
+
+// Rank of member in guild: -1 not a member, -2 error.
+int RankIn(sqlite3* h, GuildId g, CharacterId c)
+{
+    Stmt s(h, "SELECT rank FROM guild_members WHERE guild_id = ?1 AND character_id = ?2");
+    if (!s.valid()) return -2;
+    s.Bind(1, g); s.Bind(2, c);
+    int rc = s.Step();
+    if (rc == SQLITE_ROW) return int(s.Int(0));
+    return rc == SQLITE_DONE ? -1 : -2;
+}
+
+bool ExecBound(sqlite3* h, const char* sql, int64_t a, int64_t b = 0, int64_t c = 0)
+{
+    Stmt s(h, sql);
+    if (!s.valid()) return false;
+    s.Bind(1, a); s.Bind(2, b); s.Bind(3, c);
+    return s.Step() == SQLITE_DONE;
+}
+} // namespace
+
+Result<GuildId> GuildRepo::Create(CharacterId leader, const std::string& name)
+{
+    if (!ValidIdent(name, 2, 15)) return Error::InvalidInput;
+    sqlite3* h = db_.Handle();
+    Txn t(h);
+    if (!t.begun()) return Error::Io;
+    bool exists = false;
+    if (!CharacterExists(h, leader, exists)) return Error::Io;
+    if (!exists) return Error::ForeignKey;
+    int64_t cur = GuildOf(h, leader);
+    if (cur < 0) return Error::Io;
+    if (cur > 0) return Error::AlreadyInGuild;
+    Stmt s(h, "INSERT INTO guilds(name, leader_id) VALUES(?1, ?2)");
+    if (!s.valid()) return Error::Io;
+    s.Bind(1, name); s.Bind(2, leader);
+    if (s.Step() != SQLITE_DONE) return MapConstraint(h, Error::NameTaken);
+    GuildId g = sqlite3_last_insert_rowid(h);
+    if (!ExecBound(h, "INSERT INTO guild_members(guild_id, character_id, rank) VALUES(?1, ?2, ?3)", g, leader, int64_t(GuildRank::Leader)))
+        return MapConstraint(h, Error::AlreadyInGuild);
+    if (!t.Commit()) return Error::Io;
+    return g;
+}
+
+Result<Unit> GuildRepo::AddMember(GuildId g, CharacterId member, size_t maxMembers)
+{
+    sqlite3* h = db_.Handle();
+    Txn t(h);
+    if (!t.begun()) return Error::Io;
+    bool exists = false;
+    {
+        Stmt s(h, "SELECT 1 FROM guilds WHERE id = ?1");
+        if (!s.valid()) return Error::Io;
+        s.Bind(1, g);
+        int rc = s.Step();
+        if (rc == SQLITE_DONE) return Error::NotFound;
+        if (rc != SQLITE_ROW) return Error::Io;
+    }
+    if (!CharacterExists(h, member, exists)) return Error::Io;
+    if (!exists) return Error::ForeignKey;
+    int64_t cur = GuildOf(h, member);
+    if (cur < 0) return Error::Io;
+    if (cur > 0) return Error::AlreadyInGuild;
+    {
+        Stmt n(h, "SELECT COUNT(*) FROM guild_members WHERE guild_id = ?1");
+        if (!n.valid()) return Error::Io;
+        n.Bind(1, g);
+        if (n.Step() != SQLITE_ROW) return Error::Io;
+        if (size_t(n.Int(0)) >= maxMembers) return Error::GuildFull;
+    }
+    if (!ExecBound(h, "INSERT INTO guild_members(guild_id, character_id, rank) VALUES(?1, ?2, ?3)", g, member, int64_t(GuildRank::Member)))
+        return MapConstraint(h, Error::AlreadyInGuild);
+    if (!t.Commit()) return Error::Io;
+    return Unit{};
+}
+
+Result<Unit> GuildRepo::RemoveMember(GuildId g, CharacterId member)
+{
+    sqlite3* h = db_.Handle();
+    Txn t(h);
+    if (!t.begun()) return Error::Io;
+    int rank = RankIn(h, g, member);
+    if (rank == -2) return Error::Io;
+    if (rank == -1) return Error::NotInGuild;
+    bool ok = rank == int(GuildRank::Leader)
+        ? ExecBound(h, "DELETE FROM guilds WHERE id = ?1", g)  // cascades to members
+        : ExecBound(h, "DELETE FROM guild_members WHERE guild_id = ?1 AND character_id = ?2", g, member);
+    if (!ok || !t.Commit()) return Error::Io;
+    return Unit{};
+}
+
+Result<Unit> GuildRepo::SetRank(GuildId g, CharacterId member, GuildRank rank)
+{
+    if (rank != GuildRank::Member && rank != GuildRank::Officer) return Error::InvalidInput;
+    sqlite3* h = db_.Handle();
+    Txn t(h);
+    if (!t.begun()) return Error::Io;
+    int cur = RankIn(h, g, member);
+    if (cur == -2) return Error::Io;
+    if (cur == -1) return Error::NotInGuild;
+    if (cur == int(GuildRank::Leader)) return Error::InvalidInput;  // use TransferLeader
+    if (!ExecBound(h, "UPDATE guild_members SET rank = ?3 WHERE guild_id = ?1 AND character_id = ?2", g, member, int64_t(rank)) || !t.Commit())
+        return Error::Io;
+    return Unit{};
+}
+
+Result<Unit> GuildRepo::TransferLeader(GuildId g, CharacterId newLeader)
+{
+    sqlite3* h = db_.Handle();
+    Txn t(h);
+    if (!t.begun()) return Error::Io;
+    int cur = RankIn(h, g, newLeader);
+    if (cur == -2) return Error::Io;
+    if (cur == -1) return Error::NotInGuild;
+    if (cur == int(GuildRank::Leader)) return Unit{};
+    if (!ExecBound(h, "UPDATE guild_members SET rank = ?2 WHERE guild_id = ?1 AND rank = ?3", g, int64_t(GuildRank::Officer), int64_t(GuildRank::Leader)) ||
+        !ExecBound(h, "UPDATE guild_members SET rank = ?3 WHERE guild_id = ?1 AND character_id = ?2", g, newLeader, int64_t(GuildRank::Leader)) ||
+        !ExecBound(h, "UPDATE guilds SET leader_id = ?2 WHERE id = ?1", g, newLeader) || !t.Commit())
+        return Error::Io;
+    return Unit{};
+}
+
+Result<GuildRecord> GuildRepo::Load(GuildId g)
+{
+    sqlite3* h = db_.Handle();
+    Txn snapshot(h);
+    if (!snapshot.begun()) return Error::Io;
+    Stmt s(h, "SELECT id, name, leader_id FROM guilds WHERE id = ?1");
+    if (!s.valid()) return Error::Io;
+    s.Bind(1, g);
+    int rc = s.Step();
+    if (rc == SQLITE_DONE) return Error::NotFound;
+    if (rc != SQLITE_ROW) return Error::Io;
+    GuildRecord r;
+    r.id = s.Int(0); r.name = s.Text(1); r.leaderId = s.Int(2);
+    Stmt m(h, "SELECT m.character_id, c.name, m.rank FROM guild_members m JOIN characters c ON c.id = m.character_id"
+              " WHERE m.guild_id = ?1 ORDER BY m.rank DESC, m.character_id");
+    if (!m.valid()) return Error::Io;
+    m.Bind(1, g);
+    while ((rc = m.Step()) == SQLITE_ROW) r.members.push_back({m.Int(0), m.Text(1), GuildRank(m.Int(2))});
+    if (rc != SQLITE_DONE) return Error::Io;
+    return r;
+}
+
+Result<GuildId> GuildRepo::FindByCharacter(CharacterId c)
+{
+    int64_t g = GuildOf(db_.Handle(), c);
+    if (g < 0) return Error::Io;
+    if (g == 0) return Error::NotInGuild;
+    return GuildId(g);
+}
+
+} // namespace mmo::persist

@@ -1,0 +1,16 @@
+{
+  "name": "Asio (standalone)",
+  "version": "1.38.2",
+  "upstream": "https://github.com/chriskohlhoff/asio",
+  "homepage": "https://think-async.com/Asio/",
+  "tag": "asio-1-38-2",
+  "annotated_tag_object": "12b52a54a25d1861b037bc5d9810f92a7151d920",
+  "commit": "8806a6803cde7054c3049d3666d3ec36786568c5",
+  "archive_url": "https://codeload.github.com/chriskohlhoff/asio/tar.gz/refs/tags/asio-1-38-2",
+  "archive_sha256_locally_computed": "9f2648fa483e58a6bf848d970ee0ea650ca19ed7769dfa520ed4f7b8d27af1db",
+  "checksum_note": "Computed from the downloaded archive; not an independently published upstream checksum or signature verification.",
+  "vendored_paths": ["include/", "LICENSE_1_0.txt", "COPYING"],
+  "upstream_modifications": "none",
+  "license": "Boost Software License 1.0",
+  "configuration": "ASIO_STANDALONE, header-only, no Boost dependency"
+}
