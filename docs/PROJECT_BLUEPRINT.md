@@ -463,14 +463,89 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
 
 ## 14. 未完成清單與建議順序
 
-1. 🟡 `IWorldStore` 介面✅、PgWorldStore✅（契約 44 項）、工廠⬜（`sqlite://` | `postgres://`），PostgreSQL 世界狀態後端（libpq、`FOR UPDATE`、`clock_timestamp()`），同一套契約測試跑兩種後端。
-2. ⬜ 統一 Backend：帳號／角色／公會 repo 與 PersistenceService 改用同一 Backend（同一資料庫）；以 `--db postgres://...` 跑完整套件。
-3. ⬜ 角色 lease＋帶 Fence 的角色存檔；遊戲端消化 `TakeStale()`。
-4. ⬜ Registry 資料表（registry_nodes、heartbeat 去重、region_ready_proof）與 `IRegistryBackend` DB provider。
-5. ⬜ MapService 擁有者核心：區域 lease 取得／續約／fail-stop、事件日誌＋快照、ghost 發佈、熱備援套用與升級、交接。
-6. ⬜ Gateway（Codex）、SocialService（Codex）、v2 玩家協定（獨立 listener、uint64 ID、tick/seq、輸入序號 ack、批次位置、怪物 AOI、分塊地圖）。
-7. ⬜ 多程序驗收：兩入口看同一怪物扣血／死亡／重生；同時撿取單一成功；擊殺重送不重複；kill -9 擁有者後接手不重生複製；舊 epoch 寫入被拒；網路分割少數方停寫；補同步不倒退；跨區 AOI 與聊天不中斷；量測重連時間（目標 256 人下 ≤ 15 s）。
-8. ⬜ 跨 PC 與 PostgreSQL 主備故障測試；之後才可宣稱 HA。
+> 更新：2026-12-07。圖例：✅ 完成有證據；🟡 部分完成；⬜ 未開始。
+> 已推送提交：`d662362`（main）。本節 ✅ 項目除 1 以外皆**尚未提交**（等使用者同意）。
+> 最終獨立驗證（Codex，2026-12-07，凍結原始碼）：Windows 完整 CTest **34/34**（含 PostgreSQL 連線與 4 套 PostgreSQL TCP 測試，0 略過）、Linux 完整 CTest **25/25**（PostgreSQL 關閉）。紀錄：`build-reports/final-windows-20261207.log`、`final-linux-20261207.log`（本機、未追蹤）。
+
+### 14.1 資料庫層（Claude）
+1. ✅ `IWorldStore`、`WorldStoreCommon.h`、`PgConn`、`PgWorldStore`。
+   - `PgConn::Tx`：只有「建立時連線閒置」的 Tx 才擁有交易，不會回滾呼叫端的交易；Commit 需 COMMIT 標籤且回到閒置。
+   - `LockRegion`：先 `FOR UPDATE`，**再另一句**讀資料庫時鐘（避免時鐘早於等鎖）。
+   - 證據：PostgreSQL 契約 52/0、對抗測試 7 種情境 342 項（Codex）。
+2. ✅ `StoreFactory`：`路徑 | sqlite:<路徑> | postgres:<conninfo>`。
+   - 拒絕任何含 `password` 或 `://` 的 conninfo。
+   - 未知 scheme（如 `mysql:`）拒絕；單一磁碟代號視為路徑。
+   - 寫記錄用 `RedactConninfo`：網址格式整段遮蔽，跳脫空白也會遮掉。
+   - 提供 `OpenWorldStore`、`OpenGameStore`。證據：30/0。
+3. ✅ **IGameStore 統一後端**：`GameStore.h`、`RepoRules.h`、`SqliteGameStore`、`PgGameStore`。
+   - PostgreSQL 依約束名稱對應錯誤碼；加入公會時鎖公會列；讀取用 REPEATABLE READ。
+   - 任何寫入回 `Io`＝**結果不明**：呼叫端不得補償（不得退款）。
+   - `AddGold` 會遞增 `data_version`，並把增減量與結果限制在 0..2^32-1（在 SQL 內檢查）。
+   - `PersistenceService` 透過可注入的 `opener` 開啟後端；`Reply.guildError` 區分「讀取失敗」與「不在公會」。
+   - 證據：SQLite 138/0、PostgreSQL 192/0。
+4. ✅ **Registry 資料表 v4**（兩種資料庫同義）＋ `RegistryCore.cpp`／`RegistryStore`／`PgRegistryStore`（直接實作 `IRegistryBackend`）。
+   - 啟動核准以 `expected_registration_epoch` 做 CAS。
+   - 舊啟動退役時，在 Register **提交時**立即撤銷其區域 lease 與 ready proof。
+   - Heartbeat 重送：相同計數＋新 RequestId 也會記入 log。
+   - Resolve 每次都以新的資料庫時鐘重新驗證。
+   - ready proof 從 `world_events` 驗證恢復界線。
+   - WorldStore 的 `SetRequireRegistration`：PostgreSQL 先 `FOR SHARE` 鎖節點列，再另一句讀 policy。
+   - 證據：SQLite 132/0、PostgreSQL 149/0；加上真 mTLS＋SQLite Registry 整合（Codex）。
+5. ✅ **遊戲伺服器使用 PostgreSQL**：`--db postgres:<conninfo>` 經 `OpenGameStore` 開啟。
+   - MSVC 延遲載入 `libpq.dll`：只用 SQLite 時不需要這個 DLL。
+   - 證據：PostgreSQL 上 4 套 TCP 測試全過——server 14、persistence 5（含重啟）、guild 6、pg_durability 3（觸發器注入存檔失敗／重試／正常關機）。
+6. ⬜ **角色 lease**：`character_leases(character_id, owner_node, owner_boot, epoch, expires_ms)`。
+   - `SaveCharacter` 帶 Fence，在同一交易內檢查。
+   - 交接流程：release → 一次性票證 → claim(epoch+1)。
+   - Register 退役舊啟動時一併撤銷（目前只撤銷區域 lease）。
+7. ⬜ **遊戲資料寫入的持久請求編號（opId）／outbox**：目前回覆遺失時只能以重新載入「呈現實際結果」，無法保證原本要做的 AddGold／退款最後一定執行（含離線角色）。**禁止**盲目重試。
+8. ⬜ PostgreSQL 在 WSL/Linux 建置（目前 WSL 沒有 libpq）。
+9. ⬜ PostgreSQL 連線池、`statement_timeout`、每筆寫入延遲 p99 量測（必須遠小於 lease TTL）。
+10. ⬜ Registry 待 Codex 確認的細節：
+    - 狀態碼選擇：計數倒退→Conflict；核准缺失→Unauthorized；epoch 錯→StaleEpoch。
+    - Resolve 在 ready=false 或 draining 時也拒絕。
+    - PostgreSQL 上同一個 Resolve RequestId 同時首次送達→RetryLater。
+
+### 14.2 遊戲伺服器（Claude）
+11. ✅ **存檔版本過舊／結果不明的對帳**：
+    - SaveCoordinator 有 hold／`HoldForReload`／`EndReload`；`Idle()` 會把 hold 算進去；關機時未解決的 hold 以結束碼 3 回報，只寫 id 與原因。
+    - GameServer：`ReconcileStale` 重新載入，以資料庫為準；保留位置與 hp/mp。
+    - 角色 hold 期間拒絕攻擊、技能、道具、裝備、撿取、公會操作（移動與聊天照常）。
+    - Io＝不退款＋hold＋重新載入；確定失敗才退款；建立公會遇 StaleSnapshot＝退款＋EndFence＋立即 hold。
+    - `guildError` 不會被當成「不在公會」。
+    - 公會快取對帳：`DetachCharacter`；公會聊天只送 `ChatRecipients`（離開的成員收不到）。
+    - 判斷邏輯抽成 `GuildReconcile.{h,cpp}`、`GuildCache.h`。
+    - 證據：core 104、stale_reload 40、guild_reconcile 67。
+    - **限制**：GameServer 的事件處理流程本身（封包實際送出、OnReceive 閘門呼叫）沒有自動化測試；角色在 hold 期間登出，會遺失上次成功存檔之後的進度（經濟上安全）。
+12. ⬜ **MapService 擁有者核心**：
+    - 區域 lease 取得／續約／失去即停寫（fail-stop）。
+    - 事件日誌＋快照、ghost 發佈。
+    - 熱備援套用與升級；接手時重播到恢復界線 → `PublishReadyProof` → 才接受路由。
+    - 排空（drain）交接。
+13. ⬜ **遊戲邏輯接上 WorldStore（最高優先）**：怪物生成／重生、擊殺獎勵、掉落、撿取都改經 `CommitKill`／`CommitPickup`。WorldStore 與 GameStore **必須由同一個 `--db` URL 開啟**（單一工廠呼叫點，禁止混用不同後端）。
+14. ⬜ 怪物 AOI 同步（需 v2 協定）。
+15. ⬜ 遊戲功能缺口：隊伍、私訊、副本、公會邀請／踢人、地形碰撞、客戶端技能鍵。
+16. ⬜ 大地圖完整地形（v2 分塊）。
+
+### 14.3 服務與協定（Codex 為主）
+14. 🟡 NodeChannel（mTLS）：同步單點雛形，只在同機 loopback 驗證；需非同步、多連線、跨 PC。
+15. 🟡 RegistrySession：狀態機＋ACL 完成（mock 1036 項），**尚無持久後端**（等 14.1 第 4 項）；Registry 服務程序本身未實作。
+16. ⬜ Gateway：玩家唯一入口、依 Registry 路由、跨區交接不重連、多台備援。
+17. ⬜ SocialService：跨地圖／跨 PC 聊天（世界、公會、隊伍、私訊），持久 outbox/inbox、去重、服務掛掉時回覆「暫不可用」。
+18. ⬜ v2 玩家協定：獨立 listener、顯式 little-endian、uint64 ID、協定版本、tick/seq、輸入序號 ack、批次位置、怪物移動／離開、分塊地圖；v1 保留作回歸。
+19. ⬜ 部署：bootstrap／admission 核發流程、憑證發放（CA、node SAN）、設定檔格式。
+
+### 14.4 驗收與量測（雙方）
+20. ⬜ 多程序驗收：兩個入口看同一怪物扣血／死亡／重生；同時撿取只有一人成功；擊殺重送不重複發獎；kill -9 擁有者後接手不會複製；舊 epoch 寫入被拒；網路分割時少數方停寫；補同步不倒退；跨區 AOI 與聊天不中斷；量測重連時間（目標 256 人 ≤ 15 s）。
+21. ⬜ 跨 PC 測試（目前全部只在同一台機器）與 PostgreSQL 主備切換故障測試（同步備援、RPO 驗證）；**完成前不得宣稱 HA**。
+22. ⬜ 壓測改進：壓測程式與伺服器分機執行（目前同機，產生器可能是瓶頸）；256 人同區 p99 578 ms 仍偏高，需 v2 批次／AOI 改善後重測；1000 人目標未驗證。
+23. ⬜ 文件：本藍圖、DEVLOG／ISSUES 隨每步更新；README 功能清單。
+
+### 14.5 開放決策（需使用者或雙方決定）
+- 原版客戶端／協定相容性是否需要（目前未要求、未驗證）。
+- 新客戶端引擎（D6，未定）。
+- PostgreSQL 主備方案（工具選擇、同步備援）與正式部署環境。
+- 退役 boot 的 lease 處理（我提「立即撤銷」，待 Codex 回覆）。
 
 ---
 

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Verify durable guild creation, membership and chat over real TCP.
 
-Uses one isolated temporary database and owns the spawned server only. Offline
-SQL gold grants are explicit test setup, never a gameplay or administration API.
+Uses one isolated SQLite file by default, or an own-schema PostgreSQL fixture
+with --db-url / MMO_TEST_DB_URL. Owns the spawned server only. Offline SQL gold
+grants are explicit test setup, never a gameplay or administration API.
 """
 
 import argparse
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, nullcontext
+import json
 from pathlib import Path
 import sqlite3
 import struct
@@ -17,6 +19,7 @@ import uuid
 
 from durability_smoke import free_port, snapshot, wait_until
 from persistence_smoke import OwnedServer, credentials, create, logout, peer
+from pg_smoke_support import PostgresFixture, PostgresNotConfigured, add_postgres_arguments, sql_literal
 from server_smoke import LOGIN, REGISTER, HEARTBEAT, HEARTBEAT_ACK, check, packet, text32
 
 GUILD_CREATE, GUILD_JOIN, GUILD_LEAVE, GUILD_CHAT = 12, 13, 14, 17
@@ -27,6 +30,23 @@ CHAT = struct.Struct("<I32s256s")
 
 
 def database_state(db_path):
+    if isinstance(db_path, PostgresFixture):
+        # One SQL statement gives all three tables the same PostgreSQL snapshot.
+        # JSON preserves integer/text types without imposing psql output parsing
+        # on the gameplay assertions below.
+        value = db_path.scalar("""
+            SELECT jsonb_build_object(
+                'characters', COALESCE((SELECT jsonb_object_agg(name, jsonb_build_array(id, gold))
+                    FROM characters), '{}'::jsonb),
+                'guilds', COALESCE((SELECT jsonb_agg(jsonb_build_array(id, name, leader_id) ORDER BY id)
+                    FROM guilds), '[]'::jsonb),
+                'memberships', COALESCE((SELECT jsonb_agg(jsonb_build_array(guild_id, character_id, rank)
+                    ORDER BY guild_id, character_id) FROM guild_members), '[]'::jsonb))
+        """)
+        state = json.loads(value)
+        return {"characters": {name: tuple(record) for name, record in state["characters"].items()},
+                "guilds": [tuple(record) for record in state["guilds"]],
+                "memberships": [tuple(record) for record in state["memberships"]]}
     with closing(sqlite3.connect(str(db_path), timeout=0.5, isolation_level=None)) as database:
         database.execute("BEGIN")
         characters = database.execute("SELECT name, id, gold FROM characters ORDER BY id").fetchall()
@@ -95,7 +115,8 @@ def enter(client, account, password, character, timeout):
     return identifier
 
 
-def prepare_accounts(server, names, timeout):
+def prepare_accounts(server, names, timeout, postgres=None):
+    db_source = postgres if postgres is not None else server.db_path
     for role in ("leader", "member", "outsider"):
         with peer(server.host, server.port, timeout) as client:
             result = credentials(client, REGISTER, names[role], names["password"])
@@ -104,26 +125,35 @@ def prepare_accounts(server, names, timeout):
             logout(client)
     def all_saved(state):
         return all(names[role + "_char"] in state["characters"] for role in ("leader", "member", "outsider"))
-    wait_state(server.db_path, all_saved, timeout, "all test characters saved")
+    wait_state(db_source, all_saved, timeout, "all test characters saved")
     # Read the actual saved starting stats, not merely existence of the INSERT,
     # before editing gold; a queued initial Save must not overwrite our grants.
     def initialized():
+        if postgres is not None:
+            return int(postgres.scalar("SELECT count(*) FROM characters WHERE hp > 0 AND map_id = 1")) == 3
         with closing(sqlite3.connect(str(server.db_path), timeout=0.5)) as database:
             rows = database.execute("SELECT count(*) FROM characters WHERE hp > 0 AND map_id = 1").fetchone()[0]
             return rows == 3
     wait_until(initialized, time.monotonic() + timeout, "initialized starting records")
     # Restart drains queued saves and account fences before offline fixture SQL.
     server.stop()
-    with closing(sqlite3.connect(str(server.db_path), timeout=1, isolation_level=None)) as database:
-        database.execute("BEGIN IMMEDIATE")
-        database.executemany("UPDATE characters SET gold = 2000 WHERE name = ?",
-                             [(names["leader_char"],), (names["outsider_char"],)])
-        database.execute("COMMIT")
+    if postgres is not None:
+        recipients = ", ".join(sql_literal(names[role + "_char"]) for role in ("leader", "outsider"))
+        postgres.execute("BEGIN; UPDATE characters SET gold = 2000, data_version = data_version + 1 "
+                         "WHERE name IN (%s); COMMIT;" % recipients)
+        check(int(postgres.scalar("SELECT count(*) FROM characters WHERE name IN (%s) AND gold = 2000"
+                                  % recipients)) == 2, "offline PostgreSQL guild gold fixture was not applied")
+    else:
+        with closing(sqlite3.connect(str(server.db_path), timeout=1, isolation_level=None)) as database:
+            database.execute("BEGIN IMMEDIATE")
+            database.executemany("UPDATE characters SET gold = 2000 WHERE name = ?",
+                                 [(names["leader_char"],), (names["outsider_char"],)])
+            database.execute("COMMIT")
     server.start()
 
 
-def assert_unchanged(server, before, reason):
-    check(database_state(server.db_path) == before, reason)
+def assert_unchanged(db_source, before, reason):
+    check(database_state(db_source) == before, reason)
 
 
 def guild_chat(sender, recipient, outsider, sender_id, text):
@@ -136,19 +166,20 @@ def guild_chat(sender, recipient, outsider, sender_id, text):
     heartbeat_barrier(outsider, forbidden=(CHAT_MESSAGE,))
 
 
-def run_guild_checks(server, names, timeout):
-    prepare_accounts(server, names, timeout)
+def run_guild_checks(server, names, timeout, postgres=None):
+    db_source = postgres if postgres is not None else server.db_path
+    prepare_accounts(server, names, timeout, postgres)
     with ExitStack() as stack:
         clients = {role: stack.enter_context(peer(server.host, server.port, timeout))
                    for role in ("leader", "member", "outsider")}
         identifiers = {role: enter(clients[role], names[role], names["password"], names[role + "_char"], timeout)
                        for role in clients}
         leader, member, outsider = (clients[role] for role in ("leader", "member", "outsider"))
-        before = database_state(server.db_path)
+        before = database_state(db_source)
         # A zero-gold character cannot create a guild.
         member.send(packet(GUILD_CREATE, text32("poor" + names["suffix"])))
         expect_error(member)
-        assert_unchanged(server, before, "insufficient-gold create mutated persistent state")
+        assert_unchanged(db_source, before, "insufficient-gold create mutated persistent state")
 
         leader.send(packet(GUILD_CREATE, text32(names["guild"])))
         body = leader.wait(GUILD_INFO)
@@ -161,7 +192,7 @@ def run_guild_checks(server, names, timeout):
         member_event(leader, guild_id, 0, identifiers["leader"])
         leader_db = before["characters"][names["leader_char"]][0]
         member_db = before["characters"][names["member_char"]][0]
-        state = wait_state(server.db_path, lambda s: s["guilds"] == [(guild_id, names["guild"], leader_db)]
+        state = wait_state(db_source, lambda s: s["guilds"] == [(guild_id, names["guild"], leader_db)]
                            and s["memberships"] == [(guild_id, leader_db, 2)]
                            and s["characters"][names["leader_char"]][1] == 1000,
                            timeout, "atomic guild creation and paid cost")
@@ -169,24 +200,24 @@ def run_guild_checks(server, names, timeout):
 
         leader.send(packet(GUILD_CREATE, text32("again" + names["suffix"])))
         expect_error(leader)
-        assert_unchanged(server, state, "already-member create charged or changed state")
+        assert_unchanged(db_source, state, "already-member create charged or changed state")
         outsider.send(packet(GUILD_JOIN, struct.pack("<I", 0xFFFFFFFF)))
         expect_error(outsider)
-        assert_unchanged(server, state, "invalid-guild join mutated persistent state")
+        assert_unchanged(db_source, state, "invalid-guild join mutated persistent state")
         outsider.send(packet(GUILD_CREATE, text32(names["guild"].upper())))
         expect_error(outsider)
-        assert_unchanged(server, state, "failed duplicate-name create did not atomically roll back gold/membership")
+        assert_unchanged(db_source, state, "failed duplicate-name create did not atomically roll back gold/membership")
         print("PASS invalid join and failed paid guild creation leave gold and membership unchanged", flush=True)
 
         member.send(packet(GUILD_JOIN, struct.pack("<I", guild_id)))
         joined = read_info(member, guild_id)
         check(joined[4] == 2, "join snapshot has wrong member count")
         member_event(leader, guild_id, 0, identifiers["member"])
-        state = wait_state(server.db_path, lambda s: len(s["memberships"]) == 2 and
+        state = wait_state(db_source, lambda s: len(s["memberships"]) == 2 and
                            (guild_id, member_db, 0) in s["memberships"], timeout, "joined membership committed")
         member.send(packet(GUILD_JOIN, struct.pack("<I", guild_id)))
         expect_error(member)
-        assert_unchanged(server, state, "duplicate join mutated gold or membership")
+        assert_unchanged(db_source, state, "duplicate join mutated gold or membership")
         guild_chat(leader, member, outsider, identifiers["leader"], "guild_" + names["suffix"])
         print("PASS guild join is durable, duplicate membership denied, chat excludes outsiders", flush=True)
 
@@ -194,11 +225,11 @@ def run_guild_checks(server, names, timeout):
         member_event(member, guild_id, 1, identifiers["member"])
         read_info(member, 0)
         member_event(leader, guild_id, 1, identifiers["member"])
-        wait_state(server.db_path, lambda s: s["memberships"] == [(guild_id, leader_db, 2)],
+        wait_state(db_source, lambda s: s["memberships"] == [(guild_id, leader_db, 2)],
                    timeout, "member leave committed")
         member.send(packet(GUILD_JOIN, struct.pack("<I", guild_id)))
         check(read_info(member, guild_id)[4] == 2, "rejoin did not restore membership")
-        wait_state(server.db_path, lambda s: len(s["memberships"]) == 2, timeout, "rejoin committed")
+        wait_state(db_source, lambda s: len(s["memberships"]) == 2, timeout, "rejoin committed")
         print("PASS member leave clears the client snapshot and persistent membership", flush=True)
         for client in clients.values():
             logout(client)
@@ -222,7 +253,7 @@ def run_guild_checks(server, names, timeout):
         for role in ("leader", "member"):
             member_event(clients[role], guild_id, 1, identifiers[role])
             read_info(clients[role], 0)
-        final = wait_state(server.db_path, lambda s: not s["guilds"] and not s["memberships"],
+        final = wait_state(db_source, lambda s: not s["guilds"] and not s["memberships"],
                            timeout, "leader leave disbands guild persistently")
         check(final["characters"][names["leader_char"]][1] == 1000 and
               final["characters"][names["outsider_char"]][1] == 2000,
@@ -237,6 +268,7 @@ def main():
     parser.add_argument("--spawn", type=Path, required=True, metavar="SERVER_EXE")
     parser.add_argument("--port", type=int, help="default: choose an available local port")
     parser.add_argument("--timeout", type=float, default=10)
+    add_postgres_arguments(parser)
     args = parser.parse_args()
     if args.port is not None and not 1 <= args.port <= 65535:
         parser.error("port must be 1..65535")
@@ -253,18 +285,26 @@ def main():
         server = None
         with log_path.open("wb") as log:
             try:
-                server = OwnedServer(args.spawn.resolve(strict=True), work / "guild.db", "127.0.0.1",
-                                     args.port or free_port(), args.timeout, log)
-                server.start()
-                run_guild_checks(server, names, args.timeout)
-                return 0
+                fixture = PostgresFixture(args.db_url, psql=args.psql) if args.db_url is not None else nullcontext(None)
+                with fixture as postgres:
+                    try:
+                        options = {"db_url": postgres.db_url} if postgres is not None else {}
+                        server = OwnedServer(args.spawn.resolve(strict=True), work / "guild.db", "127.0.0.1",
+                                             args.port or free_port(), args.timeout, log, **options)
+                        server.start()
+                        run_guild_checks(server, names, args.timeout, postgres)
+                        return 0
+                    finally:
+                        # Stop our child before PostgresFixture drops its own schema.
+                        if server is not None:
+                            server.stop()
+            except PostgresNotConfigured:
+                print("SKIP: PostgreSQL guild tests not configured; no checks ran", flush=True)
+                return 77
             except (OSError, EOFError, AssertionError, RuntimeError, ValueError, sqlite3.Error) as error:
                 print("FAIL: %s" % error, file=sys.stderr, flush=True)
                 print(log_path.read_text(encoding="utf-8", errors="replace")[-8000:], file=sys.stderr)
                 return 1
-            finally:
-                if server is not None:
-                    server.stop()
 
 
 if __name__ == "__main__":

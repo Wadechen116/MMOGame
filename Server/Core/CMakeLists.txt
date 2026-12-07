@@ -11,12 +11,13 @@ endif()
 
 add_library(mmo_core STATIC
   SaveCoordinator.cpp
+  GuildReconcile.cpp
   Aoi.cpp
   TickMetrics.cpp
 )
 target_compile_features(mmo_core PUBLIC cxx_std_17)
 target_include_directories(mmo_core PUBLIC ${CMAKE_CURRENT_LIST_DIR} ${MMO_ROOT}/Server/Platform)
-target_link_libraries(mmo_core PUBLIC mmo_persistence)
+target_link_libraries(mmo_core PUBLIC mmo_persistence mmo_store_factory)
 if(MSVC)
   target_compile_options(mmo_core PRIVATE /W4 /WX /utf-8)
 else()
@@ -28,4 +29,12 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   add_executable(core_tests ${MMO_ROOT}/tests/persistence/core_tests.cpp)
   target_link_libraries(core_tests PRIVATE mmo_core mmo_sqlite)
   add_test(NAME core_tests COMMAND core_tests ${CMAKE_CURRENT_BINARY_DIR})
+  add_executable(stale_reload_tests ${MMO_ROOT}/tests/persistence/stale_reload_tests.cpp)
+  target_link_libraries(stale_reload_tests PRIVATE mmo_core mmo_sqlite)
+  add_test(NAME stale_reload_tests COMMAND stale_reload_tests ${CMAKE_CURRENT_BINARY_DIR})
+  # Socket-free GameServer guild/economy reconciliation (GuildReconcile + GuildCache over GameData's managers).
+  add_executable(guild_reconcile_tests ${MMO_ROOT}/tests/persistence/guild_reconcile_tests.cpp)
+  target_include_directories(guild_reconcile_tests PRIVATE ${MMO_ROOT}/Shared)
+  target_link_libraries(guild_reconcile_tests PRIVATE mmo_core mmo_sqlite)
+  add_test(NAME guild_reconcile_tests COMMAND guild_reconcile_tests ${CMAKE_CURRENT_BINARY_DIR})
 endif()

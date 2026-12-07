@@ -31,6 +31,7 @@ public:
 
     bool Ok() const;                 // command or tuples OK
     std::string SqlState() const;    // "" if none; e.g. 23505 unique violation
+    std::string Constraint() const;  // violated constraint/index name, "" if none
     int Rows() const;
     int64_t Affected() const;        // rows affected by INSERT/UPDATE/DELETE
     bool IsNull(int row, int col) const;
@@ -68,9 +69,13 @@ private:
 // (connection lost during COMMIT) it returns false and the caller must report Io and retry the same RequestId.
 class Tx {
 public:
-    explicit Tx(Conn& c) : c_(c), begun_(c.Idle() && c.Run("BEGIN")) {}
+    // Only a Tx that started from an idle connection owns a transaction. A Tx created inside a caller's
+    // transaction does not begin (begun() == false, the operation must fail) and never touches the caller's
+    // transaction in its destructor.
+    explicit Tx(Conn& c) : c_(c), owner_(c.Idle()), begun_(owner_ && c.Run("BEGIN")) {}
     ~Tx()
     {
+        if (!owner_) return;  // caller's transaction (or broken state before us): not ours to end
         if (!c_.Healthy()) { c_.Reset(); return; }
         if (!c_.Idle()) {
             c_.Run("ROLLBACK");
@@ -86,6 +91,7 @@ public:
     }
 private:
     Conn& c_;
+    bool owner_;
     bool begun_;
 };
 

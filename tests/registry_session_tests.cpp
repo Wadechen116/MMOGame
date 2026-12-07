@@ -140,6 +140,119 @@ static void FullFlowAndOrdering()
     CHECK(!session.Dispatch(Request(Query())) && backend.resolves == 1);
 }
 
+static void CheckForwarded(const MockBackend& backend, const Frame& request)
+{
+    CHECK(backend.lastPeer.node == request.sourceNode);
+    CHECK(backend.lastPeer.boot == request.sourceBoot);
+    CHECK(backend.lastPeer.role == ControlRole::Map);
+    CHECK(backend.lastRequest.hi == request.requestHi && backend.lastRequest.lo == request.requestLo);
+}
+
+static void RepeatedFramesReachCurrentBackendState()
+{
+    // These are session forwarding tests with changing simulated responses.
+    // Shared-storage replay, expiry and registration enforcement need separate
+    // provider tests; this mock does not implement those authority decisions.
+    {
+        MockBackend backend;
+        RegistrySession session(Config(), &backend);
+        Enter(session);
+        const Frame request = Request(Query(), 700);
+        ResolveRegionResult current = Route();
+        backend.onResolve = [&](const ResolveRegion& input) {
+            CHECK(EncodeControl(input) == request.payload);
+            return current;
+        };
+        const auto resolve = [&] {
+            auto result = Response<ResolveRegionResult>(session.Dispatch(request), 700);
+            CheckForwarded(backend, request);
+            CHECK(backend.resolvedEpoch == 17);
+            CHECK(EncodeControl(result) == EncodeControl(current));
+            return result;
+        };
+        CHECK(resolve().ownerNode == uint64_t{51});
+        CHECK(backend.resolves == 1);
+
+        current.leaseRemainingMs = 900;
+        current.proofRemainingMs = 300;
+        CHECK(resolve().proofRemainingMs == uint32_t{300});
+        CHECK(backend.resolves == 2);
+
+        // The exact request now observes a recovered replacement owner.
+        current.ownerNode = 52;
+        current.ownerBoot = 62;
+        current.ownerEpoch = 72;
+        current.committedSequence = 82;
+        current.endpoint->port = 9002;
+        current.leaseRemainingMs = 3500;
+        current.proofRemainingMs = 1000;
+        CHECK(resolve().ownerBoot == uint64_t{62});
+        CHECK(backend.resolves == 3);
+
+        // No local success cache may hide unavailable proof or caller revocation.
+        current = ResolveRegionResult{};
+        current.region = Query().region;
+        current.status = WireStatus::RetryLater;
+        const auto unavailable = resolve();
+        CHECK(!unavailable.ownerNode && !unavailable.endpoint && !unavailable.leaseRemainingMs);
+        CHECK(backend.resolves == 4 && session.IsRegistered() && !session.IsClosed());
+        current.status = WireStatus::Unauthorized;
+        CHECK(resolve().status == WireStatus::Unauthorized);
+        CHECK(backend.resolves == 5 && session.IsClosed() && !session.IsRegistered());
+        CHECK(session.RegistrationEpoch() == 0);
+        CHECK(!session.Dispatch(request) && backend.resolves == 5);
+    }
+
+    for (const auto revoked : {WireStatus::Unauthorized, WireStatus::StaleEpoch})
+    {
+        MockBackend backend;
+        RegistrySession session(Config(), &backend);
+        Enter(session);
+        const Frame request = Request(Beat(), 701);
+        WireStatus current = WireStatus::Ok;
+        backend.onHeartbeat = [&](const mmo::services::Heartbeat& input) {
+            CHECK(EncodeControl(input) == request.payload);
+            CHECK(input.registrationEpoch == 17 && input.counter == 1);
+            return HeartbeatResult{current};
+        };
+        CHECK(Response<HeartbeatResult>(session.Dispatch(request), 701).status == WireStatus::Ok);
+        CheckForwarded(backend, request);
+        CHECK(backend.heartbeats == 1 && session.IsRegistered());
+        current = revoked;
+        CHECK(Response<HeartbeatResult>(session.Dispatch(request), 701).status == revoked);
+        CheckForwarded(backend, request);
+        CHECK(backend.heartbeats == 2 && session.IsClosed() && !session.IsRegistered());
+        CHECK(session.RegistrationEpoch() == 0);
+        CHECK(!session.Dispatch(request) && backend.heartbeats == 2);
+    }
+
+    for (const auto revoked : {WireStatus::Unauthorized, WireStatus::StaleEpoch})
+    {
+        MockBackend backend;
+        RegistrySession session(Config(), &backend);
+        CHECK(Response<NodeHelloResult>(session.Dispatch(Request(NodeHello{ControlRole::Map}, 702)), 702).status == WireStatus::Ok);
+        const Frame request = Request(Registration(), 703);
+        WireStatus current = WireStatus::Ok;
+        backend.onRegister = [&](const RegisterNode& input) {
+            CHECK(EncodeControl(input) == request.payload);
+            return RegisterNodeResult{current, current == WireStatus::Ok
+                ? std::optional<uint64_t>{17} : std::nullopt};
+        };
+        CHECK(Response<RegisterNodeResult>(session.Dispatch(request), 703).registrationEpoch == uint64_t{17});
+        CheckForwarded(backend, request);
+        CHECK(backend.registers == 1 && session.RegistrationEpoch() == 17);
+        CHECK(Response<RegisterNodeResult>(session.Dispatch(request), 703).registrationEpoch == uint64_t{17});
+        CheckForwarded(backend, request);
+        CHECK(backend.registers == 2 && session.RegistrationEpoch() == 17);
+        current = revoked;
+        CHECK(Response<RegisterNodeResult>(session.Dispatch(request), 703).status == revoked);
+        CheckForwarded(backend, request);
+        CHECK(backend.registers == 3 && session.IsClosed() && !session.IsRegistered());
+        CHECK(session.RegistrationEpoch() == 0);
+        CHECK(!session.Dispatch(request) && backend.registers == 3);
+    }
+}
+
 static void IdentityRoleAndUnexpectedMessages()
 {
     for (unsigned mutation = 0; mutation < 6; ++mutation)
@@ -458,6 +571,7 @@ int main()
     try
     {
         FullFlowAndOrdering();
+        RepeatedFramesReachCurrentBackendState();
         IdentityRoleAndUnexpectedMessages();
         AclAndUnavailableBackend();
         BackendFailuresAndRouteValidation();

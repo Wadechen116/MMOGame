@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 
+#include "StoreFactory.h"
 #include "../Platform/Platform.h"
 #include <cstring>
 #include <ctime>
@@ -19,6 +20,8 @@
 #include "../Network/NetworkManager.h"
 #include "PersistenceService.h"
 #include "SaveCoordinator.h"
+#include "GuildReconcile.h"
+#include "GuildCache.h"
 #include <random>
 #include "Aoi.h"
 #include "TickMetrics.h"
@@ -74,15 +77,21 @@ public:
         mmo::persist::PersistenceService::Config cfg;
         cfg.dbPath = dbPath;
         cfg.kdfIterations = kdfIterations;
+        // --db accepts a file path, sqlite:<path> or postgres:<conninfo without password> (see StoreFactory.h).
+        {
+            const std::string url = dbPath;
+            const uint32_t kdf = kdfIterations;
+            cfg.opener = [url, kdf](std::string& error) { return mmo::store::OpenGameStore(url, kdf, error); };
+        }
         auto svc = mmo::persist::PersistenceService::Start(cfg);
         if (!svc)
         {
-            printf("[PERSIST] FAILED to open db=%s error=%s\n", dbPath.c_str(), mmo::persist::ToString(svc.error()));
+            printf("[PERSIST] FAILED to open db=%s error=%s\n", DbForLog().c_str(), mmo::persist::ToString(svc.error()));
             return false;
         }
         persistence = std::move(svc.value());
         saves = std::make_unique<mmo::core::SaveCoordinator>(*persistence);
-        printf("[PERSIST] ready db=%s schema=%d\n", dbPath.c_str(), persistence->SchemaVersion());
+        printf("[PERSIST] ready db=%s schema=%d\n", DbForLog().c_str(), persistence->SchemaVersion());
         listenPort = port;
 
         ItemDatabase::GetInstance().Initialize();
@@ -115,6 +124,7 @@ public:
             const uint64_t ingressStart = mmo::platform::NowUs();
             NetworkManager::GetInstance().Update();  // inputs are applied on arrival; their broadcast waits for the tick
             ProcessPersistenceReplies();
+            ReconcileStale(mmo::platform::NowMs(), false);
             saves->Retry(mmo::platform::NowMs(), false);
             metrics.Ingress(mmo::platform::NowUs() - ingressStart);
 
@@ -200,9 +210,25 @@ private:
     std::unordered_map<int64_t, uint32_t> onlineAccounts;                   // accountDbId -> sessionId
     std::unordered_map<uint32_t, mmo::persist::CharacterRecord> lastSaved;  // sessionId -> last posted save
     std::unique_ptr<mmo::core::SaveCoordinator> saves;  // owns all not-yet-durable snapshots + economy fences
+    // Stale reconciliation: online characters whose snapshot was refused as StaleSnapshot and that must be
+    // reloaded from the DB. SaveCoordinator holds their saves until EndReload.
+    struct StaleReload
+    {
+        uint32_t sessionId = 0;  // session that owned the character when the reload started
+        bool inflight = false;
+        int failures = 0;
+        uint64_t nextTry = 0;
+    };
+    std::unordered_map<int64_t, StaleReload> reloads;  // characterDbId -> reload state
+    // Characters whose paid transaction answered Io (outcome unknown, e.g. a lost COMMIT reply): the economy fence
+    // stays until the authoritative reload is applied (or the character went offline).
+    std::unordered_set<int64_t> unknownOutcome;
     std::string dbPath;
+    std::string DbForLog() const { return mmo::store::RedactConninfo(dbPath); }
 
     GameServer() : groundItems(MAX_ITEMS_PER_MAP, ITEM_DESPAWN_TIME_MS) {}
+
+    static bool RefusedWhileReconciling(PacketType type) { return mmo::core::RefusedWhileReconciling(type); }
 
     void OnConnect(std::shared_ptr<NetworkSession> session)
     {
@@ -222,6 +248,13 @@ private:
         {
             const auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
             if (!player || !player->characterCreated) return;
+            if (RefusedWhileReconciling(type) && saves->IsHeld(player->characterDbId))
+            {
+                // The in-memory character is stale until the DB row is reloaded: anything touching items, economy or
+                // combat rewards would be lost or duplicated by the reload. Movement and chat continue.
+                SendError(session, 503, "Character is resynchronizing, try again");
+                return;
+            }
         }
 
         switch (type)
@@ -444,10 +477,19 @@ private:
                 saves->OnSaveReply(rep, mmo::platform::NowMs());
                 continue;
             }
+            if (rep.kind == mmo::persist::Reply::Kind::Reload)
+            {
+                OnReloadReply(rep, mmo::platform::NowMs());
+                continue;
+            }
             if (rep.kind == mmo::persist::Reply::Kind::AddGold)
             {
                 if (rep.error != mmo::persist::Error::Ok)
                     printf("[PERSIST] CRITICAL: refund to character %lld failed: %s\n", (long long)rep.character.id, mmo::persist::ToString(rep.error));
+                uint32_t sid = 0;
+                // Unknown outcome or StaleSnapshot while online meanwhile: its gold must come from the DB.
+                if (mmo::core::NeedsHoldAndReload(rep) && FindOnlineCharacter(rep.character.id, sid))
+                    HoldUnknownOutcome(rep.character.id, false);
                 continue;
             }
             if (rep.kind == mmo::persist::Reply::Kind::GuildCreate || rep.kind == mmo::persist::Reply::Kind::GuildJoin ||
@@ -538,6 +580,194 @@ private:
         SendLoginResult(session, PacketType::S2C_LoginResult, true, "Login successful");
     }
 
+    // ---------------- Stale snapshot reconciliation ----------------
+    // A save refused as StaleSnapshot means the DB committed a grant (WorldStore kill/pickup) after the snapshot was
+    // taken. The DB row is authoritative: reload it, never retry or overwrite with the stale in-memory state.
+
+    PlayerEntity* FindOnlineCharacter(int64_t characterDbId, uint32_t& sessionId)
+    {
+        PlayerEntity* found = nullptr;
+        PlayerManager::GetInstance().ForEachPlayer([&](uint32_t id, PlayerEntity& p) {
+            if (!found && p.characterCreated && p.characterDbId == characterDbId)
+            {
+                found = &p;
+                sessionId = id;
+            }
+        });
+        return found;
+    }
+
+    // Ends a reconciliation: drops the held (stale) snapshots and releases an economy fence whose outcome was
+    // unknown. The reloaded DB row already reflects whatever that transaction really did.
+    void FinishReconcile(int64_t id)
+    {
+        saves->EndReload(id);
+        if (unknownOutcome.erase(id)) saves->EndFence(id, true, 0);  // no snapshot is pending: just unfences
+    }
+
+    // Holds a character whose DB state is unknown after an Io reply to an economic mutation. No refund, no save:
+    // the authoritative reload decides.
+    void HoldUnknownOutcome(int64_t characterDbId, bool keepFence)
+    {
+        int64_t accountId = 0;
+        uint32_t sid = 0;
+        if (PlayerEntity* p = FindOnlineCharacter(characterDbId, sid)) accountId = p->accountDbId;
+        if (keepFence) unknownOutcome.insert(characterDbId);
+        saves->HoldForReload(characterDbId, accountId);
+        printf("[RECONCILE] character %lld: persistence outcome unknown, holding for reload\n", (long long)characterDbId);
+    }
+
+    static bool DefinitiveFailure(mmo::persist::Error e)
+    {
+        return mmo::core::IsDefinitiveFailure(e);  // StaleSnapshot included: "not written", but see NeedsHoldAndReload
+    }
+
+    // Guild membership from the reloaded DB row replaces the cached one for this player. The character's
+    // member/session binding is removed from every other cached guild BEFORE the authoritative guild is applied, so
+    // guild chat and member updates (computed from the cache) never reach a former member.
+    void ApplyReloadedGuild(const std::shared_ptr<NetworkSession>& session, PlayerEntity& player, const mmo::persist::Reply& rep)
+    {
+        const mmo::core::ReloadedGuildChange c = mmo::core::ApplyReloadedGuildCache(player, rep);
+        for (uint32_t gid : c.leftGuilds)  // tell the remaining online members of each old guild
+            if (Guild* g = GuildManager::GetInstance().GetGuild(gid))
+                for (auto& m : g->members)
+                    if (m.playerId && m.playerId != session->sessionId)
+                        SendGuildMemberUpdate(m.playerId, gid, 1, session->sessionId, player.name, (uint8_t)GuildRank::Member);
+        if (c.newGuildId != 0)
+        {
+            if (c.newGuildId != c.oldGuildId)
+                if (Guild* g = GuildManager::GetInstance().GetGuild(c.newGuildId))
+                    for (auto& m : g->members)
+                        if (m.playerId && m.playerId != session->sessionId)
+                            SendGuildMemberUpdate(m.playerId, c.newGuildId, 0, session->sessionId, player.name, (uint8_t)GuildRank::Member);
+            SendGuildSnapshot(session->sessionId, c.newGuildId);
+        }
+        else if (c.oldGuildId != 0)
+            SendGuildCleared(session->sessionId);
+    }
+
+    // Consumes SaveCoordinator::TakeStale() and (re)posts reloads that are due. Called every loop iteration.
+    void ReconcileStale(uint64_t now, bool ignoreBackoff)
+    {
+        for (int64_t id : saves->TakeStale())
+        {
+            if (reloads.count(id)) continue;  // already reconciling
+            uint32_t sid = 0;
+            if (!FindOnlineCharacter(id, sid))
+            {
+                // Offline: the DB row is already authoritative; drop the stale snapshot and release the hold.
+                printf("[RECONCILE] character %lld is offline: stale snapshot discarded\n", (long long)id);
+                FinishReconcile(id);
+                continue;
+            }
+            StaleReload r;
+            r.sessionId = sid;
+            reloads.emplace(id, r);
+        }
+        for (auto& kv : reloads)
+        {
+            StaleReload& r = kv.second;
+            // A paid transaction in flight answers first: a failed one refunds in-memory gold, which a reload
+            // applied before that answer would double-count (the DB was never charged).
+            if (r.inflight || (!ignoreBackoff && now < r.nextTry) ||
+                (saves->IsFenced(kv.first) && !unknownOutcome.count(kv.first)))
+                continue;
+            if (!persistence->PostReload(0, kv.first)) return;  // budget full: try again next loop
+            r.inflight = true;
+        }
+    }
+
+    void OnReloadReply(const mmo::persist::Reply& rep, uint64_t now)
+    {
+        const int64_t id = rep.character.id;
+        auto it = reloads.find(id);
+        if (it == reloads.end()) return;
+        StaleReload& r = it->second;  // invalid after reloads.erase(it): copy what is needed first
+        r.inflight = false;
+        const uint32_t sessionId = r.sessionId;
+        auto* player = PlayerManager::GetInstance().GetPlayer(sessionId);
+        auto session = NetworkManager::GetInstance().GetSession(sessionId);
+        if (!player || !player->characterCreated || player->characterDbId != id || !session || !session->IsLive())
+        {
+            // Went offline before the reply: discard it and the stale logout snapshot (nothing stale is saved).
+            printf("[RECONCILE] character %lld went offline during reload: discarded\n", (long long)id);
+            reloads.erase(it);
+            FinishReconcile(id);
+            return;
+        }
+        // TODO(character lease): once distributed character leases exist, verify here that this process still owns
+        // the character lease. If not: disconnect the session and refuse further commands for it (do not apply the
+        // row and do not save).
+        mmo::persist::CharacterRecord rec = rep.character;
+        if (mmo::core::ReloadApplicable(rep))  // a guild read failure (guildError) is a failed reload: retry
+        {
+            // Live position and transient combat state stay from memory; everything else comes from the DB row.
+            const float x = player->x, y = player->y;
+            const int32_t hp = player->hp, mp = player->mp;
+            rec.x = x;
+            rec.y = y;
+            rec.hp = (std::max)(1, hp);
+            rec.mp = (std::max)(0, mp);
+            const bool savedSpawnRandom = spawnRandom;
+            spawnRandom = false;  // ApplyRecord must not re-place a live player
+            const bool ok = ApplyRecord(*player, rec, false);
+            spawnRandom = savedSpawnRandom;
+            if (ok)
+            {
+                player->x = x;
+                player->y = y;
+                player->hp = (std::min)(hp, player->currentStats.maxHp);  // may be 0: a dead player stays dead
+                player->mp = (std::min)((std::max)(0, mp), player->currentStats.maxMp);
+                reloads.erase(it);
+                FinishReconcile(id);
+                SendReconciledState(session, *player);
+                ApplyReloadedGuild(session, *player, rep);
+                SaveCharacter(sessionId, *player);  // fresh snapshot carrying the DB dataVersion
+                printf("[RECONCILE] character %lld '%s' reloaded from DB: level=%u exp=%u gold=%u dataVersion=%lld\n",
+                    (long long)id, player->name, player->level, player->exp, player->gold, (long long)player->dataVersion);
+                return;
+            }
+        }
+        // Io / invalid row: keep holding saves and retry with backoff. Never fall back to the stale snapshot.
+        r.failures++;
+        const uint64_t backoff = (std::min)((uint64_t)30000, (uint64_t)1000 << (std::min)(r.failures, 5));
+        r.nextTry = now + backoff;
+        printf("[RECONCILE] reload of character %lld failed (attempt %d): %s; saves held, retry in %llums\n",
+            (long long)id, r.failures,
+            rep.error != mmo::persist::Error::Ok ? mmo::persist::ToString(rep.error) :
+            rep.guildError != mmo::persist::Error::Ok ? mmo::persist::ToString(rep.guildError) : "invalid stored row",
+            (unsigned long long)backoff);
+    }
+
+    // Sends the owner the DB-corrected state with existing v1 packets. Gold has no dedicated v1 packet; the client
+    // sees the corrected value with the next gold-bearing update.
+    void SendReconciledState(const std::shared_ptr<NetworkSession>& session, const PlayerEntity& player)
+    {
+        S2C_PlayerUpdate update{};
+        update.playerId = session->sessionId;
+        update.level = player.level;
+        update.hp = player.hp;
+        update.maxHp = player.currentStats.maxHp;
+        update.mp = player.mp;
+        update.maxMp = player.currentStats.maxMp;
+        update.attack = player.currentStats.attack;
+        update.defense = player.currentStats.defense;
+        SendPacket(session, PacketType::S2C_PlayerUpdate, &update, sizeof(update));
+        SendExpUpdate(session);
+        for (int i = 0; i < MAX_INVENTORY_SLOTS; i++) SendInventorySlot(session, player, i);  // empty slots clear
+        for (int i = 0; i < MAX_EQUIP_SLOTS; i++)
+        {
+            S2C_EquipUpdate eq{};
+            eq.playerId = session->sessionId;
+            eq.slotIndex = (uint8_t)i;
+            eq.itemId = player.equipment[i].itemId;
+            ItemData itemData;
+            if (eq.itemId != 0 && ItemDatabase::GetInstance().GetItemData(eq.itemId, itemData))
+                mmo::platform::CopyStr(eq.itemName, itemData.name);
+            SendPacket(session, PacketType::S2C_EquipUpdate, &eq, sizeof(eq));
+        }
+    }
+
     void CompleteSelectOrCreate(const std::shared_ptr<NetworkSession>& session, const mmo::persist::Reply& rep)
     {
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
@@ -563,13 +793,21 @@ private:
         else
             lastSaved[session->sessionId] = ToRecord(*player);
         player->guildId = 0;
-        if (rep.guildExists)
-        {
+        // guildError: membership is UNKNOWN. The player enters the world without guild state (cache untouched, no
+        // "not in guild" sent) and is held right after EnterWorld; the reload applies the authoritative guild and
+        // guild inputs are refused until then.
+        const mmo::core::SelectGuild guildState = mmo::core::PlanSelectGuild(rep);
+        if (guildState == mmo::core::SelectGuild::Member)
             SyncGuild((uint32_t)rep.guildId, true, rep.guild);  // player is characterCreated now, so it is marked online
-        }
         printf("[CREATE_CHAR] Session %u: %s character %lld '%s' level=%u pos=(%.1f,%.1f)\n", session->sessionId,
             rep.created ? "CREATED" : "SELECTED", (long long)player->characterDbId, player->name, player->level, player->x, player->y);
         EnterWorld(session, *player);
+        if (guildState == mmo::core::SelectGuild::Unknown)
+        {
+            printf("[CREATE_CHAR] Session %u: guild state of character %lld unknown (%s): holding for reload\n",
+                session->sessionId, (long long)player->characterDbId, mmo::persist::ToString(rep.guildError));
+            HoldUnknownOutcome(player->characterDbId, false);
+        }
         if (player->guildId != 0)
         {
             SendGuildSnapshot(session->sessionId, player->guildId);
@@ -706,13 +944,22 @@ private:
             saves->Retry(mmo::platform::NowMs(), true);
             persistence->Flush();
             ProcessPersistenceReplies();  // all kinds: guild answers release economy fences
+            ReconcileStale(mmo::platform::NowMs(), true);
+            persistence->Flush();
+            ProcessPersistenceReplies();  // reload answers post fresh snapshots, drained by the next round
         }
         int exitCode = 0;
         const size_t unsaved = saves->PendingCount();
-        if (unsaved != 0)
+        const size_t unresolved = saves->HoldCount();  // stale characters never reconciled (their DB row stands)
+        if (unresolved != 0)
+            printf("[SHUTDOWN] CRITICAL: %zu characters were not reconciled after a stale snapshot\n", unresolved);
+        if (unsaved != 0 || unresolved != 0)
         {
             exitCode = 3;
-            std::string path = dbPath + ".unsaved-" + std::to_string((unsigned long long)time(nullptr)) + ".txt";
+            // A postgres conninfo is not a file location: quarantine in the working directory instead.
+            const auto parsed = mmo::store::ParseBackendUrl(dbPath);
+            const std::string base = parsed.kind == mmo::store::BackendKind::Sqlite ? parsed.target : std::string("mmogame-postgres");
+            std::string path = base + ".unsaved-" + std::to_string((unsigned long long)time(nullptr)) + ".txt";
             if (saves->WriteQuarantine(path))
                 printf("[SHUTDOWN] CRITICAL: %zu snapshots could not be saved; written to %s\n", unsaved, path.c_str());
             else
@@ -1236,51 +1483,13 @@ private:
 
     // ---------------- Guilds (DB authoritative via PersistenceService; GuildManager is the cache) ----------------
 
-    static uint32_t OnlineSessionOf(int64_t characterDbId)
-    {
-        uint32_t found = 0;
-        PlayerManager::GetInstance().ForEachPlayer([&](uint32_t id, PlayerEntity& p) {
-            if (p.characterCreated && p.characterDbId == characterDbId) found = id;
-        });
-        return found;
-    }
+    static uint32_t OnlineSessionOf(int64_t characterDbId) { return mmo::core::OnlineSessionOf(characterDbId); }
 
-    // Applies a post-operation guild snapshot to the cache and to online players' guildId.
-    // Returns the session ids of online members before the update (for notifications).
+    // Applies a definitive post-operation guild snapshot to the cache and to online players' guildId (never call it
+    // with a reply whose guildError != Ok). Returns the session ids of online members before the update.
     std::vector<uint32_t> SyncGuild(uint32_t guildId, bool exists, const mmo::persist::GuildRecord& rec)
     {
-        std::vector<uint32_t> before;
-        if (Guild* old = GuildManager::GetInstance().GetGuild(guildId))
-            for (auto& m : old->members)
-                if (m.playerId) before.push_back(m.playerId);
-
-        if (!exists)
-        {
-            GuildManager::GetInstance().Erase(guildId);
-            PlayerManager::GetInstance().ForEachPlayer([&](uint32_t, PlayerEntity& p) {
-                if (p.guildId == guildId) p.guildId = 0;
-            });
-            return before;
-        }
-        std::vector<GuildManager::CachedMember> members;
-        uint32_t masterSession = 0;
-        for (const auto& m : rec.members)
-        {
-            uint32_t sid = OnlineSessionOf(m.characterId);
-            GuildRank rank = m.rank == mmo::persist::GuildRank::Leader ? GuildRank::Master :
-                             m.rank == mmo::persist::GuildRank::Officer ? GuildRank::Officer : GuildRank::Member;
-            if (rank == GuildRank::Master) masterSession = sid;
-            members.push_back({ m.characterId, m.name, rank, sid });
-        }
-        GuildManager::GetInstance().Upsert(guildId, rec.name.c_str(), masterSession, members);
-        PlayerManager::GetInstance().ForEachPlayer([&](uint32_t, PlayerEntity& p) {
-            if (!p.characterCreated) return;
-            bool member = false;
-            for (const auto& m : rec.members) member = member || m.characterId == p.characterDbId;
-            if (member) p.guildId = guildId;
-            else if (p.guildId == guildId) p.guildId = 0;
-        });
-        return before;
+        return mmo::core::SyncGuildCache(guildId, exists, rec);
     }
 
     void SendGuildInfo(const std::shared_ptr<NetworkSession>& session, uint32_t guildId)
@@ -1397,13 +1606,30 @@ private:
     {
         using K = mmo::persist::Reply::Kind;
         const uint32_t guildId = (uint32_t)rep.guildId;
-        if (rep.kind == K::GuildCreate)
+        const mmo::core::GuildReplyPlan plan = mmo::core::PlanGuildReply(rep, saves->IsFenced(rep.character.id));
+        if (plan.unknownOutcome)
         {
-            const bool committed = rep.error == mmo::persist::Error::Ok;
-            if (!committed)  // the payment never reached the DB: refund the online player in memory
-                if (uint32_t sid = OnlineSessionOf(rep.character.id))
-                    if (auto* p = PlayerManager::GetInstance().GetPlayer(sid)) p->gold += (uint32_t)rep.goldDelta;
-            saves->EndFence(rep.character.id, committed, rep.goldDelta);
+            // Io / unknown: the write may have committed (lost COMMIT reply). Never refund, never touch the guild
+            // cache; keep the GuildCreate fence and reload the character (gold, inventory and guild membership come
+            // from the DB).
+            HoldUnknownOutcome(rep.character.id, plan.keepFence);
+            if (session) SendError(session, 503, "Server error, resynchronizing character");
+            return;
+        }
+        {
+            // Definitive answer: refund + EndFence (GuildCreate), then hold + reload if the in-memory copy is stale
+            // (StaleSnapshot) or the guild part could not be read (guildError).
+            int64_t accountId = 0;
+            uint32_t* gold = nullptr;
+            uint32_t sid = 0;
+            if (PlayerEntity* p = FindOnlineCharacter(rep.character.id, sid))
+            {
+                accountId = p->accountDbId;
+                gold = &p->gold;
+            }
+            if (mmo::core::ApplyGuildReplyEconomy(plan, rep, *saves, accountId, gold, unknownOutcome))
+                printf("[RECONCILE] character %lld: guild reply %s (guild read %s), holding for reload\n",
+                    (long long)rep.character.id, mmo::persist::ToString(rep.error), mmo::persist::ToString(rep.guildError));
         }
         if (rep.kind == K::GuildCreate && rep.error != mmo::persist::Error::Ok)
         {
@@ -1416,7 +1642,7 @@ private:
         }
         if (rep.error != mmo::persist::Error::Ok)
         {
-            if (rep.guildId != 0) SyncGuild(guildId, rep.guildExists, rep.guild);  // resync cache with the DB
+            if (plan.applyGuild) SyncGuild(guildId, rep.guildExists, rep.guild);  // resync cache with the DB
             if (session)
                 SendError(session, 409,
                     rep.error == mmo::persist::Error::NotFound ? "Guild not found" :
@@ -1426,6 +1652,21 @@ private:
             return;
         }
 
+        if (!plan.applyGuild)
+        {
+            // Committed, but the post-operation guild state is unknown: the cache stays as is and the pending reload
+            // (the character is held) applies the authoritative guild. A committed leave is itself definitive: the
+            // character's binding to that guild is dropped now so its chat stops immediately.
+            if (rep.kind == K::GuildLeave)
+            {
+                GuildManager::GetInstance().DetachCharacter(rep.character.id, 0);
+                uint32_t sid = 0;
+                if (PlayerEntity* p = FindOnlineCharacter(rep.character.id, sid))
+                    if (p->guildId == guildId) p->guildId = 0;
+            }
+            if (session)SendError(session, 503, "Server error, resynchronizing character");
+            return;
+        }
         std::vector<uint32_t> before = SyncGuild(guildId, rep.guildExists, rep.guild);
         const uint32_t actor = OnlineSessionOf(rep.character.id);
         std::string actorName = rep.character.name;
@@ -1477,17 +1718,19 @@ private:
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
         if (!player || player->guildId == 0) return;
 
-        Guild* guild = GuildManager::GetInstance().GetGuild(player->guildId);
-        if (!guild) return;
+        // Recipients come only from the cached members (corrected on every reload); a sender that is not a cached
+        // member of its guildId gets no delivery.
+        const std::vector<uint32_t> recipients = GuildManager::GetInstance().ChatRecipients(player->guildId, player->characterDbId);
+        if (recipients.empty()) return;
 
         S2C_GuildChat msg;
         msg.senderId = session->sessionId;
         mmo::platform::CopyStr(msg.senderName, player->name);
         mmo::platform::CopyStr(msg.message, chat->message);
 
-        for (auto& member : guild->members)
+        for (uint32_t to : recipients)
         {
-            auto sess = NetworkManager::GetInstance().GetSession(member.playerId);
+            auto sess = NetworkManager::GetInstance().GetSession(to);
             if (sess)
             {
                 SendPacket(sess, PacketType::S2C_GuildChat, &msg, sizeof(msg));

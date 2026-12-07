@@ -19,6 +19,10 @@ import tempfile
 import time
 import uuid
 
+from pg_smoke_support import (
+    PostgresFixture, PostgresNotConfigured, add_postgres_arguments, sql_literal,
+)
+
 from server_smoke import (
     Peer, LOGIN, REGISTER, CREATE, MOVE, LOGOUT, LOGIN_RESULT_TYPE,
     REGISTER_RESULT, LOGIN_RESULT, CREATED, ENTER, LEAVE, MOVED,
@@ -184,18 +188,28 @@ def verify_after_restart(host, port, timeout, names, expected):
 
 
 class OwnedServer:
-    def __init__(self, executable, db_path, host, port, timeout, log, *, extra_args=()):
-        self.executable, self.db_path = executable, db_path
+    def __init__(self, executable, db_path, host, port, timeout, log, *, extra_args=(),
+                 db_url=None, workdir=None):
+        if isinstance(db_path, str) and db_path.startswith("postgres:"):
+            raise ValueError("pass PostgreSQL URLs through db_url, with a separate local workdir/db_path")
+        self.executable = executable
+        self.db_path = Path(db_path) if db_path is not None else None
+        self.db_url = db_url
+        if workdir is None and self.db_path is None:
+            raise ValueError("OwnedServer needs a local database path or explicit workdir")
+        self.workdir = Path(workdir) if workdir is not None else self.db_path.parent
         self.host, self.port, self.timeout, self.log = host, port, timeout, log
         self.process = None
         self.extra_args = tuple(extra_args)
+        self.pg_fixture = None
 
     def start(self):
         if listening(self.host, self.port):
             raise RuntimeError("port already occupied; existing server will not be stopped")
         self.process = subprocess.Popen(
-            [str(self.executable), "--db", str(self.db_path), "--port", str(self.port), *self.extra_args],
-            cwd=str(self.db_path.parent), stdout=self.log, stderr=subprocess.STDOUT,
+            [str(self.executable), "--db", self.db_url if self.db_url is not None else str(self.db_path),
+             "--port", str(self.port), *self.extra_args],
+            cwd=str(self.workdir), stdout=self.log, stderr=subprocess.STDOUT,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
         deadline = time.monotonic() + self.timeout
         while not listening(self.host, self.port):
@@ -220,21 +234,30 @@ def main():
     parser.add_argument("--spawn", type=Path, metavar="SERVER_EXE")
     parser.add_argument("--accounts-only", action="store_true",
                         help="test account integration before character restoration is implemented")
+    add_postgres_arguments(parser)
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or not 0.5 <= args.timeout <= 30:
         parser.error("port must be 1..65535; timeout must be 0.5..30 seconds")
     if args.spawn and args.host not in ("127.0.0.1", "localhost"):
         parser.error("--spawn requires a local host")
+    if args.db_url is not None and not args.spawn:
+        parser.error("--db-url requires --spawn so the test can own an isolated database schema")
     suffix = uuid.uuid4().hex[:10]
     names = {"account": "persist_" + suffix, "password": "secret_" + suffix,
              "observer": "observe_" + suffix, "character": "pc" + suffix,
              "observer_char": "oc" + suffix}
     server = None
+    pg_fixture = None
+    fixtures = contextlib.ExitStack()
+    result = 1
     with tempfile.TemporaryDirectory(prefix="mmogame_persistence_") as temporary, tempfile.TemporaryFile() as log:
         try:
             if args.spawn:
+                if args.db_url is not None:
+                    pg_fixture = fixtures.enter_context(PostgresFixture(args.db_url, args.psql))
                 server = OwnedServer(args.spawn.resolve(strict=True), Path(temporary) / "smoke.db",
-                                     args.host, args.port, args.timeout, log)
+                                     args.host, args.port, args.timeout, log,
+                                     db_url=pg_fixture.db_url if pg_fixture is not None else None)
                 server.start()
             account_checks(args.host, args.port, args.timeout, names)
             expected = None
@@ -242,7 +265,12 @@ def main():
                 expected = character_roundtrip(args.host, args.port, args.timeout, names)
             if server is not None:
                 server.stop()
-                check(server.db_path.is_file(), "server did not create the requested database file")
+                if pg_fixture is not None:
+                    check(int(pg_fixture.scalar("SELECT count(*) FROM accounts WHERE lower(username)=lower(" +
+                                                sql_literal(names["account"]) + ")")) == 1,
+                          "server did not persist its account in the isolated PostgreSQL schema")
+                else:
+                    check(server.db_path.is_file(), "server did not create the requested database file")
                 server.start()
                 if expected is not None:
                     verify_after_restart(args.host, args.port, args.timeout, names, expected)
@@ -253,19 +281,32 @@ def main():
                     print("PASS process restart preserves registered account", flush=True)
             else:
                 print("SKIP process restart: use --spawn to verify durability across server processes", flush=True)
-            return 0
+            result = 0
+        except PostgresNotConfigured:
+            print("SKIP: PostgreSQL persistence test configuration is unset", flush=True)
+            result = 77
         except (OSError, EOFError, AssertionError, RuntimeError, ValueError) as error:
             print("FAIL: %s" % error, file=sys.stderr, flush=True)
             if server is not None:
                 server.stop()
-                log.seek(0, 2)
-                size = log.tell()
-                log.seek(max(0, size - 8000))
-                print(log.read().decode("utf-8", errors="replace"), file=sys.stderr)
-            return 1
+                if args.db_url is None:
+                    log.seek(0, 2)
+                    size = log.tell()
+                    log.seek(max(0, size - 8000))
+                    print(log.read().decode("utf-8", errors="replace"), file=sys.stderr)
+            result = 1
         finally:
-            if server is not None:
-                server.stop()
+            try:
+                if server is not None:
+                    server.stop()
+            finally:
+                try:
+                    fixtures.close()
+                except (OSError, RuntimeError, ValueError):
+                    print("FAIL: PostgreSQL own-schema cleanup failed", file=sys.stderr, flush=True)
+                    result = 1
+
+    return result
 
 
 if __name__ == "__main__":

@@ -2,6 +2,30 @@
 
 2026-12-05，Codex 整合驗證。此處區分已執行結果與尚未完成的驗收；工作中的程式變更不自動繼承較早結果。
 
+## 2026-12-07 接續驗證
+
+**最終交付版獨立整合驗收：Windows Asio 完整 CTest 34/34，91.73 秒；Linux Asio 完整 CTest 25/25，19.83 秒。零失敗、零跳過。** Windows 設定真 PG 連線並啟用 `MMO_ENABLE_PG_TCP_TESTS=ON`；Linux PG OFF。兩平台依序使用 port 19001，測試結束已釋放。完整紀錄保存在忽略追蹤的 `build-reports/final-windows-20261207.log`、`final-linux-20261207.log`。
+
+Windows 四項 PG 真 TCP 分別為 wire **5.86 秒**、帳號／角色完整程序重啟 **8.72 秒**、公會 **9.64 秒**、耐久 **7.16 秒**。耐久測試透過真 AFTER UPDATE trigger 與不隨 rollback 還原的 sequence 證明故障注入，再驗證回滾／阻擋舊登入、移除 trigger 後保存重試，以及仍有線上 socket 時正常關服提交與重啟還原。所有 Python PG fixture 均驗證自有 schema 清理完成；修正 CP950 stderr 解碼後，完整紀錄沒有 Python traceback／解碼執行緒錯誤。
+
+本次還包含最終 GuildReconcile／GuildCache 修正與測試：讀取公會結果未知不當作離會、stale 公會建立立即 hold/reload、權威重載移除舊公會聊天綁定。該層測試使用真 SaveCoordinator 與執行時共用的 helper，屬 socket-free policy/cache 驗證；未注入實際 PG COMMIT 回覆遺失。Windows GameServer 仍有既有 unused/sign-conversion 與部分測試 delay-load linker warnings，不能宣稱整個專案零警告。
+
+以上仍不是跨 PC／完整 HA：WorldStore 尚未接入 live gameplay、角色 lease、Gateway／Social、region 事件串流／接管與 PG 主備故障驗收皆未完成。遊戲資料操作尚無 durable opId／outbox，未知結果只能停止經濟輸入並重新讀取權威資料，不能承諾離線補款必定重試完成。
+
+以下是同日較早的個別驗證，數量不與最終 34／25 項相加。
+
+- 後續穩定 DAL／Registry 交付版由 Codex 獨立 Windows 驗證 **6/6，13.42 秒，零 skip**：PG 對抗已增至 **7 案例、342 檢查**（新增巢狀交易不動呼叫者，以及停權跨 node lock wait 不得重新取得租約）；World **52/0**、GameStore **192/0**、Registry **149/0**、Factory **30/0**，以及真 mTLS＋SQLite Registry 撤銷／恢復。這些是實際連線結果，不代表跨 PC／HA 或後續 Core 修正已驗收。
+- 固定開發快照另經 Linux **20/20 非 TCP（5.61 秒）＋4/4 TCP（16.62 秒）**。773 個 git-listed 檔案複製前後與測試後 SHA256 均一致；證據在 `/tmp/mmogame-resume-snapshot-1796609718295298665/`。此快照早於 AddGold 等後續修正，PG OFF，不與較早 19 項套件相加。
+- Linux 重新 configure／建置完整 Asio server、NodeChannel、四組 TCP、SQLite DAL／core 與工廠：CTest **19/19 通過，18.46 秒**，PG 明確關閉。此快照早於後續 Registry／統一 GameStore 修改，不能套用到正在開發的版本。
+- Windows 真 PostgreSQL：原契約測試 **44/0**；新增 `pg_world_adversarial_tests` **235 項檢查、5 項案例及自有 schema 清理通過**。兩項 CTest **2/2，6.41 秒**（adversarial 3.95 秒、contract 2.42 秒），已設定連線並實際執行，沒有 skip。
+- PG 對抗案例涵蓋真雙執行緒獨立連線拾取／重開重播、晚期觸發器失敗的擊殺與拾取全回滾、慢交易跨 TTL 拒寫、僅終止測試自身 backend 的重連／冪等重試，以及觀察特定 worker 真正等待 row lock 後跨 TTL 接管。觸發器另用不隨 rollback 還原的 sequence 證明注入確實執行。這不等於 PG 叢集或跨 PC failover 驗收。
+- `PgWorldStore::LockRegion` 已由 Claude 修為取得 row lock 後另查 DB clock；上述實測採修正後版本。這次成功取代關機前「資料庫已停止、連線被拒」的未成功驗證紀錄。
+- RegistrySession 新增相同 frame／RequestId 下 owner／TTL／proof／撤權改變的回歸，**1314 項 mock 檢查通過**。Windows `/W4 /WX` 與 Linux 嚴格建置成功；與工廠選定 CTest 分別 **2/2，1.31 秒**及 **2/2，0.01 秒**。只證明 session 每次呼叫 provider 及處理當次結果，不證明持久 Registry 正確性。
+- Factory 修正後另經 Linux ASan／UBSan **28/0，1/1，0.04 秒**。URI 日誌遮罩的後續修正尚待 owner 交付與重跑。
+- 新 `RegistryConnection` 透過真 loopback mTLS 將 NodeChannel 接入 RegistrySession：Windows `/W4 /WX` 建置及 CTest **1/1，3.43 秒**，Linux 根 CMake 嚴格建置及 CTest **1/1，0.20 秒**。12 個連線場景含配額、撤權、ACL／身分拒絕、錯誤格式、例外重試與 timeout；provider 為 mock，沒有持久 Registry／HA 結論。
+
+以下保留各歷史快照的驗證，數量不與上列相加。
+
 | 驗證 | 實測結果 | 範圍及限制 |
 | --- | --- | --- |
 | 原始 Visual Studio solution，Debug/x64，`PlatformToolset=v145` | Server、Client 均成功 | 已安裝 VS18；預設 v143 整合缺失。此結果為持久化串接前的基線 |

@@ -6,6 +6,9 @@
 //     that version. An older ACK never clears a newer snapshot.
 //   - fences:  characterDbId -> version at the start of a paid transaction. While fenced, snapshots of that
 //     character are held (not posted) so they cannot race the transaction.
+//   - holds:   characterDbId -> accountId of characters whose snapshot was refused as StaleSnapshot. Held from
+//     the stale reply until the owner finished reconciling (EndReload); snapshots taken meanwhile carry the old
+//     dataVersion, are never posted and are dropped by EndReload.
 // Game-thread only. No network or game-entity dependencies: it sees CharacterRecords and Replies.
 #include "PersistenceService.h"
 
@@ -41,13 +44,27 @@ public:
 
     size_t PendingCount() const { return pending_.size(); }
     size_t FenceCount() const { return fences_.size(); }
-    bool Idle() const { return pending_.empty() && fences_.empty(); }
+    // Unresolved stale reconciliations count as not idle: shutdown must report them.
+    bool Idle() const { return pending_.empty() && fences_.empty() && holds_.empty(); }
 
     // Last resort at shutdown: writes all pending snapshots to `path` (text, format v1). Returns success.
+    // Held (stale) characters are listed only as "# unresolved-stale character=<id>" comment lines: their in-memory
+    // snapshots are stale and must never be replayed as if authoritative; the DB row stands.
     bool WriteQuarantine(const std::string& path) const;
 
     // Characters whose snapshot was refused as stale since the last call (the owner must reload them).
     std::vector<int64_t> TakeStale() { std::vector<int64_t> v; v.swap(stale_); return v; }
+    // Stale reconciliation. A StaleSnapshot reply puts the character on hold automatically; it stays held (no
+    // save is posted, AccountHasUnsafeSave is true) until EndReload. Reload failures simply keep the hold.
+    // Puts a character on hold for an authoritative reload without a stale save (e.g. an economic mutation whose
+    // outcome is unknown after Io). Reported through TakeStale() like a StaleSnapshot.
+    void HoldForReload(int64_t characterDbId, int64_t accountId);
+    bool IsHeld(int64_t characterDbId) const { return holds_.count(characterDbId) != 0; }
+    size_t HoldCount() const { return holds_.size(); }
+    // Ends the hold and drops every pending snapshot of the character: they were taken from the stale in-memory
+    // state. Online character: call after applying the DB row, then post a fresh snapshot (it carries the DB
+    // dataVersion). Character went offline: just call it; the DB row stays as is and no stale data is saved.
+    void EndReload(int64_t characterDbId);
 
 private:
     struct Pending {
@@ -62,6 +79,7 @@ private:
     persist::PersistenceService& svc_;
     std::unordered_map<int64_t, Pending> pending_;
     std::unordered_map<int64_t, uint64_t> fences_;
+    std::unordered_map<int64_t, int64_t> holds_;  // characterDbId -> accountId
     uint64_t version_ = 0;
     std::vector<int64_t> stale_;
 };

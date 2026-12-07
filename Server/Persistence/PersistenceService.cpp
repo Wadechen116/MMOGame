@@ -1,9 +1,9 @@
 #include "PersistenceService.h"
 
+#include "SqliteGameStore.h"
+
 #include <algorithm>
 #include <cctype>
-
-#include "sqlite3.h"
 
 namespace mmo::persist {
 
@@ -143,6 +143,13 @@ bool PersistenceService::PostAddGold(Ticket t, CharacterId id, int64_t delta)
     return Enqueue(std::move(r), false);
 }
 
+bool PersistenceService::PostReload(Ticket t, CharacterId id)
+{
+    Request r = MakeRequest(Reply::Kind::Reload, t, {}, {});
+    r.rec.id = id;
+    return Enqueue(std::move(r), false);
+}
+
 void PersistenceService::Flush()
 {
     std::unique_lock<std::mutex> lk(mu_);
@@ -160,22 +167,32 @@ std::vector<Reply> PersistenceService::DrainReplies()
 
 void PersistenceService::Run(std::mutex& openMu, std::condition_variable& openCv, bool& opened, Error& openErr)
 {
-    Result<std::unique_ptr<Database>> dbr = Error::Io;
+    std::unique_ptr<IGameStore> store;
+    Error err = Error::Io;
     try {
-        dbr = Database::Open(cfg_.dbPath);
+        if (cfg_.opener) {
+            std::string message;  // backend detail; not propagated (Start reports an Error code only)
+            store = cfg_.opener(message);
+            err = store ? Error::Ok : Error::Io;
+        } else {
+            auto sq = SqliteGameStore::Open(cfg_.dbPath, cfg_.kdfIterations);
+            err = sq.error();
+            if (sq) store = std::move(sq.value());
+        }
     } catch (...) {
-        dbr = Error::Io;
+        store.reset();
+        err = Error::Io;
     }
     {
         std::lock_guard<std::mutex> lk(openMu);
-        openErr = dbr.error();
-        if (dbr.ok()) schemaVersion_ = dbr.value()->SchemaVersion();
+        openErr = err;
+        if (store) schemaVersion_ = store->SchemaVersion();
         opened = true;
         // Notify under the lock: Start() owns openCv on its stack and may destroy it as soon as it can lock.
         openCv.notify_all();
     }
-    if (!dbr.ok()) return;
-    Database& db = *dbr.value();
+    if (!store) return;
+    IGameStore& db = *store;
 
     for (;;) {
         Request req;
@@ -206,60 +223,58 @@ void PersistenceService::Run(std::mutex& openMu, std::condition_variable& openCv
     }
 }
 
-void PersistenceService::LoadGuild(Database& db, Reply& rep, GuildId g)
+void PersistenceService::LoadGuild(IGameStore& store, Reply& rep, GuildId g)
 {
-    auto loaded = GuildRepo(db).Load(g);
+    auto loaded = store.LoadGuild(g);
     rep.guildExists = loaded.ok();
+    // Only NotFound means absence; any other failure leaves the guild state unknown.
+    if (!loaded && loaded.error() != Error::NotFound) rep.guildError = loaded.error();
     if (loaded) rep.guild = std::move(loaded.value());
 }
 
-void PersistenceService::LoadGuildOf(Database& db, Reply& rep, CharacterId c)
+void PersistenceService::LoadGuildOf(IGameStore& store, Reply& rep, CharacterId c)
 {
-    auto g = GuildRepo(db).FindByCharacter(c);
-    if (!g) return;
+    auto g = store.FindGuildByCharacter(c);
+    if (!g) {
+        if (g.error() != Error::NotInGuild) rep.guildError = g.error();  // unknown, not "no guild"
+        return;
+    }
     rep.guildId = g.value();
-    LoadGuild(db, rep, rep.guildId);
+    LoadGuild(store, rep, rep.guildId);
 }
 
-AccountRepo& PersistenceService::Accounts(Database& db)
-{
-    if (!accounts_) accounts_ = std::make_unique<AccountRepo>(db, cfg_.kdfIterations);
-    return *accounts_;
-}
-
-Reply PersistenceService::Process(Database& db, Request& r)
+Reply PersistenceService::Process(IGameStore& db, Request& r)
 {
     Reply rep;
     rep.kind = r.kind;
     rep.ticket = r.ticket;
     switch (r.kind) {
     case Reply::Kind::Register: {
-        auto res = Accounts(db).Create(r.a, r.b);
+        auto res = db.CreateAccount(r.a, r.b);
         rep.error = res.error();
         if (res) rep.account = res.value();
         break;
     }
     case Reply::Kind::Login: {
-        auto res = Accounts(db).VerifyLogin(r.a, r.b);
+        auto res = db.VerifyLogin(r.a, r.b);
         rep.error = res.error();
         if (res) rep.account = res.value();
         break;
     }
     case Reply::Kind::SelectOrCreate: {
         rep.account = r.account;
-        CharacterRepo chars(db);
-        auto list = chars.ListByAccount(r.account);
+        auto list = db.ListCharacters(r.account);
         if (!list) { rep.error = list.error(); break; }
         CharacterId id = 0;
         for (const auto& c : list.value())
             if (EqualsNoCase(c.name, r.a)) { id = c.id; break; }
         if (id == 0) {
-            auto created = chars.Create(r.account, r.a, r.classId);
+            auto created = db.CreateCharacter(r.account, r.a, r.classId);
             if (!created) { rep.error = created.error(); break; }
             id = created.value();
             rep.created = true;
         }
-        auto loaded = chars.Load(id);
+        auto loaded = db.LoadCharacter(id);
         rep.error = loaded.error();
         if (!loaded) break;
         rep.character = std::move(loaded.value());
@@ -270,42 +285,59 @@ Reply PersistenceService::Process(Database& db, Request& r)
         rep.character.id = r.rec.id;
         rep.character.name = r.rec.name;
         rep.goldDelta = r.amount;
-        sqlite3* h = db.Handle();
-        if (sqlite3_exec(h, "SAVEPOINT guild_create", nullptr, nullptr, nullptr) != SQLITE_OK) { rep.error = Error::Io; break; }
-        auto saved = CharacterRepo(db).Save(r.rec);
-        Result<GuildId> created = saved ? GuildRepo(db).Create(r.rec.id, r.a) : Result<GuildId>(saved.error());
-        if (created && sqlite3_exec(h, "RELEASE guild_create", nullptr, nullptr, nullptr) == SQLITE_OK) {
+        auto created = db.SaveCharacterAndCreateGuild(r.rec, r.a);  // atomic: both or neither
+        rep.error = created.error();
+        if (created) {
             rep.guildId = created.value();
             LoadGuild(db, rep, rep.guildId);
-        } else {
-            sqlite3_exec(h, "ROLLBACK TO guild_create", nullptr, nullptr, nullptr);
-            sqlite3_exec(h, "RELEASE guild_create", nullptr, nullptr, nullptr);
-            rep.error = created ? Error::Io : created.error();
         }
         break;
     }
     case Reply::Kind::GuildJoin: {
         rep.character.id = r.rec.id;
         rep.guildId = r.guild;
-        rep.error = GuildRepo(db).AddMember(r.guild, r.rec.id, r.maxMembers).error();
+        rep.error = db.AddGuildMember(r.guild, r.rec.id, r.maxMembers).error();
         LoadGuild(db, rep, r.guild);
         break;
     }
     case Reply::Kind::GuildLeave: {
         rep.character.id = r.rec.id;
         rep.guildId = r.guild;
-        rep.error = GuildRepo(db).RemoveMember(r.guild, r.rec.id).error();
+        rep.error = db.RemoveGuildMember(r.guild, r.rec.id).error();
         LoadGuild(db, rep, r.guild);
         break;
     }
     case Reply::Kind::AddGold: {
         rep.character.id = r.rec.id;
         rep.goldDelta = r.amount;
-        rep.error = CharacterRepo(db).AddGold(r.rec.id, r.amount).error();
+        rep.error = db.AddGold(r.rec.id, r.amount).error();
+        break;
+    }
+    case Reply::Kind::Reload: {
+        auto loaded = db.LoadCharacter(r.rec.id);
+        rep.error = loaded.error();
+        if (loaded) rep.character = std::move(loaded.value());
+        rep.character.id = r.rec.id;
+        if (!loaded) break;
+        // Guild membership is part of the authoritative state. A guild read failure fails the whole reload (the
+        // caller retries) instead of reporting "not in a guild".
+        auto g = db.FindGuildByCharacter(r.rec.id);
+        if (!g) {
+            if (g.error() != Error::NotInGuild) rep.error = g.error();
+            break;
+        }
+        auto guild = db.LoadGuild(g.value());
+        if (!guild) {
+            if (guild.error() != Error::NotFound) rep.error = guild.error();  // NotFound: disbanded meanwhile
+            break;
+        }
+        rep.guildId = g.value();
+        rep.guildExists = true;
+        rep.guild = std::move(guild.value());
         break;
     }
     case Reply::Kind::Save: {
-        rep.error = CharacterRepo(db).Save(r.rec).error();
+        rep.error = db.SaveCharacter(r.rec).error();
         rep.character.id = r.rec.id;
         rep.character.name = r.rec.name;
         break;

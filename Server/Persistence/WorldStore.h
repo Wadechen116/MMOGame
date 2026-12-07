@@ -17,6 +17,11 @@ public:
     // Uses db's connection (one store per connection; one thread). db must outlive the store.
     explicit WorldStore(persist::Database& db) : db_(db) {}
 
+    // Distributed enforcement (default OFF = standalone fixture). When ON, Acquire/Renew first require, inside the
+    // same transaction, that the caller's boot is the ACTIVE registration of an enabled Map node in registry_nodes /
+    // registry_node_policy (schema v4); otherwise NotOwner. A retired boot can therefore never (re)gain a lease.
+    void SetRequireRegistration(bool on) { requireRegistration_ = on; }
+
     // Grants the lease if the region is unowned or the previous lease expired (by DB clock): epoch + 1,
     // committed sequence carried over. Same node+boot re-acquire of a valid lease returns it unchanged.
     WResult<Lease> Acquire(const RegionKey& r, const NodeIdentity& who, uint32_t ttlMs) override;
@@ -41,6 +46,7 @@ public:
 
 private:
     persist::Database& db_;
+    bool requireRegistration_ = false;
 };
 
 } // namespace mmo::store

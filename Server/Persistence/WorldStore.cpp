@@ -180,6 +180,21 @@ WErr IdInUse(sqlite3* db, uint64_t world, uint64_t id, bool& used)
     return WErr::Ok;
 }
 
+// Distributed enforcement: caller boot must be the active registration of an enabled Map node. Runs first in the
+// write transaction (lock order registry_nodes -> world_regions; BEGIN IMMEDIATE already excludes Register).
+WErr CheckRegistration(sqlite3* db, const NodeIdentity& who)
+{
+    Q q(db, "SELECT n.active_boot, n.role, n.registration_epoch, p.enabled, p.authorized_role FROM registry_nodes n"
+            " JOIN registry_node_policy p ON p.node_id = n.node_id WHERE n.node_id=?1");
+    if (!q.ok()) return WErr::Io;
+    q.B(1, S(who.node));
+    const int rc = q.Step();
+    if (rc == SQLITE_DONE) return WErr::NotOwner;
+    if (rc != SQLITE_ROW) return WErr::Io;
+    const bool ok = U(q.I(0)) == who.boot && q.I(1) == 3 /*Map*/ && q.I(2) > 0 && q.I(3) != 0 && q.I(4) == 3;
+    return ok ? WErr::Ok : WErr::NotOwner;
+}
+
 } // namespace
 
 WResult<Lease> WorldStore::Acquire(const RegionKey& r, const NodeIdentity& who, uint32_t ttlMs)
@@ -188,6 +203,8 @@ WResult<Lease> WorldStore::Acquire(const RegionKey& r, const NodeIdentity& who, 
     sqlite3* db = db_.Handle();
     WriteTxn t(db);
     if (!t.begun()) return WErr::Io;
+    if (requireRegistration_)
+        if (WErr e = CheckRegistration(db, who); e != WErr::Ok) return e;
     RegionRow row;
     if (!ReadRegion(db, r, row)) return WErr::Io;
     const bool mine = row.exists && row.node == who.node && row.boot == who.boot;
@@ -222,6 +239,8 @@ WResult<Lease> WorldStore::Renew(const Fence& f, uint32_t ttlMs)
     sqlite3* db = db_.Handle();
     WriteTxn t(db);
     if (!t.begun()) return WErr::Io;
+    if (requireRegistration_)
+        if (WErr e = CheckRegistration(db, f.owner); e != WErr::Ok) return e;
     RegionRow row;
     if (!ReadRegion(db, f.region, row)) return WErr::Io;
     if (!row.exists || row.node != f.owner.node || row.boot != f.owner.boot) return WErr::NotOwner;

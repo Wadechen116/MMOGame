@@ -1,5 +1,5 @@
 #pragma once
-// PersistenceService: owns the Database on a dedicated worker thread.
+// PersistenceService: owns the game store (IGameStore: SQLite or PostgreSQL) on a dedicated worker thread.
 // The game thread posts requests (never blocks on SQLite or the KDF) and drains replies once per tick.
 // - One in-flight budget covers queued + processing + completed-but-undrained replies (maxInflight).
 //   Client-originated requests (register/login/select) may only use maxInflight - saveReserve of it;
@@ -10,11 +10,13 @@
 // - FIFO order: a save queued before a later select of the same character is applied first.
 // - Worker exceptions are caught and reported as Error::Io; they never terminate the process.
 // - Replies carry the caller's ticket; the caller drops replies whose session is gone.
-#include "Persistence.h"
+#include "GameStore.h"
 
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -25,7 +27,7 @@ namespace mmo::persist {
 using Ticket = uint64_t;
 
 struct Reply {
-    enum class Kind { Register, Login, SelectOrCreate, Save, GuildCreate, GuildJoin, GuildLeave, AddGold };
+    enum class Kind { Register, Login, SelectOrCreate, Save, GuildCreate, GuildJoin, GuildLeave, AddGold, Reload };
     Kind kind = Kind::Save;
     Ticket ticket = 0;
     Error error = Error::Ok;
@@ -34,7 +36,10 @@ struct Reply {
     CharacterRecord character;    // SelectOrCreate result; Save/GuildCreate/AddGold: id/name of the character
     // SelectOrCreate (character's guild, if any) and Guild* replies (state after the operation):
     GuildId guildId = 0;          // guild the operation targeted / the character belongs to
-    bool guildExists = false;     // false: no guild, or it was disbanded by the operation
+    bool guildExists = false;     // false: no guild, or it was disbanded by the operation (valid only if guildError==Ok)
+    // Ok: guildId/guildExists/guild are definitive. Any other value (e.g. Io): the guild state could not be read;
+    // guildExists=false then means UNKNOWN, never "no guild".
+    Error guildError = Error::Ok;
     GuildRecord guild;
     int64_t goldDelta = 0;        // GuildCreate: gold already deducted in the posted record (refund on failure)
 };
@@ -46,9 +51,12 @@ public:
         uint32_t kdfIterations = 600000;
         size_t maxInflight = 4096;
         size_t saveReserve = 2048;  // part of maxInflight only saves may use
+        // Optional backend opener, called on the worker thread (the store is used only there).
+        // Empty: SqliteGameStore(dbPath, kdfIterations). Returning nullptr fails Start with Error::Io.
+        std::function<std::unique_ptr<IGameStore>(std::string& error)> opener;
     };
 
-    // Opens and migrates the DB on the worker thread; returns the open error if any.
+    // Opens and migrates the store on the worker thread; returns the open error if any.
     static Result<std::unique_ptr<PersistenceService>> Start(const Config& cfg);
     // Completes every queued request (including saves), then stops the worker.
     ~PersistenceService();
@@ -69,6 +77,10 @@ public:
     bool PostGuildLeave(Ticket t, GuildId guild, CharacterId member);
     // Server-originated (save budget, never coalesced): gold += delta for an offline character (e.g. refund).
     bool PostAddGold(Ticket t, CharacterId id, int64_t delta);
+    // Server-originated (save budget): loads the authoritative CharacterRecord by id (Reply::character) and its
+    // guild (guildId/guildExists/guild), used to reconcile an online character whose state is stale or unknown
+    // (StaleSnapshot, or an Io reply to an economic mutation). Any read failure, including the guild, fails it.
+    bool PostReload(Ticket t, CharacterId id);
     size_t Inflight() const;
 
     // Blocks until all requests posted so far are processed (used at shutdown and in tests).
@@ -92,10 +104,9 @@ private:
 
     explicit PersistenceService(const Config& cfg) : cfg_(cfg) {}
     void Run(std::mutex& openMu, std::condition_variable& openCv, bool& opened, Error& openErr);
-    Reply Process(Database& db, Request& r);
-    AccountRepo& Accounts(Database& db);  // worker thread only
-    static void LoadGuild(Database& db, Reply& rep, GuildId g);
-    static void LoadGuildOf(Database& db, Reply& rep, CharacterId c);
+    Reply Process(IGameStore& store, Request& r);
+    static void LoadGuild(IGameStore& store, Reply& rep, GuildId g);
+    static void LoadGuildOf(IGameStore& store, Reply& rep, CharacterId c);
     bool Enqueue(Request r, bool bounded);
     static Request MakeRequest(Reply::Kind kind, Ticket t, std::string a, std::string b);
 
@@ -110,7 +121,6 @@ private:
     bool busy_ = false;
     bool stop_ = false;
     std::vector<Reply> replies_;
-    std::unique_ptr<AccountRepo> accounts_;  // worker thread only; caches the dummy hash
 };
 
 } // namespace mmo::persist

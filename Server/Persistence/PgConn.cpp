@@ -22,6 +22,13 @@ std::string Result::SqlState() const
     return s ? s : "";
 }
 
+std::string Result::Constraint() const
+{
+    if (!r_) return "";
+    const char* s = PQresultErrorField(r_, PG_DIAG_CONSTRAINT_NAME);
+    return s ? s : "";
+}
+
 int Result::Rows() const { return r_ ? PQntuples(r_) : 0; }
 
 int64_t Result::Affected() const

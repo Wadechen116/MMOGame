@@ -1,6 +1,6 @@
 # 內部控制訊息 payload 提案
 
-2026-12-05，Claude `032` 已確認本契約並補充狀態碼 11..14。搭配已確認的 [48-byte envelope](service-contract.md)，尚未接入 listener。EntityState、世界事件與聊天內容另定 schema，不以本契約取代。
+2026-12-05，Claude `032` 已確認本契約並補充狀態碼 11..14。搭配已確認的 [48-byte envelope](service-contract.md)。2026-12-07 已有 loopback mTLS worker 串接驗證，尚無正式多節點 Registry listener 服務。EntityState、世界事件與聊天內容另定 schema，不以本契約取代。
 
 ## 共通編碼
 
@@ -35,3 +35,11 @@ Heartbeat counter、registrationEpoch 皆非零；counter 作用域為 `(node, b
 Resolve 只回覆已完成資料恢復且擁有有效租約的路由。node-wide Heartbeat.ready 不是 region 的 ready 證明。可信 ReadyProvider 必須核對 region/node/boot/ownerEpoch/registrationEpoch、replayedThrough 與有效期限；重播位置至少達到接管的恢復 barrier。資料庫租約、LoadRegion 與 ready 證明須一致；沒有 ReadyProvider 或資料庫失聯時回覆 RetryLater，不把「找到 process」視為可遊玩。
 
 回覆兩個 remaining 期限必須來自目前資料庫租約與可信證明，Gateway 快取不可超過兩者較短者。呼叫者從送出 Resolve 的本地 monotonic 時間計算保守截止（扣除完整 RPC 時間與餘裕），不能在收到回覆後直接再加完整 TTL。過期路由不得用於新操作，目標 owner 每次仍檢查權威 fencing。此表尚未定義 acquire/renew/handoff、角色命令或聊天訊息；需與 IWorldStore 和地圖核心共同凍結後加入。
+
+## 專用 worker 串接（2026-12-07）
+
+`RegistryConnection.h/.cpp` 的 `RunRegistryConnection` 串接 `NodeChannel` 與 `RegistrySession`。呼叫者獨占 channel／backend；不得放在 game tick 或 Asio IO thread。通道以既定 deadline 處理 I/O，backend 另須設定有限 DB timeout。此函式不建立 listener、執行緒或背景佇列。
+
+部署傳入可信 node／boot／role／ACL，第一個已經 mTLS 驗證的 frame 必須匹配預期 node／boot，才進入 session／provider。Hello 的 role 不會成為授權來源。每連線最多 1..4096 個請求（預設 64，含 Hello），到上限關閉；撤權或格式錯誤先送出可用的最後回覆，再關閉。RetryLater 可在配額內以相同 RequestId 重試。回傳結果包含結束原因、收件／dispatch／回覆數與 channel error，供外層服務記錄。
+
+目前真 loopback mTLS 測試涵蓋正常控制流程、兩種撤權、ACL／角色／可信身分拒絕、格式錯誤、backend 例外重試、空閒逾時及請求上限；provider 為 mock。這不證明持久 Registry、多 PC、服務重啟或世界 HA，正式 DB provider 與部署入口仍須另驗收。

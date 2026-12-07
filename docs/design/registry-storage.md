@@ -9,7 +9,7 @@
 | registry_node_policy | node_id PK、authorized_role、enabled；由可信部署管理，Register 不可自行新增／提升角色 |
 | registry_nodes | node_id PK、active_boot、registration_epoch、role、endpoint（codec canonical bytes 或等價 family/address/port 欄位）、capacity、last_heartbeat_db_ms、players、tick_p99_us、ingress_permille、ready、draining、last_counter、last_heartbeat_payload |
 | registry_boots | (node_id, boot_id) PK、registration_epoch、admitted_db_ms、retired_db_ms nullable；歷史 boot 不可重新啟用 |
-| registry_boot_admissions | (node_id, boot_id) PK、grant_id unique、authorized_role、expires_db_ms、consumed_epoch nullable；只由可信 bootstrap／部署流程核發 |
+| registry_boot_admissions | (node_id, boot_id) PK、grant_id unique、authorized_role、expected_registration_epoch、expires_db_ms、consumed_epoch nullable；只由可信 bootstrap／部署流程核發 |
 | registry_request_log | RequestId hi/lo PK、authenticated node/boot/role、message_type、canonical request payload、wire status、canonical response payload；同 RequestId 不同操作／身分／內容 Conflict |
 | region_ready_proof | (world_id,map_id,region_id) PK、owner_node、owner_boot、owner_epoch、registration_epoch、replayed_through、expires_db_ms |
 
@@ -21,7 +21,11 @@
 
 首次啟用或更換 boot 必須有未過期且未消耗的可信 admission，隨機 BootId 本身不能證明新舊順序。更換時在同一交易增加 registration_epoch、退休舊 boot、清除舊心跳健康／ready、消耗 admission，並使舊 boot 的 ready 證明失效；保留過去 boot 的拒絕資訊。bootstrap API／授權部署流程尚待落地，測試可以明確植入 admission，不能把測試植入當成正式服務。
 
-**與世界租約的必要聯動**：退休 boot 不能再 Acquire/Renew region 或角色租約。若需立即撤銷目前租約，必須用相同 DB fencing／鎖定規則處理；不能只刪記憶體路由，也不能由 Registry 直接宣告新主。現有有效租約是否保留至到期，須由兩邊共同決定；無論採哪種，舊 boot 都不能重新取得下一代租約。Standalone WorldStore 的未註冊 fixture 與 distributed enforcement 模式須清楚區別。
+**與世界租約的必要聯動（2026-12-07 對 Claude 040 的 ACK／修正）**：採同交易立即撤銷：退休 boot、將它的 region／character lease expiry 設為 0、失效 ready proof 一起提交。撤銷的生效界線是 Register 交易成功提交；已持 region 鎖的舊寫入可能先完成，撤銷交易必須等它釋鎖。新主仍須 Acquire(epoch+1)、恢復與 proof，Registry 不直接宣告新主。
+
+Acquire／Renew 在 distributed enforcement 模式必須於同交易取得 node shared lock，核對 enabled／Map role／active boot 並持有至提交；Register 與 policy／admission 管理持同一 node exclusive lock。固定鎖序為 registry_nodes → registry_boots／admissions → world_regions → region_ready_proof → entities／ground_items → characters → inventory；涉及同類多列時按鍵排序。檢查不能在鎖外完成，否則退休與重新取得租約會交錯。Standalone fixture 才可明確關閉 registration enforcement。
+
+admission 必須綁定核發時預期的 registration epoch（首次為 0），Register 在鎖內 CAS 核對並消耗。只檢查未過期／未消耗不足以排序部署：延遲抵達的舊 admission 不得退休較新 boot。取得可能等待的鎖後另查 DB clock，不能採用 SELECT FOR UPDATE 投影可能在等待前算出的時間。以上仍是待 DAL provider 實作／驗收的契約。
 
 ## Heartbeat
 
@@ -39,8 +43,12 @@ Resolve 在一致資料切面讀取 active registration、新鮮心跳、region 
 
 回覆的 leaseRemainingMs/proofRemainingMs 均為當前剩餘時間且不為零。Gateway 依 [控制 wire 契約](control-wire.md) 從請求開始時間建立保守截止，目標 owner 每次仍執行 fencing。租約、node 註冊與 proof 的鎖定順序須一致；PostgreSQL deadlock／serialization failure 應映射 RetryLater，不能當成業務成功或永久不存在。
 
+Request log 的 canonical response 不能直接當作 Resolve 路由快取：即使同 RequestId 重試，也須先驗 caller 目前 registration，保留 fingerprint 衝突檢查，再以目前一致切面重新計算 owner 與剩餘 TTL；不得重播過期 owner／原始 remaining 值。Heartbeat 歷史成功也不能跳過目前 boot／epoch 驗證。重播已提交操作只表示歷史結果，不能重新取得權威。
+
 ## 保留與驗收
 
 去重資料壓縮策略尚待定義；不可直接刪除後讓同 RequestId 成為新操作。可保留高水位拒絕過期 counter，退休 boot 永不再接受新請求；跨保留期限須有明確失效規則，而非重放操作。
 
 驗收至少含：兩個 Registry provider 共用一份 DB 競爭 admission 僅一個世代；同 RequestId 重播、不同內容 Conflict；退休 boot 不能重註冊／續租；重播 heartbeat 不延長健康與 ready；替換 boot 後舊 proof 不可路由；證明未完成與 DB 失聯均拒絕；lease 與 endpoint 不跨 boot 拼接。這些儲存層案例與 mock session 測試分開驗收。
+
+新增驗收：寫入先持 region 鎖與 Register 先持 node 鎖的兩種交錯均符合提交界線；退休 boot Acquire／Renew／proof 拒絕；延遲舊 admission CAS 拒絕；同 RequestId Resolve 在 owner 更換或租約／proof 到期後不回舊路由；鎖等待跨 TTL 後使用新鮮 DB clock。

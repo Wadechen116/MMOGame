@@ -25,7 +25,7 @@ static void Run(const std::string& dir)
     auto dbB = persist::Database::Open(path);
     CHECK(dbA.ok() && dbB.ok());
     if (!dbA.ok() || !dbB.ok()) return;
-    CHECK(dbA.value()->SchemaVersion() == 3);
+    CHECK(dbA.value()->SchemaVersion() == 4);
     WorldStore A(*dbA.value()), B(*dbB.value());
 
     // A character to receive rewards/items.

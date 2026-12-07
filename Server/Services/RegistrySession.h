@@ -28,6 +28,10 @@ struct RegistrySessionConfig {
 // storage, persist request fingerprints and heartbeat counters across connections,
 // and obtain region-specific trusted readiness/lease proofs for Resolve. Returning
 // historical registration success alone must not reactivate a revoked boot.
+// Every invocation, including an identical RequestId retry, must check the
+// caller's current registration before accepting historical success. Resolve
+// retains fingerprint/conflict checks but reads current owner/readiness and
+// computes current remaining TTLs; stored response bytes are not a route cache.
 // Unauthorized or StaleEpoch from ANY method means the caller's authorization/
 // registration is revoked; the connection is closed and must authenticate again.
 // Resolve NotOwner concerns the requested region, not caller registration.

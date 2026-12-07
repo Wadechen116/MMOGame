@@ -132,6 +132,20 @@ static void Run(PgWorldStore& A, PgWorldStore& B)
         CHECK(loser == WErr::Conflict || loser == WErr::AlreadyTaken);  // seq moved on, or item gone
     }
 
+    // nested call inside a caller transaction: rejected, caller transaction untouched
+    {
+        pg::Conn& cc = B.Connection();
+        CHECK(cc.Run("BEGIN"));
+        CHECK(cc.Run("CREATE TEMP TABLE IF NOT EXISTS tx_sentinel(v int)"));
+        CHECK(cc.Run("INSERT INTO tx_sentinel VALUES (42)"));
+        CHECK(Err(B.Renew(fA, 1500)) == WErr::Io);       // cannot open its own transaction
+        CHECK(!cc.Idle());                                 // caller transaction still open
+        auto v = cc.Exec("SELECT count(*) FROM tx_sentinel WHERE v=42");
+        CHECK(v.Ok() && v.Rows() == 1 && v.I(0, 0) == 1);  // pending write still visible
+        CHECK(cc.Run("COMMIT"));
+        CHECK(cc.Idle());
+    }
+
     // failover by DB clock
     std::this_thread::sleep_for(std::chrono::milliseconds(1700));
     auto lb = B.Acquire(R, nB, 5000);

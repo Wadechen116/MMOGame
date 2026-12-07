@@ -15,6 +15,8 @@ import tempfile
 import time
 import uuid
 
+from pg_smoke_support import PostgresFixture, PostgresNotConfigured, add_postgres_arguments
+
 
 HEADER = struct.Struct("<HI")
 PLAYER_ENTER = struct.Struct("<I32sBHffI32s")
@@ -288,15 +290,22 @@ def main():
                         help="deadline in seconds per send/wait operation")
     parser.add_argument("--spawn", type=Path, metavar="SERVER_EXE",
                         help="optionally launch and clean up this server process only")
+    add_postgres_arguments(parser)
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or not 0.5 <= args.timeout <= 30:
         parser.error("port must be 1..65535 and timeout must be 0.5..30 seconds")
     if args.spawn and args.host not in ("127.0.0.1", "localhost"):
         parser.error("--spawn requires a localhost host")
 
+    if args.db_url is not None and not args.spawn:
+        parser.error("--db-url requires --spawn so the test can own an isolated database schema")
+
     process = None
     log = None
     workspace = None
+    pg_fixture = None
+    fixtures = contextlib.ExitStack()
+    result = 1
     try:
         if args.spawn:
             if listening(args.host, args.port):
@@ -305,8 +314,11 @@ def main():
             workspace = tempfile.TemporaryDirectory(prefix="mmogame-server-smoke-")
             work_path = Path(workspace.name)
             log = tempfile.TemporaryFile(dir=work_path)
+            if args.db_url is not None:
+                pg_fixture = fixtures.enter_context(PostgresFixture(args.db_url, args.psql))
+            database = pg_fixture.db_url if pg_fixture is not None else str(work_path / "smoke.db")
             process = subprocess.Popen(
-                [str(executable), "--db", str(work_path / "smoke.db"),
+                [str(executable), "--db", database,
                  "--port", str(args.port)],
                 cwd=str(work_path), stdout=log, stderr=subprocess.STDOUT,
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
@@ -318,24 +330,35 @@ def main():
                     raise TimeoutError("spawned server did not start listening")
                 time.sleep(0.05)
         run_smoke(args.host, args.port, args.timeout)
-        return 0
+        result = 0
+    except PostgresNotConfigured:
+        print("SKIP: PostgreSQL smoke test configuration is unset", flush=True)
+        result = 77
     except (OSError, EOFError, AssertionError, RuntimeError, ValueError) as error:
         print("FAIL: %s" % error, file=sys.stderr, flush=True)
-        if log:
+        if log and args.db_url is None:
             log.seek(0, 2)
             size = log.tell()
             log.seek(max(0, size - 8000))
             print(log.read().decode("utf-8", errors="replace"), file=sys.stderr)
-        return 1
+        result = 1
     finally:
         try:
             if process is not None:
                 stop_owned_process(process)
         finally:
-            if log:
-                log.close()
-            if workspace:
-                workspace.cleanup()
+            try:
+                fixtures.close()
+            except (OSError, RuntimeError, ValueError):
+                print("FAIL: PostgreSQL own-schema cleanup failed", file=sys.stderr, flush=True)
+                result = 1
+            finally:
+                if log:
+                    log.close()
+                if workspace:
+                    workspace.cleanup()
+
+    return result
 
 
 if __name__ == "__main__":

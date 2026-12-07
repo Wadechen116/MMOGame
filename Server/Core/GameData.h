@@ -654,6 +654,45 @@ public:
         }
     }
 
+    // Removes the character's member entry (and so its session binding) from every cached guild except
+    // keepGuildId (0 = from all). Used when the DB says the character belongs elsewhere or nowhere: a stale entry
+    // would keep delivering that guild's chat and member updates to a former member.
+    // Returns the ids of the guilds it was removed from.
+    std::vector<uint32_t> DetachCharacter(int64_t characterDbId, uint32_t keepGuildId)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        std::vector<uint32_t> left;
+        for (auto& pair : guilds)
+        {
+            if (pair.first == keepGuildId) continue;
+            Guild& g = pair.second;
+            auto it = std::find_if(g.members.begin(), g.members.end(),
+                [&](const GuildMember& m) { return m.characterDbId == characterDbId; });
+            if (it == g.members.end()) continue;
+            if (it->rank == GuildRank::Master) g.masterId = 0;
+            g.members.erase(it);
+            left.push_back(pair.first);
+        }
+        return left;
+    }
+
+    // Online sessions that receive guild chat from `senderCharacterDbId`, computed only from the cache. Empty if the
+    // guild is not cached or the sender is not one of its cached members (no delivery on a stale player.guildId).
+    std::vector<uint32_t> ChatRecipients(uint32_t guildId, int64_t senderCharacterDbId)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        std::vector<uint32_t> out;
+        auto it = guilds.find(guildId);
+        if (it == guilds.end()) return out;
+        bool senderIsMember = false;
+        for (const auto& m : it->second.members)
+            senderIsMember = senderIsMember || m.characterDbId == senderCharacterDbId;
+        if (!senderIsMember) return out;
+        for (const auto& m : it->second.members)
+            if (m.playerId) out.push_back(m.playerId);
+        return out;
+    }
+
     void ForEachGuild(std::function<void(Guild&)> callback)
     {
         std::lock_guard<std::recursive_mutex> lock(mutex);

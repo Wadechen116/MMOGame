@@ -1,5 +1,6 @@
 #include "Persistence.h"
 #include "Crypto.h"
+#include "RepoRules.h"
 
 #include "sqlite3.h"
 
@@ -8,6 +9,9 @@
 #include <cmath>
 
 namespace mmo::persist {
+
+using rules::ValidIdent;
+using rules::ValidRecord;
 
 const char* ToString(Error e)
 {
@@ -94,14 +98,6 @@ Error MapConstraint(sqlite3* db, Error uniqueErr)
     if (ext == SQLITE_CONSTRAINT_FOREIGNKEY) return Error::ForeignKey;
     if ((ext & 0xff) == SQLITE_CONSTRAINT) return Error::InvalidInput;
     return Error::Io;
-}
-
-bool ValidIdent(const std::string& s, size_t minLen, size_t maxLen)
-{
-    if (s.size() < minLen || s.size() > maxLen) return false;
-    for (unsigned char c : s)
-        if (!(std::isalnum(c) || c == '_')) return false;
-    return true;
 }
 
 // Forward-only migrations. Index i upgrades schema version i -> i+1. Never edit a shipped entry.
@@ -198,6 +194,66 @@ const char* const kMigrations[] = {
     "  target INTEGER NOT NULL, fingerprint BLOB NOT NULL, seq INTEGER NOT NULL, slot INTEGER NOT NULL,"
     "  PRIMARY KEY (request_hi, request_lo)"
     ");",
+    // v4: persistent Registry (RegistryStore). Same meaning as PG v4. uint64 ids bit-cast into INTEGER; epoch/counter
+    // columns CHECK >= 0, i.e. values must stay < 2^63 (an increment past that is refused, never wrapped).
+    "CREATE TABLE registry_node_policy ("
+    "  node_id INTEGER NOT NULL PRIMARY KEY,"
+    "  authorized_role INTEGER NOT NULL CHECK (authorized_role BETWEEN 1 AND 4),"
+    "  enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))"
+    ");"
+    "CREATE TABLE registry_nodes ("
+    "  node_id INTEGER NOT NULL PRIMARY KEY,"
+    "  active_boot INTEGER NOT NULL DEFAULT 0,"
+    "  registration_epoch INTEGER NOT NULL DEFAULT 0 CHECK (registration_epoch >= 0),"
+    "  role INTEGER NOT NULL DEFAULT 0 CHECK (role BETWEEN 0 AND 4),"
+    "  endpoint BLOB CHECK (endpoint IS NULL OR length(endpoint) IN (7, 19)),"
+    "  capacity INTEGER NOT NULL DEFAULT 0 CHECK (capacity BETWEEN 0 AND 4294967295),"
+    "  register_payload BLOB CHECK (register_payload IS NULL OR length(register_payload) <= 65536),"
+    "  last_heartbeat_db_ms INTEGER NOT NULL DEFAULT 0,"
+    "  players INTEGER NOT NULL DEFAULT 0 CHECK (players BETWEEN 0 AND 4294967295),"
+    "  tick_p99_us INTEGER NOT NULL DEFAULT 0 CHECK (tick_p99_us BETWEEN 0 AND 4294967295),"
+    "  ingress_permille INTEGER NOT NULL DEFAULT 0 CHECK (ingress_permille BETWEEN 0 AND 1000),"
+    "  ready INTEGER NOT NULL DEFAULT 0 CHECK (ready IN (0, 1)),"
+    "  draining INTEGER NOT NULL DEFAULT 0 CHECK (draining IN (0, 1)),"
+    "  last_counter INTEGER NOT NULL DEFAULT 0 CHECK (last_counter >= 0),"
+    "  last_heartbeat_payload BLOB CHECK (last_heartbeat_payload IS NULL OR length(last_heartbeat_payload) <= 65536)"
+    ");"
+    "CREATE TABLE registry_boots ("
+    "  node_id INTEGER NOT NULL, boot_id INTEGER NOT NULL,"
+    "  registration_epoch INTEGER NOT NULL CHECK (registration_epoch > 0),"
+    "  admitted_db_ms INTEGER NOT NULL, retired_db_ms INTEGER,"
+    "  PRIMARY KEY (node_id, boot_id)"
+    ");"
+    "CREATE TABLE registry_boot_admissions ("
+    "  node_id INTEGER NOT NULL, boot_id INTEGER NOT NULL,"
+    "  grant_id INTEGER NOT NULL UNIQUE CHECK (grant_id > 0),"
+    "  authorized_role INTEGER NOT NULL CHECK (authorized_role BETWEEN 1 AND 4),"
+    "  expected_registration_epoch INTEGER NOT NULL CHECK (expected_registration_epoch >= 0),"
+    "  expires_db_ms INTEGER NOT NULL,"
+    "  consumed_epoch INTEGER CHECK (consumed_epoch IS NULL OR consumed_epoch > 0),"
+    "  PRIMARY KEY (node_id, boot_id)"
+    ");"
+    "CREATE TABLE registry_request_log ("
+    "  request_hi INTEGER NOT NULL, request_lo INTEGER NOT NULL,"
+    "  node_id INTEGER NOT NULL, boot_id INTEGER NOT NULL,"
+    "  role INTEGER NOT NULL CHECK (role BETWEEN 1 AND 4),"
+    "  message_type INTEGER NOT NULL CHECK (message_type BETWEEN 0 AND 65535),"
+    "  request_payload BLOB NOT NULL CHECK (length(request_payload) <= 65536),"
+    "  wire_status INTEGER NOT NULL CHECK (wire_status BETWEEN 0 AND 14),"
+    "  response_payload BLOB NOT NULL CHECK (length(response_payload) <= 65536),"
+    "  PRIMARY KEY (request_hi, request_lo)"
+    ");"
+    "CREATE TABLE region_ready_proof ("
+    "  world_id INTEGER NOT NULL, map_id INTEGER NOT NULL, region_id INTEGER NOT NULL,"
+    "  owner_node INTEGER NOT NULL, owner_boot INTEGER NOT NULL,"
+    "  owner_epoch INTEGER NOT NULL CHECK (owner_epoch > 0),"
+    "  registration_epoch INTEGER NOT NULL CHECK (registration_epoch > 0),"
+    "  replayed_through INTEGER NOT NULL CHECK (replayed_through >= 0),"
+    "  expires_db_ms INTEGER NOT NULL,"
+    "  PRIMARY KEY (world_id, map_id, region_id)"
+    ");"
+    "CREATE INDEX idx_ready_proof_owner ON region_ready_proof(owner_node, owner_boot);"
+    "CREATE INDEX idx_world_regions_owner ON world_regions(owner_node, owner_boot);",
 };
 constexpr int kLatestVersion = int(sizeof(kMigrations) / sizeof(kMigrations[0]));
 
@@ -375,27 +431,6 @@ Result<CharacterRecord> CharacterRepo::Load(CharacterId id)
     return r;
 }
 
-namespace {
-bool ValidRecord(const CharacterRecord& r)
-{
-    if (!std::isfinite(r.x) || !std::isfinite(r.y)) return false;
-    if (r.level < 1 || r.level > 1000 || r.exp < 0 || r.gold < 0 || r.hp < 0 || r.mp < 0) return false;
-    if (r.str < 0 || r.dex < 0 || r.intel < 0 || r.vit < 0) return false;
-    if (r.inventory.size() > 256 || r.equipment.size() > 32) return false;
-    std::bitset<256> inv;
-    for (const auto& s : r.inventory) {
-        if (s.slot < 0 || s.slot > 255 || inv.test(size_t(s.slot)) || s.itemId <= 0 || s.count < 1 || s.count > 1000000) return false;
-        inv.set(size_t(s.slot));
-    }
-    std::bitset<32> eq;
-    for (const auto& s : r.equipment) {
-        if (s.equipSlot < 0 || s.equipSlot > 31 || eq.test(size_t(s.equipSlot)) || s.itemId <= 0) return false;
-        eq.set(size_t(s.equipSlot));
-    }
-    return true;
-}
-} // namespace
-
 Result<Unit> CharacterRepo::Save(const CharacterRecord& r)
 {
     if (!ValidRecord(r)) return Error::InvalidInput;
@@ -448,13 +483,31 @@ Result<Unit> CharacterRepo::Save(const CharacterRecord& r)
 
 Result<Unit> CharacterRepo::AddGold(CharacterId id, int64_t delta)
 {
+    // DB-side grant/charge. Bumps data_version so an older in-memory snapshot cannot overwrite it (StaleSnapshot).
+    // Bounded to the game's uint32 gold range; checked in SQL so SQLite integer overflow (-> REAL) cannot occur.
+    constexpr int64_t kMaxGold = 0xffffffffLL;
+    if (delta < -kMaxGold || delta > kMaxGold) return Error::InvalidInput;
     sqlite3* h = db_.Handle();
-    Stmt s(h, "UPDATE characters SET gold = gold + ?2 WHERE id = ?1");
+    Txn t(h);
+    if (!t.begun()) return Error::Io;
+    Stmt s(h, "UPDATE characters SET gold = gold + ?2, data_version = data_version + 1"
+              " WHERE id = ?1 AND gold + ?2 BETWEEN 0 AND ?3");
     if (!s.valid()) return Error::Io;
     s.Bind(1, id);
     s.Bind(2, delta);
-    if (s.Step() != SQLITE_DONE) return MapConstraint(h, Error::InvalidInput);  // CHECK gold >= 0
-    if (sqlite3_changes(h) != 1) return Error::NotFound;
+    s.Bind(3, kMaxGold);
+    if (s.Step() != SQLITE_DONE) return MapConstraint(h, Error::InvalidInput);
+    if (sqlite3_changes(h) != 1) {
+        bool exists = false;
+        Stmt e(h, "SELECT 1 FROM characters WHERE id = ?1");
+        if (!e.valid()) return Error::Io;
+        e.Bind(1, id);
+        const int rc = e.Step();
+        if (rc != SQLITE_ROW && rc != SQLITE_DONE) return Error::Io;
+        exists = rc == SQLITE_ROW;
+        return exists ? Error::InvalidInput : Error::NotFound;
+    }
+    if (!t.Commit()) return Error::Io;
     return Unit{};
 }
 

@@ -72,6 +72,45 @@ const char* const kPgMigrations[] = {
     "CREATE TABLE world_requests (request_hi BIGINT NOT NULL, request_lo BIGINT NOT NULL, kind INTEGER NOT NULL,"
     "  target BIGINT NOT NULL, fingerprint BYTEA NOT NULL, seq BIGINT NOT NULL, slot INTEGER NOT NULL,"
     "  PRIMARY KEY (request_hi, request_lo));",
+    // v4: persistent Registry (PgRegistryStore), same meaning as SQLite v4. Epoch/counter columns CHECK >= 0.
+    "CREATE TABLE registry_node_policy (node_id BIGINT NOT NULL PRIMARY KEY,"
+    "  authorized_role INTEGER NOT NULL CHECK (authorized_role BETWEEN 1 AND 4), enabled BOOLEAN NOT NULL);"
+    "CREATE TABLE registry_nodes (node_id BIGINT NOT NULL PRIMARY KEY, active_boot BIGINT NOT NULL DEFAULT 0,"
+    "  registration_epoch BIGINT NOT NULL DEFAULT 0 CHECK (registration_epoch >= 0),"
+    "  role INTEGER NOT NULL DEFAULT 0 CHECK (role BETWEEN 0 AND 4),"
+    "  endpoint BYTEA CHECK (endpoint IS NULL OR octet_length(endpoint) IN (7, 19)),"
+    "  capacity BIGINT NOT NULL DEFAULT 0 CHECK (capacity BETWEEN 0 AND 4294967295),"
+    "  register_payload BYTEA CHECK (register_payload IS NULL OR octet_length(register_payload) <= 65536),"
+    "  last_heartbeat_db_ms BIGINT NOT NULL DEFAULT 0,"
+    "  players BIGINT NOT NULL DEFAULT 0 CHECK (players BETWEEN 0 AND 4294967295),"
+    "  tick_p99_us BIGINT NOT NULL DEFAULT 0 CHECK (tick_p99_us BETWEEN 0 AND 4294967295),"
+    "  ingress_permille INTEGER NOT NULL DEFAULT 0 CHECK (ingress_permille BETWEEN 0 AND 1000),"
+    "  ready BOOLEAN NOT NULL DEFAULT FALSE, draining BOOLEAN NOT NULL DEFAULT FALSE,"
+    "  last_counter BIGINT NOT NULL DEFAULT 0 CHECK (last_counter >= 0),"
+    "  last_heartbeat_payload BYTEA CHECK (last_heartbeat_payload IS NULL OR octet_length(last_heartbeat_payload) <= 65536));"
+    "CREATE TABLE registry_boots (node_id BIGINT NOT NULL, boot_id BIGINT NOT NULL,"
+    "  registration_epoch BIGINT NOT NULL CHECK (registration_epoch > 0), admitted_db_ms BIGINT NOT NULL,"
+    "  retired_db_ms BIGINT, PRIMARY KEY (node_id, boot_id));"
+    "CREATE TABLE registry_boot_admissions (node_id BIGINT NOT NULL, boot_id BIGINT NOT NULL,"
+    "  grant_id BIGINT NOT NULL UNIQUE CHECK (grant_id > 0),"
+    "  authorized_role INTEGER NOT NULL CHECK (authorized_role BETWEEN 1 AND 4),"
+    "  expected_registration_epoch BIGINT NOT NULL CHECK (expected_registration_epoch >= 0),"
+    "  expires_db_ms BIGINT NOT NULL, consumed_epoch BIGINT CHECK (consumed_epoch IS NULL OR consumed_epoch > 0),"
+    "  PRIMARY KEY (node_id, boot_id));"
+    "CREATE TABLE registry_request_log (request_hi BIGINT NOT NULL, request_lo BIGINT NOT NULL,"
+    "  node_id BIGINT NOT NULL, boot_id BIGINT NOT NULL, role INTEGER NOT NULL CHECK (role BETWEEN 1 AND 4),"
+    "  message_type INTEGER NOT NULL CHECK (message_type BETWEEN 0 AND 65535),"
+    "  request_payload BYTEA NOT NULL CHECK (octet_length(request_payload) <= 65536),"
+    "  wire_status INTEGER NOT NULL CHECK (wire_status BETWEEN 0 AND 14),"
+    "  response_payload BYTEA NOT NULL CHECK (octet_length(response_payload) <= 65536),"
+    "  PRIMARY KEY (request_hi, request_lo));"
+    "CREATE TABLE region_ready_proof (world_id BIGINT NOT NULL, map_id BIGINT NOT NULL, region_id BIGINT NOT NULL,"
+    "  owner_node BIGINT NOT NULL, owner_boot BIGINT NOT NULL, owner_epoch BIGINT NOT NULL CHECK (owner_epoch > 0),"
+    "  registration_epoch BIGINT NOT NULL CHECK (registration_epoch > 0),"
+    "  replayed_through BIGINT NOT NULL CHECK (replayed_through >= 0), expires_db_ms BIGINT NOT NULL,"
+    "  PRIMARY KEY (world_id, map_id, region_id));"
+    "CREATE INDEX idx_ready_proof_owner ON region_ready_proof(owner_node, owner_boot);"
+    "CREATE INDEX idx_world_regions_owner ON world_regions(owner_node, owner_boot);",
 };
 constexpr int kPgLatest = int(sizeof(kPgMigrations) / sizeof(kPgMigrations[0]));
 
@@ -86,22 +125,22 @@ struct RegionRow {
     int64_t expires = 0, now = 0;
 };
 
-// Locks the region row (FOR UPDATE) when it exists; always returns the DB clock.
+// Locks the region row (FOR UPDATE) when it exists, THEN reads the DB clock in a separate statement, so the
+// clock is taken after any lock wait (a clock projected in the locking SELECT may predate the wait).
 WErr LockRegion(pg::Conn& c, const RegionKey& r, RegionRow& out)
 {
-    auto res = c.Exec(std::string("SELECT owner_node, owner_boot, epoch, lease_expires_ms, committed_seq, ") + kNow +
-                          " FROM world_regions WHERE world_id=$1 AND map_id=$2 AND region_id=$3 FOR UPDATE",
+    auto res = c.Exec("SELECT owner_node, owner_boot, epoch, lease_expires_ms, committed_seq"
+                      " FROM world_regions WHERE world_id=$1 AND map_id=$2 AND region_id=$3 FOR UPDATE",
                       RegionParams(r));
     if (!res.Ok()) return WErr::Io;
+    out = RegionRow{};
     if (res.Rows() == 1) {
         out.exists = true;
         out.node = U(res.I(0, 0)); out.boot = U(res.I(0, 1)); out.epoch = U(res.I(0, 2));
-        out.expires = res.I(0, 3); out.seq = U(res.I(0, 4)); out.now = res.I(0, 5);
-        return WErr::Ok;
+        out.expires = res.I(0, 3); out.seq = U(res.I(0, 4));
     }
     auto now = c.Exec(std::string("SELECT ") + kNow);
     if (!now.Ok() || now.Rows() != 1) return WErr::Io;
-    out = RegionRow{};
     out.now = now.I(0, 0);
     return WErr::Ok;
 }
@@ -172,6 +211,24 @@ WErr IdInUse(pg::Conn& c, uint64_t world, uint64_t id, bool& used)
     return WErr::Ok;
 }
 
+// Distributed enforcement: lock the caller's node row FOR SHARE (to commit), then check registration + policy.
+WErr CheckRegistration(pg::Conn& c, const NodeIdentity& who)
+{
+    // Step 1: take the node row lock (Register/SetPolicy hold it exclusively while they change node or policy).
+    auto node = c.Exec("SELECT active_boot, role, registration_epoch FROM registry_nodes WHERE node_id=$1 FOR SHARE",
+                       {Param::I(S(who.node))});
+    if (!node.Ok()) return WErr::Io;
+    if (node.Rows() != 1) return WErr::NotOwner;
+    // Step 2: read the policy in a NEW statement, after the lock wait, so a policy change committed while we
+    // waited is visible (a policy column read in the locking SELECT could predate the wait).
+    auto pol = c.Exec("SELECT enabled, authorized_role FROM registry_node_policy WHERE node_id=$1", {Param::I(S(who.node))});
+    if (!pol.Ok()) return WErr::Io;
+    if (pol.Rows() != 1) return WErr::NotOwner;
+    const bool ok = U(node.I(0, 0)) == who.boot && node.I(0, 1) == 3 /*Map*/ && node.I(0, 2) > 0 &&
+                    pol.Text(0, 0) == "t" && pol.I(0, 1) == 3;
+    return ok ? WErr::Ok : WErr::NotOwner;
+}
+
 } // namespace
 
 bool ApplyPgSchema(pg::Conn& c, std::string& error)
@@ -218,6 +275,8 @@ WResult<Lease> PgWorldStore::Acquire(const RegionKey& r, const NodeIdentity& who
     pg::Conn& c = *conn_;
     pg::Tx t(c);
     if (!t.begun()) return WErr::Io;
+    if (requireRegistration_)
+        if (WErr e = CheckRegistration(c, who); e != WErr::Ok) return e;
     // Make sure the row exists so FOR UPDATE can serialize competing acquirers.
     if (!c.Exec("INSERT INTO world_regions(world_id, map_id, region_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
                 RegionParams(r)).Ok())
@@ -257,6 +316,8 @@ WResult<Lease> PgWorldStore::Renew(const Fence& f, uint32_t ttlMs)
     pg::Conn& c = *conn_;
     pg::Tx t(c);
     if (!t.begun()) return WErr::Io;
+    if (requireRegistration_)
+        if (WErr e = CheckRegistration(c, f.owner); e != WErr::Ok) return e;
     RegionRow row;
     if (WErr e = LockRegion(c, f.region, row); e != WErr::Ok) return e;
     if (!row.exists || row.node != f.owner.node || row.boot != f.owner.boot) return WErr::NotOwner;

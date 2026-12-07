@@ -8,8 +8,8 @@ namespace mmo::core {
 
 void SaveCoordinator::Post(Pending& p)
 {
-    if (fences_.count(p.rec.id)) {
-        p.needsPost = true;  // held until the paid transaction is answered
+    if (fences_.count(p.rec.id) || holds_.count(p.rec.id)) {
+        p.needsPost = true;  // held until the paid transaction is answered / the stale character is reloaded
         return;
     }
     p.needsPost = !svc_.PostSave(p.version, p.rec);
@@ -39,7 +39,7 @@ void SaveCoordinator::OnSaveReply(const persist::Reply& rep, uint64_t now)
         // fail forever and overwriting would erase the grant: drop it and let the owner reload the character.
         std::printf("[PERSIST] STALE SNAPSHOT character=%lld '%s': dropped, owner must reload\n",
                     (long long)rep.character.id, it->second.rec.name.c_str());
-        stale_.push_back(rep.character.id);
+        if (holds_.emplace(rep.character.id, it->second.rec.accountId).second) stale_.push_back(rep.character.id);
         pending_.erase(it);
         return;
     }
@@ -56,7 +56,9 @@ void SaveCoordinator::Retry(uint64_t now, bool ignoreBackoff)
 {
     for (auto& kv : pending_) {
         Pending& p = kv.second;
-        if (!p.needsPost || (!ignoreBackoff && now < p.nextRetry) || fences_.count(kv.first)) continue;
+        if (!p.needsPost || (!ignoreBackoff && now < p.nextRetry) || fences_.count(kv.first) ||
+            holds_.count(kv.first))
+            continue;
         if (!svc_.PostSave(p.version, p.rec)) return;  // budget full: try again later
         p.needsPost = false;
     }
@@ -66,7 +68,20 @@ bool SaveCoordinator::AccountHasUnsafeSave(int64_t accountId) const
 {
     for (const auto& kv : pending_)
         if (kv.second.rec.accountId == accountId && (kv.second.needsPost || kv.second.failures > 0)) return true;
+    for (const auto& kv : holds_)
+        if (kv.second == accountId) return true;
     return false;
+}
+
+void SaveCoordinator::HoldForReload(int64_t characterDbId, int64_t accountId)
+{
+    if (holds_.emplace(characterDbId, accountId).second) stale_.push_back(characterDbId);
+}
+
+void SaveCoordinator::EndReload(int64_t characterDbId)
+{
+    holds_.erase(characterDbId);
+    pending_.erase(characterDbId);
 }
 
 void SaveCoordinator::BeginFence(int64_t characterDbId)
@@ -105,7 +120,11 @@ bool SaveCoordinator::WriteQuarantine(const std::string& path) const
          " | inv slot:item:count ... | eq slot:item ...\n";
     f.setf(std::ios::fixed);
     f.precision(3);
+    for (const auto& kv : holds_)
+        f << "# unresolved-stale character=" << kv.first
+          << " reason=snapshot refused as StaleSnapshot and not reconciled; DB row is authoritative\n";
     for (const auto& kv : pending_) {
+        if (holds_.count(kv.first)) continue;  // stale: never quarantined as data
         const auto& r = kv.second.rec;
         f << r.id << ' ' << r.accountId << ' ' << r.name << ' ' << r.classId << ' ' << r.level << ' ' << r.exp << ' '
           << r.hp << ' ' << r.mp << ' ' << r.gold << ' ' << r.mapId << ' ' << r.x << ' ' << r.y << " |";

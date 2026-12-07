@@ -28,10 +28,15 @@ public:
     WResult<std::vector<Event>> ReadEvents(const RegionKey& r, uint64_t afterSeq, uint32_t max) override;
 
     pg::Conn& Connection() { return *conn_; }  // tests / unified backend only
+    // Distributed enforcement (default OFF). When ON, Acquire/Renew first lock the caller's registry_nodes row
+    // FOR SHARE (held to commit; lock order registry_nodes -> world_regions) and require active boot == caller boot,
+    // policy enabled, role Map; otherwise NotOwner.
+    void SetRequireRegistration(bool on) { requireRegistration_ = on; }
 
 private:
     explicit PgWorldStore(std::unique_ptr<pg::Conn> c) : conn_(std::move(c)) {}
     std::unique_ptr<pg::Conn> conn_;
+    bool requireRegistration_ = false;
 };
 
 // Creates/upgrades the PG schema (mirror of SQLite v1-v3). Idempotent; serialized by an advisory lock.
