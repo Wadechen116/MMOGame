@@ -18,7 +18,8 @@ std::optional<WireStatus> ReplyStatus(const Frame& reply)
 } // namespace
 
 RegistryConnectionResult RunRegistryConnection(NodeChannel& channel,
-    const RegistryConnectionConfig& config, IRegistryBackend* backend)
+    const RegistryConnectionConfig& config, IRegistryBackend* backend,
+    std::optional<Frame> initialFrame, const std::atomic<bool>* stopRequested)
 {
     struct CloseChannel {
         NodeChannel& channel;
@@ -26,14 +27,30 @@ RegistryConnectionResult RunRegistryConnection(NodeChannel& channel,
     } close{channel};
     RegistryConnectionResult result;
     if (!config.maxRequests || config.maxRequests > 4096) return result;
+    if (!channel.IsOpen()) {
+        result.finish = RegistryConnectionFinish::ReceiveFailed;
+        result.channelError = ChannelError::Closed;
+        return result;
+    }
+    if (initialFrame && (!channel.PeerNode() || !channel.PeerBoot() ||
+        initialFrame->sourceNode != channel.PeerNode() || initialFrame->sourceBoot != channel.PeerBoot())) {
+        result.finish = RegistryConnectionFinish::PeerIdentity;
+        return result;
+    }
     std::optional<RegistrySession> session;
     try { session.emplace(config.session, backend); }
     catch (const std::invalid_argument&) { return result; }
 
     while (result.received < config.maxRequests)
     {
+        if (stopRequested && stopRequested->load()) {
+            result.finish = RegistryConnectionFinish::StopRequested;
+            return result;
+        }
         Frame request;
-        if (!channel.ReceiveFrame(request))
+        const bool supplied = initialFrame.has_value();
+        if (supplied) { request = std::move(*initialFrame); initialFrame.reset(); }
+        if (!supplied && !channel.ReceiveFrame(request))
         {
             result.channelError = channel.Error();
             result.finish = result.channelError == ChannelError::PeerIdentity
@@ -46,11 +63,16 @@ RegistryConnectionResult RunRegistryConnection(NodeChannel& channel,
         // NodeChannel verified SAN/sourceNode and pins the first boot. The
         // adapter additionally binds them to the trusted deployment/session
         // config before invoking any provider or accepting a claimed role.
-        if (request.sourceNode != config.session.peer.node ||
+        if (channel.PeerNode() != config.session.peer.node ||
+            request.sourceNode != config.session.peer.node ||
             request.sourceBoot != config.session.peer.boot ||
             channel.PeerBoot() != config.session.peer.boot)
         {
             result.finish = RegistryConnectionFinish::PeerIdentity;
+            return result;
+        }
+        if (stopRequested && stopRequested->load()) {
+            result.finish = RegistryConnectionFinish::StopRequested;
             return result;
         }
         ++result.dispatched;

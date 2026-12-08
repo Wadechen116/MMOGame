@@ -1,14 +1,18 @@
 # MMOGame
 
-An MMORPG server under active development, with an MFC/GDI regression client. The server architecture is independent of MFC: headless C++17, CMake, and interchangeable SQLite/PostgreSQL account, character and guild storage. The agreed migration plan is in [docs/DEVELOPMENT_PLAN.md](docs/DEVELOPMENT_PLAN.md).
+An MMORPG server under active development, with a native C++/Qt 6 client and an MFC/GDI regression client. The server architecture is independent of MFC: headless C++17, CMake, and interchangeable SQLite/PostgreSQL account, character and guild storage. The agreed migration plan is in [docs/DEVELOPMENT_PLAN.md](docs/DEVELOPMENT_PLAN.md).
 
 The consolidated [project blueprint](docs/PROJECT_BLUEPRINT.md) records the architecture, interfaces, implementation status and rebuild instructions for future contributors and agents.
 
 For the next session, start with the [shutdown/resume checkpoint](docs/RESUME_CHECKPOINT.md), including unfinished work, saved WIP and the last verification results.
 
-This is a working prototype, not a completed commercial MMO or a verified Dekaron client-compatible server. Existing gameplay includes character creation, movement, monster combat, leveling, items, basic guild operations, and online-player rankings. Party/whisper routing, dungeon entry, guild invites/kicks, terrain collision, and production-scale operation are incomplete. Client keys 1–4 currently have no skill-send implementation.
+Development resumed on 2026-12-08. Authenticated Gateway/RouteOpen, guild administration, deadline fixes and schema v10 have passed independent integration; PostgreSQL is running under its owner's management. The Windows-first Qt client now has verified cross-map Social delivery through the real Map worker; ongoing work includes region recovery and multi-map routing.
 
-Latest server verification (2026-12-07): Windows Asio full CTest **34/34** and Linux Asio full CTest **25/25** pass, with no skipped tests. Windows includes real PostgreSQL wire, restart, guild and failure-recovery TCP tests; Linux uses SQLite. Both include actual mTLS Registry dispatch with persistent SQLite, replica rules, transaction fencing and guild reconciliation. The MFC client and 1024×1024 player AOI checks have earlier verification baselines. See [docs/VERIFICATION.md](docs/VERIFICATION.md) for evidence and limits.
+This is a working prototype, not a completed commercial MMO or a verified Dekaron client-compatible server. Existing gameplay includes character creation, movement, monster combat, leveling, items, basic guild operations, and online-player rankings. Party routing, dungeon entry, guild invites/kicks, terrain collision, and production-scale operation are incomplete. Registered Social v2 whisper/guild routing is implemented and verified on one host. The Qt client sends the four class skills with keys 1–4; the legacy MFC client still lacks those key bindings.
+
+Windows Qt: Release build and two CTests passed; isolated real-server checks verified login, nearby monster metadata, motion snapshots/acknowledgements, action results, chat and logout persistence. Two real Maps plus Social/Registry/PostgreSQL also passed whisper/reconnect/guild fanout, followed by a real Qt recipient displaying a UTF-8 whisper once and durably acknowledging it. Linux Qt is deferred. See [client build and controls](ClientQt/README.md). GPU/RHI and full session/transport extraction remain pending.
+
+Latest completed fixed-source server baseline (2026-12-08, before the newer client/social/standby work): Windows Asio full CTest **69/69** (433.58 s, real PostgreSQL) and Linux Asio **49/49** (108.81 s, PG OFF), zero failures/skips; all 818 source hashes matched before and after full validation. Includes authenticated Gateway-to-Map mTLS/RouteOpen, two entrances sharing one world/drop with a single durable pickup, Map replacement, guild rank/leadership administration and restart, deadline fail-stop regressions, durable operation retries and SocialStore schema v10. Real TLS tests exercise persistent social Publish/Ack with registration enforcement. These are one-host tests; Social daemon/Map/UI delivery, automatic standby takeover, cross-PC deployment and PostgreSQL HA remain incomplete. See [docs/VERIFICATION.md](docs/VERIFICATION.md) for evidence and limits.
 
 The distributed target is one authoritative world shared by all connection channels: monsters, ground items and rewards cannot diverge between servers. Region ownership, fenced leases, durable idempotent operations and replica recovery are being designed in [the service contract](docs/design/service-contract.md). Cross-PC world synchronization, HA, load-balanced services and cross-PC chat are not yet deployed or verified.
 
@@ -20,7 +24,7 @@ The distributed target is one authoritative world shared by all connection chann
 - **Item System**: Weapons, armor, potions, scrolls with rarity tiers (Common to Legendary)
 - **Guild System**: Create/join/leave and guild chat; invites/kicks are incomplete
 - **Leaderboard**: Online-player ranking by level and EXP
-- **Chat System**: Normal and dedicated guild chat; party/whisper routing is incomplete
+- **Chat System**: Normal chat plus registered Social v2 cross-map whisper/guild delivery; party routing is incomplete
 - **Monster AI**: Aggro, patrol, chase, and attack behaviors
 - **Drop System**: Random item drops from defeated monsters
 
@@ -39,7 +43,9 @@ MMOGame/
 │   │   ├── GameData.h        # Player, Monster, Guild, Item managers
 │   │   └── GameServer.h      # Main server logic and packet handlers
 │   └── main.cpp              # Server entry point
-├── Client/                    # MFC game client
+├── ClientCore/                # Pure C++ prediction/interpolation/snapshot assembly
+├── ClientQt/                  # Native Qt 6 client, standalone CMake build
+├── Client/                    # Legacy MFC regression client
 │   ├── Network/
 │   │   └── NetworkClient.h   # TCP client networking
 │   ├── Core/
@@ -82,7 +88,11 @@ Enable `-DMMO_ENABLE_PG_TCP_TESTS=ON` to run `pg_tcp_server`, `pg_tcp_persistenc
 
 The same scripts accept `--db-url postgres:` for manual PG runs. The dedicated `tests/pg_durability_smoke.py` exercises a real PG failure trigger, save retry and graceful shutdown with a live socket. The existing SQLite durability script remains available. CTest serializes both sets because they use port 19001.
 
-The live server currently uses GameStore for account/character/guild data. WorldStore region authority and atomic rewards are independently tested foundations; they are still awaiting integration into live gameplay. Cross-PC world ownership and HA remain unfinished.
+The live server uses GameStore for account/character/guild data and WorldStore for fenced region authority, atomic kill rewards and item pickup on the same database. Two Gateway entrances have passed a real PostgreSQL shared-world and Map replacement test on one host. Cross-PC deployment and PostgreSQL HA remain unfinished.
+
+### Native Qt client
+
+The primary client direction is C++17 with Qt 6 Widgets/Network. Windows is being completed first; Linux Qt verification is deferred at the user's request. See [ClientQt/README.md](ClientQt/README.md) for matching toolchain builds, portable source layout, runtime packaging and owned real-server checks. No MFC component is required. ClientCore currently contains pure C++ motion logic; session/network state still lives in ClientQt.
 
 ### MFC regression client
 
@@ -134,8 +144,8 @@ The live server currently uses GameStore for account/character/guild data. World
 
 ## Client Details
 
-- Framework: MFC (Microsoft Foundation Classes)
-- Rendering: GDI (CDC)
-- Viewport: 25x19 tiles
-- Minimap: Real-time player/monster tracking
-- UI: HP/MP bars, EXP bar, chat, inventory, guild, leaderboard
+- Primary client: C++17 / Qt 6 Widgets and Network, with shared packed protocol definitions and pure C++ packet framing/encoding
+- Current renderer: QPainter procedural map and placeholder skeleton figures; GPU/RHI work is pending
+- Motion v1: self prediction/reconciliation, remote interpolation and atomic multipart keyframes
+- UI: registration/login, HP/MP/EXP, chat, inventory, guild administration, rankings and four class skills
+- Legacy regression client: MFC/GDI under `Client/`

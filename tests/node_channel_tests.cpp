@@ -121,6 +121,7 @@ public:
         cn1 = Leaf("cn1", "node1.mmo.internal", "", trusted);
         cn2 = Leaf("cn2", "node2.mmo.internal", "", trusted);
         wildcard2 = Leaf("wildcard2", "node2.mmo.internal", "DNS:*.mmo.internal", trusted);
+        ambiguous23 = Leaf("ambiguous23", "node2.mmo.internal", "DNS:node2.mmo.internal,DNS:node3.mmo.internal", trusted);
         auto key = MakeKey();
         auto cert = MakeCertificate(key.get(), "node1.mmo.internal", "DNS:node1.mmo.internal", &trusted);
         encrypted1.cert = (directory / "encrypted1.crt").string();
@@ -153,7 +154,7 @@ public:
     }
     std::filesystem::path directory;
     Authority trusted, alien;
-    Credentials node1, node2, node3, alien1, alien2, cn1, cn2, wildcard2, encrypted1;
+    Credentials node1, node2, node3, alien1, alien2, cn1, cn2, wildcard2, ambiguous23, encrypted1;
 };
 
 Frame Message(uint64_t source, uint64_t boot)
@@ -214,6 +215,7 @@ void TestAuthenticatedRoundtrip(Fixtures& fixtures)
     auto server = std::async(std::launch::async, [&] {
         auto peer = listener.Accept();
         CHECK(peer && peer->IsOpen());
+        CHECK(peer->PeerNode() == 2 && peer->PeerBoot() == 0);
         Frame request;
         CHECK(peer->ReceiveFrame(request));
         CHECK(request.sourceNode == 2 && request.sourceBoot == 200 && peer->PeerBoot() == 200);
@@ -225,6 +227,7 @@ void TestAuthenticatedRoundtrip(Fixtures& fixtures)
     std::string error;
     auto client = NodeChannel::Connect(fixtures.Config(2, 1, fixtures.node2), "127.0.0.1", port, &error);
     CHECK(client && error.empty());
+    CHECK(client->PeerNode() == 1 && client->PeerBoot() == 0);
     auto large = Message(2, 200);
     large.payload.resize(ServiceMaxFrameBytes - ServiceHeaderBytes);
     for (size_t i = 0; i < large.payload.size(); ++i) large.payload[i] = static_cast<uint8_t>(i % 251);
@@ -423,6 +426,219 @@ void TestAbsoluteDeadlinesAndConfig(Fixtures& fixtures)
     CHECK(Clock::now() - start < std::chrono::seconds(2));
     std::puts("PASS node channel absolute frame/handshake/accept deadlines, retry and noninteractive credential failures");
 }
+
+void TestAllowlistedRoundtrip(Fixtures& fixtures)
+{
+    auto config = fixtures.Config(1, 2, fixtures.node1);
+    config.expectedPeerNode = 0;
+    NodeListener listener(config, {3, 2}); // order does not select the certificate identity
+    CHECK(listener.Listen());
+    const auto port = listener.BoundPort();
+    auto server = std::async(std::launch::async, [&] {
+        for (const uint64_t expected : {uint64_t{2}, uint64_t{3}})
+        {
+            auto peer = listener.Accept();
+            CHECK(peer && peer->PeerNode() == expected && peer->PeerBoot() == 0);
+            Frame request;
+            CHECK(peer->ReceiveFrame(request));
+            CHECK(request.sourceNode == expected && request.sourceBoot == expected * 100);
+            CHECK(peer->PeerNode() == expected && peer->PeerBoot() == expected * 100);
+            CHECK(peer->SendFrame(Message(1, 100)));
+        }
+    });
+    for (const uint64_t node : {uint64_t{2}, uint64_t{3}})
+    {
+        const auto& credential = node == 2 ? fixtures.node2 : fixtures.node3;
+        auto client = NodeChannel::Connect(fixtures.Config(node, 1, credential), "127.0.0.1", port);
+        CHECK(client && client->PeerNode() == 1 && client->PeerBoot() == 0);
+        CHECK(client->SendFrame(Message(node, node * 100)));
+        Frame reply;
+        CHECK(client->ReceiveFrame(reply));
+        CHECK(reply.sourceNode == 1 && client->PeerNode() == 1 && client->PeerBoot() == 100);
+        client->Close();
+    }
+    server.get();
+    std::puts("PASS allowlisted listener selects certificate node before first frame for multiple trusted peers");
+}
+
+void TestAllowlistedCertificateRejection(Fixtures& fixtures)
+{
+    const std::array<Credentials, 6> rejected{{{}, fixtures.alien2, fixtures.node3,
+        fixtures.cn2, fixtures.wildcard2, fixtures.ambiguous23}};
+    for (size_t index = 0; index < rejected.size(); ++index)
+    {
+        auto config = fixtures.Config(1, 2, fixtures.node1);
+        config.expectedPeerNode = 0;
+        const std::vector<uint64_t> allowed = index == rejected.size() - 1
+            ? std::vector<uint64_t>{3, 2} : std::vector<uint64_t>{2, 4};
+        NodeListener listener(config, allowed);
+        CHECK(listener.Listen());
+        const auto port = listener.BoundPort();
+        auto server = std::async(std::launch::async, [&] { return listener.Accept(); });
+        RawClient client(fixtures, rejected[index], port);
+        // Exact-SAN selection happens after a successful CA handshake in the
+        // dynamic mode; a client handshake may finish before this rejection.
+        CHECK(!server.get());
+        CHECK(listener.Error() == ChannelError::Tls);
+    }
+    std::puts("PASS allowlisted listener rejects anonymous/foreign/CN-only/wildcard/unlisted/ambiguous-SAN peers");
+}
+
+void TestAllowlistedSourceAndBootBinding(Fixtures& fixtures)
+{
+    for (unsigned mode = 0; mode < 3; ++mode)
+    {
+        auto config = fixtures.Config(1, 2, fixtures.node1);
+        config.expectedPeerNode = 0;
+        NodeListener listener(config, {2, 3});
+        CHECK(listener.Listen());
+        const auto port = listener.BoundPort();
+        auto server = std::async(std::launch::async, [&] {
+            auto peer = listener.Accept();
+            CHECK(peer && peer->PeerNode() == 2 && peer->PeerBoot() == 0);
+            Frame frame = Message(99, 999);
+            if (mode != 0)
+            {
+                CHECK(peer->ReceiveFrame(frame));
+                CHECK(frame.sourceNode == 2 && peer->PeerBoot() == 200);
+                frame = Message(99, 999);
+            }
+            CHECK(!peer->ReceiveFrame(frame) && peer->Error() == ChannelError::PeerIdentity && !peer->IsOpen());
+            CHECK(frame.sourceNode == 99 && frame.sourceBoot == 999); // failed read does not publish forged metadata
+            CHECK(peer->PeerNode() == 2 && peer->PeerBoot() == (mode == 0 ? 0u : 200u));
+        });
+        RawClient client(fixtures, fixtures.node2, port);
+        CHECK(!client.handshakeError);
+        auto bytes = EncodeFrame(Message(mode == 0 ? 3 : 2, 200));
+        if (mode != 0)
+        {
+            const auto forged = EncodeFrame(Message(mode == 1 ? 3 : 2, mode == 1 ? 200 : 201));
+            bytes.insert(bytes.end(), forged.begin(), forged.end());
+        }
+        CHECK(client.Write(bytes));
+        server.get();
+    }
+    std::puts("PASS allowlisted certificate node cannot spoof another allowed source or change its pinned boot");
+}
+
+void TestAllowlistedBoundsAndDeadlines(Fixtures& fixtures)
+{
+    std::vector<std::vector<uint64_t>> invalid{{}, {0}, {2, 0}, {2, 2}, {2, 3, 2}};
+    std::vector<uint64_t> oversized;
+    for (size_t i = 0; i <= NodeMaxAllowedPeers; ++i) oversized.push_back(static_cast<uint64_t>(i) + 1);
+    invalid.push_back(oversized);
+    for (const auto& allowed : invalid)
+    {
+        auto config = fixtures.Config(1, 2, fixtures.node1);
+        config.expectedPeerNode = 0;
+        NodeListener listener(config, allowed);
+        CHECK(!listener.Listen() && listener.Error() == ChannelError::InvalidConfig && listener.BoundPort() == 0);
+    }
+    NodeListener mixed(fixtures.Config(1, 2, fixtures.node1), {2, 3});
+    CHECK(!mixed.Listen() && mixed.Error() == ChannelError::InvalidConfig);
+
+    auto config = fixtures.Config(1, 2, fixtures.node1);
+    config.expectedPeerNode = 0;
+    oversized.pop_back();
+    NodeListener maximum(config, oversized);
+    CHECK(maximum.Listen() && maximum.BoundPort() != 0);
+    maximum.Close();
+    auto clientConfig = fixtures.Config(2, 1, fixtures.node2);
+    clientConfig.expectedPeerNode = 0;
+    std::string error;
+    CHECK(!NodeChannel::Connect(clientConfig, "127.0.0.1", 1, &error) && !error.empty());
+
+    config.timeoutMs = 200;
+    NodeListener listener(config, {2, 3});
+    CHECK(listener.Listen());
+    const auto port = listener.BoundPort();
+    const auto start = Clock::now();
+    CHECK(!listener.Accept() && listener.Error() == ChannelError::Timeout);
+    CHECK(Clock::now() - start < std::chrono::seconds(2) && listener.BoundPort() == port);
+
+    auto stalled = std::async(std::launch::async, [&] { return listener.Accept(); });
+    asio::io_context io;
+    Tcp::socket plain(io);
+    plain.connect(Tcp::endpoint(asio::ip::address_v4::loopback(), port));
+    CHECK(!stalled.get() && listener.Error() == ChannelError::Timeout);
+    plain.close();
+
+    auto server = std::async(std::launch::async, [&] {
+        auto peer = listener.Accept();
+        CHECK(peer && peer->PeerNode() == 2 && peer->PeerBoot() == 0);
+        Frame frame;
+        const auto began = Clock::now();
+        CHECK(!peer->ReceiveFrame(frame) && peer->Error() == ChannelError::Timeout && !peer->IsOpen());
+        CHECK(Clock::now() - began >= std::chrono::milliseconds(100));
+        CHECK(Clock::now() - began < std::chrono::seconds(2));
+    });
+    RawClient client(fixtures, fixtures.node2, port);
+    CHECK(!client.handshakeError);
+    auto header = EncodeFrame(Message(2, 200));
+    const uint32_t length = static_cast<uint32_t>(ServiceHeaderBytes + 100);
+    for (size_t i = 0; i < 4; ++i) header[8 + i] = static_cast<uint8_t>(length >> (i * 8));
+    header.resize(ServiceHeaderBytes);
+    CHECK(client.Write(header));
+    for (unsigned i = 0; i < 8; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (!client.Write({0})) break;
+    }
+    server.get();
+    std::puts("PASS allowlist config bounds, single-server client policy and absolute accept/handshake/frame deadlines");
+}
+
+void TestOperationTimeoutSetter(Fixtures& fixtures)
+{
+    NodeListener listener(fixtures.Config(1, 2, fixtures.node1));
+    CHECK(listener.Listen());
+    const auto port = listener.BoundPort();
+    auto server = std::async(std::launch::async, [&] {
+        auto peer = listener.Accept();
+        CHECK(peer && peer->PeerNode() == 2 && peer->PeerBoot() == 0);
+        CHECK(!peer->SetOperationTimeout(0) && !peer->SetOperationTimeout(60001));
+        CHECK(peer->IsOpen() && peer->Error() == ChannelError::None && peer->PeerBoot() == 0);
+        CHECK(peer->SetOperationTimeout(60000) && peer->SetOperationTimeout(1000));
+        Frame request;
+        CHECK(peer->ReceiveFrame(request) && request.sourceNode == 2 && request.sourceBoot == 200);
+        CHECK(peer->PeerNode() == 2 && peer->PeerBoot() == 200);
+        CHECK(peer->SetOperationTimeout(500));
+        CHECK(peer->SendFrame(Message(1, 100)));
+        CHECK(peer->SetOperationTimeout(700));
+        CHECK(peer->ReceiveFrame(request) && request.sourceNode == 2 && request.sourceBoot == 200);
+        CHECK(peer->PeerNode() == 2 && peer->PeerBoot() == 200 && peer->Error() == ChannelError::None);
+        CHECK(peer->SetOperationTimeout(1500));
+        CHECK(peer->SendFrame(Message(1, 100)));
+
+        CHECK(peer->SetOperationTimeout(80));
+        CHECK(!peer->SetOperationTimeout(0) && !peer->SetOperationTimeout(60001));
+        CHECK(peer->IsOpen() && peer->Error() == ChannelError::None && peer->PeerNode() == 2 && peer->PeerBoot() == 200);
+        const auto began = Clock::now();
+        CHECK(!peer->ReceiveFrame(request) && peer->Error() == ChannelError::Timeout && !peer->IsOpen());
+        CHECK(Clock::now() - began >= std::chrono::milliseconds(40));
+        CHECK(Clock::now() - began < std::chrono::seconds(2));
+        CHECK(!peer->SetOperationTimeout(50));
+        CHECK(peer->Error() == ChannelError::Timeout && peer->PeerNode() == 2 && peer->PeerBoot() == 200);
+    });
+    auto client = NodeChannel::Connect(fixtures.Config(2, 1, fixtures.node2), "127.0.0.1", port);
+    CHECK(client && client->PeerNode() == 1 && client->PeerBoot() == 0);
+    CHECK(!client->SetOperationTimeout(0) && !client->SetOperationTimeout(60001));
+    CHECK(client->SetOperationTimeout(60000) && client->SetOperationTimeout(1500));
+    CHECK(client->SendFrame(Message(2, 200)));
+    Frame reply;
+    CHECK(client->ReceiveFrame(reply) && client->PeerNode() == 1 && client->PeerBoot() == 100);
+    CHECK(client->SetOperationTimeout(900) && !client->SetOperationTimeout(60001));
+    CHECK(client->Error() == ChannelError::None && client->PeerNode() == 1 && client->PeerBoot() == 100);
+    CHECK(client->SendFrame(Message(2, 200)));
+    CHECK(client->ReceiveFrame(reply) && reply.sourceNode == 1 && reply.sourceBoot == 100);
+    CHECK(client->SetOperationTimeout(1500));
+    CHECK(!client->ReceiveFrame(reply) && !client->IsOpen());
+    const auto finalError = client->Error();
+    CHECK(!client->SetOperationTimeout(50) && client->Error() == finalError);
+    CHECK(client->PeerNode() == 1 && client->PeerBoot() == 100);
+    server.get();
+    std::puts("PASS owner-only operation timeout changes, bounds, state preservation and lowered real receive deadline");
+}
 } // namespace
 
 int main()
@@ -436,6 +652,11 @@ int main()
         TestRejectedServerCertificates(fixtures);
         TestSourceAndBootBinding(fixtures);
         TestAbsoluteDeadlinesAndConfig(fixtures);
+        TestAllowlistedRoundtrip(fixtures);
+        TestAllowlistedCertificateRejection(fixtures);
+        TestAllowlistedSourceAndBootBinding(fixtures);
+        TestAllowlistedBoundsAndDeadlines(fixtures);
+        TestOperationTimeoutSetter(fixtures);
     }
     catch (const std::exception& error)
     {

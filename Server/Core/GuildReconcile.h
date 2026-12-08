@@ -33,7 +33,7 @@ struct GuildReplyPlan {
     bool holdAndReload = false;   // put on hold and reload (after refund/EndFence)
 };
 
-// For GuildCreate / GuildJoin / GuildLeave replies. fenced: SaveCoordinator::IsFenced(character).
+// For GuildCreate / GuildJoin / GuildLeave / GuildSetRank / GuildTransferLeader replies. fenced: SaveCoordinator::IsFenced(character).
 GuildReplyPlan PlanGuildReply(const persist::Reply& rep, bool fenced);
 
 // Executes the save/fence/hold part of a plan in the required order: refund, EndFence, then HoldForReload.

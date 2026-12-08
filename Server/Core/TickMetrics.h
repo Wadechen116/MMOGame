@@ -24,6 +24,7 @@ public:
     void World(uint64_t visiblePairs, uint64_t dirtyEntities) { visiblePairs_ = visiblePairs; dirtyEntities_ += dirtyEntities; }
 
     uint64_t WindowStartMs() const { return windowStartMs_; }
+    uint64_t SimulatedTicks() const { return tickUs_.size(); }
     // Zero samples: percentiles are null, counts are 0.
     std::string Json(uint64_t nowMs, uint64_t tickIndex, int tickHz) const;
 

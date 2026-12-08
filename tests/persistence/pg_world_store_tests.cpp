@@ -25,6 +25,11 @@ using pg::Param;
 static int g_fail = 0, g_pass = 0;
 #define CHECK(c) do { if (c) ++g_pass; else { ++g_fail; std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
+#include "world_expire_cases.h"
+#include "world_actor_cases.h"
+#include "world_hp_cases.h"
+#include "world_head_cases.h"
+
 template <typename T> static bool Ok(const WResult<T>& r) { return std::holds_alternative<T>(r); }
 template <typename T> static WErr Err(const WResult<T>& r) { return Ok(r) ? WErr::Ok : std::get<WErr>(r); }
 template <typename T> static const T& V(const WResult<T>& r) { return std::get<T>(r); }
@@ -169,6 +174,69 @@ static void Run(PgWorldStore& A, PgWorldStore& B)
     CHECK(Ok(A.Release(Fence{R2, {100, 2}, 2})));
     auto after = B.Acquire(R2, nB, 1000);
     CHECK(Ok(after) && V(after).epoch == 3);
+
+    // ground item expiry + drop positions (same cases as world_store_tests)
+    expire_cases::Run(A, B, rival, 1500);
+
+    // durable monster HP checkpoint (schema v8; same cases as world_store_tests)
+    {
+        hp_cases::Hooks hk;
+        hk.expireRegionsOnEntityUpdate = [&](bool on) {
+            return on ? c.Run("CREATE OR REPLACE FUNCTION hp_expire_fn() RETURNS trigger LANGUAGE plpgsql AS"
+                              " $$BEGIN UPDATE world_regions SET lease_expires_ms = 0; RETURN NEW; END$$") &&
+                        c.Run("CREATE TRIGGER hp_expire AFTER UPDATE ON world_entities FOR EACH ROW EXECUTE FUNCTION hp_expire_fn()")
+                      : c.Run("DROP TRIGGER hp_expire ON world_entities");
+        };
+        hp_cases::Run(A, B, hk, hero, 1500);
+    }
+
+    // ReadRegionHead (hot standby tail read; same cases as world_store_tests)
+    {
+        head_cases::Hooks hk;
+        hk.withWriterLock = [&](const RegionKey& r, const std::function<void()>& fn) {
+            if (!c.Run("BEGIN")) return false;
+            auto l = c.Exec("SELECT committed_seq FROM world_regions WHERE world_id=$1 AND map_id=$2 AND region_id=$3 FOR UPDATE",
+                            {Param::I(int64_t(r.world)), Param::I(int64_t(r.map)), Param::I(int64_t(r.region))});
+            const bool locked = l.Ok() && l.Rows() == 1;
+            if (locked) fn();
+            return c.Run("ROLLBACK") && locked;
+        };
+        head_cases::Run(A, B, hk, 1500);
+    }
+
+    // actor (character lease) fence of CommitKill / CommitPickup (same cases as world_store_tests)
+    {
+        const std::string now = "(extract(epoch from clock_timestamp()) * 1000)::bigint";
+        actor_cases::Hooks hk;
+        hk.setLease = [&](int64_t ch, uint64_t node, uint64_t boot, uint64_t epoch, int64_t in) {
+            return c.Run("INSERT INTO character_leases(character_id, owner_node, owner_boot, epoch, expires_db_ms) VALUES(" +
+                         std::to_string(ch) + "," + std::to_string(node) + "," + std::to_string(boot) + "," + std::to_string(epoch) +
+                         "," + now + "+(" + std::to_string(in) + ")) ON CONFLICT(character_id) DO UPDATE SET owner_node=excluded.owner_node,"
+                         " owner_boot=excluded.owner_boot, epoch=excluded.epoch, expires_db_ms=excluded.expires_db_ms");
+        };
+        hk.readChar = [&](int64_t ch, actor_cases::CharRow& out) {
+            auto r = c.Exec("SELECT exp, gold, data_version, (SELECT COALESCE(SUM(count),0) FROM inventory WHERE character_id=$1)"
+                            " FROM characters WHERE id=$1", {Param::I(ch)});
+            if (!r.Ok() || r.Rows() != 1) return false;
+            out.exp = r.I(0, 0); out.gold = r.I(0, 1); out.dataVersion = r.I(0, 2); out.inventoryTotal = r.I(0, 3);
+            return true;
+        };
+        hk.setInventorySlot = [&](int64_t ch, int slot, int item, int64_t count) {
+            return c.Run("DELETE FROM inventory WHERE character_id=" + std::to_string(ch)) &&
+                   c.Run("INSERT INTO inventory(character_id, slot, item_id, count) VALUES(" + std::to_string(ch) + "," +
+                         std::to_string(slot) + "," + std::to_string(item) + "," + std::to_string(count) + ")");
+        };
+        hk.expireLeasesOnEvent = [&](bool on) {
+            return on ? c.Run("CREATE OR REPLACE FUNCTION actor_expire_fn() RETURNS trigger LANGUAGE plpgsql AS"
+                              " $$BEGIN UPDATE character_leases SET expires_db_ms = 0; RETURN NEW; END$$") &&
+                        c.Run("CREATE TRIGGER actor_expire AFTER INSERT ON world_events FOR EACH ROW EXECUTE FUNCTION actor_expire_fn()")
+                      : c.Run("DROP TRIGGER actor_expire ON world_events");
+        };
+        hk.allowUnfenced = [&](bool on) { A.AllowUnfencedActorsForTests(on); };
+        actor_cases::Run(A, hk, hero, rival);
+    }
+    auto ver = c.Exec("SELECT version FROM mmo_schema_version");
+    CHECK(ver.Ok() && ver.Rows() == 1 && ver.I(0, 0) == 12);
 }
 
 int main()
@@ -190,9 +258,38 @@ int main()
         auto A = PgWorldStore::Open(conninfo, err);
         auto B = A ? PgWorldStore::Open(conninfo, err) : nullptr;
         if (!A || !B) { std::printf("FAIL: open store: %s\n", err.c_str()); g_fail++; }
-        else Run(*A, *B);
+        else {
+            A->AllowUnfencedActorsForTests(true);  // fixtures without character leases (actor_cases turns it off)
+            B->AllowUnfencedActorsForTests(true);
+            Run(*A, *B);
+        }
     }
     admin->Run("DROP SCHEMA " + schema + " CASCADE");
+
+    // v10 -> v11 upgrade of an existing database with world entities, in its own schema.
+    const std::string upSchema = schema + "_up10";
+    if (!admin->Run("CREATE SCHEMA " + upSchema)) {
+        std::printf("FAIL: create v10 upgrade schema: %s\n", admin->LastError().c_str());
+        g_fail++;
+    } else {
+        const std::string upInfo = std::string(base) + " options='-csearch_path=" + upSchema + "'";
+        auto raw = pg::Conn::Open(upInfo, err);
+        if (!raw || !ApplyPgSchemaUpTo(*raw, 10, err)) {
+            std::printf("FAIL: build v10 schema: %s\n", err.c_str());
+            g_fail++;
+        } else {
+            pg::Conn& rc = *raw;
+            CHECK(hp_cases::SeedV10([&rc](const std::string& q) { return rc.Run(q); }, "true", "false"));
+            auto S = PgWorldStore::Open(upInfo, err);
+            CHECK(S != nullptr);
+            if (S) {
+                auto v = rc.Exec("SELECT version FROM mmo_schema_version");
+                CHECK(v.Ok() && v.Rows() == 1 && v.I(0, 0) == 12);
+                hp_cases::CheckAfterV11Upgrade(*S);
+            }
+        }
+    }
+    admin->Run("DROP SCHEMA " + upSchema + " CASCADE");
     std::printf("pg_world_store_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

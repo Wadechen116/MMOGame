@@ -9,6 +9,11 @@
 //   - holds:   characterDbId -> accountId of characters whose snapshot was refused as StaleSnapshot. Held from
 //     the stale reply until the owner finished reconciling (EndReload); snapshots taken meanwhile carry the old
 //     dataVersion, are never posted and are dropped by EndReload.
+//   - lost:    characterDbId -> accountId of characters whose character lease was lost (NotOwner / LeaseExpired on
+//     a save, or Reply::Kind::LeaseLost from renewal). Their pending snapshots are dropped, later snapshots are
+//     never posted, and they are listed (not replayed) in the quarantine file. Cleared by OnLeaseAcquired.
+//   - releasing: characterDbId -> accountId of characters that went offline and whose lease is released once
+//     every snapshot is durable (PostRelease after the last ACK). Counts as an unsafe save for re-login.
 // Game-thread only. No network or game-entity dependencies: it sees CharacterRecords and Replies.
 #include "PersistenceService.h"
 
@@ -43,9 +48,11 @@ public:
     bool IsFenced(int64_t characterDbId) const { return fences_.count(characterDbId) != 0; }
 
     size_t PendingCount() const { return pending_.size(); }
+    // An un-ACKed (posted, held or failed) snapshot of this character exists.
+    bool HasPending(int64_t characterDbId) const { return pending_.count(characterDbId) != 0; }
     size_t FenceCount() const { return fences_.size(); }
     // Unresolved stale reconciliations count as not idle: shutdown must report them.
-    bool Idle() const { return pending_.empty() && fences_.empty() && holds_.empty(); }
+    bool Idle() const { return pending_.empty() && fences_.empty() && holds_.empty() && releasing_.empty(); }
 
     // Last resort at shutdown: writes all pending snapshots to `path` (text, format v1). Returns success.
     // Held (stale) characters are listed only as "# unresolved-stale character=<id>" comment lines: their in-memory
@@ -66,6 +73,19 @@ public:
     // dataVersion). Character went offline: just call it; the DB row stays as is and no stale data is saved.
     void EndReload(int64_t characterDbId);
 
+    // ---- character leases ----
+    // The character lease is lost: drop its snapshots, refuse further saves, report it through TakeLeaseLost().
+    void OnLeaseLost(int64_t characterDbId, int64_t accountId);
+    std::vector<int64_t> TakeLeaseLost() { std::vector<int64_t> v; v.swap(lostQueue_); return v; }
+    bool IsLeaseLost(int64_t characterDbId) const { return lost_.count(characterDbId) != 0; }
+    size_t LeaseLostCount() const { return lost_.size(); }
+    // A new lease was acquired for the character (select succeeded): it may be saved again.
+    void OnLeaseAcquired(int64_t characterDbId) { lost_.erase(characterDbId); }
+    // The character went offline: release its lease after its last snapshot is durable (immediately if none is
+    // pending). Never released while held (stale) or fenced; a lost lease is not released.
+    void ReleaseWhenSaved(int64_t characterDbId, int64_t accountId);
+    size_t ReleasingCount() const { return releasing_.size(); }
+
 private:
     struct Pending {
         persist::CharacterRecord rec;
@@ -75,6 +95,7 @@ private:
         uint64_t nextRetry = 0;
     };
     void Post(Pending& p);
+    void TryRelease(int64_t characterDbId);
 
     persist::PersistenceService& svc_;
     std::unordered_map<int64_t, Pending> pending_;
@@ -82,6 +103,9 @@ private:
     std::unordered_map<int64_t, int64_t> holds_;  // characterDbId -> accountId
     uint64_t version_ = 0;
     std::vector<int64_t> stale_;
+    std::unordered_map<int64_t, int64_t> lost_;       // characterDbId -> accountId
+    std::vector<int64_t> lostQueue_;
+    std::unordered_map<int64_t, int64_t> releasing_;  // characterDbId -> accountId
 };
 
 } // namespace mmo::core

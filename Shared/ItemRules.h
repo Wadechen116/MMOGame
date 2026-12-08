@@ -43,19 +43,28 @@ public:
         return it == items_.end() ? nullptr : &it->second;
     }
 
-    template <class Slot, std::size_t N>
-    int Pickup(uint32_t entityId, float x, float y, int32_t hp, float range,
-               uint64_t now, Slot (&inventory)[N])
+    // Range / liveness / lifetime checks of a pickup, without changing anything.
+    bool InReach(uint32_t entityId, float x, float y, int32_t hp, float range, uint64_t now) const
     {
         const auto* drop = Find(entityId);
         if (!drop || hp <= 0 || !std::isfinite(x) || !std::isfinite(y) ||
             !std::isfinite(range) || range < 0 || now < drop->createdAt ||
             now - drop->createdAt >= lifetime_)
-            return -1;
+            return false;
         const double dx = static_cast<double>(x) - drop->x;
         const double dy = static_cast<double>(y) - drop->y;
-        if (dx * dx + dy * dy > static_cast<double>(range) * range)
-            return -1;
+        return dx * dx + dy * dy <= static_cast<double>(range) * range;
+    }
+
+    // Removes an item from the view (e.g. after an authoritative pickup committed elsewhere).
+    bool Remove(uint32_t entityId) { return items_.erase(entityId) != 0; }
+
+    template <class Slot, std::size_t N>
+    int Pickup(uint32_t entityId, float x, float y, int32_t hp, float range,
+               uint64_t now, Slot (&inventory)[N])
+    {
+        if (!InReach(entityId, x, y, hp, range, now)) return -1;
+        const auto* drop = Find(entityId);
         for (std::size_t i = 0; i < N; ++i)
         {
             if (inventory[i].itemId != 0 || inventory[i].quantity != 0) continue;

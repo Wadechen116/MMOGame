@@ -2,19 +2,27 @@
 // Shared validation + canonical request fingerprints for every WorldStore backend (owner: Claude lane).
 // Both backends MUST use these so a RequestId replays identically whichever engine stores it.
 #include "IWorldStore.h"
+#include "CharacterLeaseRules.h"
+#include "RepoRules.h"
 
 #include <cstdint>
 #include <cstring>
+#include <algorithm>
+#include <cmath>
 #include <string>
+#include <vector>
 
 namespace mmo::store::detail {
 
 constexpr size_t kMaxPayload = 64 * 1024, kMaxState = 64 * 1024;
 constexpr int64_t kMaxCharValue = 0xffffffffLL;  // exp/gold are uint32 in the game
-constexpr int64_t kMaxStack = 0x7fffffffLL;
+constexpr int64_t kMaxStack = persist::rules::kMaxItemStack;  // one bound for saves and pickups
 constexpr int kMaxSlots = 256;                   // same bound as CharacterRepo::Save
 constexpr uint32_t kMaxTtlMs = 600000;
-enum : int { kReqPickup = 1, kReqKill = 2, kReqAppend = 3 };
+enum : int { kReqPickup = 1, kReqKill = 2, kReqAppend = 3, kReqExpire = 4 };
+constexpr size_t kMaxExpireItems = 4096;
+constexpr size_t kMaxHpBatch = 1024;  // CheckpointMonsterHp entries per call
+constexpr float kMaxCoord = 1.0e7f;  // drop positions: finite, |v| <= kMaxCoord
 
 inline int64_t S(uint64_t v) { int64_t r; std::memcpy(&r, &v, sizeof r); return r; }
 inline uint64_t U(int64_t v) { uint64_t r; std::memcpy(&r, &v, sizeof r); return r; }
@@ -48,6 +56,24 @@ inline WErr AppendFp(const Fence& f, uint64_t expectedSeq, const std::vector<Eve
     return WErr::Ok;
 }
 
+// Shape validation of the actor fence (characterId must be the rewarded character). allowUnfenced: fixture flag.
+inline WErr ValidateActor(const ActorFence& a, int64_t characterId, bool allowUnfenced)
+{
+    if (a.Empty()) return allowUnfenced ? WErr::Ok : WErr::InvalidInput;
+    if (a.characterId != characterId || a.node == 0 || a.boot == 0 || a.epoch == 0 || a.epoch > persist::lease::kMaxEpoch ||
+        a.expectedDataVersion < 0)
+        return WErr::InvalidInput;
+    return WErr::Ok;
+}
+
+// Lease decision for the actor (row read under lock, now = fresh DB clock).
+inline WErr CheckActorLease(const ActorFence& a, const persist::lease::Row& r, int64_t nowMs)
+{
+    if (!r.exists || r.node != a.node || r.boot != a.boot || r.epoch != a.epoch) return WErr::ActorNotOwner;
+    if (r.expiresDbMs <= nowMs) return WErr::ActorLeaseExpired;
+    return WErr::Ok;
+}
+
 inline WErr KillFp(const Fence& f, const KillRequest& k, std::string& out)
 {
     if (k.entityId == 0 || k.generation == 0 || k.killerCharacterId <= 0 || k.expReward < 0 || k.goldReward < 0 ||
@@ -58,8 +84,24 @@ inline WErr KillFp(const Fence& f, const KillRequest& k, std::string& out)
     fp.Region(f.region).U64(k.entityId).U64(k.generation).I64(k.killerCharacterId).I64(k.expReward).I64(k.goldReward)
         .Str(k.eventPayload).Str(k.finalState).U64(k.drops.size());
     for (const auto& d : k.drops) {
-        if (d.entityId == 0 || d.generation == 0 || d.itemId <= 0 || d.count <= 0) return WErr::InvalidInput;
+        if (d.entityId == 0 || d.generation == 0 || d.itemId <= 0 || d.count <= 0 || d.count > kMaxStack) return WErr::InvalidInput;
+        if (!std::isfinite(d.x) || !std::isfinite(d.y) || std::fabs(d.x) > kMaxCoord || std::fabs(d.y) > kMaxCoord)
+            return WErr::InvalidInput;
         fp.U64(d.entityId).U64(d.generation).I64(d.itemId).I64(d.count);
+    }
+    // Positions (schema v6) are part of the fingerprint. Backward compatible: a kill whose drops all lie at (0,0)
+    // (every pre-v6 request) keeps the exact pre-v6 fingerprint; otherwise a tag + the bit patterns are appended.
+    bool anyPos = false;
+    for (const auto& d : k.drops) anyPos = anyPos || d.x != 0.0f || d.y != 0.0f;
+    if (anyPos) {
+        fp.U64(0x50534f50ull);  // "POSP"
+        for (const auto& d : k.drops) {
+            const float fx = d.x == 0.0f ? 0.0f : d.x, fy = d.y == 0.0f ? 0.0f : d.y;  // -0 == +0
+            uint32_t bx, by;
+            std::memcpy(&bx, &fx, 4);
+            std::memcpy(&by, &fy, 4);
+            fp.U64(bx).U64(by);
+        }
     }
     out = std::move(fp.b);
     return WErr::Ok;
@@ -74,6 +116,79 @@ inline WErr PickupFp(const Fence& f, const PickupRequest& p, std::string& out)
     fp.Region(f.region).U64(p.entityId).U64(p.generation).I64(p.characterId).I64(p.maxSlots).Str(p.eventPayload);
     out = std::move(fp.b);
     return WErr::Ok;
+}
+
+// Validates, canonicalizes (sorted by entityId, generation) and fingerprints an expire request. Duplicate keys,
+// zero ids/generations, an empty list or more than kMaxExpireItems -> InvalidInput. expectedSeq is NOT part of
+// the fingerprint (a retry after a sequence resync keeps its RequestId, like CommitKill/CommitPickup).
+inline WErr ExpireFp(const Fence& f, const std::vector<ItemKey>& items, std::vector<ItemKey>& sorted, std::string& out)
+{
+    if (items.empty() || items.size() > kMaxExpireItems) return WErr::InvalidInput;
+    sorted = items;
+    std::sort(sorted.begin(), sorted.end(), [](const ItemKey& a, const ItemKey& b) {
+        return a.entityId != b.entityId ? a.entityId < b.entityId : a.generation < b.generation;
+    });
+    Fp fp;
+    fp.Region(f.region).U64(sorted.size());
+    for (size_t i = 0; i < sorted.size(); i++) {
+        const auto& k = sorted[i];
+        if (k.entityId == 0 || k.generation == 0) return WErr::InvalidInput;
+        if (i > 0 && sorted[i - 1].entityId == k.entityId && sorted[i - 1].generation == k.generation) return WErr::InvalidInput;
+        fp.U64(k.entityId).U64(k.generation);
+    }
+    out = std::move(fp.b);
+    return WErr::Ok;
+}
+
+// CheckpointMonsterHp input: 1..kMaxHpBatch entries, entityId/generation != 0, hp >= 1, x/y finite with
+// |v| <= kMaxCoord (the store does not know map bounds), no entity twice.
+inline WErr ValidateHpBatch(const std::vector<MonsterHp>& batch)
+{
+    if (batch.empty() || batch.size() > kMaxHpBatch) return WErr::InvalidInput;
+    std::vector<uint64_t> ids;
+    ids.reserve(batch.size());
+    for (const auto& h : batch) {
+        if (h.entityId == 0 || h.generation == 0 || h.hp < 1) return WErr::InvalidInput;
+        if (!std::isfinite(h.x) || !std::isfinite(h.y) || std::fabs(h.x) > kMaxCoord || std::fabs(h.y) > kMaxCoord)
+            return WErr::InvalidInput;
+        ids.push_back(h.entityId);
+    }
+    std::sort(ids.begin(), ids.end());
+    if (std::adjacent_find(ids.begin(), ids.end()) != ids.end()) return WErr::InvalidInput;
+    return WErr::Ok;
+}
+
+// LoadRegion: the stored checkpoint counts only for this life of an alive monster (0 = none).
+inline int32_t CheckpointHpOf(const EntityState& e, int64_t hp, uint64_t hpGeneration)
+{
+    if (e.kind != 2 || !e.alive || hpGeneration != e.generation || hp < 1 || hp > INT32_MAX) return 0;
+    return int32_t(hp);
+}
+
+// LoadRegion (v11): the stored position counts only together with a valid HP checkpoint of this life and only if
+// both columns are set (NULL = HP-only row from before v11) and finite.
+inline void CheckpointPosOf(EntityState& e, bool hasPos, double x, double y)
+{
+    e.hasCheckpointPos = false;
+    e.checkpointX = e.checkpointY = 0;
+    if (e.checkpointHp < 1 || !hasPos || !std::isfinite(x) || !std::isfinite(y) || std::fabs(x) > kMaxCoord ||
+        std::fabs(y) > kMaxCoord)
+        return;
+    e.hasCheckpointPos = true;
+    e.checkpointX = float(x);
+    e.checkpointY = float(y);
+}
+
+// Event payload of ExpireGroundItems (see kEventExpire). outcomes[i] belongs to sorted[i].
+inline std::string ExpirePayload(const std::vector<ItemKey>& sorted, const std::vector<uint8_t>& outcomes)
+{
+    Fp p;
+    p.b = "expire";
+    for (size_t i = 0; i < sorted.size(); i++) {
+        p.U64(sorted[i].entityId).U64(sorted[i].generation);
+        p.b.push_back(char(outcomes[i]));
+    }
+    return std::move(p.b);
 }
 
 } // namespace mmo::store::detail

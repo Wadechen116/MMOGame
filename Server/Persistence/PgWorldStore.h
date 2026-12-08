@@ -24,22 +24,31 @@ public:
                              const std::vector<EntityState>& upserts) override;
     WResult<KillOutcome> CommitKill(const Fence& f, uint64_t expectedSeq, const KillRequest& k) override;
     WResult<PickupOutcome> CommitPickup(const Fence& f, uint64_t expectedSeq, const PickupRequest& p) override;
+    WResult<uint64_t> ExpireGroundItems(const Fence& f, const RequestId& request, uint64_t expectedSeq,
+                                        const std::vector<ItemKey>& items) override;  // same contract as WorldStore
+    WResult<uint32_t> CheckpointMonsterHp(const Fence& f, const std::vector<MonsterHp>& batch) override;  // as WorldStore
     WResult<RegionSnapshot> LoadRegion(const RegionKey& r) override;
     WResult<std::vector<Event>> ReadEvents(const RegionKey& r, uint64_t afterSeq, uint32_t max) override;
+    WResult<RegionHead> ReadRegionHead(const RegionKey& r) override;
 
     pg::Conn& Connection() { return *conn_; }  // tests / unified backend only
     // Distributed enforcement (default OFF). When ON, Acquire/Renew first lock the caller's registry_nodes row
     // FOR SHARE (held to commit; lock order registry_nodes -> world_regions) and require active boot == caller boot,
     // policy enabled, role Map; otherwise NotOwner.
     void SetRequireRegistration(bool on) { requireRegistration_ = on; }
+    // FIXTURES ONLY (never set by StoreFactory / the live server): see WorldStore::AllowUnfencedActorsForTests.
+    void AllowUnfencedActorsForTests(bool on) { allowUnfencedActors_ = on; }
 
 private:
     explicit PgWorldStore(std::unique_ptr<pg::Conn> c) : conn_(std::move(c)) {}
     std::unique_ptr<pg::Conn> conn_;
     bool requireRegistration_ = false;
+    bool allowUnfencedActors_ = false;
 };
 
 // Creates/upgrades the PG schema (mirror of SQLite v1-v3). Idempotent; serialized by an advisory lock.
 bool ApplyPgSchema(pg::Conn& c, std::string& error);
+// Tests only: applies migrations up to `target` (upgrade tests build an old schema first). Same locking.
+bool ApplyPgSchemaUpTo(pg::Conn& c, int target, std::string& error);
 
 } // namespace mmo::store

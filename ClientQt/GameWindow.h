@@ -1,0 +1,62 @@
+#pragma once
+
+#include "WorldView.h"
+#include <QMainWindow>
+
+class QStackedWidget;
+class QLineEdit;
+class QSpinBox;
+class QComboBox;
+class QLabel;
+class QPushButton;
+class QPlainTextEdit;
+class QProgressBar;
+class QTableWidget;
+
+namespace mmo::qtclient {
+class GameWindow : public QMainWindow {
+public:
+    explicit GameWindow(QWidget* parent = nullptr);
+    ~GameWindow() override;
+    GameSession& session() { return session_; }
+    void setLoginRequest(const LoginRequest&);
+    void startLogin(bool createAccount = false);
+private:
+    QWidget* makeLogin();
+    QWidget* makeGame();
+    QWidget* makeChat();
+    QWidget* makeInventory();
+    QWidget* makeGuild();
+    QWidget* makeRankings();
+    void refresh(unsigned flags);
+    void refreshDeath();
+    void requireDestinationLogin();
+    void refreshInventory();
+    void refreshGuild();
+    void refreshRankings();
+    void sendChat();
+    uint32_t selectedMember() const;
+    uint32_t selectedItem() const;
+    GameSession session_;
+    TransportProfile transport_;
+    QStackedWidget* pages_ = nullptr;
+    WorldView* world_ = nullptr;
+    QWidget *gameplayActions_ = nullptr,*gameplayTabs_ = nullptr;
+    QLineEdit *host_ = nullptr,*username_ = nullptr,*password_ = nullptr,*character_ = nullptr;
+    QSpinBox* port_ = nullptr;
+    QComboBox* characterClass_ = nullptr;
+    QPushButton *login_ = nullptr,*register_ = nullptr;
+    QLabel *loginStatus_ = nullptr,*error_ = nullptr,*identity_ = nullptr,*equipment_ = nullptr,*guildInfo_ = nullptr;
+    QProgressBar *hp_ = nullptr,*mp_ = nullptr,*xp_ = nullptr;
+    QComboBox* chatChannel_ = nullptr;
+    QLineEdit *chatText_ = nullptr,*recipient_ = nullptr,*guildName_ = nullptr,*guildId_ = nullptr;
+    QPlainTextEdit* chat_ = nullptr;
+    QTableWidget *inventory_ = nullptr,*members_ = nullptr,*rankings_ = nullptr;
+    QPushButton *promote_ = nullptr,*demote_ = nullptr,*transfer_ = nullptr;
+    QWidget* deathPanel_ = nullptr;
+    QLabel* deathStatus_ = nullptr;
+    QPushButton* respawn_ = nullptr;
+    bool wasInGame_ = false;
+    bool destinationLoginRequired_ = false;
+};
+} // namespace mmo::qtclient

@@ -17,6 +17,8 @@ struct CryptoError : std::runtime_error {
 
 Bytes Pbkdf2HmacSha256(const std::string& password, const Bytes& salt, uint32_t iterations, size_t outLen);
 Bytes RandomBytes(size_t n);
+// SHA-256 digest (32 bytes) of data. Throws CryptoError on backend failure.
+Bytes Sha256(const uint8_t* data, size_t len);
 bool ConstantTimeEqual(const Bytes& a, const Bytes& b);
 std::string ToHex(const uint8_t* data, size_t len);
 bool FromHex(const std::string& hex, Bytes& out);

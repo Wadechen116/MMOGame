@@ -1,9 +1,13 @@
 #include "StoreFactory.h"
 
+#include "RegistryStore.h"
 #include "SqliteGameStore.h"
+#include "SqliteSocialStore.h"
 #include "WorldStore.h"
 #ifdef MMO_HAVE_POSTGRES
 #include "PgGameStore.h"
+#include "PgRegistryStore.h"
+#include "PgSocialStore.h"
 #include "PgWorldStore.h"
 #endif
 
@@ -18,6 +22,7 @@ namespace {
 class OwnedSqliteStore final : public IWorldStore {
 public:
     explicit OwnedSqliteStore(std::unique_ptr<persist::Database> db) : db_(std::move(db)), s_(*db_) {}
+    void SetRequireRegistration(bool on) { s_.SetRequireRegistration(on); }
     WResult<Lease> Acquire(const RegionKey& r, const NodeIdentity& w, uint32_t t) override { return s_.Acquire(r, w, t); }
     WResult<Lease> Renew(const Fence& f, uint32_t t) override { return s_.Renew(f, t); }
     WResult<persist::Unit> Release(const Fence& f) override { return s_.Release(f); }
@@ -25,14 +30,72 @@ public:
                              const std::vector<EntityState>& u) override { return s_.Append(f, q, s, std::move(e), u); }
     WResult<KillOutcome> CommitKill(const Fence& f, uint64_t s, const KillRequest& k) override { return s_.CommitKill(f, s, k); }
     WResult<PickupOutcome> CommitPickup(const Fence& f, uint64_t s, const PickupRequest& p) override { return s_.CommitPickup(f, s, p); }
+    WResult<uint64_t> ExpireGroundItems(const Fence& f, const RequestId& q, uint64_t s, const std::vector<ItemKey>& i) override { return s_.ExpireGroundItems(f, q, s, i); }
+    WResult<uint32_t> CheckpointMonsterHp(const Fence& f, const std::vector<MonsterHp>& b) override { return s_.CheckpointMonsterHp(f, b); }
     WResult<RegionSnapshot> LoadRegion(const RegionKey& r) override { return s_.LoadRegion(r); }
     WResult<std::vector<Event>> ReadEvents(const RegionKey& r, uint64_t a, uint32_t m) override { return s_.ReadEvents(r, a, m); }
+    WResult<RegionHead> ReadRegionHead(const RegionKey& r) override { return s_.ReadRegionHead(r); }
 private:
     std::unique_ptr<persist::Database> db_;
     WorldStore s_;
 };
 
+class SqliteProofPublisher final : public IReadyProofPublisher {
+public:
+    explicit SqliteProofPublisher(std::unique_ptr<persist::Database> db) : db_(std::move(db)), r_(*db_) {}
+    WErr PublishReadyProof(const Fence& f, uint64_t e, uint64_t through, uint32_t ttl) override { return r_.PublishReadyProof(f, e, through, ttl); }
+private:
+    std::unique_ptr<persist::Database> db_;
+    RegistryStore r_;
+};
+
+#ifdef MMO_HAVE_POSTGRES
+class PgProofPublisher final : public IReadyProofPublisher {
+public:
+    explicit PgProofPublisher(std::unique_ptr<PgRegistryStore> r) : r_(std::move(r)) {}
+    WErr PublishReadyProof(const Fence& f, uint64_t e, uint64_t through, uint32_t ttl) override { return r_->PublishReadyProof(f, e, through, ttl); }
+private:
+    std::unique_ptr<PgRegistryStore> r_;
+};
+#endif
+
 } // namespace
+
+std::unique_ptr<IReadyProofPublisher> OpenReadyProofPublisher(const std::string& url, std::string& error)
+{
+    const BackendUrl b = ParseBackendUrl(url);
+    switch (b.kind) {
+    case BackendKind::Sqlite: {
+        auto db = persist::Database::Open(b.target);
+        if (!db) {
+            error = std::string("cannot open SQLite database: ") + persist::ToString(db.error());
+            return nullptr;
+        }
+        return std::make_unique<SqliteProofPublisher>(std::move(db.value()));
+    }
+    case BackendKind::Postgres:
+#ifdef MMO_HAVE_POSTGRES
+    {
+        if (ConninfoHasPassword(b.target)) {
+            error = "postgres conninfo must not contain a password (use PGPASSWORD or PGPASSFILE)";
+            return nullptr;
+        }
+        std::string bounded;
+        if (!pg::PrepareBoundedConninfo(b.target, bounded, error)) return nullptr;
+        auto r = PgRegistryStore::Open(bounded, error);
+        if (!r) return nullptr;
+        return std::make_unique<PgProofPublisher>(std::move(r));
+    }
+#else
+        error = "this build has no PostgreSQL backend (configure with libpq / MMO_WITH_POSTGRES=ON)";
+        return nullptr;
+#endif
+    case BackendKind::Invalid:
+        break;
+    }
+    error = "unknown backend url (expected a file path, sqlite:<path> or postgres:<conninfo>)";
+    return nullptr;
+}
 
 std::string RedactConninfo(const std::string& conninfo)
 {
@@ -82,6 +145,11 @@ bool ConninfoHasPassword(const std::string& conninfo)
 
 std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, std::string& error)
 {
+    return OpenWorldStore(url, StoreOptions{}, error);
+}
+
+std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, const StoreOptions& options, std::string& error)
+{
     const BackendUrl b = ParseBackendUrl(url);
     switch (b.kind) {
     case BackendKind::Sqlite: {
@@ -90,7 +158,9 @@ std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, std::string&
             error = std::string("cannot open SQLite database: ") + persist::ToString(db.error());
             return nullptr;
         }
-        return std::make_unique<OwnedSqliteStore>(std::move(db.value()));
+        auto st = std::make_unique<OwnedSqliteStore>(std::move(db.value()));
+        st->SetRequireRegistration(options.requireRegistration);
+        return st;
     }
     case BackendKind::Postgres:
 #ifdef MMO_HAVE_POSTGRES
@@ -98,7 +168,13 @@ std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, std::string&
             error = "postgres conninfo must not contain a password (use PGPASSWORD or PGPASSFILE)";
             return nullptr;
         }
-        return PgWorldStore::Open(b.target, error);
+    {
+        std::string bounded;
+        if (!pg::PrepareBoundedConninfo(b.target, bounded, error)) return nullptr;
+        auto st = PgWorldStore::Open(bounded, error);
+        if (st) st->SetRequireRegistration(options.requireRegistration);
+        return st;
+    }
 #else
         error = "this build has no PostgreSQL backend (configure with libpq / MMO_WITH_POSTGRES=ON)";
         return nullptr;
@@ -112,6 +188,12 @@ std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, std::string&
 
 std::unique_ptr<persist::IGameStore> OpenGameStore(const std::string& url, uint32_t kdfIterations, std::string& error)
 {
+    return OpenGameStore(url, kdfIterations, StoreOptions{}, error);
+}
+
+std::unique_ptr<persist::IGameStore> OpenGameStore(const std::string& url, uint32_t kdfIterations, const StoreOptions& options,
+                                                   std::string& error)
+{
     const BackendUrl b = ParseBackendUrl(url);
     switch (b.kind) {
     case BackendKind::Sqlite: {
@@ -120,6 +202,7 @@ std::unique_ptr<persist::IGameStore> OpenGameStore(const std::string& url, uint3
             error = std::string("cannot open SQLite database: ") + persist::ToString(st.error());
             return nullptr;
         }
+        st.value()->SetRequireRegistration(options.requireRegistration);
         return std::move(st.value());
     }
     case BackendKind::Postgres:
@@ -128,9 +211,46 @@ std::unique_ptr<persist::IGameStore> OpenGameStore(const std::string& url, uint3
             error = "postgres conninfo must not contain a password (use PGPASSWORD or PGPASSFILE)";
             return nullptr;
         }
-        return PgGameStore::Open(b.target, kdfIterations, error);
+    {
+        std::string bounded;
+        if (!pg::PrepareBoundedConninfo(b.target, bounded, error)) return nullptr;
+        auto st = PgGameStore::Open(bounded, kdfIterations, error);
+        if (st) st->SetRequireRegistration(options.requireRegistration);
+        return st;
+    }
 #else
         (void)kdfIterations;
+        error = "this build has no PostgreSQL backend (configure with libpq / MMO_WITH_POSTGRES=ON)";
+        return nullptr;
+#endif
+    case BackendKind::Invalid:
+        break;
+    }
+    error = "unknown backend url (expected a file path, sqlite:<path> or postgres:<conninfo>)";
+    return nullptr;
+}
+
+std::unique_ptr<social::ISocialStore> OpenSocialStore(const std::string& url, const social::SocialConfig& config,
+                                                      const StoreOptions& options, std::string& error)
+{
+    social::SocialConfig cfg = config;
+    cfg.requireRegistration = options.requireRegistration;
+    const BackendUrl b = ParseBackendUrl(url);
+    switch (b.kind) {
+    case BackendKind::Sqlite:
+        return SqliteSocialStore::Open(b.target, cfg, error);
+    case BackendKind::Postgres:
+#ifdef MMO_HAVE_POSTGRES
+    {
+        if (ConninfoHasPassword(b.target)) {
+            error = "postgres conninfo must not contain a password (use PGPASSWORD or PGPASSFILE)";
+            return nullptr;
+        }
+        std::string bounded;
+        if (!pg::PrepareBoundedConninfo(b.target, bounded, error)) return nullptr;
+        return PgSocialStore::Open(bounded, cfg, error);
+    }
+#else
         error = "this build has no PostgreSQL backend (configure with libpq / MMO_WITH_POSTGRES=ON)";
         return nullptr;
 #endif

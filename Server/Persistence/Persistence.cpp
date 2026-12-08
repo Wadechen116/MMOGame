@@ -28,6 +28,16 @@ const char* ToString(Error e)
     case Error::GuildFull: return "GuildFull";
     case Error::StaleSnapshot: return "StaleSnapshot";
     case Error::Io: return "Io";
+    case Error::NotOwner: return "NotOwner";
+    case Error::LeaseExpired: return "LeaseExpired";
+    case Error::LeaseHeld: return "LeaseHeld";
+    case Error::Unregistered: return "Unregistered";
+    case Error::NotAuthorized: return "NotAuthorized";
+    case Error::OpConflict: return "OpConflict";
+    case Error::OpIdsExhausted: return "OpIdsExhausted";
+    case Error::TicketInvalid: return "TicketInvalid";
+    case Error::TicketExpired: return "TicketExpired";
+    case Error::TicketConsumed: return "TicketConsumed";
     }
     return "Unknown";
 }
@@ -254,6 +264,123 @@ const char* const kMigrations[] = {
     ");"
     "CREATE INDEX idx_ready_proof_owner ON region_ready_proof(owner_node, owner_boot);"
     "CREATE INDEX idx_world_regions_owner ON world_regions(owner_node, owner_boot);",
+    // v5: character leases (SqliteGameStore). Same meaning as PG v5: exactly one writer (node, boot, epoch) per
+    // character; expiry judged by the DB clock. owner_node/owner_boot are uint64 bit-cast; epoch CHECK >= 0.
+    "CREATE TABLE character_leases ("
+    "  character_id INTEGER NOT NULL PRIMARY KEY REFERENCES characters(id) ON DELETE CASCADE,"
+    "  owner_node INTEGER NOT NULL, owner_boot INTEGER NOT NULL,"
+    "  epoch INTEGER NOT NULL CHECK (epoch >= 0),"
+    "  expires_db_ms INTEGER NOT NULL"
+    ");"
+    "CREATE INDEX idx_character_leases_owner ON character_leases(owner_node, owner_boot);",
+    // v6: ground item positions (WorldStore drops lie where they fell after a restart). Same meaning as PG v6.
+    // Expired ground items use the existing taken_by column: taken_by = -1 (kTakenByExpired) is a despawn tombstone
+    // (never pickable, never returned by LoadRegion); > 0 = picked up by that character; 0 = on the ground.
+    "ALTER TABLE world_ground_items ADD COLUMN x REAL NOT NULL DEFAULT 0;"
+    "ALTER TABLE world_ground_items ADD COLUMN y REAL NOT NULL DEFAULT 0;",
+    // v7: durable social chat (SocialStore.h) + guild membership generation. Same meaning as PG v7.
+    // guild_members.generation comes from a monotonic counter on EVERY insert (trigger), so whichever path deletes a
+    // membership (leave / kick / disband / cascade) invalidates it for good and a rejoin always gets a new one.
+    // uint64 ids bit-cast into INTEGER; sequences / counters CHECK >= 0 (never past INT64_MAX).
+    "CREATE TABLE guild_member_generation_counter ("
+    "  id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1), value INTEGER NOT NULL CHECK (value >= 0));"
+    "ALTER TABLE guild_members ADD COLUMN generation INTEGER NOT NULL DEFAULT 0 CHECK (generation >= 0);"
+    "INSERT INTO guild_member_generation_counter VALUES (1, (SELECT COUNT(*) FROM guild_members));"
+    "UPDATE guild_members SET generation = (SELECT COUNT(*) FROM guild_members g2 WHERE g2.rowid <= guild_members.rowid);"
+    "CREATE TRIGGER trg_guild_member_generation AFTER INSERT ON guild_members BEGIN"
+    "  UPDATE guild_member_generation_counter SET value = value + 1 WHERE id = 1;"
+    "  UPDATE guild_members SET generation = (SELECT value FROM guild_member_generation_counter WHERE id = 1)"
+    "    WHERE rowid = NEW.rowid;"
+    "END;"
+    "CREATE TABLE social_messages ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  world_id INTEGER NOT NULL, sender_id INTEGER NOT NULL, client_hi INTEGER NOT NULL, client_lo INTEGER NOT NULL,"
+    "  server_hi INTEGER NOT NULL CHECK (server_hi > 0), scope INTEGER NOT NULL CHECK (scope IN (1, 2)),"
+    "  target_id INTEGER NOT NULL, body BLOB NOT NULL CHECK (length(body) BETWEEN 1 AND 512),"
+    "  fingerprint BLOB NOT NULL CHECK (length(fingerprint) <= 1024),"
+    "  recipient_count INTEGER NOT NULL CHECK (recipient_count BETWEEN 0 AND 4096),"
+    "  created_db_ms INTEGER NOT NULL, expires_db_ms INTEGER NOT NULL, dedup_until_db_ms INTEGER NOT NULL,"
+    "  UNIQUE (world_id, sender_id, client_hi, client_lo)"
+    ");"
+    "CREATE TABLE social_mailboxes ("
+    "  world_id INTEGER NOT NULL, recipient_id INTEGER NOT NULL,"
+    "  last_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_seq >= 0),"
+    "  pending_count INTEGER NOT NULL DEFAULT 0 CHECK (pending_count >= 0),"
+    "  pending_bytes INTEGER NOT NULL DEFAULT 0 CHECK (pending_bytes >= 0),"
+    "  reclaimed_count INTEGER NOT NULL DEFAULT 0 CHECK (reclaimed_count >= 0),"
+    "  PRIMARY KEY (world_id, recipient_id)"
+    ");"
+    "CREATE TABLE social_outbox ("
+    "  world_id INTEGER NOT NULL, recipient_id INTEGER NOT NULL,"
+    "  message_id INTEGER NOT NULL REFERENCES social_messages(id),"
+    "  seq INTEGER NOT NULL CHECK (seq > 0), state INTEGER NOT NULL CHECK (state IN (0, 1, 2)),"
+    "  guild_id INTEGER NOT NULL DEFAULT 0, member_generation INTEGER NOT NULL DEFAULT 0,"
+    "  bytes INTEGER NOT NULL CHECK (bytes BETWEEN 1 AND 512), expires_db_ms INTEGER NOT NULL,"
+    "  PRIMARY KEY (world_id, recipient_id, message_id), UNIQUE (world_id, recipient_id, seq)"
+    ");"
+    "CREATE INDEX idx_social_outbox_pending ON social_outbox(world_id, recipient_id, state, seq);"
+    "CREATE INDEX idx_social_outbox_expiry ON social_outbox(state, expires_db_ms);"
+    // Tombstone purge (CancelExpired): oldest horizons first, pending-entry check per message.
+    "CREATE INDEX idx_social_messages_dedup ON social_messages(dedup_until_db_ms, id);"
+    "CREATE INDEX idx_social_outbox_message ON social_outbox(message_id, state);"
+    "CREATE TABLE social_inbox ("
+    "  world_id INTEGER NOT NULL, recipient_id INTEGER NOT NULL, server_hi INTEGER NOT NULL, server_lo INTEGER NOT NULL,"
+    "  seq INTEGER NOT NULL CHECK (seq > 0), fingerprint BLOB NOT NULL CHECK (length(fingerprint) <= 1024),"
+    "  accepted_db_ms INTEGER NOT NULL,"
+    "  PRIMARY KEY (world_id, recipient_id, server_hi, server_lo)"
+    ");"
+    "CREATE TABLE social_sender_limits ("
+    "  world_id INTEGER NOT NULL, sender_id INTEGER NOT NULL, window_start_ms INTEGER NOT NULL,"
+    "  publishes INTEGER NOT NULL DEFAULT 0 CHECK (publishes >= 0), bytes INTEGER NOT NULL DEFAULT 0 CHECK (bytes >= 0),"
+    "  PRIMARY KEY (world_id, sender_id, window_start_ms)"
+    ");",
+    // v8: durable monster HP (WorldStore::CheckpointMonsterHp). hp is valid only while hp_generation equals the
+    // entity's generation (a respawn = generation + 1 makes an older checkpoint void). Same meaning as PG v8.
+    "ALTER TABLE world_entities ADD COLUMN hp INTEGER NOT NULL DEFAULT 0 CHECK (hp >= 0);"
+    "ALTER TABLE world_entities ADD COLUMN hp_generation INTEGER NOT NULL DEFAULT 0;",
+    // v9: durable operation ids of fenced character writes (GameStore.h CharacterOp). One row per applied op;
+    // applied_seq orders the rows of one character, only the newest kAppliedOpsPerCharacter are kept. Same as PG v9.
+    "CREATE TABLE character_applied_ops ("
+    "  character_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,"
+    "  op_id INTEGER NOT NULL, fingerprint INTEGER NOT NULL,"
+    "  result_data_version INTEGER NOT NULL, result_value INTEGER NOT NULL DEFAULT 0,"
+    "  applied_seq INTEGER NOT NULL CHECK (applied_seq > 0), applied_at_ms INTEGER NOT NULL,"
+    "  PRIMARY KEY (character_id, op_id)"
+    ");"
+    "CREATE UNIQUE INDEX ux_character_applied_ops_seq ON character_applied_ops(character_id, applied_seq);",
+    // v10: per-sender social dedup floor (SocialStore.h): lexicographic max (hi, lo) client ID ever purged by
+    // CancelExpired; an unseen client ID at or below it is ResyncRequired, never a new message. {0, 0} = none.
+    // Rows created on demand (no backfill: IDs purged before v10 are not covered). Same meaning as PG v10.
+    "CREATE TABLE social_sender_dedup_floor ("
+    "  world_id INTEGER NOT NULL, sender_id INTEGER NOT NULL,"
+    "  floor_hi INTEGER NOT NULL DEFAULT 0, floor_lo INTEGER NOT NULL DEFAULT 0,"
+    "  PRIMARY KEY (world_id, sender_id)"
+    ");",
+    // v11: monster position checkpoint (WorldStore::CheckpointMonsterHp writes hp + cx/cy together). cx/cy are
+    // valid only together with a valid hp checkpoint (hp_generation = generation); NULL = none (v10 rows). Same as PG v11.
+    "ALTER TABLE world_entities ADD COLUMN cx REAL;"
+    "ALTER TABLE world_entities ADD COLUMN cy REAL;",
+    // v12: map-transfer handoff tickets (GameStore.h IssueTransferTicket / ClaimTransferTicket). Hash-only: the
+    // 32-byte ticket secret is never stored, only its SHA-256. state 0 issued, 1 claimed, 2 finalized,
+    // 3 invalidated (expiry is derived from expires_db_ms). Rows stay as receipts/tombstones until the purge
+    // horizon (expires_db_ms + kTransferTicketRetentionMs). Same as PG v12.
+    "CREATE TABLE transfer_tickets ("
+    "  transfer_id BLOB PRIMARY KEY CHECK (length(transfer_id) = 16),"
+    "  character_id INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,"
+    "  account_id INTEGER NOT NULL, op_id INTEGER NOT NULL, fingerprint INTEGER NOT NULL,"
+    "  source_node INTEGER NOT NULL, source_boot INTEGER NOT NULL, source_epoch INTEGER NOT NULL,"
+    "  dest_world INTEGER NOT NULL, dest_map INTEGER NOT NULL, dest_region INTEGER NOT NULL,"
+    "  result_data_version INTEGER NOT NULL,"
+    "  ticket_hash BLOB NOT NULL UNIQUE CHECK (length(ticket_hash) = 32),"
+    "  issued_db_ms INTEGER NOT NULL, expires_db_ms INTEGER NOT NULL,"
+    "  state INTEGER NOT NULL DEFAULT 0 CHECK (state BETWEEN 0 AND 3),"
+    "  claim_attempt BLOB CHECK (claim_attempt IS NULL OR length(claim_attempt) = 16),"
+    "  claim_node INTEGER NOT NULL DEFAULT 0, claim_boot INTEGER NOT NULL DEFAULT 0,"
+    "  claim_epoch INTEGER NOT NULL DEFAULT 0, claimed_db_ms INTEGER NOT NULL DEFAULT 0,"
+    "  ended_db_ms INTEGER NOT NULL DEFAULT 0"
+    ");"
+    "CREATE INDEX ix_transfer_tickets_expires ON transfer_tickets(expires_db_ms);"
+    "CREATE INDEX ix_transfer_tickets_character ON transfer_tickets(character_id, state);",
 };
 constexpr int kLatestVersion = int(sizeof(kMigrations) / sizeof(kMigrations[0]));
 
@@ -261,7 +388,15 @@ constexpr int kLatestVersion = int(sizeof(kMigrations) / sizeof(kMigrations[0]))
 
 // ---------------- Database ----------------
 
-Result<std::unique_ptr<Database>> Database::Open(const std::string& path)
+Result<std::unique_ptr<Database>> Database::Open(const std::string& path) { return OpenImpl(path, -1); }
+
+Result<std::unique_ptr<Database>> Database::OpenAtVersionForTest(const std::string& path, int version)
+{
+    if (version < 0 || version > kLatestVersion) return Error::InvalidInput;
+    return OpenImpl(path, version);
+}
+
+Result<std::unique_ptr<Database>> Database::OpenImpl(const std::string& path, int target)
 {
     sqlite3* raw = nullptr;
     int rc = sqlite3_open_v2(path.c_str(), &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr);
@@ -273,7 +408,7 @@ Result<std::unique_ptr<Database>> Database::Open(const std::string& path)
         Stmt wal(raw, "PRAGMA journal_mode = WAL");
         if (!wal.valid() || wal.Step() != SQLITE_ROW || wal.Text(0) != "wal") return Error::Io;
     }
-    Error e = db->Migrate();
+    Error e = db->Migrate(target);
     if (e != Error::Ok) return e;
     return db;
 }
@@ -289,15 +424,16 @@ int Database::SchemaVersion() const
     return int(s.Int(0));
 }
 
-Error Database::Migrate()
+Error Database::Migrate(int target)
 {
+    if (target < 0) target = kLatestVersion;
     for (;;) {
         Txn t(db_);
         if (!t.begun()) return Error::Io;
         int v = SchemaVersion();
         if (v < 0) return Error::Io;
         if (v > kLatestVersion) return Error::Io;  // database from a newer server build: refuse
-        if (v == kLatestVersion) return t.Commit() ? Error::Ok : Error::Io;
+        if (v >= target) return t.Commit() ? Error::Ok : Error::Io;
         if (!Exec(db_, kMigrations[v])) return Error::Io;
         std::string bump = "PRAGMA user_version = " + std::to_string(v + 1);
         if (!Exec(db_, bump.c_str())) return Error::Io;

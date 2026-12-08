@@ -11,6 +11,14 @@ struct pg_result;
 
 namespace mmo::pg {
 
+// Prepare production factory connections BEFORE connecting/migrating. Preserves
+// explicit conninfo/startup options, rejects embedded credentials/URI forms and
+// imposes connect_timeout=5 (per host), statement_timeout=5000, lock_timeout=3000.
+// Service-file/PGOPTIONS startup options are not expanded; required search_path
+// must be explicit. These are server SQL/lock bounds, not a total DNS/network
+// wall-clock guarantee. Errors are fixed descriptions, never raw conninfo.
+bool PrepareBoundedConninfo(const std::string& target, std::string& bounded, std::string& error);
+
 // One query parameter: text (numbers, text) or binary (bytea).
 struct Param {
     std::string value;

@@ -6,6 +6,7 @@
 
 #include "Crypto.h"
 #include "PgGameStore.h"
+#include "PgWorldStore.h"  // ApplyPgSchemaUpTo
 #include "StoreFactory.h"
 
 #include <chrono>
@@ -59,6 +60,34 @@ int main()
                 GS_CHECK(raw.Exec("UPDATE characters SET data_version = data_version + 1 WHERE id=$1", {Param::I(id)}).Ok());
             };
             h.second = B.get();
+            // pg_sleep(kSlowTriggerMs) in a characters BEFORE UPDATE trigger (schema-local; dropped again after each use).
+            h.slowCharacterUpdates = [&raw](bool on) {
+                if (on) {
+                    GS_CHECK(raw.Run("CREATE OR REPLACE FUNCTION mmo_slow_chars() RETURNS trigger LANGUAGE plpgsql AS "
+                                     "$$BEGIN PERFORM pg_sleep(" + std::to_string(gs_contract::kSlowTriggerMs / 1000.0) +
+                                     "); RETURN NEW; END$$"));
+                    GS_CHECK(raw.Run("CREATE TRIGGER mmo_slow_chars BEFORE UPDATE ON characters FOR EACH ROW "
+                                     "EXECUTE FUNCTION mmo_slow_chars()"));
+                } else {
+                    GS_CHECK(raw.Run("DROP TRIGGER IF EXISTS mmo_slow_chars ON characters"));
+                    GS_CHECK(raw.Run("DROP FUNCTION IF EXISTS mmo_slow_chars()"));
+                }
+            };
+            h.dropCommitReplies = [&A](int n) { A->DropCommitRepliesForTest(n); };
+            h.execSql = [&raw](const std::string& sql) { return raw.Run(sql); };
+            // row::text renders bytea as \x<lowercase hex>; raw bytea values are appended as well.
+            h.ticketRows = [&raw] {
+                std::vector<std::string> out;
+                auto r = raw.Exec("SELECT t::text, transfer_id, ticket_hash, claim_attempt FROM transfer_tickets t");
+                if (!r.Ok()) return out;
+                for (int i = 0; i < r.Rows(); i++) {
+                    std::string row = r.Text(i, 0);
+                    for (int col = 1; col <= 3; col++)
+                        if (!r.IsNull(i, col)) row += "|" + r.Bytea(i, col);
+                    out.push_back(row);
+                }
+                return out;
+            };
             gs_contract::Run(*A, h);
 
             // Best-effort rehash on login with a stronger work factor.
@@ -79,6 +108,48 @@ int main()
         }
     }
     admin->Run("DROP SCHEMA " + schema + " CASCADE");
+
+    // v11 -> v12 upgrade of an existing database (transfer_tickets added), in its own schema.
+    const std::string upSchema = schema + "_up11";
+    if (!admin->Run("CREATE SCHEMA " + upSchema)) {
+        std::printf("FAIL: create v11 upgrade schema: %s\n", admin->LastError().c_str());
+        gs_contract::g_fail++;
+    } else {
+        const std::string upInfo = std::string(base) + " options='-csearch_path=" + upSchema + "'";
+        auto rawc = pg::Conn::Open(upInfo, err);
+        if (!rawc || !ApplyPgSchemaUpTo(*rawc, 11, err)) {
+            std::printf("FAIL: build v11 schema: %s\n", err.c_str());
+            gs_contract::g_fail++;
+        } else {
+            auto v = rawc->Exec("SELECT version FROM mmo_schema_version");
+            GS_CHECK(v.Ok() && v.Rows() == 1 && v.I(0, 0) == 11);
+            GS_CHECK(rawc->Run("INSERT INTO accounts(username, password_hash) VALUES('OldAcct', 'x')"));
+            GS_CHECK(rawc->Run("INSERT INTO characters(account_id, name, class_id) SELECT id, 'OldHero', 1 FROM accounts"));
+            auto none = rawc->Exec("SELECT to_regclass('transfer_tickets') IS NULL");
+            GS_CHECK(none.Ok() && none.Rows() == 1 && none.Text(0, 0) == "t");
+            auto S = PgGameStore::Open(upInfo, 1000, err);
+            GS_CHECK(S != nullptr);
+            if (S) {
+                GS_CHECK(S->SchemaVersion() == 12);
+                auto ids = rawc->Exec("SELECT id FROM characters WHERE name='OldHero'");
+                GS_CHECK(ids.Ok() && ids.Rows() == 1);
+                const persist::CharacterId cid = ids.Ok() && ids.Rows() == 1 ? ids.I(0, 0) : 0;
+                auto l = S->AcquireCharacterLease(cid, NodeIdentity{51, 0x5151}, 30000);
+                auto cur = S->LoadCharacter(cid);
+                GS_CHECK(l.ok() && cur.ok());
+                if (l && cur) {
+                    persist::CharacterFence f; f.characterId = cid; f.owner = l.value().owner; f.epoch = l.value().epoch;
+                    persist::TransferTicketIssue t;
+                    t.transferId.fill(0x12); t.ticketHash.fill(0x34);
+                    t.destination = {1, cur.value().mapId == 2 ? 3u : 2u, 1};
+                    GS_CHECK(S->IssueTransferTicket(cur.value(), f, t).ok());
+                    auto r = S->LookupTransferReceipt(t.transferId);
+                    GS_CHECK(r.ok() && r.value().found && r.value().characterId == cid);
+                }
+            }
+        }
+    }
+    admin->Run("DROP SCHEMA " + upSchema + " CASCADE");
     std::printf("pg_game_store_tests: %d passed, %d failed\n", gs_contract::g_pass, gs_contract::g_fail);
     return gs_contract::g_fail == 0 ? 0 : 1;
 }

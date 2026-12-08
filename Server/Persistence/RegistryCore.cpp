@@ -263,6 +263,7 @@ ResolveRegionResult RegistryEngine::DoResolve(const AuthenticatedPeer& peer, con
     if (log.exists && !SameRequest(log, peer, ControlType::ResolveRegion, request)) return refuse(WireStatus::Conflict);
 
     ResolveRegionResult result = refuse(WireStatus::RetryLater);
+    int64_t routeLeaseExpiry = 0, routeProofExpiry = 0, routeHeartbeatMs = 0;
     [&] {
         LeaseRow lease;
         if (!t.ReadLease(key, true, lease)) return;
@@ -300,10 +301,25 @@ ResolveRegionResult RegistryEngine::DoResolve(const AuthenticatedPeer& peer, con
         result.ready = true;
         result.leaseRemainingMs = leaseLeft;
         result.proofRemainingMs = proofLeft;
+        routeLeaseExpiry = lease.expiresDbMs;
+        routeProofExpiry = proof.expiresDbMs;
+        routeHeartbeatMs = owner->lastHeartbeatDbMs;
     }();
     if (!log.exists &&
         !t.InsertLog(MakeLog(id, peer, ControlType::ResolveRegion, request, result.status, Canon(result))))
         return refuse(WireStatus::RetryLater);
+    if (result.status == WireStatus::Ok) {
+        // A concurrent uncommitted RequestId insert can make InsertLog wait even though all route rows
+        // are already locked. Recheck time after this final write; node/lease/proof values remain protected.
+        int64_t now = 0;
+        if (!t.Now(now) || routeLeaseExpiry <= now || routeProofExpiry <= now ||
+            now - routeHeartbeatMs >= int64_t(options_.heartbeatFreshMs))
+            return refuse(WireStatus::RetryLater);  // rolls back our log insert too
+        result.leaseRemainingMs = RemainingMs(routeLeaseExpiry, now);
+        result.proofRemainingMs = RemainingMs(routeProofExpiry, now);
+        // Resolve logs bind only the fingerprint, never a replayable route; their historical response
+        // is deliberately ignored above. Every successful response uses these freshly computed TTLs.
+    }
     return g.Commit() ? result : refuse(WireStatus::RetryLater);
 }
 
@@ -378,6 +394,10 @@ WErr RegistryEngine::PublishReadyProof(const Fence& f, uint64_t registrationEpoc
     p.registrationEpoch = registrationEpoch; p.replayedThrough = replayedThrough;
     p.expiresDbMs = std::min<int64_t>(now + ttlMs, lease.expiresDbMs);
     if (!t.UpsertProof(f.region, p)) return WErr::Io;
+    // The proof row (or its INSERT/UPDATE trigger) may have blocked after the earlier clock read.
+    // Never commit a successful publication whose lease or newly written proof already expired.
+    if (!t.Now(now)) return WErr::Io;
+    if (lease.expiresDbMs <= now || p.expiresDbMs <= now) return WErr::ExpiredLease;
     return g.Commit() ? WErr::Ok : WErr::Io;
 }
 

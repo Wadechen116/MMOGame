@@ -59,6 +59,38 @@ void CChatDialog::OnBnClickedSend()
     default: channel = ChatChannel::Normal; break;
     }
 
+    if (GameState::GetInstance().socialReady && (channel == ChatChannel::Guild || channel == ChatChannel::Whisper))
+    {
+        C2S_SocialPublish publish{};
+        publish.scope = channel == ChatChannel::Whisper ? 1 : 2;
+        CString message = input;
+        if (publish.scope == 1)
+        {
+            const int colon = input.Find(_T(':'));
+            if (colon <= 0) { AfxMessageBox(_T("Use recipient: message for whispers.")); return; }
+            CString recipient = input.Left(colon); recipient.Trim();
+            message = input.Mid(colon+1); message.Trim();
+            CT2A name(recipient,CP_UTF8);
+            if (strlen(name.m_psz) >= sizeof publish.targetName) { AfxMessageBox(_T("Invalid recipient name.")); return; }
+            memcpy(publish.targetName,name.m_psz,strlen(name.m_psz));
+        }
+        CT2A text(message,CP_UTF8);
+        const size_t length = strlen(text.m_psz);
+        if (length == 0 || length > sizeof publish.text) { AfxMessageBox(_T("Message is empty or too long.")); return; }
+        publish.textLength = static_cast<uint16_t>(length);
+        memcpy(publish.text,text.m_psz,length);
+        if (!SocialPlayerRules::Valid(publish)) { AfxMessageBox(_T("Invalid message or recipient name.")); return; }
+        const PacketHeader header{PacketType::C2S_SocialPublish,sizeof publish};
+        std::vector<char> bytes(sizeof header+sizeof publish);
+        memcpy(bytes.data(),&header,sizeof header); memcpy(bytes.data()+sizeof header,&publish,sizeof publish);
+        NetworkClient::GetInstance().Send(bytes.data(),bytes.size());
+        // Guild delivery includes the sender's durable mailbox, so wait for it.
+        if (channel == ChatChannel::Whisper)
+            GameState::GetInstance().AddChatMessage(channel,GameState::GetInstance().sessionId,
+                CString(GameState::GetInstance().localPlayer.name),input);
+        m_chatInput.SetWindowText(_T(""));
+        return;
+    }
     if (channel == ChatChannel::Guild)
     {
         C2S_GuildChat chat;
@@ -102,6 +134,7 @@ void CChatDialog::OnBnClickedSend()
 void CChatDialog::OnCbnSelchangeChannel()
 {
     UpdateData(TRUE);
+    m_chatInput.SetCueBanner(m_selectedChannel == 3 ? _T("Recipient: message") : _T("Message"));
 }
 
 HBRUSH CChatDialog::OnCtlColor(CDC* pDC, CWnd* pWnd, UINT nCtlColor)

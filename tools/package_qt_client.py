@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Bundle the Windows Qt Widgets client using one matching MinGW Qt SDK."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--client", type=Path, required=True)
+    parser.add_argument("--qt", type=Path, required=True, help="matching Qt MinGW SDK directory")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    client = args.client.resolve(strict=True)
+    sdk = args.qt.resolve(strict=True)
+    output = args.output.resolve()
+    files = [(client, Path("MMOGameQtClient.exe"))]
+    for name in ("Qt6Core.dll", "Qt6Gui.dll", "Qt6Network.dll", "Qt6Widgets.dll",
+                 "libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"):
+        files.append((sdk / "bin" / name, Path(name)))
+    for name in ("qwindows.dll", "qoffscreen.dll"):
+        files.append((sdk / "plugins" / "platforms" / name, Path("plugins/platforms") / name))
+    files.append((sdk / "plugins" / "tls" / "qschannelbackend.dll", Path("plugins/tls/qschannelbackend.dll")))
+    # Validate every source before touching the destination.
+    for source, _ in files:
+        if not source.is_file():
+            parser.error("required matching SDK file is missing: %s" % source.name)
+    if output == sdk or sdk in output.parents or output in sdk.parents:
+        parser.error("output must be separate from the SDK")
+    output.mkdir(parents=True, exist_ok=True)
+    manifest = {}
+    for source, relative in files:
+        target = output / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        manifest[relative.as_posix()] = hashlib.sha256(target.read_bytes()).hexdigest()
+    (output / "qt.conf").write_text("[Paths]\nPrefix=.\nPlugins=plugins\n", encoding="utf-8")
+    (output / "README.txt").write_text(
+        "MMOGame native Qt client\n\n"
+        "Keep this entire directory together. Run MMOGameQtClient.exe.\n"
+        "Enter the game server address and port (default 9000), account, password\n"
+        "and character name. Choose Create account for a new account, or Sign in.\n"
+        "The server must include the matching capability-negotiation protocol.\n\n"
+        "For a TLS-enabled endpoint, add --tls --tls-ca CA.pem\n"
+        "--tls-peer-name server.example. Gateway frontend TLS is implemented.\n"
+        "For a Gateway using route prefaces, also provide all three positive IDs:\n"
+        "--gateway-world 1 --gateway-map 2 --gateway-region 1\n"
+        "World/region IDs must fit INT64_MAX; map IDs must be 1-65535. The\n"
+        "Gateway operator must allow the destination. Partial/invalid IDs fail\n"
+        "before TCP. Login/heartbeats wait for verified TLS and route Ok.\n"
+        "TCP, TLS and route setup share one five-second deadline. There is no\n"
+        "plaintext fallback. Omitting all destination\n"
+        "options preserves the existing fixed-route connection profile.\n"
+        "Windows Schannel also uses Windows system trust; the CA file is not\n"
+        "an exclusive certificate pin. Existing plain endpoints use the default mode.\n\n"
+        "Secure Gateway profiles automatically negotiate portal support. A handoff\n"
+        "reconnects to the same Gateway and selects the target, then completes\n"
+        "target admission without resending your password. Target approval must\n"
+        "precede world entry. Tickets stay in memory and owned buffers are wiped.\n"
+        "Retries after a claim stay on the same stream and original deadline,\n"
+        "with bounded backoff; a route-cache miss before claiming may reconnect.\n"
+        "A broken claimed stream or refused finalization asks you to sign in\n"
+        "again, retains the destination and clears the password field.\n\n"
+        "Controls: WASD/arrows move; click ground to walk; select a monster and\n"
+        "right-click/Space to attack; E picks up a nearby item; 1-4 use skills.\n"
+        "Chat, inventory, guild and rankings are in the sidebar tabs.\n\n"
+        "Death stops movement/combat and shows a Respawn overlay; chat/logout\n"
+        "remain available. After a three-second cooldown, Respawn sends an empty\n"
+        "request and waits for the server. A five-second pending timeout permits\n"
+        "manual retry; no automatic retry occurs. Movement sequence stays\n"
+        "monotonic across accepted respawns.\n\n"
+        "Windows Qt validation passed 7/7 tests in 49.48 seconds: TLS/preface\n"
+        "32 cases, portal 18 and portal UI 3, without failures, errors or skips.\n"
+        "Qt/Gateway share Shared/RoutePrefaceCodec.h. Real PostgreSQL portal\n"
+        "validation passed 1/1 in 10.78 seconds using Registry, two Maps,\n"
+        "a TLS Gateway and Qt. This was single-host and offscreen; WAN, high\n"
+        "availability and manual GUI play are not established by that run.\n"
+        "Development prototype. Linux/macOS Qt builds remain unverified;\n"
+        "GPU/RHI rendering is pending.\n",
+        encoding="utf-8")
+    (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print("Packaged %s runtime files in %s" % (len(files), output))
+
+
+if __name__ == "__main__":
+    main()

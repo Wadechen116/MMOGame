@@ -148,6 +148,80 @@ static void TestPayloadValidation()
     CHECK(Inspect(PacketType::C2S_UseSkill, skill) == FrameStatus::Invalid);
 }
 
+static void TestGuildAdministration()
+{
+    // Append C2S codes without changing any existing packet's numeric value.
+    static_assert(static_cast<uint16_t>(PacketType::C2S_GuildCreate) == 12);
+    static_assert(static_cast<uint16_t>(PacketType::C2S_Heartbeat) == 19);
+    static_assert(static_cast<uint16_t>(PacketType::C2S_Logout) == 20);
+    static_assert(static_cast<uint16_t>(PacketType::C2S_GuildSetRank) == 21);
+    static_assert(static_cast<uint16_t>(PacketType::C2S_GuildTransferLeader) == 22);
+    static_assert(static_cast<uint16_t>(PacketType::S2C_LoginResult) == 1001);
+    static_assert(static_cast<uint16_t>(PacketType::S2C_HeartbeatAck) == 1027);
+    static_assert(sizeof(PacketHeader) == 6);
+    static_assert(sizeof(C2S_GuildSetRank) == 5);
+    static_assert(sizeof(C2S_GuildTransferLeader) == 4);
+    static_assert(offsetof(C2S_GuildSetRank, rank) == 4);
+
+    C2S_GuildSetRank rank{1, 0};
+    CHECK(Inspect(PacketType::C2S_GuildSetRank, rank) == FrameStatus::Ready);
+    rank.rank = 1;
+    CHECK(Inspect(PacketType::C2S_GuildSetRank, rank) == FrameStatus::Ready);
+    rank.memberId = UINT32_MAX; // Valid wire ID; existence/permissions are Core decisions.
+    CHECK(Inspect(PacketType::C2S_GuildSetRank, rank) == FrameStatus::Ready);
+    for (const uint8_t invalid : {uint8_t{2}, uint8_t{3}, uint8_t{255}})
+    {
+        rank.rank = invalid;
+        CHECK(Inspect(PacketType::C2S_GuildSetRank, rank) == FrameStatus::Invalid);
+    }
+    rank = {0, 0};
+    CHECK(Inspect(PacketType::C2S_GuildSetRank, rank) == FrameStatus::Invalid);
+    rank = {1, 1};
+    C2S_GuildTransferLeader transfer{1};
+    CHECK(Inspect(PacketType::C2S_GuildTransferLeader, transfer) == FrameStatus::Ready);
+    transfer.newLeaderId = UINT32_MAX;
+    CHECK(Inspect(PacketType::C2S_GuildTransferLeader, transfer) == FrameStatus::Ready);
+    transfer.newLeaderId = 0;
+    CHECK(Inspect(PacketType::C2S_GuildTransferLeader, transfer) == FrameStatus::Invalid);
+    transfer.newLeaderId = 1;
+
+    const std::vector<char> frames[] = {
+        Frame(PacketType::C2S_GuildSetRank, &rank, sizeof(rank)),
+        Frame(PacketType::C2S_GuildTransferLeader, &transfer, sizeof(transfer))
+    };
+    for (const auto& frame : frames)
+    {
+        PacketHeader header{};
+        for (std::size_t size = 0; size < frame.size(); ++size)
+            CHECK(InspectClientPacket(frame.data(), size, header) == FrameStatus::Incomplete);
+        CHECK(InspectClientPacket(frame.data(), frame.size(), header) == FrameStatus::Ready);
+        std::memcpy(&header, frame.data(), sizeof(header));
+        const uint32_t exactSize = header.size;
+        for (const uint32_t size : {uint32_t{0}, exactSize - 1, exactSize + 1, UINT32_MAX})
+        {
+            header.size = size;
+            PacketHeader inspected{};
+            CHECK(InspectClientPacket(reinterpret_cast<const char*>(&header), sizeof(header), inspected)
+                == FrameStatus::Invalid);
+        }
+    }
+
+    auto joined = frames[0];
+    joined.insert(joined.end(), frames[1].begin(), frames[1].end());
+    joined.insert(joined.end(), frames[0].begin(), frames[0].end());
+    std::size_t offset = 0;
+    const PacketType expected[] = {PacketType::C2S_GuildSetRank, PacketType::C2S_GuildTransferLeader,
+                                 PacketType::C2S_GuildSetRank};
+    for (const auto type : expected)
+    {
+        PacketHeader header{};
+        CHECK(InspectClientPacket(joined.data() + offset, joined.size() - offset, header) == FrameStatus::Ready);
+        CHECK(header.type == type);
+        offset += sizeof(header) + header.size;
+    }
+    CHECK(offset == joined.size());
+}
+
 static void TestResourcePolicies()
 {
     CHECK(NetworkPolicy::CanAcceptSession(999, 1000));
@@ -235,11 +309,46 @@ static void TestSends()
     CHECK(pending.size() == 1 && offset == 0);
 }
 
+static void TestCapacityChargedSends()
+{
+    std::queue<std::vector<char>> queue;
+    std::vector<char> first{'a','b','c','d'}, second{'e','f'};
+    first.reserve(256); second.reserve(512);
+    const auto firstCapacity = first.capacity(), secondCapacity = second.capacity();
+    queue.push(std::move(first)); queue.push(std::move(second));
+    size_t allocated = firstCapacity + secondCapacity, offset = 0;
+    int attempts = 0;
+    std::string sent;
+    CHECK(FlushSendQueue(queue,offset,[&](const char* bytes,size_t) -> SendAttempt {
+        if (++attempts == 2) return {SendStatus::WouldBlock,0};
+        sent.append(bytes,2); return {SendStatus::Sent,2};
+    },&allocated,true));
+    CHECK(offset == 2 && allocated == firstCapacity + secondCapacity && queue.size() == 2);
+    CHECK(FlushSendQueue(queue,offset,[&](const char* bytes,size_t count) -> SendAttempt {
+        sent.append(bytes,count); return {SendStatus::Sent,count};
+    },&allocated,true));
+    CHECK(queue.empty() && allocated == 0 && offset == 0 && sent == "abcdef");
+    std::vector<char> empty; empty.reserve(128);
+    allocated = empty.capacity(); queue.push(std::move(empty));
+    CHECK(FlushSendQueue(queue,offset,[](const char*,size_t) -> SendAttempt {
+        CHECK(false); return {SendStatus::Fatal,0};
+    },&allocated,true));
+    CHECK(queue.empty() && allocated == 0);
+    std::vector<char> invalid{'x'}; invalid.reserve(128);
+    allocated = invalid.capacity() - 1; offset = invalid.size(); queue.push(std::move(invalid));
+    CHECK(!FlushSendQueue(queue,offset,[](const char*,size_t) -> SendAttempt {
+        return {SendStatus::Fatal,0};
+    },&allocated,true));
+    CHECK(queue.size() == 1 && allocated == queue.front().capacity() - 1);
+}
+
 int main()
 {
     TestFraming();
     TestPayloadValidation();
+    TestGuildAdministration();
     TestSends();
+    TestCapacityChargedSends();
     TestResourcePolicies();
     std::cout << "network_tests: framing, payload validation, partial sends and resource policies passed\n";
 }

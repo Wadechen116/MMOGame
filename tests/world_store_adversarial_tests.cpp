@@ -22,6 +22,20 @@
 namespace {
 using namespace mmo;
 using namespace mmo::store;
+
+// These tests isolate region transaction faults; actor enforcement has separate strict tests.
+WorldStore FixtureWorld(persist::Database& database) {
+    WorldStore store(database);
+    store.AllowUnfencedActorsForTests(true);
+    return store;
+}
+PickupRequest FixturePickup(RequestId request, uint64_t entity, uint64_t generation,
+                            int64_t character, int maxSlots, const std::string& payload) {
+    PickupRequest result;
+    result.request = request; result.entityId = entity; result.generation = generation;
+    result.characterId = character; result.maxSlots = maxSlots; result.eventPayload = payload;
+    return result;
+}
 int checks = 0;
 
 void Require(bool condition, const std::string& reason) {
@@ -98,7 +112,7 @@ struct Fixture {
         auto b = characters.Create(account.value(), "Second", 0);
         Require(a.ok() && b.ok(), "fixture character creation failed");
         first = a.value(); second = b.value();
-        auto lease = Value(WorldStore(*db).Acquire(region, node, 600000), "acquire fixture lease");
+        auto lease = Value(FixtureWorld(*db).Acquire(region, node, 600000), "acquire fixture lease");
         fence = {region, node, lease.epoch};
     }
     void Reopen() {
@@ -110,7 +124,7 @@ struct Fixture {
     RequestId NextRequest() { return {0xA11CE, ++request}; }
     void Spawn(uint64_t identifier, uint32_t kind = 2) {
         EntityState state{identifier, kind, 1, 1, true, "hp=100"};
-        sequence = Value(WorldStore(*db).Append(fence, NextRequest(), sequence,
+        sequence = Value(FixtureWorld(*db).Append(fence, NextRequest(), sequence,
                                                {{0, 0, 10, "spawn"}}, {state}), "spawn fixture entity");
     }
     KillRequest Kill(uint64_t monster, uint64_t item, int32_t itemType = 7) {
@@ -125,9 +139,9 @@ struct Fixture {
     void SeedDrop(uint64_t monster = 5001, uint64_t item = 9001) {
         Spawn(monster);
         auto kill = Kill(monster, item);
-        sequence = Value(WorldStore(*db).CommitKill(fence, sequence, kill), "seed ground item").seq;
+        sequence = Value(FixtureWorld(*db).CommitKill(fence, sequence, kill), "seed ground item").seq;
     }
-    RegionSnapshot Snapshot() { return Value(WorldStore(*db).LoadRegion(region), "load world snapshot"); }
+    RegionSnapshot Snapshot() { return Value(FixtureWorld(*db).LoadRegion(region), "load world snapshot"); }
     persist::CharacterRecord Character(int64_t identifier) {
         auto loaded = persist::CharacterRepo(*db).Load(identifier);
         Require(loaded.ok(), "load actual character state failed");
@@ -176,8 +190,8 @@ void ConcurrentPickupAndReopen(const std::filesystem::path& root) {
     const auto beforeSecond = fixture.Character(fixture.second);
     const auto eventCount = fixture.Events();
     const std::array<PickupRequest, 2> requests{{
-        {fixture.NextRequest(), 9001, 1, fixture.first, 50, "first races pickup"},
-        {fixture.NextRequest(), 9001, 1, fixture.second, 50, "second races pickup"}
+        FixturePickup(fixture.NextRequest(), 9001, 1, fixture.first, 50, "first races pickup"),
+        FixturePickup(fixture.NextRequest(), 9001, 1, fixture.second, 50, "second races pickup")
     }};
     std::array<WResult<PickupOutcome>, 2> outcomes{{WErr::Io, WErr::Io}};
     std::array<std::exception_ptr, 2> errors{};
@@ -192,6 +206,7 @@ void ConcurrentPickupAndReopen(const std::filesystem::path& root) {
                 auto opened = persist::Database::Open(fixture.file.path.string());
                 if (!opened.ok()) throw std::runtime_error("race connection open failed");
                 WorldStore store(*opened.value());
+                store.AllowUnfencedActorsForTests(true);
                 arrived = true;
                 gate.ArriveAndWait();
                 outcomes[index] = store.CommitPickup(fixture.fence, beforeSequence, requests[index]);
@@ -225,28 +240,28 @@ void ConcurrentPickupAndReopen(const std::filesystem::path& root) {
             "pickup race must not mutate either character's exp or gold");
     Require(fixture.RequestRows(requests[winner].request) == 1 && fixture.RequestRows(requests[loser].request) == 0,
             "only the winning pickup request can be committed");
-    auto retriedLoser = WorldStore(*fixture.db).CommitPickup(fixture.fence, after.lease.committedSeq, requests[loser]);
+    auto retriedLoser = FixtureWorld(*fixture.db).CommitPickup(fixture.fence, after.lease.committedSeq, requests[loser]);
     Require(!Ok(retriedLoser) && (Error(retriedLoser) == WErr::AlreadyTaken || Error(retriedLoser) == WErr::Conflict),
             "refreshing sequence must not allow the losing character to collect again");
 
     fixture.Reopen();
-    auto replay = Value(WorldStore(*fixture.db).CommitPickup(fixture.fence, beforeSequence, requests[winner]),
+    auto replay = Value(FixtureWorld(*fixture.db).CommitPickup(fixture.fence, beforeSequence, requests[winner]),
                         "replay winner after connection close/reopen");
     Require(replay.replayed && replay.seq == winning.seq && replay.slot == winning.slot,
             "reopened DB must replay the original durable pickup outcome");
     Require(fixture.Character(fixture.first).inventory == first.inventory &&
             fixture.Character(fixture.second).inventory == second.inventory,
             "durable replay cannot grant any extra inventory");
-    Value(WorldStore(*fixture.db).Release(fixture.fence), "release old owner");
+    Value(FixtureWorld(*fixture.db).Release(fixture.fence), "release old owner");
     const NodeIdentity replacement{200, 99};
-    auto lease = Value(WorldStore(*fixture.db).Acquire(fixture.region, replacement, 5000), "replacement owner acquire");
+    auto lease = Value(FixtureWorld(*fixture.db).Acquire(fixture.region, replacement, 5000), "replacement owner acquire");
     Require(lease.epoch > fixture.fence.epoch && lease.committedSeq == beforeSequence + 1,
             "ownership change must fence the old epoch without resetting sequence");
-    auto staleWrite = WorldStore(*fixture.db).Append(fixture.fence, fixture.NextRequest(), lease.committedSeq,
+    auto staleWrite = FixtureWorld(*fixture.db).Append(fixture.fence, fixture.NextRequest(), lease.committedSeq,
                                                     {{0, 0, 99, "stale owner write"}}, {});
     Require(!Ok(staleWrite) && (Error(staleWrite) == WErr::NotOwner || Error(staleWrite) == WErr::StaleEpoch),
             "old owner must not commit after replacement acquired region");
-    auto oldReplay = Value(WorldStore(*fixture.db).CommitPickup(fixture.fence, beforeSequence, requests[winner]),
+    auto oldReplay = Value(FixtureWorld(*fixture.db).CommitPickup(fixture.fence, beforeSequence, requests[winner]),
                            "original request replay after fencing");
     Require(oldReplay.replayed && oldReplay.seq == winning.seq && fixture.Events() == eventCount + 1,
             "old fenced owner may read a committed replay but cannot append or award again");
@@ -262,7 +277,7 @@ void KillRollback(const std::filesystem::path& root) {
     Sql(fixture.db->Handle(), "CREATE TEMP TRIGGER abort_kill_request BEFORE INSERT ON world_requests "
         "WHEN NEW.request_hi=" + std::to_string(kill.request.hi) + " AND NEW.request_lo=" + std::to_string(kill.request.lo) +
         " BEGIN SELECT RAISE(ABORT,'injected kill rollback'); END");
-    auto failed = WorldStore(*fixture.db).CommitKill(fixture.fence, fixture.sequence, kill);
+    auto failed = FixtureWorld(*fixture.db).CommitKill(fixture.fence, fixture.sequence, kill);
     Require(!Ok(failed), "injected kill transaction failure must reject commit");
     auto snapshot = fixture.Snapshot();
     const auto current = fixture.Character(fixture.first);
@@ -277,7 +292,7 @@ void KillRollback(const std::filesystem::path& root) {
             Scalar(fixture.db->Handle(), "SELECT count(*) FROM world_kills") == 0,
             "aborted kill cannot reserve a request or life-generation reward latch");
     Sql(fixture.db->Handle(), "DROP TRIGGER abort_kill_request");
-    auto committed = Value(WorldStore(*fixture.db).CommitKill(fixture.fence, fixture.sequence, kill), "retry same kill after trigger removal");
+    auto committed = Value(FixtureWorld(*fixture.db).CommitKill(fixture.fence, fixture.sequence, kill), "retry same kill after trigger removal");
     Require(!committed.replayed && committed.seq == fixture.sequence + 1,
             "same aborted RequestId must remain retryable");
     const auto rewarded = fixture.Character(fixture.first);
@@ -297,13 +312,13 @@ void PickupRollback(const std::filesystem::path& root) {
     fixture.SeedDrop();
     const auto before = fixture.Character(fixture.second);
     const auto beforeEvents = fixture.Events();
-    PickupRequest pickup{fixture.NextRequest(), 9001, 1, fixture.second, 50, "rollback pickup"};
+    auto pickup = FixturePickup(fixture.NextRequest(), 9001, 1, fixture.second, 50, "rollback pickup");
     // Abort the final region-sequence write, after inventory, taken_by, event
     // and request log have all been staged. Every one must roll back together.
     Sql(fixture.db->Handle(), "CREATE TEMP TRIGGER abort_pickup_sequence BEFORE UPDATE OF committed_seq ON world_regions "
         "WHEN OLD.world_id=1 AND OLD.map_id=1 AND OLD.region_id=7 "
         "BEGIN SELECT RAISE(ABORT,'injected pickup rollback'); END");
-    auto failed = WorldStore(*fixture.db).CommitPickup(fixture.fence, fixture.sequence, pickup);
+    auto failed = FixtureWorld(*fixture.db).CommitPickup(fixture.fence, fixture.sequence, pickup);
     Require(!Ok(failed), "injected pickup transaction failure must reject commit");
     const auto snapshot = fixture.Snapshot();
     const auto after = fixture.Character(fixture.second);
@@ -314,7 +329,7 @@ void PickupRollback(const std::filesystem::path& root) {
     Require(after.inventory == before.inventory && after.exp == before.exp && after.gold == before.gold,
             "aborted pickup cannot grant inventory or alter character economy");
     Sql(fixture.db->Handle(), "DROP TRIGGER abort_pickup_sequence");
-    auto committed = Value(WorldStore(*fixture.db).CommitPickup(fixture.fence, fixture.sequence, pickup), "retry identical pickup after rollback");
+    auto committed = Value(FixtureWorld(*fixture.db).CommitPickup(fixture.fence, fixture.sequence, pickup), "retry identical pickup after rollback");
     Require(!committed.replayed && committed.seq == fixture.sequence + 1,
             "same pickup RequestId must retry successfully once transaction failure is removed");
     Require(fixture.Character(fixture.second).inventory.size() == 1 && fixture.Snapshot().items.empty(),
@@ -328,7 +343,7 @@ void NonMonsterAndSlotBounds(const std::filesystem::path& root) {
     const auto before = fixture.Character(fixture.first);
     auto invalidKill = fixture.Kill(6001, 0);
     const auto beforeEvents = fixture.Events();
-    auto rejected = WorldStore(*fixture.db).CommitKill(fixture.fence, fixture.sequence, invalidKill);
+    auto rejected = FixtureWorld(*fixture.db).CommitKill(fixture.fence, fixture.sequence, invalidKill);
     Require(!Ok(rejected) && (Error(rejected) == WErr::InvalidInput || Error(rejected) == WErr::Conflict),
             "CommitKill must reject non-monster target");
     const auto after = fixture.Character(fixture.first);
@@ -341,8 +356,8 @@ void NonMonsterAndSlotBounds(const std::filesystem::path& root) {
     Sql(fixture.db->Handle(), "INSERT INTO inventory(character_id,slot,item_id,count) VALUES(" +
         std::to_string(fixture.second) + ",0,8,1),(" + std::to_string(fixture.second) + ",5,7,2)");
     const auto bag = fixture.Character(fixture.second);
-    PickupRequest pickup{fixture.NextRequest(), 9001, 1, fixture.second, 1, "out of capacity stack"};
-    auto full = WorldStore(*fixture.db).CommitPickup(fixture.fence, fixture.sequence, pickup);
+    auto pickup = FixturePickup(fixture.NextRequest(), 9001, 1, fixture.second, 1, "out of capacity stack");
+    auto full = FixtureWorld(*fixture.db).CommitPickup(fixture.fence, fixture.sequence, pickup);
     Require(!Ok(full) && (Error(full) == WErr::InventoryFull || Error(full) == WErr::Conflict || Error(full) == WErr::InvalidInput),
             "out-of-capacity existing stack cannot bypass maxSlots");
     const auto unchanged = fixture.Character(fixture.second);
@@ -353,11 +368,11 @@ void NonMonsterAndSlotBounds(const std::filesystem::path& root) {
     std::puts("PASS non-monster reward rejection and existing-stack capacity bounds");
 }
 
-struct SlowCall { int calls = 0; };
+struct SlowCall { int calls = 0; uint32_t delayMs = 200; };
 void SleepInTrigger(sqlite3_context* context, int, sqlite3_value**) {
     auto* state = static_cast<SlowCall*>(sqlite3_user_data(context));
     ++state->calls;
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    std::this_thread::sleep_for(std::chrono::milliseconds(state->delayMs));
     sqlite3_result_int(context, 0);
 }
 
@@ -371,12 +386,12 @@ void LeaseExpiresDuringTransaction(const std::filesystem::path& root) {
             "register slow trigger function failed");
     Sql(fixture.db->Handle(), "CREATE TEMP TRIGGER slow_reward BEFORE UPDATE ON characters WHEN OLD.id=" +
         std::to_string(fixture.first) + " BEGIN SELECT adversarial_sleep(); END");
-    Value(WorldStore(*fixture.db).Release(fixture.fence), "release setup lease");
-    const auto shortLease = Value(WorldStore(*fixture.db).Acquire(fixture.region, fixture.node, 150), "acquire 150ms lease");
+    Value(FixtureWorld(*fixture.db).Release(fixture.fence), "release setup lease");
+    const auto shortLease = Value(FixtureWorld(*fixture.db).Acquire(fixture.region, fixture.node, 150), "acquire 150ms lease");
     fixture.fence.epoch = shortLease.epoch;
     const auto before = fixture.Character(fixture.first);
     const auto beforeEvents = fixture.Events();
-    auto rejected = WorldStore(*fixture.db).CommitKill(fixture.fence, fixture.sequence, kill);
+    auto rejected = FixtureWorld(*fixture.db).CommitKill(fixture.fence, fixture.sequence, kill);
     Require(slow.calls == 1, "kill did not reach the injected slow mutation while its initial lease was valid");
     const auto dbNow = Scalar(fixture.db->Handle(), "SELECT CAST(unixepoch('subsec')*1000 AS INTEGER)");
     Require(dbNow >= shortLease.expiresAtMs, "test did not actually cross the database-clock lease deadline");
@@ -390,14 +405,102 @@ void LeaseExpiresDuringTransaction(const std::filesystem::path& root) {
             "expired in-flight write must roll back death, drops, economy, event and request atomically");
     Sql(fixture.db->Handle(), "DROP TRIGGER slow_reward");
     const NodeIdentity replacement{200, 2};
-    auto lease = Value(WorldStore(*fixture.db).Acquire(fixture.region, replacement, 5000), "new owner after in-transaction expiry");
+    auto lease = Value(FixtureWorld(*fixture.db).Acquire(fixture.region, replacement, 5000), "new owner after in-transaction expiry");
     Require(lease.epoch > shortLease.epoch && lease.committedSeq == fixture.sequence,
             "new owner must recover the last pre-expiry committed position");
-    auto committed = Value(WorldStore(*fixture.db).CommitKill({fixture.region, replacement, lease.epoch}, fixture.sequence, kill),
+    auto committed = Value(FixtureWorld(*fixture.db).CommitKill({fixture.region, replacement, lease.epoch}, fixture.sequence, kill),
                            "retry original uncommitted kill under replacement owner");
     Require(!committed.replayed && committed.seq == fixture.sequence + 1 && fixture.Character(fixture.first).gold == before.gold + 5,
             "replacement owner must be able to commit the original request exactly once");
     std::puts("PASS database-clock expiry inside transaction rolls back and replacement resumes safely");
+}
+// Region-fence regression only: FixtureWorld explicitly opts out of actor fences.
+// The AFTER trigger runs inside the final committed_seq sqlite3_step, after its
+// WHERE predicate has passed. A pre-UPDATE fence check alone misses this expiry.
+void LeaseExpiresAfterSequenceUpdate(const std::filesystem::path& root) {
+    for (bool pickupCase : {false, true}) {
+        Fixture fixture(root);
+        if (pickupCase) fixture.SeedDrop();
+        else fixture.Spawn(5001);
+        const auto before = fixture.Character(pickupCase ? fixture.second : fixture.first);
+        const auto beforeEvents = fixture.Events();
+        const auto beforeKills = Scalar(fixture.db->Handle(), "SELECT count(*) FROM world_kills");
+        const auto beforeRequests = Scalar(fixture.db->Handle(), "SELECT count(*) FROM world_requests");
+        auto kill = fixture.Kill(5001, 9001);
+        auto pickup = FixturePickup(fixture.NextRequest(), 9001, 1, fixture.second, 50, "late region expiry");
+        const auto request = pickupCase ? pickup.request : kill.request;
+        SlowCall slow;
+        slow.delayMs = 350;
+        Require(sqlite3_create_function_v2(fixture.db->Handle(), "late_sequence_sleep", 0, SQLITE_UTF8,
+                                         &slow, SleepInTrigger, nullptr, nullptr, nullptr) == SQLITE_OK,
+                "register final-sequence delay UDF failed");
+        Sql(fixture.db->Handle(), "CREATE TEMP TRIGGER slow_final_sequence AFTER UPDATE OF committed_seq ON world_regions "
+            "WHEN OLD.world_id=1 AND OLD.map_id=1 AND OLD.region_id=7 "
+            "AND NEW.committed_seq=OLD.committed_seq+1 BEGIN SELECT late_sequence_sleep(); END");
+        Value(FixtureWorld(*fixture.db).Release(fixture.fence), "release long setup lease before final-sequence delay");
+        const auto shortLease = Value(FixtureWorld(*fixture.db).Acquire(fixture.region, fixture.node, 150),
+                                      "acquire 150ms final-sequence lease");
+        fixture.fence.epoch = shortLease.epoch;
+        const WErr error = pickupCase
+            ? Error(FixtureWorld(*fixture.db).CommitPickup(fixture.fence, fixture.sequence, pickup))
+            : Error(FixtureWorld(*fixture.db).CommitKill(fixture.fence, fixture.sequence, kill));
+        Require(slow.calls == 1, "nontransactional UDF counter must prove AFTER committed_seq UPDATE was reached");
+        Require(Scalar(fixture.db->Handle(), "SELECT CAST(unixepoch('subsec')*1000 AS INTEGER)") >= shortLease.expiresAtMs,
+                "AFTER UPDATE delay did not actually cross the region lease expiry");
+        Require(error == WErr::ExpiredLease, "region expired inside final UPDATE must refuse COMMIT as ExpiredLease");
+        const auto snapshot = fixture.Snapshot();
+        const auto current = fixture.Character(pickupCase ? fixture.second : fixture.first);
+        Require(snapshot.lease.committedSeq == fixture.sequence && fixture.Events() == beforeEvents,
+                "final-UPDATE expiry must roll back committed_seq and staged world events");
+        Require(fixture.RequestRows(request) == 0 &&
+                Scalar(fixture.db->Handle(), "SELECT count(*) FROM world_requests") == beforeRequests &&
+                Scalar(fixture.db->Handle(), "SELECT count(*) FROM world_kills") == beforeKills,
+                "final-UPDATE expiry must roll back request log and kill-generation latch");
+        Require(current.gold == before.gold && current.exp == before.exp && current.inventory == before.inventory &&
+                current.dataVersion == before.dataVersion,
+                "final-UPDATE expiry must roll back reward/inventory/data-version mutations");
+        if (pickupCase) {
+            Require(snapshot.items.size() == 1 && snapshot.items[0].entityId == 9001 &&
+                    Scalar(fixture.db->Handle(), "SELECT count(*) FROM world_ground_items WHERE taken_by<>0") == 0,
+                    "final-UPDATE expiry must restore available ground item and remove pickup tombstone");
+        } else {
+            Require(Entity(snapshot, 5001).alive && Entity(snapshot, 5001).version == 1 &&
+                    Entity(snapshot, 5001).state == "hp=100" && snapshot.items.empty(),
+                    "final-UPDATE expiry must roll back death, entity version/state and every drop");
+        }
+        Sql(fixture.db->Handle(), "DROP TRIGGER slow_final_sequence");
+        Require(sqlite3_create_function_v2(fixture.db->Handle(), "late_sequence_sleep", 0, SQLITE_UTF8,
+                                         nullptr, nullptr, nullptr, nullptr, nullptr) == SQLITE_OK,
+                "remove own final-sequence UDF failed");
+        const NodeIdentity replacement{201, 3};
+        const auto lease = Value(FixtureWorld(*fixture.db).Acquire(fixture.region, replacement, 5000),
+                                 "replacement after final-sequence expiry");
+        const Fence replacementFence{fixture.region, replacement, lease.epoch};
+        Require(lease.epoch > shortLease.epoch && lease.committedSeq == fixture.sequence,
+                "replacement must observe original pre-expiry sequence");
+        const uint64_t committed = pickupCase
+            ? Value(FixtureWorld(*fixture.db).CommitPickup(replacementFence, fixture.sequence, pickup), "replacement pickup retry").seq
+            : Value(FixtureWorld(*fixture.db).CommitKill(replacementFence, fixture.sequence, kill), "replacement kill retry").seq;
+        Require(committed == fixture.sequence + 1 && fixture.RequestRows(request) == 1,
+                "original uncommitted request must remain retryable under replacement owner");
+    }
+    std::puts("PASS region-only fence: AFTER final sequence UPDATE expiry rolls back kill/pickup atomically");
+}
+
+void ActorFenceRequiredByDefault(const std::filesystem::path& root) {
+    Fixture fixture(root);
+    fixture.Spawn(7001);
+    auto kill = fixture.Kill(7001, 9001);
+    WorldStore strict(*fixture.db); // No fixture opt-out on the production-default instance.
+    auto rejected = strict.CommitKill(fixture.fence, fixture.sequence, kill);
+    Require(Error(rejected) == WErr::InvalidInput, "default kill must refuse missing actor fence");
+    Require(fixture.Snapshot().entities[0].alive, "missing actor fence must not kill the monster");
+    fixture.sequence = Value(FixtureWorld(*fixture.db).CommitKill(fixture.fence, fixture.sequence, kill), "fixture kill").seq;
+    auto pickup = FixturePickup(fixture.NextRequest(), 9001, 1, fixture.second, 50, "missing actor");
+    Require(Error(strict.CommitPickup(fixture.fence, fixture.sequence, pickup)) == WErr::InvalidInput,
+            "default pickup must refuse missing actor fence");
+    Require(fixture.Snapshot().items.size() == 1 && fixture.Character(fixture.second).inventory.empty(),
+            "missing actor fence must not consume or grant the item");
 }
 } // namespace
 
@@ -410,6 +513,8 @@ int main(int argc, char** argv) {
         PickupRollback(root);
         NonMonsterAndSlotBounds(root);
         LeaseExpiresDuringTransaction(root);
+        LeaseExpiresAfterSequenceUpdate(root);
+        ActorFenceRequiredByDefault(root);
         std::printf("world_store_adversarial_tests: %d checks passed\n", checks);
         return 0;
     } catch (const std::exception& error) {

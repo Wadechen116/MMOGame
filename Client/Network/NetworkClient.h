@@ -10,6 +10,8 @@
 #include <thread>
 #include <atomic>
 #include <string>
+#include <algorithm>
+#include <climits>
 
 class NetworkClient
 {
@@ -87,20 +89,20 @@ public:
     {
         if (!isConnected) return;
 
-        std::lock_guard<std::mutex> lock(sendMutex);
-        if (!sendBuffer.empty())
+        bool sendFailed = false;
         {
-            int sent = ::send(socket, sendBuffer.data(), sendBuffer.size(), 0);
-            if (sent > 0)
+            std::lock_guard<std::mutex> lock(sendMutex);
+            if (!sendBuffer.empty())
             {
-                sendBuffer.erase(sendBuffer.begin(), sendBuffer.begin() + sent);
-            }
-            else
-            {
-                Disconnect();
-                if (onDisconnect) onDisconnect();
+                const auto count = (std::min)(sendBuffer.size(),size_t(INT_MAX));
+                const int sent = ::send(socket,sendBuffer.data(),static_cast<int>(count),0);
+                if (sent > 0) sendBuffer.erase(sendBuffer.begin(),sendBuffer.begin()+sent);
+                else sendFailed = true;
             }
         }
+        // Receipt/capability callbacks may call Send(). Never hold sendMutex
+        // while dispatching received packets or joining the receive thread.
+        if (sendFailed) { Disconnect(); if (onDisconnect) onDisconnect(); return; }
 
         std::lock_guard<std::mutex> lock2(recvMutex);
         while (recvBuffer.size() >= sizeof(PacketHeader))

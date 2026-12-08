@@ -1,6 +1,9 @@
 #pragma once
 
 #include "Protocol.h"
+#include "SocialPlayerRules.h"
+#include "MotionRules.h"
+#include "PortalRules.h"
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -33,10 +36,24 @@ namespace PacketValidation
         CLIENT_PACKET(C2S_GuildInvite);
         CLIENT_PACKET(C2S_GuildKick);
         CLIENT_PACKET(C2S_GuildChat);
+        CLIENT_PACKET(C2S_GuildSetRank);
+        CLIENT_PACKET(C2S_GuildTransferLeader);
+        CLIENT_PACKET(C2S_SocialCapabilities);
+        CLIENT_PACKET(C2S_SocialReceipt);
+        CLIENT_PACKET(C2S_SocialPublish);
+        CLIENT_PACKET(C2S_MotionCapabilities);
+        CLIENT_PACKET(C2S_MoveInput);
+        CLIENT_PACKET(C2S_ActionV1);
+        CLIENT_PACKET(C2S_TimeSync);
+        CLIENT_PACKET(C2S_UsePortal);
+        CLIENT_PACKET(C2S_ClaimTransfer);
+        CLIENT_PACKET(C2S_PortalCapabilities);
+        CLIENT_PACKET(C2S_FinalizeTransfer);
 #undef CLIENT_PACKET
         case PacketType::C2S_GuildLeave:
         case PacketType::C2S_Leaderboard:
         case PacketType::C2S_Logout: size = 0; return true;
+        case PacketType::C2S_Respawn: size = 0; return true;
         case PacketType::C2S_Heartbeat: size = 1; return true;
         default: return false;
         }
@@ -92,8 +109,34 @@ namespace PacketValidation
         }
         case PacketType::C2S_GuildCreate:
             return Terminated(Read<C2S_GuildCreate>(payload).guildName);
+        case PacketType::C2S_SocialCapabilities:
+            return SocialPlayerRules::Valid(Read<C2S_SocialCapabilities>(payload));
+        case PacketType::C2S_UsePortal: return PortalRules::Valid(Read<C2S_UsePortal>(payload));
+        // Inspect binary spans directly: a typed temporary would leave an
+        // unnecessary stack copy of the bearer ticket after validation.
+        case PacketType::C2S_ClaimTransfer:
+            return PortalRules::NonzeroBytes(payload,32) && PortalRules::NonzeroBytes(payload+32,16);
+        case PacketType::C2S_PortalCapabilities: return PortalRules::Valid(Read<C2S_PortalCapabilities>(payload));
+        case PacketType::C2S_FinalizeTransfer: return PortalRules::Valid(Read<C2S_FinalizeTransfer>(payload));
+        case PacketType::C2S_SocialReceipt:
+            return SocialPlayerRules::Valid(Read<C2S_SocialReceipt>(payload));
+        case PacketType::C2S_SocialPublish:
+            return SocialPlayerRules::Valid(Read<C2S_SocialPublish>(payload));
+        case PacketType::C2S_MotionCapabilities:
+            return MotionRules::Valid(Read<C2S_MotionCapabilities>(payload));
+        case PacketType::C2S_MoveInput:
+            return MotionRules::Valid(Read<C2S_MoveInput>(payload));
+        case PacketType::C2S_ActionV1:
+            return MotionRules::Valid(Read<C2S_ActionV1>(payload));
         case PacketType::C2S_GuildChat:
             return Terminated(Read<C2S_GuildChat>(payload).message);
+        case PacketType::C2S_GuildSetRank:
+        {
+            const auto value = Read<C2S_GuildSetRank>(payload);
+            return value.memberId != 0 && value.rank <= 1;
+        }
+        case PacketType::C2S_GuildTransferLeader:
+            return Read<C2S_GuildTransferLeader>(payload).newLeaderId != 0;
         case PacketType::C2S_EnterDungeon:
             return Read<C2S_EnterDungeon>(payload).dungeonType <= 3;
         default: return true;
@@ -124,7 +167,7 @@ namespace PacketValidation
     // partial progress and the current front packet across non-blocking retries.
     template <typename Sender>
     inline bool FlushSendQueue(std::queue<std::vector<char>>& queue, std::size_t& offset, Sender sender,
-        std::size_t* allocatedBytes = nullptr)
+        std::size_t* allocatedBytes = nullptr, bool allocationCapacity = false)
     {
         while (!queue.empty())
         {
@@ -134,8 +177,9 @@ namespace PacketValidation
             {
                 if (allocatedBytes)
                 {
-                    if (*allocatedBytes < buffer.size()) return false;
-                    *allocatedBytes -= buffer.size();
+                    const auto charged = allocationCapacity ? buffer.capacity() : buffer.size();
+                    if (*allocatedBytes < charged) return false;
+                    *allocatedBytes -= charged;
                 }
                 queue.pop();
                 offset = 0;

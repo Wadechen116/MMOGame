@@ -1,8 +1,11 @@
 #include "PgWorldStore.h"
+#include "RegistrationRules.h"
 
 #include "WorldStoreCommon.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 
 namespace mmo::store {
 
@@ -10,6 +13,14 @@ using namespace detail;
 using pg::Param;
 
 namespace {
+
+Param D(double v)
+{
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%.17g", v);  // round-trips every float exactly
+    return Param::T(buf);
+}
+float F(const pg::Result& r, int row, int col) { return float(std::strtod(r.Text(row, col).c_str(), nullptr)); }
 
 constexpr const char* kNow = "(extract(epoch from clock_timestamp()) * 1000)::bigint";
 
@@ -111,6 +122,83 @@ const char* const kPgMigrations[] = {
     "  PRIMARY KEY (world_id, map_id, region_id));"
     "CREATE INDEX idx_ready_proof_owner ON region_ready_proof(owner_node, owner_boot);"
     "CREATE INDEX idx_world_regions_owner ON world_regions(owner_node, owner_boot);",
+    // v5: character leases (PgGameStore), same meaning as SQLite v5.
+    "CREATE TABLE character_leases (character_id BIGINT NOT NULL PRIMARY KEY REFERENCES characters(id) ON DELETE CASCADE,"
+    "  owner_node BIGINT NOT NULL, owner_boot BIGINT NOT NULL, epoch BIGINT NOT NULL CHECK (epoch >= 0),"
+    "  expires_db_ms BIGINT NOT NULL);"
+    "CREATE INDEX idx_character_leases_owner ON character_leases(owner_node, owner_boot);",
+    // v6: ground item positions, same meaning as SQLite v6 (taken_by = -1 is the despawn tombstone).
+    "ALTER TABLE world_ground_items ADD COLUMN x DOUBLE PRECISION NOT NULL DEFAULT 0;"
+    "ALTER TABLE world_ground_items ADD COLUMN y DOUBLE PRECISION NOT NULL DEFAULT 0;",
+    // v7: durable social chat + guild membership generation, same meaning as SQLite v7. The generation default
+    // draws from a sequence on every insert (existing rows get distinct values), never reused after leave/rejoin.
+    "CREATE SEQUENCE guild_member_generation_seq AS BIGINT MINVALUE 1 NO CYCLE;"
+    "ALTER TABLE guild_members ADD COLUMN generation BIGINT NOT NULL DEFAULT nextval('guild_member_generation_seq')"
+    "  CHECK (generation > 0);"
+    "ALTER SEQUENCE guild_member_generation_seq OWNED BY guild_members.generation;"
+    "CREATE TABLE social_messages (id BIGSERIAL PRIMARY KEY,"
+    "  world_id BIGINT NOT NULL, sender_id BIGINT NOT NULL, client_hi BIGINT NOT NULL, client_lo BIGINT NOT NULL,"
+    "  server_hi BIGINT NOT NULL CHECK (server_hi > 0), scope INTEGER NOT NULL CHECK (scope IN (1, 2)),"
+    "  target_id BIGINT NOT NULL, body BYTEA NOT NULL CHECK (octet_length(body) BETWEEN 1 AND 512),"
+    "  fingerprint BYTEA NOT NULL CHECK (octet_length(fingerprint) <= 1024),"
+    "  recipient_count INTEGER NOT NULL CHECK (recipient_count BETWEEN 0 AND 4096),"
+    "  created_db_ms BIGINT NOT NULL, expires_db_ms BIGINT NOT NULL, dedup_until_db_ms BIGINT NOT NULL,"
+    "  CONSTRAINT ux_social_messages_client UNIQUE (world_id, sender_id, client_hi, client_lo));"
+    "CREATE TABLE social_mailboxes (world_id BIGINT NOT NULL, recipient_id BIGINT NOT NULL,"
+    "  last_seq BIGINT NOT NULL DEFAULT 0 CHECK (last_seq >= 0),"
+    "  pending_count BIGINT NOT NULL DEFAULT 0 CHECK (pending_count >= 0),"
+    "  pending_bytes BIGINT NOT NULL DEFAULT 0 CHECK (pending_bytes >= 0),"
+    "  reclaimed_count BIGINT NOT NULL DEFAULT 0 CHECK (reclaimed_count >= 0),"
+    "  PRIMARY KEY (world_id, recipient_id));"
+    "CREATE TABLE social_outbox (world_id BIGINT NOT NULL, recipient_id BIGINT NOT NULL,"
+    "  message_id BIGINT NOT NULL REFERENCES social_messages(id),"
+    "  seq BIGINT NOT NULL CHECK (seq > 0), state INTEGER NOT NULL CHECK (state IN (0, 1, 2)),"
+    "  guild_id BIGINT NOT NULL DEFAULT 0, member_generation BIGINT NOT NULL DEFAULT 0,"
+    "  bytes INTEGER NOT NULL CHECK (bytes BETWEEN 1 AND 512), expires_db_ms BIGINT NOT NULL,"
+    "  PRIMARY KEY (world_id, recipient_id, message_id), UNIQUE (world_id, recipient_id, seq));"
+    "CREATE INDEX idx_social_outbox_pending ON social_outbox(world_id, recipient_id, state, seq);"
+    "CREATE INDEX idx_social_outbox_expiry ON social_outbox(state, expires_db_ms);"
+    "CREATE INDEX idx_social_messages_dedup ON social_messages(dedup_until_db_ms, id);"
+    "CREATE INDEX idx_social_outbox_message ON social_outbox(message_id, state);"
+    "CREATE TABLE social_inbox (world_id BIGINT NOT NULL, recipient_id BIGINT NOT NULL,"
+    "  server_hi BIGINT NOT NULL, server_lo BIGINT NOT NULL, seq BIGINT NOT NULL CHECK (seq > 0),"
+    "  fingerprint BYTEA NOT NULL CHECK (octet_length(fingerprint) <= 1024), accepted_db_ms BIGINT NOT NULL,"
+    "  PRIMARY KEY (world_id, recipient_id, server_hi, server_lo));"
+    "CREATE TABLE social_sender_limits (world_id BIGINT NOT NULL, sender_id BIGINT NOT NULL,"
+    "  window_start_ms BIGINT NOT NULL, publishes BIGINT NOT NULL DEFAULT 0 CHECK (publishes >= 0),"
+    "  bytes BIGINT NOT NULL DEFAULT 0 CHECK (bytes >= 0), PRIMARY KEY (world_id, sender_id, window_start_ms));",
+    // v8: durable monster HP, same meaning as SQLite v8 (hp valid only while hp_generation = generation).
+    "ALTER TABLE world_entities ADD COLUMN hp INTEGER NOT NULL DEFAULT 0 CHECK (hp >= 0),"
+    "  ADD COLUMN hp_generation BIGINT NOT NULL DEFAULT 0;",
+    // v9: durable operation ids of fenced character writes, same meaning as SQLite v9.
+    "CREATE TABLE character_applied_ops (character_id BIGINT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,"
+    "  op_id BIGINT NOT NULL, fingerprint BIGINT NOT NULL, result_data_version BIGINT NOT NULL,"
+    "  result_value BIGINT NOT NULL DEFAULT 0, applied_seq BIGINT NOT NULL CHECK (applied_seq > 0),"
+    "  applied_at_ms BIGINT NOT NULL, PRIMARY KEY (character_id, op_id));"
+    "CREATE UNIQUE INDEX ux_character_applied_ops_seq ON character_applied_ops(character_id, applied_seq);",
+    // v10: per-sender social dedup floor, same meaning as SQLite v10 (uint64 halves bit-cast into BIGINT).
+    "CREATE TABLE social_sender_dedup_floor (world_id BIGINT NOT NULL, sender_id BIGINT NOT NULL,"
+    "  floor_hi BIGINT NOT NULL DEFAULT 0, floor_lo BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (world_id, sender_id));",
+    // v11: monster position checkpoint, same meaning as SQLite v11 (valid only with the hp checkpoint of the same
+    // hp_generation; NULL = none).
+    "ALTER TABLE world_entities ADD COLUMN cx REAL, ADD COLUMN cy REAL;",
+    // v12: map-transfer handoff tickets, same meaning as SQLite v12 (hash-only; uint64 values bit-cast into BIGINT).
+    "CREATE TABLE transfer_tickets (transfer_id BYTEA PRIMARY KEY CHECK (octet_length(transfer_id) = 16),"
+    "  character_id BIGINT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,"
+    "  account_id BIGINT NOT NULL, op_id BIGINT NOT NULL, fingerprint BIGINT NOT NULL,"
+    "  source_node BIGINT NOT NULL, source_boot BIGINT NOT NULL, source_epoch BIGINT NOT NULL,"
+    "  dest_world BIGINT NOT NULL, dest_map BIGINT NOT NULL, dest_region BIGINT NOT NULL,"
+    "  result_data_version BIGINT NOT NULL,"
+    "  ticket_hash BYTEA NOT NULL CHECK (octet_length(ticket_hash) = 32),"
+    "  issued_db_ms BIGINT NOT NULL, expires_db_ms BIGINT NOT NULL,"
+    "  state SMALLINT NOT NULL DEFAULT 0 CHECK (state BETWEEN 0 AND 3),"
+    "  claim_attempt BYTEA CHECK (claim_attempt IS NULL OR octet_length(claim_attempt) = 16),"
+    "  claim_node BIGINT NOT NULL DEFAULT 0, claim_boot BIGINT NOT NULL DEFAULT 0,"
+    "  claim_epoch BIGINT NOT NULL DEFAULT 0, claimed_db_ms BIGINT NOT NULL DEFAULT 0,"
+    "  ended_db_ms BIGINT NOT NULL DEFAULT 0);"
+    "CREATE UNIQUE INDEX ux_transfer_tickets_hash ON transfer_tickets(ticket_hash);"
+    "CREATE INDEX ix_transfer_tickets_expires ON transfer_tickets(expires_db_ms);"
+    "CREATE INDEX ix_transfer_tickets_character ON transfer_tickets(character_id, state);",
 };
 constexpr int kPgLatest = int(sizeof(kPgMigrations) / sizeof(kPgMigrations[0]));
 
@@ -168,7 +256,11 @@ WErr AdvanceSeq(pg::Conn& c, const Fence& f, uint64_t expectedSeq, uint64_t seq)
                                   " AND owner_node=$5 AND owner_boot=$6 AND epoch=$7 AND committed_seq=$8 AND lease_expires_ms > ") + kNow,
                       p);
     if (!res.Ok()) return WErr::Io;
-    return res.Affected() == 1 ? WErr::Ok : WErr::ExpiredLease;
+    if (res.Affected() != 1) return WErr::ExpiredLease;
+    // UPDATE predicates precede row triggers. The final statement itself can
+    // cross the lease deadline, so validate again after all its work finishes.
+    RegionRow finalRow;
+    return CheckFence(c, f, seq, finalRow);
 }
 
 bool InsertEvent(pg::Conn& c, const RegionKey& r, uint64_t seq, uint64_t epoch, uint32_t type, const std::string& payload)
@@ -211,28 +303,71 @@ WErr IdInUse(pg::Conn& c, uint64_t world, uint64_t id, bool& used)
     return WErr::Ok;
 }
 
-// Distributed enforcement: lock the caller's node row FOR SHARE (to commit), then check registration + policy.
+// Distributed enforcement (RegistrationRules.h): node row FOR SHARE, then policy in a fresh statement.
 WErr CheckRegistration(pg::Conn& c, const NodeIdentity& who)
 {
-    // Step 1: take the node row lock (Register/SetPolicy hold it exclusively while they change node or policy).
-    auto node = c.Exec("SELECT active_boot, role, registration_epoch FROM registry_nodes WHERE node_id=$1 FOR SHARE",
-                       {Param::I(S(who.node))});
-    if (!node.Ok()) return WErr::Io;
-    if (node.Rows() != 1) return WErr::NotOwner;
-    // Step 2: read the policy in a NEW statement, after the lock wait, so a policy change committed while we
-    // waited is visible (a policy column read in the locking SELECT could predate the wait).
-    auto pol = c.Exec("SELECT enabled, authorized_role FROM registry_node_policy WHERE node_id=$1", {Param::I(S(who.node))});
-    if (!pol.Ok()) return WErr::Io;
-    if (pol.Rows() != 1) return WErr::NotOwner;
-    const bool ok = U(node.I(0, 0)) == who.boot && node.I(0, 1) == 3 /*Map*/ && node.I(0, 2) > 0 &&
-                    pol.Text(0, 0) == "t" && pol.I(0, 1) == 3;
-    return ok ? WErr::Ok : WErr::NotOwner;
+    switch (registration::CheckPg(c, who)) {
+    case registration::Check::Ok: return WErr::Ok;
+    case registration::Check::Refused: return WErr::NotOwner;
+    case registration::Check::Io: break;
+    }
+    return WErr::Io;
+}
+
+// Actor fence: locks the character's lease row (FOR UPDATE) AFTER the caller locked its characters row, then reads
+// the DB clock in a separate statement (after any lock wait). Empty fence (fixture mode) -> Ok.
+WErr CheckActorIn(pg::Conn& c, const ActorFence& a)
+{
+    if (a.Empty()) return WErr::Ok;
+    auto r = c.Exec("SELECT owner_node, owner_boot, epoch, expires_db_ms FROM character_leases WHERE character_id=$1 FOR UPDATE",
+                    {Param::I(a.characterId)});
+    if (!r.Ok()) return WErr::Io;
+    persist::lease::Row row;
+    if (r.Rows() == 1) {
+        row.exists = true;
+        row.node = U(r.I(0, 0)); row.boot = U(r.I(0, 1)); row.epoch = U(r.I(0, 2)); row.expiresDbMs = r.I(0, 3);
+    }
+    auto now = c.Exec(std::string("SELECT ") + kNow);
+    if (!now.Ok() || now.Rows() != 1) return WErr::Io;
+    return CheckActorLease(a, row, now.I(0, 0));
+}
+
+WErr CheckActorAndVersion(pg::Conn& c, const ActorFence& a, int64_t version)
+{
+    if (WErr e = CheckActorIn(c, a); e != WErr::Ok) return e;
+    if (!a.Empty() && version != a.expectedDataVersion) return WErr::ActorVersionMismatch;
+    return WErr::Ok;
 }
 
 } // namespace
 
-bool ApplyPgSchema(pg::Conn& c, std::string& error)
+registration::Check registration::CheckPg(pg::Conn& c, const NodeIdentity& who)
 {
+    // Step 1: take the node row lock (Register/SetPolicy hold it exclusively while they change node or policy).
+    auto node = c.Exec("SELECT active_boot, role, registration_epoch FROM registry_nodes WHERE node_id=$1 FOR SHARE",
+                       {Param::I(S(who.node))});
+    if (!node.Ok()) return Check::Io;
+    if (node.Rows() != 1) return Check::Refused;
+    // Step 2: read the policy in a NEW statement, after the lock wait, so a policy change committed while we
+    // waited is visible (a policy column read in the locking SELECT could predate the wait).
+    auto pol = c.Exec("SELECT enabled, authorized_role FROM registry_node_policy WHERE node_id=$1", {Param::I(S(who.node))});
+    if (!pol.Ok()) return Check::Io;
+    if (pol.Rows() != 1) return Check::Refused;
+    Snapshot snap;
+    snap.node = snap.policy = true;
+    snap.activeBoot = U(node.I(0, 0));
+    snap.role = node.I(0, 1);
+    snap.registrationEpoch = node.I(0, 2);
+    snap.enabled = pol.Text(0, 0) == "t";
+    snap.authorizedRole = pol.I(0, 1);
+    return Allowed(snap, who) ? Check::Ok : Check::Refused;
+}
+
+bool ApplyPgSchema(pg::Conn& c, std::string& error) { return ApplyPgSchemaUpTo(c, kPgLatest, error); }
+
+bool ApplyPgSchemaUpTo(pg::Conn& c, int target, std::string& error)
+{
+    if (target < 0 || target > kPgLatest) { error = "invalid target schema version"; return false; }
     pg::Tx t(c);
     if (!t.begun()) { error = c.LastError(); return false; }
     // Serialize concurrent first starts of several nodes against the same database.
@@ -250,7 +385,7 @@ bool ApplyPgSchema(pg::Conn& c, std::string& error)
         version = int(v.I(0, 0));
     }
     if (version > kPgLatest) { error = "database schema is newer than this server build"; return false; }
-    for (; version < kPgLatest; ++version) {
+    for (; version < target; ++version) {
         if (!c.Run(kPgMigrations[version]) ||
             !c.Exec("UPDATE mmo_schema_version SET version=$1", {Param::I(version + 1)}).Ok()) {
             error = c.LastError();
@@ -411,6 +546,7 @@ WResult<KillOutcome> PgWorldStore::CommitKill(const Fence& f, uint64_t expectedS
 {
     std::string fpb;
     if (WErr e = KillFp(f, k, fpb); e != WErr::Ok) return e;
+    if (WErr e = ValidateActor(k.actor, k.killerCharacterId, allowUnfencedActors_); e != WErr::Ok) return e;
     pg::Conn& c = *conn_;
     pg::Tx t(c);
     if (!t.begun()) return WErr::Io;
@@ -419,7 +555,7 @@ WResult<KillOutcome> PgWorldStore::CommitKill(const Fence& f, uint64_t expectedS
     uint64_t prevSeq = 0;
     int unusedSlot = 0;
     WErr r = LookupRequest(c, k.request, kReqKill, k.entityId, fpb, prevSeq, unusedSlot);
-    if (r == WErr::Ok) return KillOutcome{true, prevSeq};
+    if (r == WErr::Ok) return KillOutcome{true, prevSeq, 0};
     if (r != WErr::NotFound) return r;
     if (WErr e = CheckFence(c, f, expectedSeq, row); e != WErr::Ok) return e;
 
@@ -434,6 +570,13 @@ WResult<KillOutcome> PgWorldStore::CommitKill(const Fence& f, uint64_t expectedS
     const uint64_t version = U(ent.I(0, 2)) + 1;
     const uint64_t seq = expectedSeq + 1;
 
+    // Lock order: region -> entity -> characters -> character_leases (actor fence), all before any write.
+    auto cur = c.Exec("SELECT exp, gold, data_version FROM characters WHERE id=$1 FOR UPDATE", {Param::I(k.killerCharacterId)});
+    if (!cur.Ok()) return WErr::Io;
+    if (cur.Rows() == 0) return WErr::NotFound;
+    const int64_t curExp = cur.I(0, 0), curGold = cur.I(0, 1), dataVersion = cur.I(0, 2);
+    if (WErr e = CheckActorAndVersion(c, k.actor, dataVersion); e != WErr::Ok) return e;
+
     auto kill = c.Exec("INSERT INTO world_kills(world_id, entity_id, generation, killer_character_id, request_hi, request_lo, seq)"
                        " VALUES($1,$2,$3,$4,$5,$6,$7)",
                        {Param::I(S(f.region.world)), Param::I(S(k.entityId)), Param::I(S(k.generation)),
@@ -443,11 +586,8 @@ WResult<KillOutcome> PgWorldStore::CommitKill(const Fence& f, uint64_t expectedS
                 {Param::I(S(f.region.world)), Param::I(S(k.entityId)), Param::I(S(version)), Param::B(k.finalState)}).Ok())
         return WErr::Io;
 
-    auto cur = c.Exec("SELECT exp, gold FROM characters WHERE id=$1 FOR UPDATE", {Param::I(k.killerCharacterId)});
-    if (!cur.Ok()) return WErr::Io;
-    if (cur.Rows() == 0) return WErr::NotFound;
-    const int64_t exp = std::min(kMaxCharValue, cur.I(0, 0) + k.expReward);
-    const int64_t gold = std::min(kMaxCharValue, cur.I(0, 1) + k.goldReward);
+    const int64_t exp = std::min(kMaxCharValue, curExp + k.expReward);
+    const int64_t gold = std::min(kMaxCharValue, curGold + k.goldReward);
     if (!c.Exec("UPDATE characters SET exp=$2, gold=$3, data_version = data_version + 1 WHERE id=$1",
                 {Param::I(k.killerCharacterId), Param::I(exp), Param::I(gold)}).Ok())
         return WErr::Io;
@@ -456,23 +596,26 @@ WResult<KillOutcome> PgWorldStore::CommitKill(const Fence& f, uint64_t expectedS
         bool used = false;
         if (WErr e = IdInUse(c, f.region.world, d.entityId, used); e != WErr::Ok) return e;
         if (used) return WErr::Conflict;
-        auto ins = c.Exec("INSERT INTO world_ground_items(world_id, entity_id, generation, map_id, region_id, item_id, count)"
-                          " VALUES($1,$2,$3,$4,$5,$6,$7)",
+        auto ins = c.Exec("INSERT INTO world_ground_items(world_id, entity_id, generation, map_id, region_id, item_id, count, x, y)"
+                          " VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
                           {Param::I(S(f.region.world)), Param::I(S(d.entityId)), Param::I(S(d.generation)),
-                           Param::I(S(f.region.map)), Param::I(S(f.region.region)), Param::I(d.itemId), Param::I(d.count)});
+                           Param::I(S(f.region.map)), Param::I(S(f.region.region)), Param::I(d.itemId), Param::I(d.count),
+                           D(double(d.x)), D(double(d.y))});
         if (!ins.Ok()) return Fail(ins);
     }
-    if (!InsertEvent(c, f.region, seq, f.epoch, 1, k.eventPayload)) return WErr::Io;
+    if (!InsertEvent(c, f.region, seq, f.epoch, kEventKill, k.eventPayload)) return WErr::Io;
     if (!RecordRequest(c, k.request, kReqKill, k.entityId, fpb, seq, -1)) return WErr::Io;
     if (WErr e = AdvanceSeq(c, f, expectedSeq, seq); e != WErr::Ok) return e;
+    if (WErr e = CheckActorIn(c, k.actor); e != WErr::Ok) return e;  // final actor check right before COMMIT
     if (!t.Commit()) return WErr::Io;
-    return KillOutcome{false, seq};
+    return KillOutcome{false, seq, dataVersion + 1};
 }
 
 WResult<PickupOutcome> PgWorldStore::CommitPickup(const Fence& f, uint64_t expectedSeq, const PickupRequest& p)
 {
     std::string fpb;
     if (WErr e = PickupFp(f, p, fpb); e != WErr::Ok) return e;
+    if (WErr e = ValidateActor(p.actor, p.characterId, allowUnfencedActors_); e != WErr::Ok) return e;
     pg::Conn& c = *conn_;
     pg::Tx t(c);
     if (!t.begun()) return WErr::Io;
@@ -481,7 +624,7 @@ WResult<PickupOutcome> PgWorldStore::CommitPickup(const Fence& f, uint64_t expec
     uint64_t prevSeq = 0;
     int prevSlot = -1;
     WErr r = LookupRequest(c, p.request, kReqPickup, p.entityId, fpb, prevSeq, prevSlot);
-    if (r == WErr::Ok) return PickupOutcome{true, prevSeq, prevSlot};
+    if (r == WErr::Ok) return PickupOutcome{true, prevSeq, prevSlot, 0};
     if (r != WErr::NotFound) return r;
     if (WErr e = CheckFence(c, f, expectedSeq, row); e != WErr::Ok) return e;
 
@@ -495,9 +638,12 @@ WResult<PickupOutcome> PgWorldStore::CommitPickup(const Fence& f, uint64_t expec
     const int64_t itemId = item.I(0, 0), count = item.I(0, 1);
 
     // Lock the character row: serializes inventory changes for this character across all writers.
-    auto ch = c.Exec("SELECT id FROM characters WHERE id=$1 FOR UPDATE", {Param::I(p.characterId)});
+    auto ch = c.Exec("SELECT data_version FROM characters WHERE id=$1 FOR UPDATE", {Param::I(p.characterId)});
     if (!ch.Ok()) return WErr::Io;
     if (ch.Rows() == 0) return WErr::NotFound;
+    const int64_t dataVersion = ch.I(0, 0);
+    if (WErr e = CheckActorAndVersion(c, p.actor, dataVersion); e != WErr::Ok) return e;  // -> character_leases
+    if (count > kMaxStack) return WErr::InventoryFull;  // legacy row above the shared stack bound: never grant it
 
     int slot = -1;
     auto same = c.Exec("SELECT slot, count FROM inventory WHERE character_id=$1 AND item_id=$2 AND slot < $3 ORDER BY slot LIMIT 1",
@@ -531,11 +677,104 @@ WResult<PickupOutcome> PgWorldStore::CommitPickup(const Fence& f, uint64_t expec
     if (take.Affected() != 1) return WErr::AlreadyTaken;
 
     const uint64_t seq = expectedSeq + 1;
-    if (!InsertEvent(c, f.region, seq, f.epoch, 2, p.eventPayload)) return WErr::Io;
+    if (!InsertEvent(c, f.region, seq, f.epoch, kEventPickup, p.eventPayload)) return WErr::Io;
     if (!RecordRequest(c, p.request, kReqPickup, p.entityId, fpb, seq, slot)) return WErr::Io;
     if (WErr e = AdvanceSeq(c, f, expectedSeq, seq); e != WErr::Ok) return e;
+    if (WErr e = CheckActorIn(c, p.actor); e != WErr::Ok) return e;  // final actor check right before COMMIT
     if (!t.Commit()) return WErr::Io;
-    return PickupOutcome{false, seq, slot};
+    return PickupOutcome{false, seq, slot, dataVersion + 1};
+}
+
+WResult<uint64_t> PgWorldStore::ExpireGroundItems(const Fence& f, const RequestId& request, uint64_t expectedSeq,
+                                                  const std::vector<ItemKey>& items)
+{
+    std::vector<ItemKey> sorted;
+    std::string fpb;
+    if (WErr e = ExpireFp(f, items, sorted, fpb); e != WErr::Ok) return e;
+    pg::Conn& c = *conn_;
+    pg::Tx t(c);
+    if (!t.begun()) return WErr::Io;
+    // Region row FOR UPDATE first (serializes with every other writer of the region), then the request lookup.
+    RegionRow row;
+    if (WErr e = LockRegion(c, f.region, row); e != WErr::Ok) return e;
+    uint64_t prevSeq = 0;
+    int unused = 0;
+    WErr r = LookupRequest(c, request, kReqExpire, f.region.region, fpb, prevSeq, unused);
+    if (r == WErr::Ok) return prevSeq;
+    if (r != WErr::NotFound) return r;
+    if (WErr e = CheckFence(c, f, expectedSeq, row); e != WErr::Ok) return e;
+
+    std::vector<uint8_t> outcomes(sorted.size(), 0);
+    for (size_t i = 0; i < sorted.size(); i++) {
+        const ItemKey& k = sorted[i];
+        const std::vector<Param> key{Param::I(S(f.region.world)), Param::I(S(k.entityId)), Param::I(S(k.generation))};
+        auto get = c.Exec("SELECT taken_by, map_id, region_id FROM world_ground_items"
+                          " WHERE world_id=$1 AND entity_id=$2 AND generation=$3 FOR UPDATE", key);
+        if (!get.Ok()) return WErr::Io;
+        if (get.Rows() == 0) return WErr::NotFound;
+        if (U(get.I(0, 1)) != f.region.map || U(get.I(0, 2)) != f.region.region) return WErr::NotOwner;
+        const int64_t takenBy = get.I(0, 0);
+        if (takenBy != 0) {
+            outcomes[i] = takenBy == kTakenByExpired ? 2 : 1;
+            continue;
+        }
+        auto p = key;
+        p.push_back(Param::I(kTakenByExpired));
+        auto tomb = c.Exec("UPDATE world_ground_items SET taken_by=$4 WHERE world_id=$1 AND entity_id=$2 AND generation=$3"
+                           " AND taken_by=0", p);
+        if (!tomb.Ok() || tomb.Affected() != 1) return WErr::Io;
+    }
+    const uint64_t seq = expectedSeq + 1;
+    if (!InsertEvent(c, f.region, seq, f.epoch, kEventExpire, ExpirePayload(sorted, outcomes))) return WErr::Io;
+    if (!RecordRequest(c, request, kReqExpire, f.region.region, fpb, seq, -1)) return WErr::Io;
+    if (WErr e = AdvanceSeq(c, f, expectedSeq, seq); e != WErr::Ok) return e;
+    if (!t.Commit()) return WErr::Io;
+    return seq;
+}
+
+WResult<uint32_t> PgWorldStore::CheckpointMonsterHp(const Fence& f, const std::vector<MonsterHp>& batch)
+{
+    if (WErr e = ValidateHpBatch(batch); e != WErr::Ok) return e;
+    pg::Conn& c = *conn_;
+    pg::Tx t(c);
+    if (!t.begun()) return WErr::Io;
+    // Region row FOR UPDATE first (same lock order as every other world write), lease fence without a sequence
+    // precondition (a checkpoint neither reads nor advances the event sequence).
+    RegionRow row;
+    if (WErr e = LockRegion(c, f.region, row); e != WErr::Ok) return e;
+    if (WErr e = CheckFence(c, f, row.seq, row); e != WErr::Ok) return e;
+    // One statement for the whole batch: numeric array literals (no user text), bounded by kMaxHpBatch.
+    // Coordinates: validated finite, printed with 9 significant digits (exact float round trip into REAL).
+    std::string ids = "{", gens = "{", hps = "{", xs = "{", ys = "{";
+    char buf[48];
+    for (size_t i = 0; i < batch.size(); i++) {
+        const char* sep = i ? "," : "";
+        ids += sep + std::to_string(S(batch[i].entityId));
+        gens += sep + std::to_string(S(batch[i].generation));
+        hps += sep + std::to_string(batch[i].hp);
+        std::snprintf(buf, sizeof buf, "%s%.9g", sep, double(batch[i].x));
+        xs += buf;
+        std::snprintf(buf, sizeof buf, "%s%.9g", sep, double(batch[i].y));
+        ys += buf;
+    }
+    ids += "}"; gens += "}"; hps += "}"; xs += "}"; ys += "}";
+    auto p = RegionParams(f.region);
+    p.push_back(Param::T(ids));
+    p.push_back(Param::T(gens));
+    p.push_back(Param::T(hps));
+    p.push_back(Param::T(xs));
+    p.push_back(Param::T(ys));
+    auto up = c.Exec("UPDATE world_entities w SET hp = v.hp, hp_generation = v.gen, cx = v.x, cy = v.y"
+                     " FROM unnest($4::bigint[], $5::bigint[], $6::integer[], $7::real[], $8::real[]) AS v(id, gen, hp, x, y)"
+                     " WHERE w.world_id=$1 AND w.entity_id=v.id AND w.generation=v.gen AND w.alive AND w.kind=2"
+                     " AND w.map_id=$2 AND w.region_id=$3", p);
+    if (!up.Ok()) return Fail(up);
+    const uint32_t updated = uint32_t(up.Affected());
+    // Final fence with a fresh DB clock (the region row stays locked: the sequence cannot have moved).
+    RegionRow finalRow;
+    if (WErr e = CheckFence(c, f, row.seq, finalRow); e != WErr::Ok) return e;
+    if (!t.Commit()) return WErr::Io;
+    return updated;
 }
 
 WResult<RegionSnapshot> PgWorldStore::LoadRegion(const RegionKey& r)
@@ -557,17 +796,24 @@ WResult<RegionSnapshot> PgWorldStore::LoadRegion(const RegionKey& r)
         snap.lease.committedSeq = U(reg.I(0, 4));
         snap.lease.dbNowMs = reg.I(0, 5);
     }
-    auto e = c.Exec("SELECT entity_id, kind, generation, version, alive, state FROM world_entities"
+    auto e = c.Exec("SELECT entity_id, kind, generation, version, alive, state, hp, hp_generation, cx, cy FROM world_entities"
                     " WHERE world_id=$1 AND map_id=$2 AND region_id=$3 ORDER BY entity_id",
                     RegionParams(r));
     if (!e.Ok()) return WErr::Io;
-    for (int i = 0; i < e.Rows(); i++)
-        snap.entities.push_back({U(e.I(i, 0)), uint32_t(e.I(i, 1)), U(e.I(i, 2)), U(e.I(i, 3)), e.Text(i, 4) == "t", e.Bytea(i, 5)});
-    auto g = c.Exec("SELECT entity_id, generation, item_id, count FROM world_ground_items"
+    for (int i = 0; i < e.Rows(); i++) {
+        EntityState st{U(e.I(i, 0)), uint32_t(e.I(i, 1)), U(e.I(i, 2)), U(e.I(i, 3)), e.Text(i, 4) == "t", e.Bytea(i, 5)};
+        st.checkpointHp = CheckpointHpOf(st, e.I(i, 6), U(e.I(i, 7)));
+        const bool hasPos = !e.IsNull(i, 8) && !e.IsNull(i, 9);
+        CheckpointPosOf(st, hasPos, hasPos ? double(F(e, i, 8)) : 0.0, hasPos ? double(F(e, i, 9)) : 0.0);
+        snap.entities.push_back(std::move(st));
+    }
+    // taken_by = 0 only: picked-up (> 0) and expired (kTakenByExpired) items are tombstones.
+    auto g = c.Exec("SELECT entity_id, generation, item_id, count, x, y FROM world_ground_items"
                     " WHERE world_id=$1 AND map_id=$2 AND region_id=$3 AND taken_by=0 ORDER BY entity_id",
                     RegionParams(r));
     if (!g.Ok()) return WErr::Io;
-    for (int i = 0; i < g.Rows(); i++) snap.items.push_back({U(g.I(i, 0)), U(g.I(i, 1)), int32_t(g.I(i, 2)), int32_t(g.I(i, 3))});
+    for (int i = 0; i < g.Rows(); i++)
+        snap.items.push_back({U(g.I(i, 0)), U(g.I(i, 1)), int32_t(g.I(i, 2)), int32_t(g.I(i, 3)), F(g, i, 4), F(g, i, 5)});
     return snap;
 }
 
@@ -584,6 +830,31 @@ WResult<std::vector<Event>> PgWorldStore::ReadEvents(const RegionKey& r, uint64_
     std::vector<Event> out;
     for (int i = 0; i < res.Rows(); i++) out.push_back({U(res.I(i, 0)), U(res.I(i, 1)), uint32_t(res.I(i, 2)), res.Bytea(i, 3)});
     return out;
+}
+
+WResult<RegionHead> PgWorldStore::ReadRegionHead(const RegionKey& r)
+{
+    // Autocommit single statement (READ COMMITTED snapshot of one row, no FOR UPDATE/SHARE: never waits on a writer).
+    pg::Conn& c = *conn_;
+    if (!c.Idle()) return WErr::Io;
+    auto reg = c.Exec(std::string("SELECT owner_node, owner_boot, epoch, lease_expires_ms, committed_seq, ") + kNow +
+                          " FROM world_regions WHERE world_id=$1 AND map_id=$2 AND region_id=$3",
+                      RegionParams(r));
+    if (!reg.Ok()) return WErr::Io;
+    RegionHead h;
+    if (reg.Rows() == 1) {
+        h.exists = true;
+        h.owner = {U(reg.I(0, 0)), U(reg.I(0, 1))};
+        h.epoch = U(reg.I(0, 2));
+        h.leaseExpiresDbMs = reg.I(0, 3);
+        h.committedSeq = U(reg.I(0, 4));
+        h.dbNowMs = reg.I(0, 5);
+        return h;
+    }
+    auto n = c.Exec(std::string("SELECT ") + kNow, {});
+    if (!n.Ok() || n.Rows() != 1) return WErr::Io;
+    h.dbNowMs = n.I(0, 0);
+    return h;
 }
 
 } // namespace mmo::store

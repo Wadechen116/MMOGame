@@ -1,9 +1,15 @@
 #include "PersistenceService.h"
 
+#include "Crypto.h"
 #include "SqliteGameStore.h"
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <thread>
 
 namespace mmo::persist {
 
@@ -13,11 +19,109 @@ bool EqualsNoCase(const std::string& a, const std::string& b)
     return a.size() == b.size() &&
            std::equal(a.begin(), a.end(), b.begin(), [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
 }
+
+CharacterRecord IdOnly(CharacterId id) { CharacterRecord r; r.id = id; return r; }
+// FNV-1a 64 of canonical request bytes (stable across processes and platforms).
+uint64_t Fnv1a64(const std::string& b)
+{
+    uint64_t h = 1469598103934665603ULL;
+    for (unsigned char c : b) { h ^= c; h *= 1099511628211ULL; }
+    return h;
+}
+void PutU64(std::string& out, uint64_t v) { for (int i = 0; i < 8; i++) out.push_back(char((v >> (8 * i)) & 0xff)); }
+void PutI(std::string& out, int64_t v) { uint64_t u; std::memcpy(&u, &v, sizeof u); PutU64(out, u); }
+void PutF(std::string& out, float v) { uint32_t u; std::memcpy(&u, &v, sizeof u); PutU64(out, u); }
+void PutS(std::string& out, const std::string& s) { PutU64(out, s.size()); out += s; }
+// Canonical bytes of one fenced request: kind, every field the write depends on, in a fixed order.
+std::string Canonical(Reply::Kind kind, const CharacterRecord& r, GuildId g, const std::string& text, int64_t a, int64_t b)
+{
+    std::string o;
+    PutI(o, int64_t(kind));
+    PutI(o, r.id); PutI(o, r.level); PutI(o, r.exp); PutI(o, r.hp); PutI(o, r.mp); PutI(o, r.gold); PutI(o, r.mapId);
+    PutF(o, r.x); PutF(o, r.y); PutI(o, r.str); PutI(o, r.dex); PutI(o, r.intel); PutI(o, r.vit); PutI(o, r.dataVersion);
+    PutU64(o, r.inventory.size());
+    for (const auto& it : r.inventory) { PutI(o, it.slot); PutI(o, it.itemId); PutI(o, it.count); }
+    PutU64(o, r.equipment.size());
+    for (const auto& it : r.equipment) { PutI(o, it.equipSlot); PutI(o, it.itemId); }
+    PutI(o, g); PutS(o, text); PutI(o, a); PutI(o, b);
+    return o;
+}
 } // namespace
+
+bool PersistenceService::TryNextOp(const std::string& canonical, CharacterOp& out)
+{
+    // Low 32 bits run 1..2^32-1 and never wrap: a wrapped counter would reuse op ids of this process, and a reused
+    // id with an equal fingerprint would be answered as AlreadyApplied without writing.
+    if (opSeq_ == UINT32_MAX) return false;
+    if (opHigh_ == 0) {
+        std::random_device rd;
+        uint32_t hi = 0;
+        while (hi == 0) hi = uint32_t(rd()) ^ uint32_t(cfg_.node.boot);
+        opHigh_ = uint64_t(hi) << 32;
+    }
+    CharacterOp op;
+    op.opId = opHigh_ | uint64_t(++opSeq_);
+    op.fingerprint = Fnv1a64(canonical);
+    out = op;
+    return true;
+}
+
+template <typename T, typename Call>
+Result<T> PersistenceService::FencedWithRetry(IGameStore& db, CharacterFence& f, const std::string& canonical, Call&& call,
+                                              bool* fenceAfterIo, CharacterOp* usedOp)
+{
+    CharacterOp op;  // ONE op per logical write; every retry reuses it unchanged
+    if (!TryNextOp(canonical, op)) {
+        // Never write without an op: refuse this request (nothing written) and let the owner fail-stop on the error.
+        if (!opIdsExhausted_.exchange(true)) {
+            std::fprintf(stderr, "[PERSIST] FATAL: CharacterOp id counter exhausted (boot=%llu): fail-stop\n",
+                         (unsigned long long)cfg_.node.boot);
+            std::fflush(stderr);
+        }
+        return Error::OpIdsExhausted;
+    }
+    if (usedOp) *usedOp = op;
+    const bool armed = db.ArmNextOp(op);       // false: store without op support -> no retry (old behaviour)
+    Result<T> r = call(f);
+    bool sawIo = false;
+    uint32_t delay = cfg_.opRetryDelayMs;
+    for (uint32_t attempt = 0; armed && r.error() == Error::Io && attempt < cfg_.opRetries; ++attempt) {
+        sawIo = true;
+        if (delay) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        delay = std::min<uint32_t>(delay * 2, 1000);
+        CharacterFence now;
+        if (FenceOf(f.characterId, now) != Error::Ok || now.epoch != f.epoch) break;  // lease loss stops retries
+        ++opRetriesDone_;
+        db.ArmNextOp(op);
+        r = call(f);
+        if (r && db.LastOpApplied().alreadyApplied) ++opReplays_;
+    }
+    if (r.error() == Error::Io) sawIo = true;
+    // A fence refusal after an Io does not prove the earlier attempt did not commit: the outcome stays unknown.
+    if (sawIo && (r.error() == Error::NotOwner || r.error() == Error::LeaseExpired)) {
+        DropLease(f.characterId);
+        if (fenceAfterIo) { *fenceAfterIo = true; return r; }
+        return Error::Io;
+    }
+    return r;
+}
 
 Result<std::unique_ptr<PersistenceService>> PersistenceService::Start(const Config& cfg)
 {
+    uint32_t margin = 0;
+    if (cfg.ticketPurgeIntervalMs != 0 && (cfg.ticketPurgeLimit < 1 || cfg.ticketPurgeLimit > kMaxTransferPurgeBatch))
+        return Error::InvalidInput;
+    if (cfg.characterLeaseTtlMs != 0) {
+        if (cfg.node.node == 0 || cfg.node.boot == 0 || cfg.characterLeaseTtlMs > kMaxCharacterLeaseTtlMs ||
+            cfg.leaseRenewMs >= cfg.characterLeaseTtlMs)
+            return Error::InvalidInput;
+        const uint64_t renew = cfg.leaseRenewMs ? cfg.leaseRenewMs : cfg.characterLeaseTtlMs / 3 + 1;
+        margin = cfg.leaseSafetyMarginMs ? cfg.leaseSafetyMarginMs : cfg.characterLeaseTtlMs / 6;
+        // The deadline must survive one renew interval with margin to spare.
+        if (margin == 0 || renew + margin >= cfg.characterLeaseTtlMs) return Error::InvalidInput;
+    }
     std::unique_ptr<PersistenceService> svc(new PersistenceService(cfg));
+    svc->marginMs_ = margin;
     std::mutex openMu;
     std::condition_variable openCv;
     bool opened = false;
@@ -60,7 +164,13 @@ bool PersistenceService::Enqueue(Request r, bool client)
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (stop_) return false;
-        if (!client) {
+        bool transferQueued = false;  // never move a later save ahead of a queued map transfer of the character
+        if (r.kind == Reply::Kind::Save)
+            for (const auto& q : queue_)
+                if ((q.kind == Reply::Kind::TransferCharacterMap || q.kind == Reply::Kind::IssueTransferTicket) &&
+                    q.rec.id == r.rec.id)
+                    transferQueued = true;
+        if (!client && !transferQueued) {
             // Coalesce: replace a still-queued save of the same character (keeps its FIFO position).
             for (auto& q : queue_) {
                 if (r.kind == Reply::Kind::Save && q.kind == Reply::Kind::Save && q.rec.id == r.rec.id) {
@@ -77,6 +187,18 @@ bool PersistenceService::Enqueue(Request r, bool client)
     }
     cv_.notify_one();
     return true;
+}
+
+bool PersistenceService::PostLookupCharacterByName(Ticket t, std::string name)
+{
+    return Enqueue(MakeRequest(Reply::Kind::LookupCharacterByName, t, std::move(name), {}), true);
+}
+
+bool PersistenceService::PostLookupCharacterNames(Ticket t, std::vector<CharacterId> ids)
+{
+    Request r = MakeRequest(Reply::Kind::LookupCharacterNames, t, {}, {});
+    r.ids = std::move(ids);
+    return Enqueue(std::move(r), true);
 }
 
 size_t PersistenceService::Inflight() const
@@ -135,6 +257,25 @@ bool PersistenceService::PostGuildLeave(Ticket t, GuildId guild, CharacterId mem
     return Enqueue(std::move(r), true);
 }
 
+bool PersistenceService::PostGuildSetRank(Ticket t, GuildId guild, CharacterId actor, CharacterId member, GuildRank rank)
+{
+    Request r = MakeRequest(Reply::Kind::GuildSetRank, t, {}, {});
+    r.guild = guild;
+    r.rec.id = actor;
+    r.target = member;
+    r.rank = rank;
+    return Enqueue(std::move(r), true);
+}
+
+bool PersistenceService::PostGuildTransferLeader(Ticket t, GuildId guild, CharacterId actor, CharacterId newLeader)
+{
+    Request r = MakeRequest(Reply::Kind::GuildTransferLeader, t, {}, {});
+    r.guild = guild;
+    r.rec.id = actor;
+    r.target = newLeader;
+    return Enqueue(std::move(r), true);
+}
+
 bool PersistenceService::PostAddGold(Ticket t, CharacterId id, int64_t delta)
 {
     Request r = MakeRequest(Reply::Kind::AddGold, t, {}, {});
@@ -148,6 +289,155 @@ bool PersistenceService::PostReload(Ticket t, CharacterId id)
     Request r = MakeRequest(Reply::Kind::Reload, t, {}, {});
     r.rec.id = id;
     return Enqueue(std::move(r), false);
+}
+
+bool PersistenceService::PostTransferCharacterMap(Ticket t, CharacterRecord rec, uint32_t targetMap, float x, float y)
+{
+    Request r = MakeRequest(Reply::Kind::TransferCharacterMap, t, {}, {});
+    r.rec = std::move(rec);
+    r.targetMap = targetMap;
+    r.x = x;
+    r.y = y;
+    return Enqueue(std::move(r), false);
+}
+
+bool PersistenceService::PostIssueTransferTicket(Ticket t, CharacterRecord rec, TransferDestination dest, float x, float y)
+{
+    Request r = MakeRequest(Reply::Kind::IssueTransferTicket, t, {}, {});
+    r.rec = std::move(rec);
+    r.dest = dest;
+    r.x = x;
+    r.y = y;
+    return Enqueue(std::move(r), false);
+}
+
+bool PersistenceService::PostClaimTransferTicket(Ticket t, std::array<uint8_t, kTransferSecretBytes> secret,
+                                                 TransferAttempt attempt, TransferDestination dest)
+{
+    Request r = MakeRequest(Reply::Kind::ClaimTransferTicket, t, {}, {});
+    r.secret = secret;
+    r.attempt = attempt;
+    r.dest = dest;
+    return Enqueue(std::move(r), true);
+}
+
+bool PersistenceService::PostFinalizeTransferClaim(Ticket t, CharacterId character, TransferId transferId, TransferAttempt attempt)
+{
+    Request r = MakeRequest(Reply::Kind::FinalizeTransferClaim, t, {}, {});
+    r.rec.id = character;
+    r.transferId = transferId;
+    r.attempt = attempt;
+    return Enqueue(std::move(r), true);
+}
+
+bool PersistenceService::PostRelease(Ticket t, CharacterId id)
+{
+    Request r = MakeRequest(Reply::Kind::Release, t, {}, {});
+    r.rec.id = id;
+    return Enqueue(std::move(r), false);
+}
+
+bool PersistenceService::PostReleaseFenced(Ticket t, CharacterId id, uint64_t epoch)
+{
+    if (epoch == 0) return false;
+    Request r = MakeRequest(Reply::Kind::Release, t, {}, {});
+    r.rec.id = id;
+    r.expectEpoch = epoch;
+    return Enqueue(std::move(r), false);
+}
+
+PersistenceService::SteadyTime PersistenceService::LocalDeadline(SteadyTime rpcStart, int64_t remainingMs, uint32_t marginMs)
+{
+    const int64_t usable = remainingMs - int64_t(marginMs);
+    return usable <= 0 ? rpcStart : rpcStart + std::chrono::milliseconds(usable);
+}
+
+bool PersistenceService::LeaseDeadlineOf(CharacterId id, LeaseDeadline& out) const
+{
+    std::lock_guard<std::mutex> lk(deadlineMu_);
+    auto it = deadlines_.find(id);
+    if (it == deadlines_.end()) return false;
+    out = it->second;
+    return true;
+}
+
+void PersistenceService::AbandonLease(CharacterId id, uint64_t epoch)
+{
+    std::lock_guard<std::mutex> lk(deadlineMu_);
+    auto it = deadlines_.find(id);
+    if (it != deadlines_.end() && it->second.epoch == epoch) deadlines_.erase(it);
+}
+
+void PersistenceService::Grant(CharacterId id, uint64_t epoch, SteadyTime rpcStart, const CharacterLease& l)
+{
+    leases_[id] = epoch;
+    std::lock_guard<std::mutex> lk(deadlineMu_);
+    deadlines_[id] = LeaseDeadline{epoch, LocalDeadline(rpcStart, l.expiresAtMs - l.dbNowMs, marginMs_)};
+}
+
+void PersistenceService::DropLease(CharacterId id)
+{
+    leases_.erase(id);
+    std::lock_guard<std::mutex> lk(deadlineMu_);
+    deadlines_.erase(id);
+}
+
+Error PersistenceService::FenceOf(CharacterId id, CharacterFence& out) const
+{
+    auto it = leases_.find(id);
+    if (it == leases_.end()) return Error::NotOwner;
+    {
+        std::lock_guard<std::mutex> lk(deadlineMu_);
+        auto d = deadlines_.find(id);
+        if (d == deadlines_.end() || d->second.epoch != it->second) return Error::NotOwner;  // abandoned
+        if (std::chrono::steady_clock::now() >= d->second.usableUntil) return Error::LeaseExpired;
+    }
+    out.characterId = id;
+    out.owner = cfg_.node;
+    out.epoch = it->second;
+    return Error::Ok;
+}
+
+void PersistenceService::RenewLeases(IGameStore& db)
+{
+    std::vector<Reply> lost;
+    std::vector<CharacterId> ids;
+    for (const auto& kv : leases_) ids.push_back(kv.first);
+    for (CharacterId id : ids) {
+        auto it = leases_.find(id);
+        CharacterFence f;
+        Error e = FenceOf(id, f);  // abandoned or locally expired: lost without a DB call
+        if (e == Error::Ok) {
+            const SteadyTime start = std::chrono::steady_clock::now();
+            Result<CharacterLease> r = Error::Io;
+            try { r = db.RenewCharacterLease(f, cfg_.characterLeaseTtlMs); } catch (...) { r = Error::Io; }
+            e = r.error();
+            if (r) {
+                // A late Ok never revives: extend only if the deadline is still ours and has not passed.
+                std::lock_guard<std::mutex> lk(deadlineMu_);
+                auto d = deadlines_.find(id);
+                if (d == deadlines_.end() || d->second.epoch != f.epoch) e = Error::NotOwner;
+                else if (std::chrono::steady_clock::now() >= d->second.usableUntil) e = Error::LeaseExpired;
+                else d->second.usableUntil = LocalDeadline(start, r.value().expiresAtMs - r.value().dbNowMs, marginMs_);
+            }
+        }
+        if (e == Error::NotOwner || e == Error::LeaseExpired || e == Error::NotFound || e == Error::Unregistered) {
+            // Lost for good (taken over, revoked, expired, or this boot is no longer the registered one):
+            // never written as owned again.
+            Reply rep;
+            rep.kind = Reply::Kind::LeaseLost;
+            rep.error = (e == Error::NotFound || e == Error::Unregistered) ? Error::NotOwner : e;
+            rep.character.id = it->first;
+            lost.push_back(std::move(rep));
+            DropLease(it->first);
+            continue;
+        }
+        // Ok, or Io (outcome unknown: try again next round; an expired lease then reports LeaseExpired)
+    }
+    if (lost.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    inflight_ += lost.size();  // unsolicited replies: DrainReplies subtracts them
+    for (auto& r : lost) replies_.push_back(std::move(r));
 }
 
 void PersistenceService::Flush()
@@ -193,16 +483,49 @@ void PersistenceService::Run(std::mutex& openMu, std::condition_variable& openCv
     }
     if (!store) return;
     IGameStore& db = *store;
+    using Clock = std::chrono::steady_clock;
+    const auto renewEvery = std::chrono::milliseconds(cfg_.leaseRenewMs ? cfg_.leaseRenewMs : cfg_.characterLeaseTtlMs / 3 + 1);
+    auto nextRenew = Clock::now() + renewEvery;
+    const bool purgeOn = cfg_.ticketPurgeIntervalMs != 0;
+    const auto purgeEvery = std::chrono::milliseconds(purgeOn ? cfg_.ticketPurgeIntervalMs : 1);
+    auto nextPurge = Clock::now() + purgeEvery;
 
     for (;;) {
+        if (LeasesOn() && Clock::now() >= nextRenew) {
+            RenewLeases(db);  // worker thread: never blocks the game tick
+            nextRenew = Clock::now() + renewEvery;
+        }
+        // Starvation bound: a pass overdue by a full extra interval runs even with requests queued.
+        if (purgeOn && Clock::now() >= nextPurge + purgeEvery) {
+            PurgeTickets(db);
+            nextPurge = Clock::now() + purgeEvery;
+        }
         Request req;
+        bool purgeDue = false;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
-            if (queue_.empty()) return;  // stop requested and fully drained
-            req = std::move(queue_.front());
-            queue_.pop_front();
-            busy_ = true;
+            const bool timed = LeasesOn() || purgeOn;
+            auto until = LeasesOn() ? nextRenew : nextPurge;
+            if (LeasesOn() && purgeOn && nextPurge < until) until = nextPurge;
+            if (timed)
+                cv_.wait_until(lk, until, [&] { return stop_ || !queue_.empty(); });
+            else
+                cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+            if (queue_.empty()) {
+                if (stop_) return;  // stop requested and fully drained
+                // Idle: low-priority purge if due (queued requests always go first), else renewal due.
+                if (!purgeOn || Clock::now() < nextPurge) continue;
+                purgeDue = true;
+            } else {
+                req = std::move(queue_.front());
+                queue_.pop_front();
+                busy_ = true;
+            }
+        }
+        if (purgeDue) {
+            PurgeTickets(db);  // not a request: Flush does not wait for it, posts are never refused by it
+            nextPurge = Clock::now() + purgeEvery;
+            continue;
         }
         Reply rep;
         try {
@@ -223,6 +546,23 @@ void PersistenceService::Run(std::mutex& openMu, std::condition_variable& openCv
     }
 }
 
+void PersistenceService::PurgeTickets(IGameStore& db)
+{
+    Error e = Error::Io;
+    size_t n = 0;
+    try {
+        auto r = db.PurgeTransferTickets(cfg_.ticketPurgeLimit);
+        e = r.error();
+        if (r) n = r.value();
+    } catch (...) {
+        e = Error::Io;
+    }
+    purgedRows_ += n;
+    if (e != Error::Ok) purgeFailures_++;
+    purgeLastError_ = e;
+    purgePasses_++;  // last: a reader seeing the new pass count also sees its rows / error
+}
+
 void PersistenceService::LoadGuild(IGameStore& store, Reply& rep, GuildId g)
 {
     auto loaded = store.LoadGuild(g);
@@ -230,6 +570,25 @@ void PersistenceService::LoadGuild(IGameStore& store, Reply& rep, GuildId g)
     // Only NotFound means absence; any other failure leaves the guild state unknown.
     if (!loaded && loaded.error() != Error::NotFound) rep.guildError = loaded.error();
     if (loaded) rep.guild = std::move(loaded.value());
+}
+
+// Legacy unfenced mode only: same rules as the fenced DAL (GameStore.h), checked from a fresh DB read. Without
+// leases there is one process and one worker, so no other guild write can interleave between check and write.
+Error PersistenceService::UnfencedGuildAdminCheck(IGameStore& store, GuildId g, CharacterId actor, CharacterId target,
+                                                  bool transfer, GuildRank rank)
+{
+    if (!transfer && rank != GuildRank::Member && rank != GuildRank::Officer) return Error::InvalidInput;
+    auto loaded = store.LoadGuild(g);
+    if (!loaded) return loaded.error();
+    const GuildRecord& rec = loaded.value();
+    bool actorLeader = false, targetMember = false;
+    for (const auto& m : rec.members) {
+        if (m.characterId == actor && m.rank == GuildRank::Leader && rec.leaderId == actor) actorLeader = true;
+        if (m.characterId == target) targetMember = true;
+    }
+    if (!actorLeader || actor == target) return Error::NotAuthorized;
+    if (!targetMember) return Error::NotInGuild;
+    return Error::Ok;
 }
 
 void PersistenceService::LoadGuildOf(IGameStore& store, Reply& rep, CharacterId c)
@@ -269,14 +628,29 @@ Reply PersistenceService::Process(IGameStore& db, Request& r)
         for (const auto& c : list.value())
             if (EqualsNoCase(c.name, r.a)) { id = c.id; break; }
         if (id == 0) {
-            auto created = db.CreateCharacter(r.account, r.a, r.classId);
+            // Leases on: create on behalf of this node, so an enforcing store refuses (Unregistered) before writing.
+            auto created = LeasesOn() ? db.CreateCharacterAs(r.account, r.a, r.classId, cfg_.node)
+                                      : db.CreateCharacter(r.account, r.a, r.classId);
             if (!created) { rep.error = created.error(); break; }
             id = created.value();
             rep.created = true;
         }
+        if (LeasesOn()) {
+            // The lease is acquired BEFORE loading: the loaded row is then the one only this process may write.
+            const SteadyTime start = std::chrono::steady_clock::now();
+            auto lease = db.AcquireCharacterLease(id, cfg_.node, cfg_.characterLeaseTtlMs);
+            if (!lease) { rep.error = lease.error(); rep.character.id = id; break; }
+            Grant(id, lease.value().epoch, start, lease.value());
+            rep.leaseEpoch = lease.value().epoch;
+        }
         auto loaded = db.LoadCharacter(id);
         rep.error = loaded.error();
-        if (!loaded) break;
+        if (!loaded) {
+            CharacterFence f;
+            if (FenceOf(id, f) == Error::Ok) db.ReleaseCharacterLease(f);  // best effort; otherwise it expires by TTL
+            DropLease(id);
+            break;
+        }
         rep.character = std::move(loaded.value());
         LoadGuildOf(db, rep, id);
         break;
@@ -285,7 +659,16 @@ Reply PersistenceService::Process(IGameStore& db, Request& r)
         rep.character.id = r.rec.id;
         rep.character.name = r.rec.name;
         rep.goldDelta = r.amount;
-        auto created = db.SaveCharacterAndCreateGuild(r.rec, r.a);  // atomic: both or neither
+        Result<GuildId> created = Error::NotOwner;
+        CharacterFence f;
+        if (!LeasesOn())
+            created = db.SaveCharacterAndCreateGuild(r.rec, r.a);  // atomic: both or neither
+        else if (Error fe = FenceOf(r.rec.id, f); fe != Error::Ok)
+            created = fe;
+        else
+            created = FencedWithRetry<GuildId>(db, f, Canonical(r.kind, r.rec, 0, r.a, r.amount, 0),
+                [&](const CharacterFence& ff) { return db.SaveCharacterAndCreateGuild(r.rec, r.a, ff); });  // fenced, atomic
+        if (created.error() == Error::NotOwner || created.error() == Error::LeaseExpired) DropLease(r.rec.id);
         rep.error = created.error();
         if (created) {
             rep.guildId = created.value();
@@ -296,14 +679,49 @@ Reply PersistenceService::Process(IGameStore& db, Request& r)
     case Reply::Kind::GuildJoin: {
         rep.character.id = r.rec.id;
         rep.guildId = r.guild;
-        rep.error = db.AddGuildMember(r.guild, r.rec.id, r.maxMembers).error();
+        CharacterFence f;
+        if (!LeasesOn()) rep.error = db.AddGuildMember(r.guild, r.rec.id, r.maxMembers).error();
+        else if (Error fe = FenceOf(r.rec.id, f); fe != Error::Ok) rep.error = fe;
+        else rep.error = FencedWithRetry<Unit>(db, f, Canonical(r.kind, IdOnly(r.rec.id), r.guild, {}, int64_t(r.maxMembers), 0),
+                 [&](const CharacterFence& ff) { return db.AddGuildMember(r.guild, r.rec.id, r.maxMembers, ff); }).error();  // the joiner is the actor
+        if (LeasesOn() && (rep.error == Error::NotOwner || rep.error == Error::LeaseExpired)) DropLease(r.rec.id);
         LoadGuild(db, rep, r.guild);
         break;
     }
     case Reply::Kind::GuildLeave: {
         rep.character.id = r.rec.id;
         rep.guildId = r.guild;
-        rep.error = db.RemoveGuildMember(r.guild, r.rec.id).error();
+        CharacterFence f;
+        if (!LeasesOn()) rep.error = db.RemoveGuildMember(r.guild, r.rec.id).error();
+        else if (Error fe = FenceOf(r.rec.id, f); fe != Error::Ok) rep.error = fe;
+        else rep.error = FencedWithRetry<Unit>(db, f, Canonical(r.kind, IdOnly(r.rec.id), r.guild, {}, 0, 0),
+                 [&](const CharacterFence& ff) { return db.RemoveGuildMember(r.guild, r.rec.id, ff); }).error();  // the leaver is the actor
+        if (LeasesOn() && (rep.error == Error::NotOwner || rep.error == Error::LeaseExpired)) DropLease(r.rec.id);
+        LoadGuild(db, rep, r.guild);
+        break;
+    }
+    case Reply::Kind::GuildSetRank:
+    case Reply::Kind::GuildTransferLeader: {
+        const bool transfer = r.kind == Reply::Kind::GuildTransferLeader;
+        rep.character.id = r.rec.id;  // the actor
+        rep.guildId = r.guild;
+        rep.target = r.target;
+        CharacterFence f;
+        if (!LeasesOn()) {
+            rep.error = UnfencedGuildAdminCheck(db, r.guild, r.rec.id, r.target, transfer, r.rank);
+            if (rep.error == Error::Ok)
+                rep.error = transfer ? db.TransferGuildLeader(r.guild, r.target).error()
+                                     : db.SetGuildRank(r.guild, r.target, r.rank).error();
+        } else if (Error fe = FenceOf(r.rec.id, f); fe != Error::Ok) {
+            rep.error = fe;
+        } else {
+            rep.error = FencedWithRetry<Unit>(db, f, Canonical(r.kind, IdOnly(r.rec.id), r.guild, {}, r.target, int64_t(r.rank)),
+                [&](const CharacterFence& ff) {
+                    return transfer ? db.TransferGuildLeader(r.guild, r.target, ff)
+                                    : db.SetGuildRank(r.guild, r.target, r.rank, ff);  // authorizes in-tx
+                }).error();
+        }
+        if (LeasesOn() && (rep.error == Error::NotOwner || rep.error == Error::LeaseExpired)) DropLease(r.rec.id);
         LoadGuild(db, rep, r.guild);
         break;
     }
@@ -336,8 +754,239 @@ Reply PersistenceService::Process(IGameStore& db, Request& r)
         rep.guild = std::move(guild.value());
         break;
     }
+    case Reply::Kind::Release: {
+        rep.character.id = r.rec.id;
+        if (r.expectEpoch != 0) {
+            auto held = leases_.find(r.rec.id);
+            if (held == leases_.end() || held->second != r.expectEpoch) { rep.error = Error::NotOwner; break; }  // not ours
+        }
+        CharacterFence f;
+        const Error fe = FenceOf(r.rec.id, f);
+        DropLease(r.rec.id);  // stop renewing even if the release outcome is unknown (then it expires)
+        if (fe == Error::Ok) rep.error = db.ReleaseCharacterLease(f).error();
+        break;
+    }
+    case Reply::Kind::LeaseLost:
+        break;  // never posted; produced by RenewLeases
+    case Reply::Kind::LookupCharacterByName:
+    case Reply::Kind::LookupCharacterNames: {
+        // Read-only: the requester is revalidated by the game thread on reply (ticket echoed unchanged).
+        bool stopping;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stopping = stop_;
+        }
+        if (r.kind == Reply::Kind::LookupCharacterByName) rep.lookupName = r.a;
+        else rep.lookupIds = r.ids;
+        if (stopping) {  // shutting down: drained without touching the DB
+            rep.error = Error::Io;
+            break;
+        }
+        if (r.kind == Reply::Kind::LookupCharacterByName) {
+            auto res = db.LookupCharacterIdByName(r.a);
+            rep.error = res.error();
+            if (res) rep.lookup = res.value();
+        } else {
+            auto res = db.LookupCharacterNames(r.ids);
+            rep.error = res.error();
+            if (res) rep.names = std::move(res.value());
+        }
+        break;
+    }
+    case Reply::Kind::TransferCharacterMap: {
+        rep.character.id = r.rec.id;
+        rep.character.name = r.rec.name;
+        rep.transferMap = r.targetMap;
+        rep.transferX = r.x;
+        rep.transferY = r.y;
+        CharacterFence f;
+        if (!LeasesOn()) {
+            // Legacy single process: no lease to release; an unfenced save of the moved record.
+            if (!ValidTransferTarget(r.targetMap, r.x, r.y)) { rep.error = Error::InvalidInput; break; }
+            CharacterRecord moved = r.rec;
+            moved.mapId = int32_t(r.targetMap);
+            moved.x = r.x;
+            moved.y = r.y;
+            rep.error = db.SaveCharacter(moved).error();
+            break;
+        }
+        if (Error fe = FenceOf(r.rec.id, f); fe != Error::Ok) {
+            rep.error = fe;  // nothing written
+            if (fe == Error::NotOwner || fe == Error::LeaseExpired) DropLease(r.rec.id);
+            break;
+        }
+        uint32_t xb = 0, yb = 0;
+        std::memcpy(&xb, &r.x, sizeof xb);
+        std::memcpy(&yb, &r.y, sizeof yb);
+        // Fingerprint: the whole record (incl. inventory, gold, data_version) + target map + exact position bits.
+        bool fenceAfterIo = false;
+        CharacterOp op;
+        auto res = FencedWithRetry<Unit>(db, f, Canonical(r.kind, r.rec, 0, {}, int64_t(r.targetMap),
+                                                          int64_t((uint64_t(xb) << 32) | yb)),
+            [&](const CharacterFence& ff) { return db.TransferCharacterMap(r.rec, ff, r.targetMap, r.x, r.y); },
+            &fenceAfterIo, &op);
+        rep.error = res.error();
+        if (res && db.LastOpApplied().alreadyApplied) rep.transferAlreadyApplied = true;
+        if (fenceAfterIo) {
+            // An earlier attempt may have committed (its release made the retry's fence stale). The only receipt is
+            // the durable op ring entry of THIS op id; the row contents are never evidence (another op can end at
+            // the same map and position).
+            auto receipt = op.Empty() ? Result<AppliedOpLookup>(Error::Io) : db.LookupAppliedOp(r.rec.id, op.opId);
+            if (!receipt) {
+                rep.error = Error::Io;  // still unknown
+            } else if (receipt.value().found) {
+                if (receipt.value().fingerprint == op.fingerprint) {
+                    rep.error = Error::Ok;
+                    rep.transferAlreadyApplied = true;
+                    ++opReplays_;
+                } else {
+                    rep.error = Error::OpConflict;
+                }
+            } else if (receipt.value().ringSize >= kAppliedOpsPerCharacter) {
+                rep.error = Error::Io;  // the receipt may have been evicted: unknown, never guessed
+            }
+            // else: never applied (no eviction happened) -> the fence error stays
+        }
+        // Released (Ok), maybe released (Io) or lost: this fence is never used again by this worker.
+        if (rep.error == Error::Ok || rep.error == Error::Io || rep.error == Error::NotOwner ||
+            rep.error == Error::LeaseExpired)
+            DropLease(r.rec.id);
+        break;
+    }
+    case Reply::Kind::IssueTransferTicket: {
+        rep.character.id = r.rec.id;
+        rep.character.name = r.rec.name;
+        rep.transferDest = r.dest;
+        rep.transferMap = r.dest.map;
+        rep.transferX = r.x;
+        rep.transferY = r.y;
+        CharacterFence f;
+        if (!LeasesOn()) { rep.error = Error::InvalidInput; break; }  // a ticket needs the fenced lease handoff
+        if (Error fe = FenceOf(r.rec.id, f); fe != Error::Ok) {
+            rep.error = fe;  // nothing written
+            if (fe == Error::NotOwner || fe == Error::LeaseExpired) DropLease(r.rec.id);
+            break;
+        }
+        // Drawn ONCE for this logical transfer; every retry below reuses them unchanged.
+        TransferTicketIssue issue;
+        std::array<uint8_t, kTransferSecretBytes> secret{};
+        try {
+            const crypto::Bytes id = crypto::RandomBytes(kTransferIdBytes);
+            const crypto::Bytes sec = crypto::RandomBytes(kTransferSecretBytes);
+            std::memcpy(issue.transferId.data(), id.data(), kTransferIdBytes);
+            std::memcpy(secret.data(), sec.data(), kTransferSecretBytes);
+            const crypto::Bytes hash = crypto::Sha256(secret.data(), secret.size());
+            std::memcpy(issue.ticketHash.data(), hash.data(), kTransferHashBytes);
+        } catch (const crypto::CryptoError&) {
+            rep.error = Error::Io;  // nothing attempted; the lease is still held
+            break;
+        }
+        issue.destination = r.dest;
+        issue.x = r.x;
+        issue.y = r.y;
+        issue.ttlMs = kTransferTicketTtlMs;
+        uint32_t xb = 0, yb = 0;
+        std::memcpy(&xb, &r.x, sizeof xb);
+        std::memcpy(&yb, &r.y, sizeof yb);
+        // Fingerprint: whole record + transfer id + ticket hash + logical destination + ttl + exact position bits.
+        std::string extra(reinterpret_cast<const char*>(issue.transferId.data()), kTransferIdBytes);
+        extra.append(reinterpret_cast<const char*>(issue.ticketHash.data()), kTransferHashBytes);
+        PutU64(extra, r.dest.world);
+        PutU64(extra, r.dest.region);
+        PutU64(extra, issue.ttlMs);
+        bool fenceAfterIo = false;
+        CharacterOp op;
+        auto res = FencedWithRetry<Unit>(db, f, Canonical(r.kind, r.rec, 0, extra, int64_t(r.dest.map),
+                                                          int64_t((uint64_t(xb) << 32) | yb)),
+            [&](const CharacterFence& ff) { return db.IssueTransferTicket(r.rec, ff, issue); }, &fenceAfterIo, &op);
+        rep.error = res.error();
+        if (res) {
+            if (db.LastOpApplied().alreadyApplied) rep.transferAlreadyApplied = true;
+            rep.transferResultVersion = db.LastOpApplied().dataVersion;
+        }
+        if (fenceAfterIo) {
+            // Exact receipt: the transfer row of THIS random id (never the character's map or position).
+            auto receipt = db.LookupTransferReceipt(issue.transferId);
+            if (!receipt) {
+                rep.error = Error::Io;  // still unknown
+            } else if (receipt.value().found) {
+                if (!op.Empty() && receipt.value().characterId == r.rec.id && receipt.value().opId == op.opId &&
+                    receipt.value().fingerprint == op.fingerprint) {
+                    rep.error = Error::Ok;
+                    rep.transferAlreadyApplied = true;
+                    rep.transferResultVersion = receipt.value().resultDataVersion;
+                    ++opReplays_;
+                } else {
+                    rep.error = Error::OpConflict;
+                }
+            }
+            // else: no row with this unique id (receipts outlive the retry window) -> never committed, fence error stays
+        }
+        if (rep.error == Error::Ok) {
+            rep.transferId = issue.transferId;
+            rep.transferSecret = secret;  // the one and only copy that leaves the worker
+        }
+        std::fill(secret.begin(), secret.end(), uint8_t(0));
+        if (rep.error == Error::Ok || rep.error == Error::Io || rep.error == Error::NotOwner ||
+            rep.error == Error::LeaseExpired)
+            DropLease(r.rec.id);
+        break;
+    }
+    case Reply::Kind::ClaimTransferTicket: {
+        rep.transferDest = r.dest;
+        if (!LeasesOn()) { rep.error = Error::InvalidInput; std::fill(r.secret.begin(), r.secret.end(), uint8_t(0)); break; }
+        TransferClaim claim;
+        claim.clientAttempt = r.attempt;
+        claim.destination = r.dest;
+        try {
+            const crypto::Bytes hash = crypto::Sha256(r.secret.data(), r.secret.size());
+            std::memcpy(claim.ticketHash.data(), hash.data(), kTransferHashBytes);
+        } catch (const crypto::CryptoError&) {
+            rep.error = Error::Io;
+        }
+        std::fill(r.secret.begin(), r.secret.end(), uint8_t(0));
+        if (rep.error != Error::Ok) break;
+        const SteadyTime start = std::chrono::steady_clock::now();
+        auto res = db.ClaimTransferTicket(claim, cfg_.node, cfg_.characterLeaseTtlMs);
+        if (!res) { rep.error = res.error(); break; }
+        const TransferClaimResult& c = res.value();
+        Grant(c.characterId, c.lease.epoch, start, c.lease);
+        rep.transferId = c.transferId;
+        rep.account = c.account;
+        rep.leaseEpoch = c.lease.epoch;
+        rep.transferAlreadyClaimed = c.alreadyClaimed;
+        auto loaded = db.LoadCharacter(c.characterId);
+        rep.error = loaded.error();
+        if (!loaded) {
+            CharacterFence f;
+            if (FenceOf(c.characterId, f) == Error::Ok) db.ReleaseCharacterLease(f);  // best effort, else TTL
+            DropLease(c.characterId);
+            rep.character.id = c.characterId;
+            break;
+        }
+        rep.character = std::move(loaded.value());
+        break;
+    }
+    case Reply::Kind::FinalizeTransferClaim: {
+        rep.character.id = r.rec.id;
+        rep.transferId = r.transferId;
+        CharacterFence f;
+        if (!LeasesOn()) rep.error = Error::InvalidInput;
+        else if (Error fe = FenceOf(r.rec.id, f); fe != Error::Ok) rep.error = fe;
+        else rep.error = db.FinalizeTransferClaim(r.transferId, r.attempt, f).error();
+        if (LeasesOn() && (rep.error == Error::NotOwner || rep.error == Error::LeaseExpired)) DropLease(r.rec.id);
+        break;
+    }
     case Reply::Kind::Save: {
-        rep.error = db.SaveCharacter(r.rec).error();
+        CharacterFence f;
+        if (!LeasesOn())
+            rep.error = db.SaveCharacter(r.rec).error();
+        else if (Error fe = FenceOf(r.rec.id, f); fe != Error::Ok)
+            rep.error = fe;  // lease lost, abandoned, past the local deadline or never held: nothing is written
+        else
+            rep.error = FencedWithRetry<Unit>(db, f, Canonical(r.kind, r.rec, 0, {}, 0, 0),
+                [&](const CharacterFence& ff) { return db.SaveCharacter(r.rec, ff); }).error();
+        if (LeasesOn() && (rep.error == Error::NotOwner || rep.error == Error::LeaseExpired)) DropLease(r.rec.id);
         rep.character.id = r.rec.id;
         rep.character.name = r.rec.name;
         break;

@@ -162,7 +162,14 @@ public:
         if (!c_.Exec("SELECT 1 FROM region_ready_proof WHERE owner_node=$1 AND owner_boot=$2"
                      " ORDER BY world_id, map_id, region_id FOR UPDATE", {P(node), P(boot)}).Ok())
             return false;
-        return c_.Exec("DELETE FROM region_ready_proof WHERE owner_node=$1 AND owner_boot=$2", {P(node), P(boot)}).Ok();
+        if (!c_.Exec("DELETE FROM region_ready_proof WHERE owner_node=$1 AND owner_boot=$2", {P(node), P(boot)}).Ok())
+            return false;
+        // Then character_leases rows (key order). No characters row is locked here: a lease row is never locked
+        // before its characters row in any transaction, and this one waits only for lease rows, so no cycle.
+        if (!c_.Exec("SELECT 1 FROM character_leases WHERE owner_node=$1 AND owner_boot=$2"
+                     " ORDER BY character_id FOR UPDATE", {P(node), P(boot)}).Ok())
+            return false;
+        return c_.Exec("UPDATE character_leases SET expires_db_ms=0 WHERE owner_node=$1 AND owner_boot=$2", {P(node), P(boot)}).Ok();
     }
     bool UpdateHeartbeat(uint64_t node, const services::Heartbeat& hb, const std::string& payload, int64_t now) override
     {

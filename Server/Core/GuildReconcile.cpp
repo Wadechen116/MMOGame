@@ -8,7 +8,9 @@ using persist::Reply;
 bool IsDefinitiveFailure(Error e)
 {
     return e == Error::NameTaken || e == Error::AlreadyInGuild || e == Error::InvalidInput || e == Error::ForeignKey ||
-        e == Error::GuildFull || e == Error::NotFound || e == Error::NotInGuild || e == Error::StaleSnapshot;
+        e == Error::GuildFull || e == Error::NotFound || e == Error::NotInGuild || e == Error::StaleSnapshot ||
+        e == Error::NotOwner || e == Error::LeaseExpired || e == Error::LeaseHeld ||  // fence refused: nothing written
+        e == Error::NotAuthorized;  // guild admin refused in-tx: nothing written
 }
 
 bool NeedsHoldAndReload(const Reply& rep)

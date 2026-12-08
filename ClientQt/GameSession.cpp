@@ -1,0 +1,705 @@
+#include "GameSession.h"
+#include <PortalRules.h>
+
+#include <QRegularExpression>
+#include <QTime>
+#include <QSet>
+#include <QRandomGenerator>
+#include <algorithm>
+#include <cmath>
+
+namespace mmo::qtclient {
+namespace {
+template<class T> bool decode(const QByteArray& bytes,T& value)
+{
+    if (bytes.size() != qsizetype(sizeof value)) return false;
+    std::memcpy(&value,bytes.constData(),sizeof value); return true;
+}
+template<size_t N> bool copy(char (&out)[N],const QString& value)
+{
+    const auto bytes = value.toUtf8();
+    if (bytes.size() >= qsizetype(N) || bytes.contains('\0')) return false;
+    std::memset(out,0,N); std::memcpy(out,bytes.constData(),size_t(bytes.size())); return true;
+}
+template<size_t N> bool text(const char (&value)[N],QString& out)
+{
+    const auto end = static_cast<const char*>(std::memchr(value,0,N));
+    if (!end) return false;
+    out = QString::fromUtf8(value,qsizetype(end-value)); return true;
+}
+bool position(float x,float y) { return std::isfinite(x) && std::isfinite(y) && std::abs(x) < 1e7f && std::abs(y) < 1e7f; }
+constexpr qsizetype MaxEntities = 16384;
+}
+GameSession::GameSession(QObject* parent) : QObject(parent)
+{
+    elapsed_.start();
+    respawnCooldown_.setSingleShot(true); respawnCooldown_.setInterval(3000);
+    respawnCooldown_.setTimerType(Qt::PreciseTimer);
+    respawnTimeout_.setSingleShot(true); respawnTimeout_.setInterval(5000);
+    connect(&respawnCooldown_,&QTimer::timeout,this,[this] { notify(Stats); });
+    connect(&respawnTimeout_,&QTimer::timeout,this,[this] {
+        respawnPending = false; notify(Stats);
+        if (isDead() && error) error(tr("No respawn response. You can try again."));
+    });
+    authTimeout_.setSingleShot(true); authTimeout_.setInterval(15000);
+    connect(&authTimeout_,&QTimer::timeout,this,[this] {
+        busy = false; wire.close(); setStatus(tr("Sign-in timed out"));
+        if (error) error(tr("Sign-in timed out. Please try again."));
+    });
+    transferDeadline_.setSingleShot(true); transferRetry_.setSingleShot(true);
+    connect(&transferDeadline_,&QTimer::timeout,this,[this] { if (transfer_.Active()) failTransfer(); });
+    connect(&transferRetry_,&QTimer::timeout,this,[this] {
+        if (!transfer_.Live(now())) { if (transfer_.Active()) failTransfer(); return; }
+        if (transfer_.State() == mmo::client::Transfer::Phase::Connecting)
+            wire.open(request_.host,request_.port,request_.transport);
+        else if (wire.isConnected()) sendTransferStep();
+        else failTransfer();
+    });
+    wire.connected = [this] {
+        if (transfer_.Active()) {
+            if (transfer_.State() != mmo::client::Transfer::Phase::Connecting || !transfer_.Live(now())) { failTransfer(); return; }
+            sendTransferStep(); return;
+        }
+        authTimeout_.start();
+        if (request_.createAccount) {
+            C2S_Register registration{};
+            if (!copy(registration.username,request_.username) || !copy(registration.password,request_.password) ||
+                !copy(registration.email,request_.email)) { protocolError(); return; }
+            setStatus(tr("Creating account…")); wire.send(PacketType::C2S_Register,registration);
+        } else sendLogin();
+    };
+    wire.disconnected = [this] {
+        if (transfer_.Active()) { transferDisconnected(); return; }
+        clearRespawnState();
+        authTimeout_.stop(); busy = inGame = socialReady = motionReady = false;
+        socialWorld = socialCharacter = 0; request_.password.clear();
+        authenticated_ = characterRequested_ = portalNegotiated_ = false;
+        setStatus(tr("Disconnected"));
+    };
+    wire.error = [this](const QString& message) {
+        if (transfer_.Active()) { transferDisconnected(); return; }
+        busy = false; authTimeout_.stop(); setStatus(tr("Connection failed")); if (error) error(message);
+    };
+    wire.packet = [this](PacketType type,const QByteArray& bytes) { receive(type,bytes); };
+}
+GameSession::~GameSession()
+{
+    clearTransfer();
+    wire.connected = {}; wire.disconnected = {}; wire.packet = {}; wire.error = {}; wire.close();
+}
+void GameSession::notify(unsigned flags) { if (changed) changed(flags); }
+void GameSession::setStatus(const QString& value) { status = value; notify(Connection); }
+void GameSession::appendChat(const QString& value)
+{
+    const auto line = QTime::currentTime().toString(QStringLiteral("HH:mm"))+QStringLiteral("  ")+value;
+    history.push_back(line); while (history.size() > 400) history.removeFirst();
+    if (chatAdded) chatAdded(line);
+}
+bool GameSession::login(const LoginRequest& request)
+{
+    static const QRegularExpression account(QStringLiteral("^[A-Za-z0-9_]{3,31}$"));
+    static const QRegularExpression character(QStringLiteral("^[A-Za-z0-9_]{2,15}$"));
+    const auto password = request.password.toUtf8();
+    if (!account.match(request.username).hasMatch() || !character.match(request.character).hasMatch() ||
+        password.size() < 6 || password.size() > 31 || password.contains('\0') || request.host.trimmed().isEmpty() ||
+        request.port == 0 || request.characterClass > 3 || request.email.toUtf8().size() > 63) {
+        if (error) error(tr("Check the account, password and character name. Passwords need 6–31 bytes."));
+        return false;
+    }
+    if (busy || inGame || transfer_.Active()) return false;
+    clearTransfer(); authenticated_ = characterRequested_ = portalNegotiated_ = false;
+    portalTransfers = 0; portalSourceMap = portalMap = 0;
+    request_ = request; request_.host = request.host.trimmed(); busy = true; socialReady = false; socialWorld = socialCharacter = 0;
+    clearRespawnState();
+    sessionId = mapId = 0; local = {}; players.clear(); monsters.clear(); items.clear(); guild = {}; rankings.clear();
+    motionReady = haveSnapshot_ = false; snapshots_ = {}; tracks_.clear(); snapshotTicks_ = 0; actionStartedAt = 0; actionSequence = 0;
+    motionAcks = motionSnapshots = actionResults = 0;
+    socialDeliveries = socialReceipts = 0;
+    inventory = {}; equipment = {}; tiles_.clear(); expectedTiles_ = expectedRankings_ = 0; history.clear(); heartbeatAcks = 0;
+    setStatus(tr("Connecting…")); wire.open(request.host.trimmed(),request.port,request.transport); return true;
+}
+void GameSession::sendLogin()
+{
+    C2S_Login login{};
+    if (!copy(login.username,request_.username) || !copy(login.password,request_.password)) { protocolError(); return; }
+    setStatus(tr("Signing in…")); wire.send(PacketType::C2S_Login,login);
+}
+void GameSession::logout()
+{
+    clearTransfer(); request_.password.clear(); authenticated_ = characterRequested_ = portalNegotiated_ = false;
+    clearRespawnState();
+    if (wire.isConnected()) wire.send(PacketType::C2S_Logout);
+    inGame = busy = false; socialReady = false; wire.close(); notify(All);
+}
+void GameSession::protocolError()
+{
+    if (transfer_.Active()) { failTransfer(); return; }
+    request_.password.clear(); authenticated_ = characterRequested_ = portalNegotiated_ = false;
+    clearRespawnState();
+    wire.close(); busy = false; inGame = false; authTimeout_.stop();
+    setStatus(tr("Connection closed")); if (error) error(tr("The server sent invalid game data."));
+}
+bool GameSession::securePortalProfile() const
+{
+    const auto& p = request_.transport;
+    return p.tls && p.routePreface && !p.caFile.isEmpty() && !p.peerName.trimmed().isEmpty() &&
+        PortalRules::Destination(p.world,uint32_t(p.map),p.region) && p.map <= 65535;
+}
+void GameSession::clearTransfer()
+{
+    transferDeadline_.stop(); transferRetry_.stop(); transfer_.Clear();
+}
+void GameSession::failTransfer()
+{
+    clearTransfer(); clearRespawnState(); authTimeout_.stop();
+    request_.password.clear(); request_.createAccount = false;
+    authenticated_ = characterRequested_ = portalNegotiated_ = false;
+    inGame = busy = socialReady = motionReady = false;
+    socialWorld = socialCharacter = 0; wire.close();
+    setStatus(tr("Please sign in again to continue.")); notify(All);
+    if (loginRequired) loginRequired();
+}
+void GameSession::transferDisconnected()
+{
+    if (!transfer_.Active()) return;
+    if (transferRetry_.isActive()) return;
+    const auto delay = wire.gatewayRetryAfterMs();
+    if (transfer_.State() == mmo::client::Transfer::Phase::Connecting && delay && transfer_.Retry(delay,now())) {
+        transferRetry_.start(int(transfer_.RetryAt()-now())); return;
+    }
+    failTransfer();
+}
+void GameSession::beginTransfer(S2C_MapTransfer& value)
+{
+    if (!inGame || !portalNegotiated_ || !securePortalProfile() || !PortalRules::Valid(value) || transfer_.Active()) {
+        mmo::client::WipeTransferBytes(&value,sizeof value); protocolError(); return;
+    }
+    std::array<uint8_t,16> attempt{};
+    for (std::size_t i = 0; i < attempt.size(); i += sizeof(quint32)) {
+        auto random = QRandomGenerator::system()->generate();
+        std::memcpy(attempt.data()+i,&random,sizeof random); mmo::client::WipeTransferBytes(&random,sizeof random);
+    }
+    const bool started = transfer_.Start(value,attempt,now());
+    mmo::client::WipeTransferBytes(attempt.data(),attempt.size()); mmo::client::WipeTransferBytes(&value,sizeof value);
+    if (!started) { protocolError(); return; }
+    portalSourceMap = mapId; portalMap = transfer_.map;
+    request_.transport.world = transfer_.world; request_.transport.map = transfer_.map; request_.transport.region = transfer_.region;
+    request_.password.clear(); request_.createAccount = false;
+    clearRespawnState(); authTimeout_.stop(); inGame = false; busy = true;
+    socialReady = motionReady = haveSnapshot_ = false; socialWorld = socialCharacter = 0;
+    portalNegotiated_ = false;
+    sessionId = mapId = 0; local = {}; players.clear(); monsters.clear(); items.clear(); guild = {}; rankings.clear();
+    motionAcks = motionSnapshots = actionResults = heartbeatAcks = 0;
+    socialDeliveries = socialReceipts = 0;
+    inventory = {}; equipment = {}; tiles_.clear(); expectedTiles_ = expectedRankings_ = 0;
+    snapshots_ = {}; tracks_.clear(); snapshotTicks_ = 0; actionStartedAt = 0; actionSequence = 0;
+    const auto current = now();
+    if (!transfer_.Live(current)) { failTransfer(); return; }
+    transferDeadline_.start(int(transfer_.Deadline()-current));
+    setStatus(tr("Changing maps…")); notify(All);
+    if (transfer_.Active()) wire.open(request_.host,request_.port,request_.transport);
+}
+void GameSession::sendTransferStep()
+{
+    if (!transfer_.Live(now()) || !wire.isConnected()) { failTransfer(); return; }
+    bool sent = false;
+    if (transfer_.State() == mmo::client::Transfer::Phase::Connecting || transfer_.State() == mmo::client::Transfer::Phase::Claiming) {
+        C2S_ClaimTransfer claim{};
+        if (transfer_.Claim(claim,now()))
+            sent = wire.send(PacketType::C2S_ClaimTransfer,QByteArray::fromRawData(reinterpret_cast<const char*>(&claim),sizeof claim));
+        mmo::client::WipeTransferBytes(&claim,sizeof claim);
+    } else if (transfer_.State() == mmo::client::Transfer::Phase::Finalizing) {
+        C2S_FinalizeTransfer finalize{};
+        if (transfer_.Finalize(finalize,now())) sent = wire.send(PacketType::C2S_FinalizeTransfer,finalize);
+        mmo::client::WipeTransferBytes(&finalize,sizeof finalize);
+    }
+    if (!sent) failTransfer();
+}
+void GameSession::transferResult(const S2C_TransferResult& result)
+{
+    using Phase = mmo::client::Transfer::Phase;
+    if (!transfer_.Active()) return; // duplicate/late result cannot enter a second world
+    if (!wire.isConnected() || !transfer_.Live(now()) || !transfer_.Correlated(result)) { failTransfer(); return; }
+    const auto status = TransferStatus(result.status);
+    if (status == TransferStatus::Claimed) {
+        const auto previous = transfer_.State();
+        if (!transfer_.Claimed(result,now())) { failTransfer(); return; }
+        if (previous == Phase::Claiming) {
+            transferRetry_.stop();
+            sessionId = result.sessionId; local.id = sessionId; local.name = request_.character;
+            local.characterClass = request_.characterClass; sendTransferStep();
+        }
+    } else if (status == TransferStatus::Complete) {
+        if (!transfer_.Complete(result,now())) failTransfer();
+        else transferRetry_.stop();
+    } else if (status == TransferStatus::RetryLater) {
+        if ((transfer_.State() != Phase::Claiming && transfer_.State() != Phase::Finalizing) ||
+            !transfer_.RetryCorrelated(result) || !transfer_.Retry(result.retryAfterMs,now())) { failTransfer(); return; }
+        transferRetry_.start(int(transfer_.RetryAt()-now()));
+    } else failTransfer();
+}
+void GameSession::enterCharacter()
+{
+    authTimeout_.stop(); busy = false; inGame = true; setStatus(tr("Connected"));
+    if (securePortalProfile() && !portalNegotiated_) {
+        portalNegotiated_ = wire.send(PacketType::C2S_PortalCapabilities,C2S_PortalCapabilities{PortalRules::Version});
+    }
+    wire.send(PacketType::C2S_SocialCapabilities,C2S_SocialCapabilities{1});
+    wire.send(PacketType::C2S_MotionCapabilities,C2S_MotionCapabilities{1}); heartbeat(); notify(All);
+}
+void GameSession::clearRespawnState()
+{
+    respawnCooldown_.stop(); respawnTimeout_.stop(); respawnPending = deathObserved_ = false;
+}
+void GameSession::respawn()
+{
+    if (!isDead() || respawnPending || respawnDelayMs()) return;
+    if (!wire.send(PacketType::C2S_Respawn)) return;
+    respawnPending = true; respawnTimeout_.start(); notify(Stats);
+}
+bool GameSession::usePortal(uint32_t portalId)
+{
+    if (!portalId || !inGame || isDead() || transfer_.Active() || !portalNegotiated_ || !securePortalProfile()) return false;
+    return wire.send(PacketType::C2S_UsePortal,C2S_UsePortal{portalId});
+}
+void GameSession::updateDeathState()
+{
+    if (isDead() && !deathObserved_) {
+        deathObserved_ = true; respawnCooldown_.start(); actionStartedAt = 0; local.motionState = 0;
+    } else if (!isDead()) clearRespawnState();
+}
+void GameSession::move(QPointF point,uint8_t direction)
+{
+    if (!inGame || local.hp <= 0 || direction > 3) return;
+    if (motionReady) {
+        const auto input = prediction_.Move({float(point.x()),float(point.y())},direction,now(),local.hp);
+        if (input) wire.send(PacketType::C2S_MoveInput,*input);
+    } else wire.send(PacketType::C2S_Move,C2S_Move{float(point.x()),float(point.y()),direction});
+}
+QPointF GameSession::movementOrigin() const
+{
+    if (!motionReady || isDead()) return local.position;
+    const auto position = prediction_.Predicted(); return {position.x,position.y};
+}
+QPointF GameSession::presentedPosition(uint8_t kind,uint32_t id,QPointF fallback) const
+{
+    if (!motionReady || (kind == 1 && id == sessionId && isDead())) return fallback;
+    if (kind == 1 && id == sessionId) {
+        const auto position = prediction_.Presented(now()); return {position.x,position.y};
+    }
+    const auto found = tracks_.constFind((quint64(kind)<<32)|id);
+    if (found == tracks_.cend() || !haveSnapshot_) return fallback;
+    const auto current = now();
+    const uint64_t estimated = snapshotTicks_*1000/tickHz_ + std::min<uint64_t>(200,current >= snapshotArrival_ ? current-snapshotArrival_ : 0);
+    const auto position = found.value().At(estimated > 100 ? estimated-100 : 0,{float(fallback.x()),float(fallback.y())});
+    return {position.x,position.y};
+}
+bool GameSession::sendAction(uint8_t kind,uint32_t skill,uint32_t target,QPointF point)
+{
+    if (!inGame || local.hp <= 0 || actionSequence == UINT32_MAX) return false;
+    const auto sequence = ++actionSequence;
+    const bool sent = wire.send(PacketType::C2S_ActionV1,C2S_ActionV1{sequence,kind,skill,target,float(point.x()),float(point.y())});
+    if (sent) actionStartedAt = now()+1;
+    return sent;
+}
+void GameSession::attack(uint32_t id)
+{
+    if (!inGame || local.hp <= 0 || !id) return;
+    if (motionReady) sendAction(1,0,id,{});
+    else if (wire.send(PacketType::C2S_Attack,C2S_Attack{id})) actionStartedAt = now()+1;
+}
+void GameSession::skill(unsigned slot,uint32_t target,QPointF point)
+{
+    if (!inGame || local.hp <= 0 || slot >= 4) return;
+    const uint32_t skill = uint32_t(local.characterClass)*4+slot+1;
+    if (motionReady) sendAction(2,skill,target,point);
+    else if (wire.send(PacketType::C2S_UseSkill,C2S_UseSkill{skill,target,float(point.x()),float(point.y())})) actionStartedAt = now()+1;
+}
+void GameSession::pickup(uint32_t id) { if (inGame && local.hp > 0 && id) wire.send(PacketType::C2S_PickupItem,C2S_PickupItem{id}); }
+void GameSession::useItem(uint32_t id) { if (inGame && local.hp > 0 && id) wire.send(PacketType::C2S_UseItem,C2S_UseItem{id,sessionId}); }
+void GameSession::equipItem(uint32_t id) { if (inGame && local.hp > 0 && id) wire.send(PacketType::C2S_EquipItem,C2S_EquipItem{id}); }
+void GameSession::joinGuild(uint32_t id) { if (inGame && local.hp > 0 && id) wire.send(PacketType::C2S_GuildJoin,C2S_GuildJoin{id}); }
+void GameSession::leaveGuild() { if (inGame && local.hp > 0) wire.send(PacketType::C2S_GuildLeave); }
+void GameSession::setGuildRank(uint32_t member,uint8_t rank)
+{ if (inGame && local.hp > 0 && member && rank <= 1) wire.send(PacketType::C2S_GuildSetRank,C2S_GuildSetRank{member,rank}); }
+void GameSession::transferGuild(uint32_t member)
+{ if (inGame && local.hp > 0 && member) wire.send(PacketType::C2S_GuildTransferLeader,C2S_GuildTransferLeader{member}); }
+bool GameSession::createGuild(const QString& name)
+{
+    C2S_GuildCreate request{}; if (!inGame || local.hp <= 0 || !copy(request.guildName,name)) return false;
+    return wire.send(PacketType::C2S_GuildCreate,request);
+}
+void GameSession::requestRankings() { if (inGame && !expectedRankings_) wire.send(PacketType::C2S_Leaderboard); }
+void GameSession::heartbeat() { wire.send(PacketType::C2S_Heartbeat,QByteArray(1,'\1')); }
+bool GameSession::chat(ChatChannel channel,const QString& message,const QString& recipient)
+{
+    if (!inGame || message.isEmpty()) return false;
+    if (socialReady && (channel == ChatChannel::Whisper || channel == ChatChannel::Guild)) {
+        C2S_SocialPublish publish{}; publish.scope = channel == ChatChannel::Whisper ? 1 : 2;
+        const auto bytes = message.toUtf8();
+        if (bytes.size() > qsizetype(sizeof publish.text) || !ChatTextRules::Valid(std::string_view(bytes.constData(),size_t(bytes.size())))) return false;
+        if (publish.scope == 1 && !copy(publish.targetName,recipient)) return false;
+        publish.textLength = uint16_t(bytes.size()); std::memcpy(publish.text,bytes.constData(),size_t(bytes.size()));
+        if (!wire.send(PacketType::C2S_SocialPublish,publish)) return false;
+        if (publish.scope == 1) appendChat(tr("To %1: %2").arg(recipient,message));
+        return true;
+    }
+    if (channel == ChatChannel::Whisper || channel == ChatChannel::Party) {
+        if (error) error(tr("This server has not enabled that chat channel."));
+        return false;
+    }
+    if (channel == ChatChannel::Guild) {
+        C2S_GuildChat chat{}; if (!copy(chat.message,message)) return false;
+        return wire.send(PacketType::C2S_GuildChat,chat);
+    }
+    C2S_Chat chat{}; chat.channel = uint8_t(channel); if (!copy(chat.message,message)) return false;
+    return wire.send(PacketType::C2S_Chat,chat);
+}
+uint8_t GameSession::tile(int x,int y) const
+{
+    if (x < 0 || y < 0 || x >= int(mapWidth) || y >= int(mapHeight)) return uint8_t(TileType::Wall);
+    const qsizetype offset = qsizetype(y)*mapWidth+x;
+    if (offset < tiles_.size()) return uint8_t(tiles_[offset]);
+    if (x == 0 || y == 0 || x == int(mapWidth)-1 || y == int(mapHeight)-1) return uint8_t(TileType::Wall);
+    if (x%20 == 0 || y%20 == 0) return uint8_t(TileType::Path);
+    if ((x*7+y*13)%37 == 0) return uint8_t(TileType::Tree);
+    if ((x*11+y*17)%53 == 0) return uint8_t(TileType::Rock);
+    if ((x*3+y*5)%71 == 0) return uint8_t(TileType::Water);
+    return uint8_t(TileType::Grass);
+}
+void GameSession::receive(PacketType type,const QByteArray& bytes)
+{
+#define READ_PACKET(T) T value{}; if (!decode(bytes,value)) { protocolError(); return; }
+    if (transfer_.Active() && type != PacketType::S2C_TransferResult && type != PacketType::S2C_HeartbeatAck &&
+        !(transfer_.State() == mmo::client::Transfer::Phase::AwaitWorld && type == PacketType::S2C_CharacterCreated)) {
+        failTransfer(); return;
+    }
+    switch (type) {
+    case PacketType::S2C_MapTransfer: {
+        READ_PACKET(S2C_MapTransfer)
+        beginTransfer(value); break;
+    }
+    case PacketType::S2C_TransferResult: {
+        READ_PACKET(S2C_TransferResult)
+        transferResult(value); break;
+    }
+    case PacketType::S2C_WrongMapHint: {
+        READ_PACKET(S2C_WrongMapHint)
+        if (!securePortalProfile() || !authenticated_ || !characterRequested_ || inGame || !PortalRules::Valid(value)) {
+            protocolError(); return;
+        }
+        request_.transport.world = value.world; request_.transport.map = value.map; request_.transport.region = value.region;
+        failTransfer(); break;
+    }
+    case PacketType::S2C_RegisterResult:
+    case PacketType::S2C_LoginResult: {
+        READ_PACKET(S2C_LoginResult)
+        QString message; if (value.success > 1 || !text(value.message,message)) { protocolError(); return; }
+        if (!value.success) {
+            request_.password.clear(); busy = false; wire.close();
+            if (error) error(message);
+            setStatus(tr("Sign-in failed")); return;
+        }
+        if (type == PacketType::S2C_RegisterResult) { sendLogin(); return; }
+        sessionId = value.accountId; local.id = sessionId; local.name = request_.character;
+        local.characterClass = request_.characterClass; request_.password.clear();
+        authenticated_ = true;
+        if (securePortalProfile()) {
+            portalNegotiated_ = wire.send(PacketType::C2S_PortalCapabilities,C2S_PortalCapabilities{PortalRules::Version});
+            if (!portalNegotiated_) { protocolError(); return; }
+        }
+        C2S_CreateCharacter character{}; copy(character.name,request_.character); character.characterClass = request_.characterClass;
+        characterRequested_ = true;
+        setStatus(tr("Entering world…")); wire.send(PacketType::C2S_CreateCharacter,character); break;
+    }
+    case PacketType::S2C_CharacterCreated: {
+        READ_PACKET(S2C_CharacterCreated)
+        if (!value.playerId || value.playerId != sessionId) { protocolError(); return; }
+        if (transfer_.Active()) {
+            if (!transfer_.Entered(value.playerId,now())) { failTransfer(); return; }
+            clearTransfer(); ++portalTransfers; authenticated_ = characterRequested_ = true;
+        } else if (inGame) break; // duplicate CharacterCreated cannot re-enter
+        enterCharacter(); break;
+    }
+    case PacketType::S2C_MapData: {
+        if (expectedTiles_) {
+            if (bytes.size() != expectedTiles_) { protocolError(); return; }
+            for (char tile : bytes) if (uint8_t(tile) > uint8_t(TileType::DungeonEntrance)) { protocolError(); return; }
+            tiles_ = bytes; expectedTiles_ = 0; notify(World); break;
+        }
+        READ_PACKET(S2C_MapData)
+        const uint64_t area = uint64_t(value.width)*value.height;
+        if (!value.width || !value.height || value.width > 8192 || value.height > 8192 ||
+            (value.tileCount && (value.tileCount != area || value.tileCount > uint32_t(WireClient::MaxFrame)))) { protocolError(); return; }
+        mapId = value.mapId; mapWidth = value.width; mapHeight = value.height; expectedTiles_ = value.tileCount;
+        tiles_.clear(); notify(World); break;
+    }
+    case PacketType::S2C_PlayerEnter: {
+        READ_PACKET(S2C_PlayerEnter)
+        Player player; player.id = value.playerId; player.level = value.level; player.characterClass = value.characterClass;
+        player.position = {value.x,value.y}; player.guildId = value.guildId;
+        if (!player.id || player.characterClass > 3 || !position(value.x,value.y) ||
+            !text(value.name,player.name) || !text(value.guildName,player.guildName)) { protocolError(); return; }
+        if (player.id == sessionId) {
+            player.hp = local.hp; player.maxHp = local.maxHp; player.mp = local.mp; player.maxMp = local.maxMp;
+            player.attack = local.attack; player.defense = local.defense; local = player;
+        } else {
+            if (!players.contains(player.id) && players.size() >= MaxEntities) { protocolError(); return; }
+            players.insert(player.id,player);
+        }
+        notify(World|Stats); break;
+    }
+    case PacketType::S2C_PlayerLeave: {
+        READ_PACKET(S2C_PlayerLeave)
+        const uint32_t id = value.playerId; players.remove(id); tracks_.remove((quint64(1)<<32)|id); notify(World); break;
+    }
+    case PacketType::S2C_PlayerMove: {
+        READ_PACKET(S2C_PlayerMove)
+        if (!position(value.x,value.y) || value.direction > 3) { protocolError(); return; }
+        const uint32_t id = value.playerId;
+        if (id == sessionId) local.position = {value.x,value.y};
+        else if (players.contains(id)) players[id].position = {value.x,value.y};
+        notify(World); break;
+    }
+    case PacketType::S2C_PlayerUpdate: {
+        READ_PACKET(S2C_PlayerUpdate)
+        if (value.maxHp <= 0 || value.maxMp < 0 || value.hp < 0 || value.mp < 0) { protocolError(); return; }
+        const uint32_t id = value.playerId;
+        Player* player = id == sessionId ? &local : players.contains(id) ? &players[id] : nullptr;
+        if (player) {
+            player->level = value.level; player->hp = value.hp; player->maxHp = value.maxHp;
+            player->mp = value.mp; player->maxMp = value.maxMp; player->attack = value.attack; player->defense = value.defense;
+        }
+        if (id == sessionId) updateDeathState();
+        notify(Stats|World); break;
+    }
+    case PacketType::S2C_PlayerRespawn: {
+        READ_PACKET(S2C_PlayerRespawn)
+        if (!inGame || !PortalRules::Valid(value) || !position(value.x,value.y) ||
+            value.x < 0.5f || value.y < 0.5f || value.x > float(mapWidth)-0.5f || value.y > float(mapHeight)-0.5f) {
+            protocolError(); return;
+        }
+        const bool self = value.playerId == sessionId;
+        Player* player = self ? &local : players.contains(value.playerId) ? &players[value.playerId] : nullptr;
+        if (!player) break; // AOI membership requires PlayerEnter metadata.
+        if (self && !isDead() && !respawnPending) break; // Late duplicate cannot rewind live prediction.
+        player->position = {value.x,value.y}; player->hp = value.hp; player->maxHp = value.maxHp;
+        player->mp = value.mp; player->maxMp = value.maxMp; player->motionState = 0;
+        tracks_.remove((quint64(1)<<32)|value.playerId);
+        if (self) {
+            clearRespawnState(); actionStartedAt = 0;
+            prediction_.Reposition({value.x,value.y},now(),float(mapWidth),float(mapHeight));
+            snapshots_.DiscardPending(); haveSnapshot_ = false; snapshotTick_ = 0; snapshotTicks_ = snapshotArrival_ = 0;
+            tracks_.clear();
+        }
+        notify(Stats|World); break;
+    }
+    case PacketType::S2C_MonsterSpawn: {
+        READ_PACKET(S2C_MonsterSpawn)
+        Monster monster; monster.id = value.monsterId; monster.type = value.monsterType; monster.level = value.level;
+        monster.position = {value.x,value.y}; monster.hp = value.hp; monster.maxHp = value.maxHp;
+        if (!monster.id || monster.type > 6 || monster.maxHp <= 0 || monster.hp < 0 || !position(value.x,value.y) ||
+            (!monsters.contains(monster.id) && monsters.size() >= MaxEntities)) { protocolError(); return; }
+        monsters.insert(monster.id,monster); notify(World); break;
+    }
+    case PacketType::S2C_MonsterDie: {
+        READ_PACKET(S2C_MonsterDie)
+        const uint32_t id = value.monsterId; monsters.remove(id); tracks_.remove((quint64(2)<<32)|id);
+        if (value.killerId == sessionId) appendChat(tr("Monster defeated · +%1 EXP, +%2 gold").arg(value.expReward).arg(value.goldReward));
+        notify(World); break;
+    }
+    case PacketType::S2C_DamageResult: {
+        READ_PACKET(S2C_DamageResult)
+        if (value.damage < 0 || value.damage > 1000000000) { protocolError(); return; }
+        const uint32_t target = value.targetId;
+        if (target == sessionId) { local.hp = std::max(0,local.hp-value.damage); updateDeathState(); }
+        else if (monsters.contains(target)) monsters[target].hp = std::max(0,monsters[target].hp-value.damage);
+        notify(Stats|World); break;
+    }
+    case PacketType::S2C_LevelUp: {
+        READ_PACKET(S2C_LevelUp)
+        if (value.playerId == sessionId) {
+            local.level = value.newLevel; local.maxHp = value.newMaxHp; local.maxMp = value.newMaxMp;
+            local.attack = value.newAttack; local.defense = value.newDefense; notify(Stats);
+        }
+        break;
+    }
+    case PacketType::S2C_ExpUpdate: {
+        READ_PACKET(S2C_ExpUpdate)
+        exp = value.currentExp; requiredExp = value.requiredExp; notify(Stats); break;
+    }
+    case PacketType::S2C_ItemDrop: {
+        READ_PACKET(S2C_ItemDrop)
+        GroundItem item; item.id = value.itemEntityId; item.itemId = value.itemId; item.rarity = value.rarity; item.position = {value.x,value.y};
+        if (!item.id || !item.itemId || item.rarity > 4 || !position(value.x,value.y) || !text(value.itemName,item.name) ||
+            (!items.contains(item.id) && items.size() >= MaxEntities)) { protocolError(); return; }
+        items.insert(item.id,item); notify(World); break;
+    }
+    case PacketType::S2C_ItemPickup: {
+        READ_PACKET(S2C_ItemPickup)
+        const uint32_t id = value.itemEntityId; items.remove(id); notify(World); break;
+    }
+    case PacketType::S2C_InventoryUpdate: {
+        READ_PACKET(S2C_InventoryUpdate)
+        const uint32_t slot = value.slotIndex;
+        InventoryItem item; item.itemId = value.itemId; item.quantity = value.quantity; item.rarity = value.rarity; item.type = value.itemType;
+        if (slot >= inventory.size() || !text(value.itemName,item.name)) { protocolError(); return; }
+        inventory[slot] = item; notify(Inventory); break;
+    }
+    case PacketType::S2C_EquipUpdate: {
+        READ_PACKET(S2C_EquipUpdate)
+        if (value.playerId != sessionId) break;
+        const uint8_t slot = value.slotIndex;
+        InventoryItem item; item.itemId = value.itemId;
+        if (slot >= equipment.size() || !text(value.itemName,item.name)) { protocolError(); return; }
+        equipment[slot] = item; notify(Inventory); break;
+    }
+    case PacketType::S2C_ChatMessage: {
+        READ_PACKET(S2C_ChatMessage)
+        QString name,message;
+        if (value.channel > 4 || !text(value.senderName,name) || !text(value.message,message)) { protocolError(); return; }
+        appendChat(tr("%1: %2").arg(name,message)); break;
+    }
+    case PacketType::S2C_GuildChat: {
+        READ_PACKET(S2C_GuildChat)
+        QString name,message;
+        if (!text(value.senderName,name) || !text(value.message,message)) { protocolError(); return; }
+        appendChat(tr("[Guild] %1: %2").arg(name,message)); break;
+    }
+    case PacketType::S2C_GuildInfo: {
+        READ_PACKET(S2C_GuildInfo)
+        if (guild.id != value.guildId) guild.members.clear();
+        guild.id = value.guildId; guild.leader = value.masterId; guild.count = value.memberCount; guild.maximum = value.maxMembers;
+        if (!text(value.guildName,guild.name) || !text(value.masterName,guild.leaderName)) { protocolError(); return; }
+        local.guildId = guild.id; local.guildName = guild.name; notify(GuildChanged|Stats); break;
+    }
+    case PacketType::S2C_GuildMemberUpdate: {
+        READ_PACKET(S2C_GuildMemberUpdate)
+        if (value.guildId != guild.id) break;
+        GuildMember member; member.id = value.memberId; member.rank = value.rank;
+        if (value.action > 1 || member.rank > 3 || !text(value.memberName,member.name)) { protocolError(); return; }
+        if (value.action == 0) {
+            if (guild.members.size() >= 4096 && !guild.members.contains(member.id)) { protocolError(); return; }
+            guild.members.insert(member.id,member);
+        } else guild.members.remove(member.id);
+        notify(GuildChanged); break;
+    }
+    case PacketType::S2C_LeaderboardData: {
+        if (bytes.size() == qsizetype(sizeof(S2C_LeaderboardData))) {
+            READ_PACKET(S2C_LeaderboardData)
+            if (value.entryCount > 50) { protocolError(); return; }
+            expectedRankings_ = value.entryCount; rankings.clear(); notify(Rankings);
+        } else {
+            READ_PACKET(LeaderboardEntry)
+            Ranking row; row.level = value.level; row.exp = value.exp;
+            if (!expectedRankings_ || !text(value.name,row.name) || !text(value.guildName,row.guild)) { protocolError(); return; }
+            --expectedRankings_; rankings.push_back(row); notify(Rankings);
+        }
+        break;
+    }
+    case PacketType::S2C_MotionReady: {
+        READ_PACKET(S2C_MotionReady)
+        if (!inGame || motionReady || !MotionRules::Valid(value)) { protocolError(); return; }
+        if (!value.version) break;
+        tickHz_ = value.tickHz; motionReady = true; tracks_.clear(); haveSnapshot_ = false; snapshots_ = {};
+        prediction_.Reset({float(local.position.x()),float(local.position.y())},now(),float(mapWidth),float(mapHeight));
+        wire.send(PacketType::C2S_TimeSync,C2S_TimeSync{uint32_t(now())}); break;
+    }
+    case PacketType::S2C_SelfAck: {
+        READ_PACKET(S2C_SelfAck)
+        const uint32_t previous = prediction_.LastAck();
+        if (!motionReady || !prediction_.Acknowledge(value,now(),local.hp)) { protocolError(); return; }
+        if (value.ackSeq <= previous) break;
+        ++motionAcks;
+        local.position = {value.x,value.y}; notify(World); break;
+    }
+    case PacketType::S2C_WorldSnapshot: {
+        if (!motionReady) { protocolError(); return; }
+        const auto result = snapshots_.Push(bytes.constData(),size_t(bytes.size()));
+        if (result == mmo::client::SnapshotAssembler::Result::Invalid) { protocolError(); return; }
+        if (result != mmo::client::SnapshotAssembler::Result::Complete) break;
+        ++motionSnapshots;
+        const uint32_t tick = snapshots_.Tick();
+        if (haveSnapshot_) snapshotTicks_ += uint32_t(tick-snapshotTick_);
+        else { haveSnapshot_ = true; snapshotTicks_ = 0; }
+        snapshotTick_ = tick; snapshotArrival_ = now();
+        QSet<uint32_t> presentMonsters;
+        for (const auto& entity : snapshots_.Batch()) {
+            const uint32_t id = entity.id;
+            if (entity.kind == 2) presentMonsters.insert(id);
+            QPointF position{qreal(entity.qx)/64.0,qreal(entity.qy)/64.0};
+            if (entity.kind == 1 && players.contains(id)) { players[id].position = position; players[id].motionState = entity.state; }
+            else if (entity.kind == 2 && monsters.contains(id)) { monsters[id].position = position; monsters[id].motionState = entity.state; }
+            else continue;  // Metadata enter/spawn defines AOI membership.
+            tracks_[mmo::client::EntityKey(entity)].Push({float(position.x()),float(position.y())},snapshotTicks_*1000/tickHz_);
+        }
+        if (snapshots_.Keyframe()) {
+            for (auto it = monsters.begin(); it != monsters.end();) {
+                if (!presentMonsters.contains(it.key())) { tracks_.remove((quint64(2)<<32)|it.key()); it = monsters.erase(it); }
+                else ++it;
+            }
+        }
+        notify(World); break;
+    }
+    case PacketType::S2C_ActionResult: {
+        READ_PACKET(S2C_ActionResult)
+        if (!motionReady || !MotionRules::Valid(value) || value.castSeq > actionSequence) { protocolError(); return; }
+        ++actionResults;
+        if (value.result && value.castSeq == actionSequence) {
+            actionStartedAt = 0;
+            static const char* reasons[] = {"","Action is cooling down.","Target is out of range.","Not enough MP.",
+                "Choose a valid target.","Your character is defeated.","Action is unavailable."};
+            appendChat(tr(reasons[value.result]));
+        }
+        break;
+    }
+    case PacketType::S2C_CombatEvent: {
+        READ_PACKET(S2C_CombatEvent)
+        if (!motionReady || !MotionRules::Valid(value)) { protocolError(); return; }
+        const uint32_t target = value.targetId;
+        if (value.attackerId == sessionId || players.contains(value.attackerId)) {
+            if (monsters.contains(target)) monsters[target].hp = value.targetHp;
+        } else if (target == sessionId) local.hp = value.targetHp;
+        else if (players.contains(target)) players[target].hp = value.targetHp;
+        notify(Stats|World); break;
+    }
+    case PacketType::S2C_TimeSync: {
+        READ_PACKET(S2C_TimeSync)
+        if (!motionReady) { protocolError(); return; }
+        break; // Client arrival/tick anchors drive presentation; never movement credit.
+    }
+    case PacketType::S2C_SocialReady: {
+        READ_PACKET(S2C_SocialReady)
+        if (!SocialPlayerRules::Valid(value)) { protocolError(); return; }
+        socialReady = value.version == 1; socialWorld = value.world; socialCharacter = value.character; notify(Connection); break;
+    }
+    case PacketType::S2C_SocialDelivery: {
+        READ_PACKET(S2C_SocialDelivery)
+        if (!socialReady || value.world != socialWorld || value.recipientCharacter != socialCharacter) break;
+        const auto seen = socialInbox_.Inspect(value);
+        if (seen == SocialInbox::Observation::Invalid || seen == SocialInbox::Observation::Conflict) { protocolError(); return; }
+        if (seen == SocialInbox::Observation::New) {
+            appendChat(tr("%1%2: %3").arg(value.scope == 2 ? tr("[Guild] ") : tr("[Whisper] "),
+                QString::fromLatin1(value.senderName),QString::fromUtf8(value.text,value.textLength)));
+            ++socialDeliveries;
+        }
+        if (!socialInbox_.RememberDisplayed(value)) break;
+        if (wire.send(PacketType::C2S_SocialReceipt,
+            C2S_SocialReceipt{value.world,value.recipientCharacter,value.serverHi,value.serverLo,value.recipientSeq})) ++socialReceipts;
+        break;
+    }
+    case PacketType::S2C_Error: {
+        READ_PACKET(S2C_Error)
+        QString message; if (!text(value.message,message)) { protocolError(); return; }
+        if (busy) { busy = false; authTimeout_.stop(); wire.close(); }
+        if (error) error(message);
+        appendChat(tr("Server: %1").arg(message)); notify(Connection); break;
+    }
+    case PacketType::S2C_HeartbeatAck:
+        if (bytes.size() != 1 || bytes[0] != '\1') { protocolError(); return; }
+        ++heartbeatAcks; break;
+    default: break; // reserved prototype events do not mutate state
+    }
+#undef READ_PACKET
+}
+} // namespace mmo::qtclient

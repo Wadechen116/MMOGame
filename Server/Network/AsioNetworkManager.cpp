@@ -4,13 +4,23 @@
 #include <asio.hpp>
 #include "AsioNetworkManager.h"
 #include "../Platform/Platform.h"
+#include "../Services/RouteOpenCodec.h"
+#ifdef MMO_HAS_GATEWAY_INGRESS
+#include <asio/ssl.hpp>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
+#endif
 
 #include <array>
+#include <algorithm>
 #include <cstdio>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <limits>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -18,10 +28,35 @@
 
 namespace mmo::net::detail {
 using Tcp = asio::ip::tcp;
+struct GatewayAuthorityState {
+    std::mutex mutex;
+    mmo::net::GatewayAuthoritySnapshot snapshot;
+};
+bool ValidIngress(const mmo::net::GatewayIngressConfig& config)
+{
+    if (!config.localNode || !config.localBoot || config.localBoot > uint64_t(INT64_MAX) ||
+        config.caFile.empty() || config.certificateFile.empty() || config.privateKeyFile.empty() ||
+        config.allowedGateways.empty() || config.allowedGateways.size() > 256 ||
+        !config.handshakeTimeoutMs || config.handshakeTimeoutMs > 60000 ||
+        !config.maxHandshakes || config.maxHandshakes > 4096) return false;
+    std::set<uint64_t> nodes;
+    for (const auto& peer : config.allowedGateways)
+        if (!peer.node || peer.node == config.localNode || !peer.boot || peer.boot > uint64_t(INT64_MAX) ||
+            !nodes.insert(peer.node).second) return false;
+    return true;
+}
+#ifdef MMO_HAS_GATEWAY_INGRESS
+using TlsStream = asio::ssl::stream<Tcp::socket&>;
+constexpr unsigned int GatewayHostFlags = X509_CHECK_FLAG_NO_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT;
+std::string NodeName(uint64_t node) { return "node" + std::to_string(node) + ".mmo.internal"; }
+#endif
 
 struct SessionState;
 struct SessionData
 {
+    // Set exactly once by Admit before sessions publication; never upgraded by
+    // authentication, player bytes, or subsequent authority snapshots.
+    mmo::net::IngressSecurity ingressSecurity = mmo::net::IngressSecurity::Unknown;
     std::weak_ptr<TransportCore> owner;
     std::atomic<bool> authenticated{false};
     std::atomic<bool> peerReadEnded{false};
@@ -33,6 +68,9 @@ struct SessionData
     // Guarded by the owner's event mutex; includes events not yet consumed by Update.
     size_t pendingEvents = 0;
     size_t pendingEventBytes = 0;
+    // Immutable after publication in sessions; game callbacks revalidate this
+    // tuple against the same snapshot as the IO owner, including its deadline.
+    std::optional<mmo::services::RouteOpenRequest> gatewayRoute;
     // Owner/game-thread fields; never accessed by IO handlers.
     bool connectNotified = false;
     bool disconnectNotified = false;
@@ -51,6 +89,14 @@ struct SessionState
     bool hasPartialFrame = false;
     bool closed = false;
     bool writing = false;
+    bool admitted = false, ingressPending = false;
+#ifdef MMO_HAS_GATEWAY_INGRESS
+    std::unique_ptr<TlsStream> tls;
+    uint64_t peerNode = 0;
+    mmo::services::RouteOpenRequest route;
+    mmo::services::RouteOpenRequestRecord routeInput{};
+    mmo::services::RouteOpenReplyRecord routeOutput{};
+#endif
 };
 
 struct Event
@@ -63,10 +109,18 @@ struct Event
 
 struct TransportCore : std::enable_shared_from_this<TransportCore>
 {
-    explicit TransportCore(AsioNetworkManager::Config limits)
-        : config(limits), work(asio::make_work_guard(io)), acceptor(io), timer(io) {}
+    TransportCore(AsioNetworkManager::Config limits, std::optional<mmo::net::GatewayIngressConfig> gateway,
+                  std::shared_ptr<GatewayAuthorityState> authorityState)
+        : config(limits), ingress(std::move(gateway)), authority(std::move(authorityState)),
+          work(asio::make_work_guard(io)), acceptor(io), timer(io) {}
 
     const AsioNetworkManager::Config config;
+    const std::optional<mmo::net::GatewayIngressConfig> ingress;
+    std::shared_ptr<GatewayAuthorityState> authority;
+    std::atomic<size_t> handshakes{0}; // unfinished TLS and RouteOpen share the same quota
+#ifdef MMO_HAS_GATEWAY_INGRESS
+    std::unique_ptr<asio::ssl::context> tlsContext;
+#endif
     asio::io_context io;
     asio::executor_work_guard<asio::io_context::executor_type> work;
     Tcp::acceptor acceptor;
@@ -98,6 +152,29 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
             !config.maxSessionEvents || !config.maxSessionEventBytes || !config.maxQueuedSendBytes ||
             !config.timerIntervalMs || !config.loginTimeoutMs || !config.idleTimeoutMs || !config.partialFrameTimeoutMs)
             return false;
+        if (ingress)
+        {
+            if (!ValidIngress(*ingress)) return false;
+#ifdef MMO_HAS_GATEWAY_INGRESS
+            try {
+                tlsContext = std::make_unique<asio::ssl::context>(asio::ssl::context::tls);
+                auto& context = *tlsContext;
+                if (SSL_CTX_set_min_proto_version(context.native_handle(), TLS1_2_VERSION) != 1) return false;
+                context.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_compression);
+                context.set_verify_mode(asio::ssl::verify_peer | asio::ssl::verify_fail_if_no_peer_cert);
+                context.load_verify_file(ingress->caFile);
+                context.use_certificate_chain_file(ingress->certificateFile);
+                context.set_password_callback([](size_t, asio::ssl::context::password_purpose) { return std::string{}; });
+                context.use_private_key_file(ingress->privateKeyFile, asio::ssl::context::pem);
+                if (SSL_CTX_check_private_key(context.native_handle()) != 1) return false;
+                const auto name = NodeName(ingress->localNode);
+                if (X509_check_host(SSL_CTX_get0_certificate(context.native_handle()), name.c_str(), name.size(),
+                                    GatewayHostFlags, nullptr) != 1) return false;
+            } catch (...) { return false; }
+#else
+            return false;
+#endif
+        }
         asio::error_code error;
         acceptor.open(Tcp::v4(), error);
         if (error) return false;
@@ -138,6 +215,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
             if (!error)
             {
                 if (NetworkPolicy::CanAcceptSession(self->states.size(), self->config.maxConnections) &&
+                    (!self->ingress || self->handshakes < self->ingress->maxHandshakes) &&
                     self->nextSessionId <= (std::numeric_limits<uint32_t>::max)())
                 {
                     asio::error_code optionError;
@@ -156,17 +234,137 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
                     state->acceptedAt = mmo::platform::NowMs();
                     session->lastHeartbeat = state->acceptedAt;
                     self->states.emplace(session->sessionId, state);
-                    {
-                        std::lock_guard<std::mutex> lock(self->sessionsMutex);
-                        self->sessions.emplace(session->sessionId, session);
-                    }
-                    self->SignalActivity();
-                    self->Read(state);
+                    if (self->ingress) {
+                        state->ingressPending = true;
+                        ++self->handshakes;
+#ifdef MMO_HAS_GATEWAY_INGRESS
+                        self->BeginGateway(state);
+#endif
+                    } else self->Admit(state);
                 }
                 // Rejected sockets are destroyed here on the IO thread.
             }
             if (self->running) self->Accept();
         });
+    }
+
+    void Admit(const std::shared_ptr<SessionState>& state)
+    {
+        if (state->closed || !running) { Close(state); return; }
+        if (state->admitted) return;
+        if (state->ingressPending) { state->ingressPending = false; --handshakes; }
+        state->admitted = true;
+        auto& data = *state->session->data_;
+        auto security = mmo::net::IngressSecurity::Plaintext;
+#ifdef MMO_HAS_GATEWAY_INGRESS
+        if (state->tls) {
+            data.gatewayRoute = state->route;
+            if (state->route.version == mmo::services::RouteOpenAssuranceVersion && state->route.frontendTls)
+                security = mmo::net::IngressSecurity::FrontendTlsAttested;
+        }
+#endif
+        data.ingressSecurity = security;
+        {
+            std::lock_guard<std::mutex> lock(sessionsMutex);
+            sessions.emplace(state->session->sessionId, state->session);
+        }
+        SignalActivity();
+        Read(state);
+    }
+
+#ifdef MMO_HAS_GATEWAY_INGRESS
+    mmo::services::RouteOpenStatus CheckGateway(const std::shared_ptr<SessionState>& state)
+    {
+        using namespace mmo::services;
+        const auto& request = state->route;
+        if (!ingress || request.gatewayNode != state->peerNode) return RouteOpenStatus::Refused;
+        if (state->ingressPending && NetworkPolicy::DeadlineElapsed(mmo::platform::NowMs(),
+                state->acceptedAt, ingress->handshakeTimeoutMs)) return RouteOpenStatus::Unavailable;
+        const auto found = std::find_if(ingress->allowedGateways.begin(), ingress->allowedGateways.end(),
+            [&](const auto& peer) { return peer.node == request.gatewayNode && peer.boot == request.gatewayBoot; });
+        if (found == ingress->allowedGateways.end()) return RouteOpenStatus::Refused;
+        if (request.ownerNode != ingress->localNode || request.ownerBoot != ingress->localBoot)
+            return RouteOpenStatus::NotOwner;
+        std::lock_guard<std::mutex> lock(authority->mutex);
+        const auto& current = authority->snapshot;
+        if (!current.ready || mmo::platform::NowMs() >= current.validUntilMs) return RouteOpenStatus::Unavailable;
+        if (request.ownerNode != current.ownerNode || request.ownerBoot != current.ownerBoot ||
+            request.ownerEpoch != current.ownerEpoch || request.region.world != current.region.world ||
+            request.region.map != current.region.map || request.region.region != current.region.region)
+            return RouteOpenStatus::NotOwner;
+        return RouteOpenStatus::Ok;
+    }
+
+    void BeginGateway(const std::shared_ptr<SessionState>& state)
+    {
+        state->tls = std::make_unique<TlsStream>(state->socket, *tlsContext);
+        const auto weak = weak_from_this();
+        state->tls->async_handshake(asio::ssl::stream_base::server, [weak, state](const asio::error_code& error) {
+            const auto self = weak.lock();
+            if (!self) return;
+            if (state->closed || !self->running || error ||
+                SSL_get_verify_result(state->tls->native_handle()) != X509_V_OK) { self->Close(state); return; }
+            std::unique_ptr<X509, decltype(&X509_free)> certificate(
+                SSL_get1_peer_certificate(state->tls->native_handle()), X509_free);
+            if (!certificate) { self->Close(state); return; }
+            for (const auto& peer : self->ingress->allowedGateways) {
+                const auto name = NodeName(peer.node);
+                const int matched = X509_check_host(certificate.get(), name.c_str(), name.size(), GatewayHostFlags, nullptr);
+                if (matched < 0 || (matched == 1 && state->peerNode)) { self->Close(state); return; }
+                if (matched == 1) state->peerNode = peer.node;
+            }
+            if (!state->peerNode) { self->Close(state); return; }
+            self->ReadGateway(state);
+        });
+    }
+
+    void ReadGateway(const std::shared_ptr<SessionState>& state)
+    {
+        const auto weak = weak_from_this();
+        asio::async_read(*state->tls, asio::buffer(state->routeInput),
+            [weak, state](const asio::error_code& error, size_t) {
+                using namespace mmo::services;
+                const auto self = weak.lock();
+                if (!self) return;
+                if (state->closed || !self->running || error ||
+                    !DecodeRouteOpenRequest(state->routeInput, state->route)) { self->Close(state); return; }
+                const auto status = self->CheckGateway(state);
+                state->routeOutput = EncodeRouteOpenReply(RouteOpenReply{state->route, status});
+                asio::async_write(*state->tls, asio::buffer(state->routeOutput),
+                    [weak, state, status](const asio::error_code& writeError, size_t) {
+                        const auto owner = weak.lock();
+                        if (!owner) return;
+                        // Recheck after the potentially blocked final write, before callbacks or player bytes.
+                        if (state->closed || !owner->running || writeError || status != RouteOpenStatus::Ok ||
+                            owner->CheckGateway(state) != RouteOpenStatus::Ok) { owner->Close(state); return; }
+                        owner->Admit(state);
+                    });
+            });
+    }
+#endif
+
+    bool AuthorityCurrent(const std::shared_ptr<SessionState>& state)
+    {
+#ifdef MMO_HAS_GATEWAY_INGRESS
+        if (state->tls && state->admitted && CheckGateway(state) != mmo::services::RouteOpenStatus::Ok) {
+            Close(state); return false;
+        }
+#else
+        static_cast<void>(state);
+#endif
+        return true;
+    }
+
+    bool CanDispatch(const std::shared_ptr<AsioNetworkSession>& session) const
+    {
+        const auto& route = session->data_->gatewayRoute;
+        if (!route) return !ingress;
+        std::lock_guard<std::mutex> lock(authority->mutex);
+        const auto& current = authority->snapshot;
+        return current.ready && mmo::platform::NowMs() < current.validUntilMs &&
+            route->ownerNode == current.ownerNode && route->ownerBoot == current.ownerBoot &&
+            route->ownerEpoch == current.ownerEpoch && route->region.world == current.region.world &&
+            route->region.map == current.region.map && route->region.region == current.region.region;
     }
 
     bool EnqueuePacket(const std::shared_ptr<AsioNetworkSession>& session, PacketType type,
@@ -191,13 +389,12 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
 
     void Read(const std::shared_ptr<SessionState>& state)
     {
-        if (state->closed || !running || !state->session->IsLive()) { Close(state); return; }
+        if (state->closed || !running || !state->session->IsLive() || !AuthorityCurrent(state)) { Close(state); return; }
         const auto weak = weak_from_this();
-        state->socket.async_read_some(asio::buffer(state->readBuffer),
-            [weak, state](const asio::error_code& error, size_t count) {
+        auto complete = [weak, state](const asio::error_code& error, size_t count) {
                 const auto self = weak.lock();
                 if (!self) return;
-                if (state->closed || !self->running || !state->session->IsLive()) { self->Close(state); return; }
+                if (state->closed || !self->running || !state->session->IsLive() || !self->AuthorityCurrent(state)) { self->Close(state); return; }
                 if (count)
                 {
                     state->partial.insert(state->partial.end(), state->readBuffer.data(), state->readBuffer.data() + count);
@@ -237,18 +434,24 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
                     return;
                 }
                 self->Read(state);
-            });
+            };
+#ifdef MMO_HAS_GATEWAY_INGRESS
+        if (state->tls) state->tls->async_read_some(asio::buffer(state->readBuffer), std::move(complete));
+        else
+#endif
+            state->socket.async_read_some(asio::buffer(state->readBuffer), std::move(complete));
     }
 
     void Write(const std::shared_ptr<SessionState>& state)
     {
-        if (state->closed || !state->session->IsLive()) { Close(state); return; }
+        if (state->closed || !state->session->IsLive() || !AuthorityCurrent(state)) { Close(state); return; }
         if (state->writing) return;
         struct Batch
         {
             std::vector<std::shared_ptr<std::vector<char>>> buffers;
             std::vector<asio::const_buffer> views;
             size_t bytes = 0;
+            size_t chargedBytes = 0;
         };
         auto batch = std::make_shared<Batch>();
         batch->buffers.reserve(64);
@@ -264,6 +467,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
                 const auto& next = data->outgoing.front();
                 if (!batch->buffers.empty() && next->size() > 64 * 1024 - batch->bytes) break;
                 batch->bytes += next->size();
+                batch->chargedBytes += next->capacity();
                 batch->buffers.push_back(std::move(data->outgoing.front()));
                 data->outgoing.pop_front();
                 batch->views.push_back(asio::buffer(*batch->buffers.back()));
@@ -272,11 +476,10 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
             state->writing = true;
         }
         const auto weak = weak_from_this();
-        asio::async_write(state->socket, batch->views,
-            [weak, state, data, batch](const asio::error_code& error, size_t) {
+        auto complete = [weak, state, data, batch](const asio::error_code& error, size_t) {
                 {
                     std::lock_guard<std::mutex> lock(data->sendMutex);
-                    data->allocatedSendBytes -= batch->bytes;
+                    data->allocatedSendBytes -= batch->chargedBytes;
                 }
                 state->writing = false;
                 if (const auto self = weak.lock())
@@ -284,7 +487,12 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
                     if (error || !self->running) self->Close(state);
                     else self->Write(state);
                 }
-            });
+            };
+#ifdef MMO_HAS_GATEWAY_INGRESS
+        if (state->tls) asio::async_write(*state->tls, batch->views, std::move(complete));
+        else
+#endif
+            asio::async_write(state->socket, batch->views, std::move(complete));
     }
 
     void Wake(uint32_t id, const std::shared_ptr<SessionData>& data)
@@ -306,6 +514,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
     {
         if (state->closed) return;
         state->closed = true;
+        if (state->ingressPending) { state->ingressPending = false; --handshakes; }
         state->session->isConnected = false;
         state->session->closeRequested = true;
         SignalActivity();
@@ -315,7 +524,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
         state->socket.close(ignored);
         auto data = state->session->data_;
         std::lock_guard<std::mutex> lock(data->sendMutex);
-        for (const auto& buffer : data->outgoing) data->allocatedSendBytes -= buffer->size();
+        for (const auto& buffer : data->outgoing) data->allocatedSendBytes -= buffer->capacity();
         data->outgoing.clear(); // in-flight write allocation is released by its cancellation completion
     }
 
@@ -344,17 +553,21 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
         timer.async_wait([self](const asio::error_code& error) {
             if (error || !self->running) return;
             const uint64_t now = mmo::platform::NowMs();
+            std::vector<uint32_t> retired;
             for (const auto& entry : self->states)
             {
                 const auto& state = entry.second;
-                if (state->closed) continue;
+                if (state->closed) { if (!state->admitted) retired.push_back(entry.first); continue; }
+                if (!self->AuthorityCurrent(state)) continue;
                 const auto& session = state->session;
                 const bool expired =
+                    (state->ingressPending && NetworkPolicy::DeadlineElapsed(now, state->acceptedAt, self->ingress->handshakeTimeoutMs)) ||
                     (!session->data_->authenticated && NetworkPolicy::DeadlineElapsed(now, state->acceptedAt, self->config.loginTimeoutMs)) ||
                     NetworkPolicy::DeadlineElapsed(now, session->lastHeartbeat.load(), self->config.idleTimeoutMs) ||
                     (state->hasPartialFrame && NetworkPolicy::DeadlineElapsed(now, state->partialStartedAt, self->config.partialFrameTimeoutMs));
                 if (!session->IsLive() || expired) self->Close(state);
             }
+            for (const auto id : retired) self->states.erase(id);
             self->Tick();
         });
     }
@@ -423,23 +636,64 @@ AsioNetworkSession::AsioNetworkSession(uint32_t id, std::shared_ptr<mmo::net::de
 AsioNetworkSession::~AsioNetworkSession() = default; // contains no socket or owning IO-context reference
 
 bool AsioNetworkSession::IsLive() const { return isConnected.load() && !closeRequested.load(); }
+mmo::net::IngressSecurity AsioNetworkSession::GetIngressSecurity() const { return data_->ingressSecurity; }
 void AsioNetworkSession::MarkAuthenticated() { if (IsLive()) data_->authenticated = true; }
 
 void AsioNetworkSession::QueueSend(const void* data, size_t size)
+{
+    QueueSendImpl(data, size, nullptr);
+}
+
+void AsioNetworkSession::QueueSend(std::vector<char>&& data)
+{
+    QueueSendImpl(data.data(), data.size(), &data);
+}
+
+void AsioNetworkSession::QueueSendImpl(const void* data, size_t size, std::vector<char>* owned)
 {
     if (!size || !IsLive()) return;
     {
         std::lock_guard<std::mutex> lock(data_->sendMutex);
         if (!IsLive()) return;
-        if (!data || !NetworkPolicy::TryReserveBytes(data_->allocatedSendBytes, size, data_->maxSendBytes))
+        size_t charged = owned ? owned->capacity() : size;
+        if (!data || !NetworkPolicy::TryReserveBytes(data_->allocatedSendBytes, charged, data_->maxSendBytes))
         {
             isConnected = false;
             closeRequested = true;
         }
         else
         {
-            const auto* bytes = static_cast<const char*>(data);
-            data_->outgoing.push_back(std::make_shared<std::vector<char>>(bytes, bytes + size));
+            try
+            {
+                auto buffer = std::make_shared<std::vector<char>>();
+                if (!owned)
+                {
+                    const auto* bytes = static_cast<const char*>(data);
+                    buffer->assign(bytes, bytes + size);
+                }
+                const size_t actual = owned ? owned->capacity() : buffer->capacity();
+                if (actual > charged && !NetworkPolicy::TryReserveBytes(
+                        data_->allocatedSendBytes, actual - charged, data_->maxSendBytes))
+                {
+                    data_->allocatedSendBytes -= charged;
+                    isConnected = false;
+                    closeRequested = true;
+                }
+                else
+                {
+                    charged = actual;
+                    // Allocate queue metadata before transferring caller storage.
+                    // Once published under this lock, swap cannot throw.
+                    data_->outgoing.push_back(buffer);
+                    if (owned) buffer->swap(*owned);
+                }
+            }
+            catch (const std::exception&)
+            {
+                data_->allocatedSendBytes -= charged;
+                isConnected = false;
+                closeRequested = true;
+            }
         }
     }
     if (const auto owner = data_->owner.lock()) owner->Wake(sessionId, data_);
@@ -462,6 +716,9 @@ struct AsioNetworkManager::Impl
 {
     explicit Impl(Config limits) : config(limits) {}
     Config config;
+    std::optional<mmo::net::GatewayIngressConfig> ingress;
+    std::shared_ptr<mmo::net::detail::GatewayAuthorityState> authority =
+        std::make_shared<mmo::net::detail::GatewayAuthorityState>();
     std::shared_ptr<mmo::net::detail::TransportCore> core;
     std::thread thread;
     uint64_t observedEventEpoch = 0;
@@ -479,7 +736,7 @@ AsioNetworkManager::~AsioNetworkManager() { Shutdown(); }
 bool AsioNetworkManager::Initialize(uint16_t port)
 {
     if (impl_->core || impl_->thread.joinable()) return false;
-    auto core = std::make_shared<mmo::net::detail::TransportCore>(impl_->config);
+    auto core = std::make_shared<mmo::net::detail::TransportCore>(impl_->config, impl_->ingress, impl_->authority);
     if (!core->Open(port)) return false;
     core->running = true;
     core->Accept();
@@ -517,7 +774,27 @@ void AsioNetworkManager::Shutdown()
     // All socket handlers have completed. External sessions contain only weak
     // references to this context and can safely outlive the manager.
     impl_->core.reset();
+    ClearGatewayAuthority();
 }
+
+bool AsioNetworkManager::ConfigureGatewayIngress(const mmo::net::GatewayIngressConfig& config)
+{
+    if (impl_->core || impl_->thread.joinable() || !mmo::net::detail::ValidIngress(config)) return false;
+#ifdef MMO_HAS_GATEWAY_INGRESS
+    impl_->ingress = config;
+    return true;
+#else
+    return false;
+#endif
+}
+
+void AsioNetworkManager::PublishGatewayAuthority(const mmo::net::GatewayAuthoritySnapshot& snapshot)
+{
+    std::lock_guard<std::mutex> lock(impl_->authority->mutex);
+    impl_->authority->snapshot = snapshot;
+}
+
+void AsioNetworkManager::ClearGatewayAuthority() { PublishGatewayAuthority({}); }
 
 void AsioNetworkManager::Update()
 {
@@ -528,6 +805,7 @@ void AsioNetworkManager::Update()
         impl_->observedEventEpoch = core->eventEpoch;
     }
     auto notifyConnect = [&](const std::shared_ptr<AsioNetworkSession>& session) {
+        if (!core->CanDispatch(session)) { session->Disconnect(); return; }
         if (session->IsLive() && !session->data_->connectNotified)
         {
             session->data_->connectNotified = true;
@@ -540,7 +818,7 @@ void AsioNetworkManager::Update()
         {
             session->Disconnect();
             session->data_->disconnectNotified = true;
-            if (onDisconnect) onDisconnect(session);
+            if ((!core->ingress || session->data_->connectNotified) && onDisconnect) onDisconnect(session);
             core->Retire(session->sessionId);
         }
     };
@@ -552,7 +830,7 @@ void AsioNetworkManager::Update()
         mmo::net::detail::Event event;
         if (!core->PopEvent(event)) break;
         notifyConnect(event.session); // also handles a peer accepted after the initial snapshot
-        if (event.session->IsLive() && onReceive)
+        if (event.session->IsLive() && core->CanDispatch(event.session) && onReceive)
             onReceive(event.session, event.type, event.payload.data(), event.payload.size());
         finish(event.session);
     }
@@ -595,6 +873,7 @@ AsioNetworkManager::Metrics AsioNetworkManager::GetMetrics() const
 {
     Metrics metrics;
     if (!impl_->core) return metrics;
+    metrics.pendingGatewayHandshakes = impl_->core->handshakes.load();
     {
         std::lock_guard<std::mutex> lock(impl_->core->sessionsMutex);
         metrics.sessions = impl_->core->sessions.size();

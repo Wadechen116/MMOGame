@@ -6,12 +6,39 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
 #include "Core/GameServer.h"
+#include "Core/GatewayFlags.h"
+#ifdef MMO_HAS_REGISTRY_CLIENT
+#include "Services/RegistryControlClient.h"
+#include <asio/ip/address.hpp>
+#include <random>
+// Numeric IP + player port -> control-wire endpoint (same rules as the registry client).
+static bool AdvertisedEndpoint(const std::string& text, uint16_t port, mmo::services::ServiceEndpoint& out)
+{
+    asio::error_code ec;
+    const auto a = asio::ip::make_address(text, ec);
+    if (ec || !port) return false;
+    mmo::services::ServiceEndpoint e;
+    e.port = port;
+    if (a.is_v4()) { e.family = 4; const auto b = a.to_v4().to_bytes(); std::copy(b.begin(), b.end(), e.address.begin()); }
+    else { e.family = 6; e.address = a.to_v6().to_bytes(); }
+    if (!mmo::services::control_codec_detail::ValidEndpoint(e)) return false;
+    out = e;
+    return true;
+}
+#endif
+
+#ifdef MMO_HAVE_MAP_SOCIAL_WORKER
+#include "Services/MapSocialWorker.h"
+#include <functional>
+#include <random>
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -23,10 +50,30 @@
 //   --monsters/--seed: deterministic test fixtures; --verbose: per-packet logs
 //   --db              SQLite file (default: mmogame.db next to the executable)
 //   --port            TCP port (default: SERVER_PORT)
+//   --motion-snapshot-interval N  Motion v1 WorldSnapshot every N ticks (1..4, default 1; out of range / malformed:
+//                     exit 2). Phased per observer; SelfAck and MotionReady.tickHz stay at the simulation rate.
+//   --auto-respawn-ms N  server-side respawn of a dead player after N ms (0..600000, default 0 = off: C2S_Respawn only)
+//   --respawn-min-dead-ms N  minimum time dead before any respawn (0..600000, default 3000). Malformed / out of
+//                     range: exit 2 (the value is not echoed).
+//   --fixture-drop-item  test fixture: every kill drops exactly this item id (validated at startup, exit 2 if unknown)
+//   --node-id         character lease owner node id (default 1, nonzero; must be unique per game server process
+//                     sharing one database)
+//   --boot-id         boot id of this process start (1..2^63-1) for region AND character leases; default random.
+//                     Required once a Registry client is configured (each start needs a fresh, admitted boot id).
+//   --standby         hot standby of this map's region (registered mode + --boot-id + --map-id, else exit 2): tail
+//                     the owner read-only, take over after its lease expires (DB clock), restore, publish the ready
+//                     proof, then bind the player port. Any continuity/epoch fault or registration loss: exit 4.
+//   --portals FILE    portal table (Core/PortalTable.h format); validated at startup, any error -> exit 2 (the
+//                     message names the line number only, never file contents)
+//   --enable-portals  let portals trigger (requires --portals; a trigger additionally requires a FrontendTlsAttested
+//                     session, which nothing sets yet, so portals do not fire in this build)
 //   --kdf-iterations  PBKDF2 work factor for new/upgraded password hashes (default 600000; tests may lower it)
 // Stop: Ctrl+C / CTRL_BREAK_EVENT (Windows) or SIGINT / SIGTERM (POSIX) -> saves every online character,
 // closes the DB, exits 0 (3 = some snapshots could not be written to the DB and were quarantined to
 // <db>.unsaved-<time>.txt). Windows console close waits up to 4.5 s (not verified by tests).
+// Exit 5: Registry unreachable for the whole registration wait (only with a Registry client).
+// Exit 4: Registry refused this boot / heartbeat refused at runtime, or shared-world authority refused (another live server holds this map's region lease) or lost at runtime
+// (fail-stop after saving characters).
 
 #ifdef _WIN32
 // Signaled after Run() returned (all characters saved or quarantined).
@@ -96,6 +143,18 @@ static bool ParseUint(const char* s, unsigned long minV, unsigned long maxV, uns
     return true;
 }
 
+// Character lease owner node id: decimal, nonzero, below 2^63 (stored bit-cast in signed DB columns).
+static bool ParseNodeId(const char* s, unsigned long long& out)
+{
+    if (!s[0] || !isdigit((unsigned char)s[0])) return false;
+    char* end = nullptr;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno != 0 || *end || v == 0 || v > 0x7fffffffffffffffULL) return false;
+    out = v;
+    return true;
+}
+
 // Instance ids appear in logs/metrics JSON and later in the registry: keep them to a safe charset.
 static bool ValidInstanceId(const char* s)
 {
@@ -106,6 +165,35 @@ static bool ValidInstanceId(const char* s)
     return true;
 }
 
+// Strict dotted-quad IPv4 (numeric only, no leading zeros, no host names); the social client needs a literal address.
+static bool ParseIpv4(const char* s)
+{
+    int parts = 0;
+    while (true)
+    {
+        if (!isdigit((unsigned char)*s)) return false;
+        unsigned v = 0;
+        int digits = 0;
+        const char* start = s;
+        while (isdigit((unsigned char)*s)) { v = v * 10 + (unsigned)(*s - '0'); s++; if (++digits > 3) return false; }
+        if (v > 255 || (digits > 1 && *start == '0')) return false;
+        parts++;
+        if (*s == 0) return parts == 4;
+        if (*s != '.' || parts == 4) return false;
+        s++;
+    }
+}
+
+// Map social worker flags (--social-*): all or none, registered mode only. Values are never echoed.
+struct SocialFlags
+{
+    std::string ip, ca, cert, key;
+    unsigned long port = 0;
+    unsigned long long node = 0, boot = 0, world = 0;
+    int given = 0;  // bitmask of the 8 flags
+    static constexpr int kAll = 0xff;
+};
+
 int main(int argc, char** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -113,8 +201,24 @@ int main(int argc, char** argv)
     unsigned long port = SERVER_PORT;
     unsigned long kdf = 600000;
     unsigned long monsters = 0, seed = 0, mapSize = MAP_WIDTH, mapId = 1;
+    unsigned long long nodeId = 1;
+    unsigned long long bootId = 0;  // 0 = random (standalone)
+    unsigned long fixtureDropItem = 0;
+    unsigned long motionSnapshotInterval = 1;
+    unsigned long autoRespawnMs = 0, respawnMinDeadMs = 3000;
+    // Registered mode (all of --registry, --registry-node-id, TLS files, --boot-id, --advertise-ip).
+    std::string registryAddr, registryCa, registryCert, registryKey, advertiseIp;
+    unsigned long long registryNodeId = 0;
+    unsigned long registryWaitMs = 30000;
+    bool anyRegistryFlag = false;
+    bool nodeIdGiven = false;
+    mmo::core::GatewayFlags gateway;  // Map Gateway ingress (mTLS, pinned Gateway peers); registered mode only
     std::string instanceId = "1";
     bool haveMonsters = false, verbose = false, spawnRandom = false;
+    bool standby = false, mapIdGiven = false;
+    SocialFlags social;
+    std::string portalsPath;
+    bool enablePortals = false;
     for (int i = 1; i < argc; i++)
     {
         bool hasValue = i + 1 < argc;
@@ -124,13 +228,49 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--monsters") && hasValue && ParseUint(argv[i + 1], 0, 100000, monsters)) { haveMonsters = true; i++; }
         else if (!strcmp(argv[i], "--seed") && hasValue && ParseUint(argv[i + 1], 1, 4294967295ul, seed)) i++;
         else if (!strcmp(argv[i], "--verbose")) verbose = true;
+        else if (!strcmp(argv[i], "--portals") && hasValue && argv[i + 1][0]) portalsPath = argv[++i];
+        else if (!strcmp(argv[i], "--enable-portals")) enablePortals = true;
         else if (!strcmp(argv[i], "--spawn-random")) spawnRandom = true;
-        else if (!strcmp(argv[i], "--map-id") && hasValue && ParseUint(argv[i + 1], 1, 65535, mapId)) i++;
+        else if (!strcmp(argv[i], "--map-id") && hasValue && ParseUint(argv[i + 1], 1, 65535, mapId)) { mapIdGiven = true; i++; }
+        else if (!strcmp(argv[i], "--standby")) standby = true;
         else if (!strcmp(argv[i], "--instance-id") && hasValue && ValidInstanceId(argv[i + 1])) instanceId = argv[++i];
         else if (!strcmp(argv[i], "--map-size") && hasValue && ParseUint(argv[i + 1], 100, 8192, mapSize)) i++;
+        else if (!strcmp(argv[i], "--node-id") && hasValue && ParseNodeId(argv[i + 1], nodeId)) { nodeIdGiven = true; i++; }
+        else if (!strcmp(argv[i], "--gateway-ca") && hasValue) { gateway.caFile = argv[++i]; gateway.any = true; }
+        else if (!strcmp(argv[i], "--gateway-cert") && hasValue) { gateway.certificateFile = argv[++i]; gateway.any = true; }
+        else if (!strcmp(argv[i], "--gateway-key") && hasValue) { gateway.privateKeyFile = argv[++i]; gateway.any = true; }
+        else if (!strcmp(argv[i], "--gateway-peer") && hasValue)
+        {
+            gateway.any = true;
+            if (!mmo::core::AddGatewayPeer(gateway, argv[++i]))
+            {
+                printf("[GATEWAY] invalid or duplicate --gateway-peer (expected NODE@BOOT, decimal, nonzero, one boot per node)\n");
+                return 2;
+            }
+        }
+        else if (!strcmp(argv[i], "--boot-id") && hasValue && ParseNodeId(argv[i + 1], bootId)) i++;
+        else if (!strcmp(argv[i], "--registry") && hasValue) { registryAddr = argv[++i]; anyRegistryFlag = true; }
+        else if (!strcmp(argv[i], "--registry-node-id") && hasValue && ParseNodeId(argv[i + 1], registryNodeId)) { anyRegistryFlag = true; i++; }
+        else if (!strcmp(argv[i], "--registry-ca") && hasValue) { registryCa = argv[++i]; anyRegistryFlag = true; }
+        else if (!strcmp(argv[i], "--registry-cert") && hasValue) { registryCert = argv[++i]; anyRegistryFlag = true; }
+        else if (!strcmp(argv[i], "--registry-key") && hasValue) { registryKey = argv[++i]; anyRegistryFlag = true; }
+        else if (!strcmp(argv[i], "--advertise-ip") && hasValue) { advertiseIp = argv[++i]; anyRegistryFlag = true; }
+        else if (!strcmp(argv[i], "--registry-wait-ms") && hasValue && ParseUint(argv[i + 1], 1000, 600000, registryWaitMs)) { anyRegistryFlag = true; i++; }
+        else if (!strcmp(argv[i], "--social-ip") && hasValue && ParseIpv4(argv[i + 1])) { social.ip = argv[++i]; social.given |= 1; }
+        else if (!strcmp(argv[i], "--social-port") && hasValue && ParseUint(argv[i + 1], 1, 65535, social.port)) { social.given |= 2; i++; }
+        else if (!strcmp(argv[i], "--social-node-id") && hasValue && ParseNodeId(argv[i + 1], social.node)) { social.given |= 4; i++; }
+        else if (!strcmp(argv[i], "--social-boot-id") && hasValue && ParseNodeId(argv[i + 1], social.boot)) { social.given |= 8; i++; }
+        else if (!strcmp(argv[i], "--social-ca") && hasValue && argv[i + 1][0]) { social.ca = argv[++i]; social.given |= 16; }
+        else if (!strcmp(argv[i], "--social-cert") && hasValue && argv[i + 1][0]) { social.cert = argv[++i]; social.given |= 32; }
+        else if (!strcmp(argv[i], "--social-key") && hasValue && argv[i + 1][0]) { social.key = argv[++i]; social.given |= 64; }
+        else if (!strcmp(argv[i], "--social-world-id") && hasValue && ParseNodeId(argv[i + 1], social.world)) { social.given |= 128; i++; }
+        else if (!strcmp(argv[i], "--fixture-drop-item") && hasValue && ParseUint(argv[i + 1], 1, 4294967295ul, fixtureDropItem)) i++;
+        else if (!strcmp(argv[i], "--auto-respawn-ms") && hasValue && isdigit((unsigned char)argv[i + 1][0]) && ParseUint(argv[i + 1], 0, 600000, autoRespawnMs)) i++;
+        else if (!strcmp(argv[i], "--respawn-min-dead-ms") && hasValue && isdigit((unsigned char)argv[i + 1][0]) && ParseUint(argv[i + 1], 0, 600000, respawnMinDeadMs)) i++;
+        else if (!strcmp(argv[i], "--motion-snapshot-interval") && hasValue && isdigit((unsigned char)argv[i + 1][0]) && ParseUint(argv[i + 1], 1, 4, motionSnapshotInterval)) i++;
         else
         {
-            printf("Usage: %s [--db PATH] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}]\n", argv[0]);
+            printf("Usage: %s [--db PATH] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--motion-snapshot-interval 1-4] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
             return 2;
         }
     }
@@ -148,12 +288,163 @@ int main(int argc, char** argv)
     opt.spawnRandom = spawnRandom;
     opt.mapId = (uint32_t)mapId;
     opt.instanceId = instanceId;
+    opt.nodeId = (uint64_t)nodeId;
+    opt.bootId = (uint64_t)bootId;
+    if (social.given)
+    {
+#ifndef MMO_HAVE_MAP_SOCIAL_WORKER
+        printf("[SOCIAL] this build has no Map social worker (MMO_HAVE_MAP_SOCIAL_WORKER); --social-* refused\n");
+        return 2;
+#else
+        if (social.given != SocialFlags::kAll)
+        {
+            printf("[SOCIAL] --social-* needs all of --social-ip --social-port --social-node-id --social-boot-id --social-ca --social-cert --social-key --social-world-id\n");
+            return 2;
+        }
+        if (!anyRegistryFlag)  // the registry block below rejects partial registered mode with exit 2
+        {
+            printf("[SOCIAL] --social-* requires full registered mode (--registry ...)\n");
+            return 2;
+        }
+#endif
+    }
+    if (anyRegistryFlag)
+    {
+        // Registered mode: every piece is mandatory; partial configuration is a usage error, never a fallback.
+        const size_t colon = registryAddr.rfind(':');
+        unsigned long registryPort = 0;
+        if (registryAddr.empty() || colon == std::string::npos || colon == 0 || !registryNodeId ||
+            registryCa.empty() || registryCert.empty() || registryKey.empty() || !bootId ||
+            !mmo::core::UsableAdvertiseIp(advertiseIp) ||
+            !ParseUint(registryAddr.c_str() + colon + 1, 1, 65535, registryPort))
+        {
+            printf("[REGISTRY] registered mode needs --registry IP:PORT --registry-node-id --registry-ca --registry-cert --registry-key --boot-id and a numeric --advertise-ip\n");
+            return 2;
+        }
+#ifdef MMO_HAS_REGISTRY_CLIENT
+        mmo::services::RegistryControlClient::Config rc;
+        rc.tls.localNode = nodeId;
+        rc.tls.localBoot = bootId;
+        rc.tls.expectedPeerNode = registryNodeId;
+        rc.tls.caFile = registryCa;
+        rc.tls.certificateFile = registryCert;
+        rc.tls.privateKeyFile = registryKey;
+        rc.numericAddress = registryAddr.substr(0, colon);
+        rc.port = (uint16_t)registryPort;
+        rc.registration.role = mmo::services::ControlRole::Map;
+        if (!AdvertisedEndpoint(advertiseIp, (uint16_t)port, rc.registration.endpoint))
+        {
+            printf("[REGISTRY] --advertise-ip %s is not a usable numeric address\n", advertiseIp.c_str());
+            return 2;
+        }
+        rc.registration.capacity = 1000;  // equals GameServer::Options::registryCapacity default
+        std::random_device rd;           // request namespace unique to this process start
+        rc.requestNamespaceHi = (((uint64_t)rd() << 32) ^ rd() ^ bootId) | 1ull;
+        try { opt.registrar = std::make_shared<mmo::services::RegistryControlClient>(rc); }
+        catch (const std::exception& e)
+        {
+            printf("[REGISTRY] invalid registry client configuration: %s\n", e.what());
+            return 2;
+        }
+        opt.advertiseIp = advertiseIp;
+        opt.registryWaitMs = (uint32_t)registryWaitMs;
+#else
+        printf("[REGISTRY] this build has no registry client (MMO_HAS_REGISTRY_CLIENT); registered mode refused\n");
+        return 2;
+#endif
+    }
+    if (gateway.any)
+    {
+#ifndef MMO_HAS_GATEWAY_INGRESS
+        printf("[GATEWAY] this build has no gateway ingress\n");
+        return 2;
+#else
+        // Registered mode was fully validated above (any missing piece already exited 2).
+        const std::string err = mmo::core::ValidateGatewayFlags(gateway, anyRegistryFlag && nodeIdGiven && bootId != 0);
+        if (!err.empty())
+        {
+            printf("[GATEWAY] %s\n", err.c_str());
+            return 2;
+        }
+        opt.gatewayIngress = true;
+        opt.gatewayCa = gateway.caFile;
+        opt.gatewayCert = gateway.certificateFile;
+        opt.gatewayKey = gateway.privateKeyFile;
+        opt.gatewayPeers = gateway.peers;
+#endif
+    }
+    if (standby)
+    {
+        // Hot standby: only in full registered mode with an explicit boot and map (validated above for registry).
+        if (!anyRegistryFlag || !bootId || !mapIdGiven)
+        {
+            printf("[STANDBY] --standby requires full registered mode, --boot-id and --map-id\n");
+            return 2;
+        }
+        opt.standby = true;
+    }
+    opt.fixtureDropItem = (uint32_t)fixtureDropItem;
+    opt.motionSnapshotInterval = (uint32_t)motionSnapshotInterval;
+    opt.autoRespawnMs = autoRespawnMs;
+    opt.minDeadMs = respawnMinDeadMs;
+    if (enablePortals && portalsPath.empty())
+    {
+        printf("[PORTAL] --enable-portals requires --portals FILE\n");
+        return 2;
+    }
+    opt.portalTablePath = portalsPath;
+    opt.portalsEnabled = enablePortals;
     if (!server.Initialize(opt))
     {
         printf("Failed to initialize server on port %lu\n", port);
-        return 1;
+        return server.StartupFailureCode();  // 2 bad config, 4 lease held / registration refused, 5 registry unreachable
     }
 
+#ifdef MMO_HAVE_MAP_SOCIAL_WORKER
+    // Built only after Initialize: registration admitted, heartbeat running, region lease ready (or standby takeover
+    // done). Injected on this (game) thread before Run(); StopSocial joins it before the heartbeat stops.
+    if (social.given == SocialFlags::kAll)
+    {
+        const std::function<bool()> probe = server.SocialAuthorityProbe();
+        if (!probe())
+        {
+            printf("[SOCIAL] registration not healthy after startup; social bridge not started\n");
+        }
+        else
+        {
+            mmo::services::MapSocialClientConfig cc;
+            cc.tls.localNode = nodeId;
+            cc.tls.localBoot = bootId;  // registered mode requires an explicit --boot-id (validated above)
+            cc.tls.expectedPeerNode = social.node;
+            cc.tls.caFile = social.ca;
+            cc.tls.certificateFile = social.cert;
+            cc.tls.privateKeyFile = social.key;
+            cc.numericAddress = social.ip;
+            cc.port = (uint16_t)social.port;
+            cc.expectedPeerBoot = social.boot;
+            std::random_device rd;  // request namespace unique to this process start
+            cc.requestNamespaceHi = (((uint64_t)rd() << 32) ^ rd() ^ cc.tls.localBoot) | 1ull;
+            mmo::services::MapSocialWorkerConfig wc;
+            wc.world = social.world;
+            wc.authorityUsable = probe;
+            wc.makeClient = [cc] { return mmo::services::MakeMapSocialClient(cc); };
+            std::shared_ptr<mmo::services::IMapSocialBridge> bridge;
+            try { bridge = mmo::services::MakeMapSocialWorker(wc); }
+            catch (const std::exception&) { bridge = nullptr; }
+            if (!bridge)
+            {
+                // Paths and keys are never echoed. Fail closed: stop with the normal save path.
+                printf("[SOCIAL] invalid Map social worker configuration; stopping\n");
+                GameServer::RequestStop();
+            }
+            else
+            {
+                server.SetSocialBridge(std::move(bridge), social.world);
+                printf("[SOCIAL] Map social bridge started world=%llu\n", (unsigned long long)social.world);
+            }
+        }
+    }
+#endif
     int code = server.Run();  // returns after a stop request, once all characters are saved (0) or quarantined (3)
     SignalShutdownComplete();
     return code;

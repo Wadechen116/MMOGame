@@ -2,6 +2,7 @@
 #include "NetworkManager.h"
 #include <cstdio>
 #include <thread>
+#include <utility>
 
 #define CHECK(condition) do { if (!(condition)) { \
     std::printf("FAIL line %d: %s (WSA %d)\n", __LINE__, #condition, WSAGetLastError()); \
@@ -19,12 +20,57 @@ static SOCKET ConnectClient(const sockaddr_in& address)
     return client;
 }
 
+static int TestMovedQueue()
+{
+    NetworkSession session;
+    session.isConnected = true;
+    std::vector<char> moved(128, 'm');
+    moved.reserve(NetworkPolicy::MaxQueuedSendBytes / 2);
+    const auto firstCapacity = moved.capacity();
+    const auto* storage = moved.data();
+    session.QueueSend(std::move(moved));
+    CHECK(moved.empty() && moved.capacity() == 0);
+    {
+        std::lock_guard<std::mutex> lock(session.sendMutex);
+        CHECK(session.sendQueue.front().data() == storage);
+        CHECK(session.sendQueue.front() == std::vector<char>(128, 'm'));
+        CHECK(session.queuedSendBytes == firstCapacity);
+    }
+    std::vector<char> fill(NetworkPolicy::MaxQueuedSendBytes - firstCapacity, 'f');
+    fill.resize(1);
+    session.QueueSend(std::move(fill));
+    CHECK(fill.empty() && session.queuedSendBytes == NetworkPolicy::MaxQueuedSendBytes);
+    std::vector<char> rejected(1, 'r');
+    const auto* rejectedStorage = rejected.data();
+    session.QueueSend(std::move(rejected));
+    CHECK(session.closeRequested && rejected.data() == rejectedStorage && rejected.size() == 1);
+    CHECK(session.queuedSendBytes == NetworkPolicy::MaxQueuedSendBytes && session.sendQueue.size() == 2);
+    session.Disconnect();
+    CHECK(session.sendQueue.empty() && session.queuedSendBytes == 0 && session.sendOffset == 0);
+    session.QueueSend(std::move(rejected));
+    CHECK(rejected.data() == rejectedStorage && rejected.size() == 1);
+    NetworkSession invalid;
+    invalid.isConnected = true;
+    invalid.QueueSend(nullptr, 1);
+    CHECK(invalid.closeRequested && invalid.queuedSendBytes == 0 && invalid.sendQueue.empty());
+    NetworkSession oversized;
+    oversized.isConnected = true;
+    std::vector<char> tiny(NetworkPolicy::MaxQueuedSendBytes + 1, 'x');
+    tiny.resize(1);
+    const auto* tinyStorage = tiny.data();
+    oversized.QueueSend(std::move(tiny));
+    CHECK(oversized.closeRequested && oversized.queuedSendBytes == 0 && oversized.sendQueue.empty());
+    CHECK(tiny.data() == tinyStorage && tiny.size() == 1);
+    return 0;
+}
+
 int main()
 {
     // The manager must preserve this independent Winsock reference on every
     // failure/teardown path. Creating a new socket detects excess WSACleanup.
     WSADATA wsa{};
     CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    CHECK(TestMovedQueue() == 0);
     auto& network = NetworkManager::GetInstance();
     network.Shutdown();
     network.Shutdown();
@@ -59,12 +105,19 @@ int main()
     std::atomic<int> connects{0};
     std::atomic<int> disconnects{0};
     std::atomic<bool> callbacksOnOwnerThread{true};
-    network.onConnect = [&](std::shared_ptr<NetworkSession>) {
+    std::atomic<bool> rawIngressIsPlaintext{true};
+    std::shared_ptr<NetworkSession> held;
+    network.onConnect = [&](std::shared_ptr<NetworkSession> session) {
+        held = session;
         ++connects;
+        if (session->GetIngressSecurity() != mmo::net::IngressSecurity::Plaintext) rawIngressIsPlaintext = false;
+        session->MarkAuthenticated();
+        if (session->GetIngressSecurity() != mmo::net::IngressSecurity::Plaintext) rawIngressIsPlaintext = false;
         if (std::this_thread::get_id() != ownerThread) callbacksOnOwnerThread = false;
     };
-    network.onDisconnect = [&](std::shared_ptr<NetworkSession>) {
+    network.onDisconnect = [&](std::shared_ptr<NetworkSession> session) {
         ++disconnects;
+        if (session->GetIngressSecurity() != mmo::net::IngressSecurity::Plaintext) rawIngressIsPlaintext = false;
         if (std::this_thread::get_id() != ownerThread) callbacksOnOwnerThread = false;
     };
     // A receive callback is required to exercise orderly peer-close detection.
@@ -78,6 +131,29 @@ int main()
         Sleep(10);
     }
     CHECK(connects == 1 && callbacksOnOwnerThread);
+    const std::vector<char> expected(1024, 's');
+    auto outgoing = expected;
+    const auto* outgoingStorage = outgoing.data();
+    held->QueueSend(std::move(outgoing));
+    CHECK(outgoing.empty() && outgoing.capacity() == 0);
+    {
+        std::lock_guard<std::mutex> lock(held->sendMutex);
+        CHECK(held->sendQueue.front().data() == outgoingStorage);
+    }
+    network.Update();
+    DWORD receiveTimeoutMs = 2000;
+    CHECK(setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
+        reinterpret_cast<const char*>(&receiveTimeoutMs), static_cast<int>(sizeof(receiveTimeoutMs))) == 0);
+    std::vector<char> received(expected.size());
+    size_t receivedSize = 0;
+    while (receivedSize < received.size())
+    {
+        const int count = recv(client, received.data() + receivedSize,
+            static_cast<int>(received.size() - receivedSize), 0);
+        CHECK(count > 0);
+        receivedSize += static_cast<size_t>(count);
+    }
+    CHECK(received == expected && held->queuedSendBytes == 0);
     CHECK(closesocket(client) == 0);
     for (int attempt = 0; attempt < 200 && disconnects < 1; ++attempt)
     {
@@ -85,7 +161,7 @@ int main()
         Sleep(10);
     }
     for (int attempt = 0; attempt < 3; ++attempt) network.Update();
-    CHECK(disconnects == 1 && callbacksOnOwnerThread);
+    CHECK(disconnects == 1 && callbacksOnOwnerThread && rawIngressIsPlaintext);
 
     // Shutdown must close live sessions without application callbacks: the game
     // owner has already saved/drained its state, and singleton teardown is safe.
@@ -97,7 +173,12 @@ int main()
         Sleep(10);
     }
     CHECK(connects == 2);
+    std::vector<char> shutdownBuffer(NetworkPolicy::MaxQueuedSendBytes, 'z');
+    shutdownBuffer.resize(1);
+    held->QueueSend(std::move(shutdownBuffer));
+    CHECK(shutdownBuffer.empty() && held->queuedSendBytes == NetworkPolicy::MaxQueuedSendBytes);
     network.Shutdown();
+    CHECK(held->sendQueue.empty() && held->queuedSendBytes == 0 && !held->IsLive());
     network.Shutdown();
     CHECK(disconnects == 1);
     CHECK(closesocket(client) == 0);

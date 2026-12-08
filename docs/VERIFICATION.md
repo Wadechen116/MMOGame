@@ -1,6 +1,160 @@
 # 驗證紀錄
 
+## 2026-12-08 Qt 自動轉圖：真雙 Map／TLS Gateway／PostgreSQL 通過
+
+收到Claude156的Core／Persistence一致來源點後，root重建原生Windows `MMOGameServer`、Registry、Gateway、mmoctl與fixture工具，再用獨立打包的Qt執行新 `pg_portal_qt_process`：**1/1 PASS10.78s**（CTest共10.79s，未skip）。真PG自有schema、Registry、TLS Gateway、map1/region1與map2/region1；不是mock authority，也沒有測試端替Qt送Claim／Finalize。
+
+Python控制角色先驗：1036→來源連線關閉／租約釋放→同socket穩定attempt Claim回覆重播→另一socket Refused且無CharacterCreated→Finalize的Complete先於唯一CharacterCreated／世界資料→精確finalized ticket、角色目的地與node4/boot400活躍lease／較高epoch→再Finalize不產生第二actor。Qt角色再經同Gateway輸入跨過真portal101，自己重連目的地、Claim／Finalize，在Map2收到新snapshot／移動Ack／heartbeat／聊天echo；控制器等DB確認後才建立release file，讓Qt正常logout並確認lease釋放。最後恰2筆finalized tickets、Qt1次完整轉圖、WrongMap421＋1037僅回已驗證且擁有該角色的帳號，foreign不洩hint。Map2 PNG已視覺檢查，自有程序／schema已清理。
+
+原生Windows客戶端全 **7/7 PASS49.48s**。JUnit分開為portal真TLS mock **18 cases**、fallback UI **3**、TLS／preface **32**、既有state／death UI **21**，全部zero failures／errors／skips；純Transfer **949 strict ASan／UBSan checks PASS**，PacketStream **18,930**，PortalRules **262,879**。Linux最新共用核心選定2/2亦通過，不是Linux Qt驗證。
+
+Client在secure profile的登入成功後先協商cap32，僅在已入世界且驗證有效1036時保留固定記憶體ticket、一次隨機attempt與不延長的≤30秒原始期限。維持原Gateway／CA／peer，改邏輯目的地重連；Claim後只在同socket按RetryLater重播，Complete FIRST→CharacterCreated才啟用目標世界。斷流／失敗回正常登入，保留目的地並清密碼；不把ticket移交另一claimed socket。修正重試timer晚到、轉圖合法heartbeat、來源map/counter殘留、fresh login沿用上次portal成果。自有transient ticket buffer逐路徑擦除，validator直接查byte span避免typed stack副本；不承諾控制TLS／OS內部副本。
+
+審查另找到same-owner normal Acquire重用claimed epoch、舊claim清理釋放新角色lease的ABA。Claude已加Core account/character reservation、PostReleaseFenced與兩DAL live unfinalized claim LeaseHeld／30秒後higher-epoch takeover；SQLite最小repro與兩引擎回歸由雙方交接。正式程序驗證使用修正版，沒有修改PG生命週期。
+
+前兩程序run失敗均保存：第一次stage過粗；第二次定位DBoracle錯誤地要求`data_version>seed`。該版本只由external economy/authority grant遞增，Save／Transfer／Claim／Finalize可保持相等。經兩份獨立source review及Claude157確認後，oracle改驗character≥seed、receipt≥seed、character≥receipt，保留所有owner／epoch／state／map／時間條件。新增SQLite in-memory九種predicate情境，涵蓋合法相等與各類倒退／錯owner/map；未修改Core來配合測試。
+
+**273個受驗code／test／sample來源在一致建置及成功run前後SHA256相同**，清單另存before/after；source freeze已以Codex098釋放。證據：`build-reports/portal-process-windows-{build,tests,details}.log`、`portal-final-*.xml`、`portal-process-source-{before,after}.json`、`portal-integration-manifest.json`、`qt-portal-two-maps.png`；前兩failure logs/XML亦保留。新版QtZIP沿用`MMOGameQtClient-Windows.zip`，舊版另存before-portal ZIP。
+
+這是單機loopback、offscreen與指定流程；尚未驗WAN／跨PC／PG HA／人工GUI體感，也不代表新全server suite。Claude158另在自己的build執行全配置Windows PG測試並持有19001；本批不占用，也不借用尚未完成的結果。Linux/macOS Qt仍延後；未commit/push。
+
+## 2026-12-08 與 Claude 分工：Gateway 玩家 TLS、多地圖選路與 Qt 復活
+
+Claude memory138確認檔案ownership及無來源／19001凍結：Claude處理Core／Persistence／Server main，Codex root＋3 agents處理Gateway／Shared／Network／Qt。memory140確認協定，082已交付正式保留；Claude依此接Core handlers，非僅傳遞候選設計。
+
+Windows正式選定 **9/9 PASS35.63s**；Linux同範圍（無legacy Windows lifecycle）**8/8 PASS20.42s**。包含Gateway真TLS proxy／多region authority隔離、ControlSource **13個實際mTLS場景**、CLI **141項parser/privacy checks**、route preface codec **94,417 checks**、portal rules **262,879 checks**、封包 **18,930 checks**、Network move／實際capacity上限與釋放、legacy lifecycle。Windows Gateway測試224 checks／Linux229，執行路徑的檢查數不同，均以各自log為準。純規則／agent sanitizer紀錄另存，不把選定數量加成全案suite。
+
+正式Gateway新增frontend cert/key（獨立於node證書）令既有port成為TLS1.2+ only；握手成功才可在RouteOpen v2 attestation true。可選32B TLS內route preface、12B result，先驗operator region allowlist與上游policy，Map mTLS／RouteOpen核准後才回Ok並轉發login；原始setup deadline／配額涵蓋全部階段。各Bridge只驗自己的region。bounded cache預設64regions、32pending，逐region singleflight／失效隔離。修正多region defaultMap缺席時誤觸CLI startup期限：preface用registration＋heartbeat controlReady，fixed仍用default route。TLS／preface失敗不降級，沒有自動重試或任意endpoint選擇。
+
+Network rvalue QueueSend移轉vector allocation；預算按實際capacity計算且涵蓋in-flight，防止size小capacity大繞過。拒絕保留caller，completion／Close釋放對應capacity。指標API及legacy路徑保留。
+
+Windows Qt正式 **4/4 PASS34.83s**；TLS／route preface JUnit **32 tests，0 failures／errors／skips，14.217s**。加密＋routeOk前不能login；分段result、coalesced frame、拒絕／畸形／期限、callback重連皆實測。Qt死亡overlay、3秒復活按鈕、單次empty34、5秒無回覆後手動重試、死亡停止移動／戰鬥而保留聊天均通過offscreen測試；1039合法回覆重定位並保留move seq、丟棄舊multipart pending。純Motion **208 checks**；與Core145/146約定1039前排完舊snapshot parts，下一份為新keyframe，不虛構不存在的respawn tick欄位。
+
+最新Qt套件另通過clean-PATH缺TLSplugin隔離副本probe（零TCP accepts，原套件不變），以及連既有受驗server binary的動態port／SQLite真登入、Motion／action／heartbeat／chat／logout相容性smoke；這是plaintext endpoint，不等同完整Gateway前端TLS程序E2E。新版ZIP已更新。
+
+51個指定受驗來源在上述測試前後SHA256一致（不含Claude可變Core來源，非全repo freeze）。證據 `build-reports/gateway-{parallel-windows-build,parallel-windows-tests,parallel-linux-tests,qt-windows-build,qt-windows-tests}.log`、`gateway-qt-tls-results.xml`、`gateway-parallel-source-before.json`、`gateway-parallel-manifest.json`。
+
+限制：尚未在此批完成真PG Registry＋兩Map＋TLS Gateway＋Qt的portal E2E。Qt未自動協商portal／接MapTransfer／Claim／Finalize；Claude正接Core ticket handlers，故不能宣稱已可無縫轉圖。Linux／macOS Qt仍依使用者指示延後；未commit/push。
+
+## 2026-12-08 Windows Qt TLS 與失敗後重連
+
+正式 Qt 6.5.1 MinGW11.2 Release CTest **4/4 PASS，9.98 秒**；具真實 fixture 的 `qt_client_tls_profiles` JUnit **18 tests，0 failures／errors／skips，6.714 秒**。測試涵蓋可信 CA／peer name 的加密封包往返、錯名與不可信 issuer 拒絕、明文 peer 無回退、5秒 network setup 期限、9種錯誤設定不連線、TLS packet callback 換至新 stream，以及 TLS 失敗斷線 callback 立即重連。既有 UI／state suite 另加入保留 TLS profile、logout 後立即登入不得清掉新密碼的回歸。
+
+正式 `WireClient` 使用 QSslSocket，可選 TLS profile；只有 encrypted 後才 ready／send，明確 VerifyPeer／TLS1.2+，合計 plaintext＋encrypted write queues 有界，失敗不回退。修正 SSL error handler 尚在退回時重用同 socket 的具體失敗：公開 disconnected／error 通知延後到事件佇列，按 generation 丟棄舊通知；open 替換舊 stream 不發布舊 disconnect。首輪 fixture backend 選擇順序問題與實際重入失敗的 XML 分開保留，沒有弱化原測試斷言。
+
+最新 Windows bundle 以 clean PATH 執行：移除自有副本 TLS plugin 時，實際 Client 正確失敗、`inGame=false`、**零 TCP accepts**，原 bundle hash 不變並清除副本。另以最新套件連接既有受驗 server binary 的隔離 SQLite／動態 port 完成真登入、MotionReady／snapshot／move ack／action、heartbeat／chat／logout，DB恰一帳號／角色；PNG已視覺檢查。此相容性 smoke 使用 plaintext 測試 endpoint，不是正式 Gateway 玩家 TLS／傳送門 E2E。
+
+Windows bundle 包含 Schannel plugin；CA file 不等於排除 Windows system trust 的 pin。Linux／macOS Qt 仍未驗，正式 Gateway 尚無玩家 TLS listener。證據 `build-reports/qt-tls-{windows-build,windows-tests,packaged-client-smoke}.log`、`qt-tls-results.xml`、`qt-tls-deployment-probe-result.json`、`qt-tls-ingress-manifest.json`；新版包 `MMOGameQtClient-Windows.zip`。manifest 是此次完成時的指定來源／artifact snapshot，並非全 repo 來源穩定或新一輪全 server suite 證明。
+
+## 2026-12-08 RouteOpen v2 與 immutable ingress assurance
+
+後續內部 admission 階段：Windows 正式選定 CTest **4/4 PASS，10.69 秒**，範圍為 RouteOpen codec、Gateway ingress、Gateway transport 與 network lifecycle。獨立 Linux `/tmp/mmogame-ingress-assurance-review` 嚴格建置通過：`gateway_ingress_integration` **255 checks PASS，1.56 秒**；`transport_integration` **PASS，0.50 秒**。codec agent 另回報 **23,770 strict ASan／UBSan checks PASS**。這些數量屬各自驗證範圍，不與下方全套基線相加。
+
+RouteOpen 預設仍是 v1／false，保留既有 aggregate callsite／v1 bytes；v2 的 version／frontend TLS flag 納入精確 reply correlation。Asio 在發布 session 前只寫一次 `IngressSecurity`，公開僅有 `GetIngressSecurity() const`：raw、v1-false、v2-false 是 Plaintext，僅經驗證的 mTLS RouteOpen v2-true 是 FrontendTlsAttested；legacy 永遠 Plaintext。實際 loopback 測試驗證 metadata 不因帳號驗證、player traffic、authority 撤銷、斷線或 Shutdown 改變。
+
+true 的語意是可信 Gateway 已在**這一條 routed player connection**完成 TLS1.2+；不是 client/account authentication，也不能由 upstream mTLS 或 player 自報 flag 推導。正式 Gateway 尚無玩家 TLS frontend，因此不設 true。候選 player wire、Gateway 多 region selector、Core portal／ticket admission handler 仍 off／未實作，不能把此結果稱作無縫傳送驗收。Qt TLS 的後續正式結果見上節，與本節 server 選定測試分開。
+
+## 2026-12-08 schema v12 先前固定來源全套基線
+
+外部 Core／DAL owner 的 memory129 回報：實際 configured Windows 全套 CTest **83/83 PASS，260.91 秒**，226 個受驗來源在測試前後一致。此設定排除8項 optional process tests 及 Qt UI，不能視作它們已驗收；舊 run1 已作廢。本節是 RouteOpen v2／immutable ingress assurance 後續變更之前的獨立基線，不能把83/83套用到新改動，亦不能以後續4/4代表重新跑過整套。
+
+## 2026-12-08 多代理整合：封包核心、重連診斷與期限
+
+使用者明確要求 multi-agent，root以三個互不重疊的任務並行開發／審查，再進行整合驗證。純 `ClientCore/PacketStream.h`＋安全 client encoder **18,930 strict ASan／UBSan checks PASS**；Qt adapter使用同一核心，包含真TCP callback重新連線、舊stream剩餘bytes不得污染新連線的回歸，Windows Qt **3/3 PASS3.13s**。仍未把全部 session／socket transport移出Qt。
+
+Snapshot validator固定array排序去重取代二次掃描，**9,024 strict sanitizer checks PASS**，另有獨立代理1,239邊界檢查。隔離微測5000×200實體，quadratic48.189ms／sorted6.447ms；並行build時絕對時間不同，不推論game FPS或SLA。Wire／接受語意不變，另補null guard。
+
+交叉審查以真mTLS重現MapSocialClient解碼後未重驗deadline：100ms budget卻在183ms回Ok。修正後以warm TLS普通Ok作positive control，再讓有效第二reply解碼暫停900ms、超過600ms budget，僅回RetryLater且無成功ID。永久測試 **22 strict ASan／UBSan checks PASS**；沒有生產test seam或PG需求。
+
+待機harness新增lease到期後的即時route/proof/proxy recheck與精確靜態失敗階段，login／select仍各只做一次。五個stdlib／loopback TCP測試通過；真PG三案例 **PASS82.39s**（相關三項共82.51s），此程序驗證早於最後v12整批重建，歷史ConnectionAborted原因未被證明或掩蓋。
+
+收到Core/DAL owner125的schema v12 coherent green point後，root一致重建Windows server／Registry／Social／mmoctl。選定 **6/6 PASS14.69s**，包含snapshot／harness／RPC deadline／worker／真PG provider **3.21s**／真PG兩Map＋Qt **8.98s**。Linux共用／伺服器選定 **7/7 PASS2.93s**；Linux Qt仍未驗。242個來源雜湊在選定測試前後一致，exe／ZIP／PNG hashes見 `build-reports/parallel-development-manifest.json`。這不是整個server的新全套驗收；來源凍結於Codex066解除。
+
+傳送門審查與候選協定保存於 `design/map-transfer.md`，尚未實作player wire／Gateway多region／玩家前端TLS／Core交接handler。owner已修exact op receipt並交付v12 ticket DAL，不能把其單元測試當成完整無縫傳送驗收。後續已完成的內部 RouteOpen v2／Network metadata 與先前全套基線分別記於上方。
+
+## 2026-12-08 Map Social worker 至真 Windows Qt 收件
+
+新 `MapSocialClient`／`MapSocialWorker` 與 main 注入完成。worker **55 strict ASan／UBSan checks PASS**；Windows worker＋真 TLS／SQLite兩項 **2/2 PASS3.11s**、新 Social旗標 privacy27 cases PASS；Linux三項 **3/3 PASS1.44s**。真 TLS／PG provider／worker **PASS2.36s**：錯 service boot 不發布，Accept 不自動 Ack，worker重建後 Inbox回 Duplicate，明確 UI receipt 才把 Pending結案。這些 Linux結果不涵蓋 Qt GUI。
+
+真程序 `pg_social_map_process` **PASS13.51s**：獨立 Registry、Social與Map701／702、隔離PG schema和動態port。真正玩家 wire驗證UTF-8私聊、持久sender name lookup、偽造receipt拒絕、收件角色logout／重新取得lease後重送原message ID／sequence、明確 UI Ack；再以離線gold fixture及真guild create／join，確認單一公會message跨 map fanout給兩人，最後2 messages／3 outbox／3 inbox，全數 Ack。與真PG provider測試合計 **2/2 PASS15.90s**。
+
+最終 `pg_social_qt_process` **PASS8.50s**，包含同一組完整跨 map玩家案例，再啟動獨立Windows QtCourier（Qt從PATH移除）收件。Qt只顯示一筆UTF-8私聊並送receipt，測試控制器等資料庫達 **3 messages／4已Ack outbox／4 inbox** 才建立 release file允許Qt正常退出；不代替Qt發Ack，也不以固定sleep猜測成功。最終Qt CTest **2/2 PASS3.67s**；PNG已檢查中文與符號字型。
+
+證據：`build-reports/map-social-{windows-build,windows-tests,linux-tests,pg-e2e,worker-sanitizers}.log`、`qt-social-{windows-build,client-tests,pg-e2e}.log`。獨立source／executable／ZIP／PNG hashes另存 `map-social-qt-windows-manifest.json`。仍是同機、offscreen、一般Debug伺服器＋Release Qt；不涵蓋跨PC／PG HA／容量SLA／人工互動GUI，亦不是整套新server regression。下方首版「bridge尚缺」等描述為歷史階段，已由本節進展取代。
+
+## 2026-12-08 Windows Qt 客戶端首版
+
+使用者指定先完成 Windows、Linux 稍後驗證。Qt 6.5.1 MinGW11.2 Release 客戶端建置成功；最終 CTest **2/2 PASS，3.51s，零跳過**：Qt 真 loopback TCP／登入模型／UTF-8 Social 收件去重與 Ack／offscreen UI，以及純 C++ 移動核心。後者另有 **193 checks strict ASan／UBSan PASS**，涵蓋預測重播、校正、tick wrap、過期快照、有界 queue、跨 part duplicate、原子 keyframe 與有界遠端外推。這不是 Linux Qt 應用程式通過的證據。
+
+Windows 獨立 DLL／plugin 套件以 Qt 從 PATH 移除的環境連接自有隔離 SQLite server，**真程序 E2E PASS**：註冊／登入／角色載入、近距怪物 metadata、MotionReady1、1032 世界快照、27→1031 移動確認、28→1033 動作結果、心跳與聊天 echo；登出後資料庫恰一帳號／角色。PNG 已視覺檢查。固定私密環境變數提供測試密碼，沒有輸出密碼；只操作自有程序及臨時資料庫。證據 `build-reports/qt-client-{mingw-final-build,windows-tests,real-server-motion}.log` 與 `qt-client-windows-game.png`。
+
+E2E 曾發現空 AOI keyframe 被伺服器略過，已由 Core owner 修正並重建後通過；空 keyframe 現為一個 count=0／partCount=1 的封包。Qt 目前使用 QPainter 骨架佔位，16ms repaint／34ms input 為計時目標，不代表經過 FPS 或延遲負載驗收。GPU／RHI、完整 session／transport 分離、人工互動 GUI 及 Linux／macOS Qt 驗證仍待完成；可靠跨 Map 社交仍缺具體 bridge worker／main 注入。
+
+另項新增元件證據：真 PG Registry／MMOSocial／Map-role client `pg_social_process` **PASS10.62s**。待機接管 `pg_standby_process` **PASS80.19s**，涵蓋 event gap fail-stop、crash／suspend、雙 standby 只有一個 owner／epoch、Gateway 重新登入、已提交擊殺／拾取不重複；與兩個客戶端 wire 測試共 **3/3，80.27s**。曾有一次 ConnectionAbortedError 未重現，已保留無密碼 call-path 診斷，尚不能稱穩定全套。這些新元件不是下方固定來源 69/49 的一部分。
+
+## 2026-12-08 恢復後完整整合：TLS／公會／schema v10
+
+**Windows Asio 全套 69/69，433.58 秒（真 PostgreSQL）；Linux Asio 全套 49/49，108.81 秒（PG OFF）；零失敗、零跳過。** 兩平台完整重建成功，原有 Core compiler warnings 仍存在。818 個根 CMake、Server／Shared／tests／tools、Asio include／SQLite 來源在驗收前後 SHA256 一致，無新增來源。證據 `build-reports/resume-20261208-{windows,linux}-full.log` 與 `resume-20261208-manifest.json`；manifest 包含來源清單與兩平台 server／Registry／Gateway executable SHA256，不含 Client／文件與私密 DB 設定。
+
+新增或本輪完成獨立驗收：authenticated Gateway→Map RouteOpen 全流程（真 PG 20.21s），兩入口共享世界／唯一持久拾取與 boot 更替；SQLite／PG 公會 admin wire21/22，409 權限拒絕、session ID 與持久 CharacterId 區分、會長轉移／舊會長失權與重啟還原；Map Gateway CLI 私密 marker／同 node 多 boot 拒絕；MovementRules rounded endpoint 回退並照實扣款。
+
+Core／DAL 修正已包含於上述固定來源：heartbeat 晚到 Ok 不跨舊截止復活；ready proof 截止不因失敗 republish 延長、late proof／renew Ok 鎖定 not-ready，首次 proof publication 的 snapshot 讀取順序固定；CharacterOp counter 不回繞，耗盡拒寫並 fail-stop；schema v10 持久 social sender dedup floor，清理後舊 ID 回 ResyncRequired，Inbox 隨 tombstone 有界清理。schema v10 無法回補升級前已刪除 ID，詳見 `design/social-store.md`。
+
+新增 `social_store_connection_integration`／`pg_social_store_connection_integration` 使用真 mTLS＋真持久 provider，requireRegistration 開啟，確認新連線重播 receipt、改內容 Conflict、Inbox Accepted／Duplicate、精確 Ack 重試、Map／Social 撤權優先於去重。這不等於 Social daemon／Map 玩家投遞已完成；目前 Poll／InboxAccept 傳輸擴充仍為設計。
+
+獨立 strict ASan／UBSan 原 heartbeat／proof expiry repro 均改為 rc0；late-proof-success 變體也回 rc0。完整 CTest 為一般 Debug 建置，不能稱整套 sanitizer 驗收。固定 19001 跨平台序列使用，自有測試均已結束；PG 未由 Codex 啟停。來源凍結於 manifest 完成後解除，後續功能不得直接沿用 69/49 結果。
+
+以下 12 月 8 日關機保存與 12 月 7 日基線均為歷史紀錄。尚無跨 PC／網路分割／PG 主備、多 Registry、自動 standby 接管、跨 region event stream／ghost replicas 或透明 handoff 驗收。
+
+## 2026-12-08 關機保存：新版 TLS 尚未全鏈驗收
+
+使用者已要求停止開發／測試。最新保存與未完成清單見 `RESUME_CHECKPOINT.md` 最上方 2026-12-08 關機保存點。Claude memory 061 回報 PostgreSQL 已乾淨停止。
+
+Codex 代理證據：RouteOpen codec 20,853 checks、Gateway mTLS 114 checks、Map ingress 193 checks（strict／sanitizer）；Linux CLI 105 checks。Root 原生 Windows 選定元件建置成功；新版 CTest 呼叫被中止，沒有取得執行結果。Linux component CMake 曾在並行來源更新時缺 social_store_tests.cpp 而失敗；檔案後來出現但尚未重跑。新版真 PG TLS process 與公會 admin E2E 未跑，不能沿用下方 raw58/42 成果。
+
+獨立 review 已重現但未修：Heartbeat late Ok 可跨舊 cutoff 恢復；world lease renew＋proof republish Io 可讓 snapshot 超過原 proof expiry 仍 ready。repro sources 與觀測持久保存在 `build-reports/shutdown-20261208/repros/`。Claude 最新 Windows60/60（schema9／SocialStore／opId／HP／Core）是交付方回報，未包含 root 新 TLS process test；不等同 root 完整整合驗收。
+
+## 2026-12-07 Gateway 接續驗收
+
+已修正首次 ready 超過啟動期限仍被接受的 CLI bug；production 使用 `GatewayStartup` 判定，10 項新增邊界／狀態轉移回歸納入 `gateway_routes_tests`（384 checks）。Windows 完整建置成功；既有 Core compiler warnings 仍存在。
+
+真 PostgreSQL `pg_gateway_process --phase all` **1/1 PASS，28.26 秒，未跳過**。兩個 Gateway 各自經 operator admission 註冊，玩家經不同入口觀察相同 monster／death／drop；競爭拾取只增發一份持久 inventory，兩端均收到相同 pickup winner。Map 使用新 boot 200→201→202 與 registration epoch 1→2→3，在相同 backend port 恢復已提交世界；舊串流關閉，兩入口重新登入且不重發獎勵。每次 ready 都核對兩個 Gateway 的持久 Resolve receipt、numeric route owner log 與實際 proxy heartbeat，不只判定 listener 或同 port TCP 成功。證據 `build-reports/gateway-resume-pg-process.log`。
+
+Component：Windows 5 項相關測試全過；其中另有未設 PG env 的 process test 明確 skip，不算成功，之後才以私密 runtime 認證實跑上述 PG 流程。Linux 相關 component **5/5，21.54 秒**；完整 CTest **42/42，73.81 秒，零失敗／跳過，PG OFF**。Windows 完整 Asio CTest **58/58，290.77 秒，零失敗／跳過，實際 PostgreSQL**；其中再次執行 Gateway 全流程（23.28 秒）、Registry 重啟／撤權與五項世界多程序案例。
+
+證據前綴 `build-reports/gateway-resume-*`，完整 logs 為 `gateway-resume-windows-full.log`／`gateway-resume-linux-full.log`，詳細輸出另存 `*-details.log`。801 個根 CMake、Server／Shared／tests／tools／Asio 來源 SHA256 在完整驗收前後一致（不含 Client／文件）；完整清單與兩平台 server／Registry／Gateway executable SHA256 見 `gateway-resume-manifest.json`。這些是同機 loopback 驗證，沒有跨 PC 或 PG failover 結論；Gateway→Map 仍為 raw TCP，未綁定 authenticated RouteOpen，沒有透明 handoff、自動選主或 durable SocialStore。
+
+## 2026-12-07 關機狀態（歷史）
+
+此為恢復開發前的保存點：使用者當時要求關機，最後完整基線為下列 Registry 54/39；新增 Gateway 尚待驗收，quota test race 修正後未重跑，CLI 首次 ready 期限 bug 未修。這些項目的後續修正與結果以上方「Gateway 接續驗收」為準。原始備份與關機細節保留在 `RESUME_CHECKPOINT.md` 的歷史保存點。
+
 2026-12-05，Codex 整合驗證。此處區分已執行結果與尚未完成的驗收；工作中的程式變更不自動繼承較早結果。
+
+## 2026-12-07 Registry bootstrap 完整整合
+
+**Windows Asio 完整 CTest 54/54，239.62 秒；Linux Asio 完整 CTest 39/39，60.77 秒。零失敗、零跳過。** Windows 實際使用 PostgreSQL，Linux PG OFF。792 個 CMake／Server／Shared／tests／tools 等來源檔在建置與驗收前後 SHA256 全部一致。固定 port 19001 在 Windows TCP 完成後交給 Linux，兩平台均已結束自有測試程序。
+
+本輪新增實際 Registry daemon、operator `mmoctl`、多 peer 精確 SAN mTLS、持續 RegistryControlClient、Map 註冊 gate 與兩類 store 的 registration enforcement。真 PG 程序測試確認：無 admission 不建立世界權威／玩家 listener；註冊後相符 lease／heartbeat／region ready proof；Registry 重啟不改 registration epoch 且 counter 繼續增加；撤權立即讓 world／character lease 到期並刪 proof，Map exit 4；新 admission／boot 可接替、退休 boot 被拒。既有五項世界多程序案例也全數通過。
+
+修正與新增回歸包含：舊 counter／未知 heartbeat 回覆使用原始請求時間，startup 剩餘 RPC 預算與逾時 Ok 拒絕；短 idle TLS 連線透過有界快速 RetryLater 重試恢復；proof／Resolve 最後寫入等待後重讀 DB clock；共用 factory 在連線／migration 前加入 SQL／lock 上限；world 最後 sequence UPDATE 的 trigger 跨 TTL 時完整回滾。PG 世界為 9 案例、Registry 最後寫入為 3 案例；SQLite trigger 回歸包含 kill 與 pickup。Heartbeat 真 TLS／真 Core worker 測試為 10 組，provider 為 mock；真 PG 程序測試另行證明持久註冊整合。
+
+首次完整 run 曾為 53/54，264.07 秒，Registry 重啟後因重試節奏過慢而 fail-stop。已修正並完成上述獨立全套重跑；失敗紀錄保留 `build-reports/registry-phase3-windows-before-retry-fix-20261207.log`，不把它當成功結果。
+
+最終本機證據：`build-reports/registry-phase3-windows-20261207.log`、`registry-phase3-linux-20261207.log`、`registry-phase3-source-before.json`、`registry-phase3-manifest-20261207.json`。Windows server SHA256 `01cf7cec6ed373dd8fadcf655cb45bb92b7a8e17bae4c22bd67b553d228970c6`；Linux `a187cddfff7f7a51d0b156ceaa1d7fabfc06f22818e6d8c5b64377ee441f20f0`。
+
+仍未完成 Gateway 玩家代理、durable SocialStore、authenticated Gateway→Map 資料面、跨 PC／自動 handoff、區域事件串流與 PG 主備 HA。Gateway 的下一階段在暫存區開發，不能套用本輪 54/39 結果。DB timeout 為每 host／每 statement／lock 的限制，不是完整 DNS／網路斷線／shutdown 總牆鐘保證；最後 fence 不涵蓋 COMMIT／fsync 時間。其餘世界恢復／未持久化 HP 等限制沿用下列基線。
+
+## 2026-12-07 世界與角色權威整合基線
+
+**這一輪完整整合：Windows Asio CTest 42/42，207.47 秒；Linux Asio CTest 31/31，37.92 秒，兩者零失敗、零跳過。** Windows 實際連線 PostgreSQL，包含四組 PG TCP 與五項多程序案例；Linux PG OFF。這是後續 Registry bootstrap 開發之前的已驗證基線，不自動涵蓋仍在修改的新來源。
+
+五項多程序案例使用自有 schema／動態 port：同地圖第二 owner 拒絕、跨地圖同一角色拒絕、真擊殺掉物跨程序重啟還原、只強制終止測試自身程序後等待 DB TTL 接管、真 30 秒地上物品到期後 durable tombstone 與重啟快照不再出現。固定測試掉物 item 1 走相同 CommitKill 路徑。PG 世界對抗 8 案例／384 檢查、角色對抗 294 檢查，包含慢交易跨 TTL 的完整回滾。TLS Social bridge 已測，但 provider 仍為 mock。
+
+本機忽略追蹤的證據：`build-reports/world-phase2-windows-20261207.log`、`world-phase2-linux-20261207.log`、`world-phase2-manifest-20261207.json`。Windows server SHA256 `1d65260a0f2e1f0cf01ffa2088a65a039ef34b75bc914b7c52294a132dddd773`；Linux `fda9f974d56b0c1c3c7b913e28e2c5cd881ef31fe75f67e593331ac109e5878d`。兩平台序列使用 19001，完成已釋放。
+
+已包含 live WorldStore 擊殺／拾取、角色 fencing、到期物品及客戶端快照；仍未完成跨 PC 部署、Gateway 代理、Social durable delivery、區域事件串流、PG 主備 HA。部分怪物 HP 未持久化，恢復後重生／物品計時仍重新開始。未注入真實 COMMIT 回覆遺失；不能把 helper 層驗證稱為完整 GameServer 故障交錯驗收。Registry daemon／部署工具／註冊強制執行正在進行獨立驗證。
+
+以下保留先前基線，限制與數量依當時來源解讀。
 
 ## 2026-12-07 接續驗證
 

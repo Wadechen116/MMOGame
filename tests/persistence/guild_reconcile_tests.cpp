@@ -251,6 +251,121 @@ static void TestGuildCreateStale(core::SaveCoordinator& saves)
     CHECK(p.holdAndReload && !p.refund && !p.endFence);
 }
 
+static std::vector<Reply> WaitReplies(PersistenceService& s, size_t)
+{
+    s.Flush();
+    return s.DrainReplies();
+}
+
+// Guild admin: game-thread precheck (online-session -> durable id), reply planning, and the unfenced worker path
+// (legacy single-process authorization) against a real SQLite store.
+static void TestGuildAdmin(PersistenceService& svc)
+{
+    using core::GuildAdminCheck;
+    auto& gm = GuildManager::GetInstance();
+    // Cache: guild 30 = leader 301 (session 31), member 302 (session 32), offline 303; outsider 304 (session 34).
+    GuildRecord rec = MakeGuild(30, "Admins", {{301, "Lead"}, {302, "Mem"}, {303, "Off"}});
+    PlayerEntity* lead = Online(31, 301, 1);
+    PlayerEntity* mem = Online(32, 302, 2);
+    PlayerEntity* out = Online(34, 304, 4);
+    core::SyncGuildCache(30, true, rec);
+    CHECK(lead->guildId == 30 && mem->guildId == 30 && out->guildId == 0);
+
+    auto pre = core::PrecheckGuildAdmin(*lead, 32, false, 1);
+    CHECK(pre.check == GuildAdminCheck::Ok && pre.targetCharacter == 302 && pre.guildId == 30);
+    pre = core::PrecheckGuildAdmin(*lead, 32, true, 0);
+    CHECK(pre.check == GuildAdminCheck::Ok && pre.targetCharacter == 302);
+    CHECK(core::PrecheckGuildAdmin(*lead, 32, false, 2).check == GuildAdminCheck::InvalidRank);
+    CHECK(core::PrecheckGuildAdmin(*lead, 32, false, 3).check == GuildAdminCheck::InvalidRank);
+    CHECK(core::PrecheckGuildAdmin(*lead, 31, false, 1).check == GuildAdminCheck::Self);
+    CHECK(core::PrecheckGuildAdmin(*lead, 31, true, 0).check == GuildAdminCheck::Self);
+    CHECK(core::PrecheckGuildAdmin(*lead, 33, false, 1).check == GuildAdminCheck::TargetOffline);  // 303 offline
+    CHECK(core::PrecheckGuildAdmin(*lead, 0xFFFFFFFFu, true, 0).check == GuildAdminCheck::TargetOffline);
+    CHECK(core::PrecheckGuildAdmin(*lead, 34, false, 1).check == GuildAdminCheck::TargetNotMember);
+    CHECK(core::PrecheckGuildAdmin(*mem, 31, false, 1).check == GuildAdminCheck::NotLeader);
+    CHECK(core::PrecheckGuildAdmin(*out, 32, false, 1).check == GuildAdminCheck::NotInGuild);
+    // The session id is resolved at precheck time: a session that now holds another character resolves to it.
+    mem->characterDbId = 399;  // session 32 now plays a non-member character
+    CHECK(core::PrecheckGuildAdmin(*lead, 32, false, 1).check == GuildAdminCheck::TargetNotMember);
+    mem->characterDbId = 302;
+
+    // Reply plans: NotAuthorized is definitive (no hold), Io is unknown (hold + reload), lease loss definitive.
+    for (Reply::Kind k : {Reply::Kind::GuildSetRank, Reply::Kind::GuildTransferLeader}) {
+        Reply r = GuildReply(k, 301, Error::NotAuthorized, Error::Ok);
+        r.guildId = 30;
+        GuildReplyPlan p = core::PlanGuildReply(r, false);
+        CHECK(!p.unknownOutcome && !p.holdAndReload && p.applyGuild && !p.refund && !p.endFence);
+        r.error = Error::Io;
+        p = core::PlanGuildReply(r, false);
+        CHECK(p.unknownOutcome && p.holdAndReload && !p.applyGuild && !p.keepFence);
+        r.error = Error::Ok;
+        r.guildError = Error::Io;
+        p = core::PlanGuildReply(r, false);
+        CHECK(!p.unknownOutcome && p.holdAndReload && !p.applyGuild);
+        for (Error e : {Error::NotOwner, Error::LeaseExpired, Error::NotInGuild, Error::NotFound, Error::InvalidInput}) {
+            Reply d = GuildReply(k, 301, e, Error::Ok);
+            CHECK(!core::NeedsHoldAndReload(d));
+        }
+    }
+    CHECK(core::RefusedWhileReconciling(PacketType::C2S_GuildSetRank));
+    CHECK(core::RefusedWhileReconciling(PacketType::C2S_GuildTransferLeader));
+    CHECK(std::string(core::GuildAdminErrorMessage(Error::NotAuthorized)) == "Only the guild leader can do that");
+
+    core::GuildAdminInflight inflight;
+    CHECK(inflight.TryBegin(301) && inflight.Busy(301) && !inflight.TryBegin(301) && !inflight.Busy(302));
+    inflight.End(301);
+    CHECK(!inflight.Busy(301) && inflight.TryBegin(301));
+
+    gm.Erase(30);
+    for (uint32_t s : {31u, 32u, 34u}) PlayerManager::GetInstance().RemovePlayer(s);
+
+    // Worker path (leases disabled): real DB authorization.
+    CHECK(svc.PostRegister(900, "gadm1", "password1") && svc.PostRegister(901, "gadm2", "password1") &&
+          svc.PostRegister(902, "gadm3", "password1"));
+    auto r = WaitReplies(svc, 3);
+    CHECK(r.size() == 3);
+    if (r.size() != 3) return;
+    CHECK(svc.PostSelectOrCreate(903, r[0].account, "AdmLead", 0) && svc.PostSelectOrCreate(904, r[1].account, "AdmMem", 0) &&
+          svc.PostSelectOrCreate(905, r[2].account, "AdmOut", 0));
+    r = WaitReplies(svc, 3);
+    CHECK(r.size() == 3);
+    if (r.size() != 3) return;
+    const CharacterId L = r[0].character.id, M = r[1].character.id, O = r[2].character.id;
+    CharacterRecord paid = r[0].character;
+    paid.gold = 0;
+    CHECK(svc.PostGuildCreate(906, paid, 0, "AdmGuild"));
+    r = WaitReplies(svc, 1);
+    CHECK(r.size() == 1 && r[0].error == Error::Ok);
+    if (r.size() != 1) return;
+    const GuildId g = r[0].guildId;
+    CHECK(svc.PostGuildJoin(907, g, M, 50));
+    WaitReplies(svc, 1);
+
+    auto rankOf = [](const Reply& rep, CharacterId c) {
+        for (const auto& m : rep.guild.members) if (m.characterId == c) return (int)m.rank;
+        return -1;
+    };
+    CHECK(svc.PostGuildSetRank(910, g, M, L, persist::GuildRank::Member));     // member is not leader
+    CHECK(svc.PostGuildSetRank(911, g, L, L, persist::GuildRank::Officer));    // self
+    CHECK(svc.PostGuildSetRank(912, g, L, O, persist::GuildRank::Officer));    // not a member
+    CHECK(svc.PostGuildSetRank(913, g, L, M, persist::GuildRank::Leader));     // leader rank refused
+    CHECK(svc.PostGuildSetRank(914, g, L, M, persist::GuildRank::Officer));    // ok
+    CHECK(svc.PostGuildTransferLeader(915, g, M, M));                          // officer may not transfer
+    CHECK(svc.PostGuildTransferLeader(916, g, L, M));                          // ok
+    CHECK(svc.PostGuildSetRank(917, g, L, M, persist::GuildRank::Member));     // former leader: refused
+    r = WaitReplies(svc, 8);
+    CHECK(r.size() == 8);
+    if (r.size() != 8) return;
+    CHECK(r[0].kind == Reply::Kind::GuildSetRank && r[0].error == Error::NotAuthorized && r[0].guildError == Error::Ok);
+    CHECK(r[1].error == Error::NotAuthorized);
+    CHECK(r[2].error == Error::NotInGuild);
+    CHECK(r[3].error == Error::InvalidInput);
+    CHECK(r[4].error == Error::Ok && r[4].target == M && r[4].character.id == L && rankOf(r[4], M) == 1);
+    CHECK(r[5].kind == Reply::Kind::GuildTransferLeader && r[5].error == Error::NotAuthorized);
+    CHECK(r[6].error == Error::Ok && r[6].guild.leaderId == M && rankOf(r[6], M) == 2 && rankOf(r[6], L) != 2);
+    CHECK(r[7].error == Error::NotAuthorized && r[7].guild.leaderId == M);
+}
+
 int main(int argc, char** argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -267,6 +382,7 @@ int main(int argc, char** argv)
         TestSelectAndReloadGuildError(saves);
         TestReloadGuildCache();
         TestGuildCreateStale(saves);
+        TestGuildAdmin(*svc);
         CHECK(saves.HoldCount() == 0 && saves.FenceCount() == 0);
     }
     std::printf("guild_reconcile_tests: %d passed, %d failed\n", g_pass, g_fail);

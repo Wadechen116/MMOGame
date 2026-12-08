@@ -51,6 +51,29 @@ Bytes RandomBytes(size_t n)
     return out;
 }
 
+Bytes Sha256(const uint8_t* data, size_t len)
+{
+    Bytes out(32);
+#ifdef _WIN32
+    if (len > ULONG_MAX) throw CryptoError("sha256: input too large");
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0)))
+        throw CryptoError("sha256: BCryptOpenAlgorithmProvider failed");
+    BCRYPT_HASH_HANDLE hh = nullptr;
+    bool ok = BCRYPT_SUCCESS(BCryptCreateHash(alg, &hh, nullptr, 0, nullptr, 0, 0));
+    ok = ok && BCRYPT_SUCCESS(BCryptHashData(hh, const_cast<PUCHAR>(data), ULONG(len), 0));
+    ok = ok && BCRYPT_SUCCESS(BCryptFinishHash(hh, out.data(), ULONG(out.size()), 0));
+    if (hh) BCryptDestroyHash(hh);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    if (!ok) throw CryptoError("sha256: BCrypt hash failed");
+#else
+    unsigned int n = 0;
+    if (EVP_Digest(data, len, out.data(), &n, EVP_sha256(), nullptr) != 1 || n != out.size())
+        throw CryptoError("sha256: EVP_Digest failed");
+#endif
+    return out;
+}
+
 bool ConstantTimeEqual(const Bytes& a, const Bytes& b)
 {
     if (a.size() != b.size()) return false;

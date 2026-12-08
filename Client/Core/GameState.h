@@ -3,6 +3,7 @@
 #include <Protocol.h>
 #include <GameTypes.h>
 #include <Constants.h>
+#include <SocialInbox.h>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -177,6 +178,9 @@ public:
     bool loginResponseReceived;
     bool loginSuccess;
     bool characterCreated;
+    bool socialReady = false;
+    uint64_t socialWorld = 0, socialCharacter = 0;
+    SocialInbox socialInbox;
     char lastErrorMessage[128];
 
     GameState()
@@ -201,6 +205,7 @@ public:
         leaderboard.clear();
         isLoggedIn = false;
         isInGame = false;
+        socialReady = false; socialWorld = socialCharacter = 0;
         inventory.assign(MAX_INVENTORY_SLOTS, InventoryItem());
         equipment.assign(MAX_EQUIP_SLOTS, EquippedItem());
     }

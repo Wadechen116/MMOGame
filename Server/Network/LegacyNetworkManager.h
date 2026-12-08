@@ -11,8 +11,10 @@
 #include <Protocol.h>
 #include <PacketValidation.h>
 #include <Constants.h>
+#include "IngressSecurity.h"
 #include <thread>
 #include <system_error>
+#include <exception>
 #include <cstdio>
 #include <limits>
 #include <algorithm>
@@ -70,32 +72,75 @@ public:
 
     void Disconnect()
     {
+        std::lock_guard<std::mutex> lock(sendMutex);
         if (socket != INVALID_SOCKET)
         {
             closesocket(socket);
             socket = INVALID_SOCKET;
         }
         isConnected = false;
+        while (!sendQueue.empty()) sendQueue.pop();
+        sendOffset = queuedSendBytes = 0;
     }
 
     // Called by the game thread only, after successful account authentication.
     void MarkAuthenticated() { authenticated = true; }
 
     bool IsLive() const { return isConnected && !closeRequested.load(); }
+    mmo::net::IngressSecurity GetIngressSecurity() const { return mmo::net::IngressSecurity::Plaintext; }
 
     void QueueSend(const void* data, size_t size)
     {
+        QueueSendImpl(data, size, nullptr);
+    }
+
+    // Accepted nonempty buffers transfer their allocation and become empty.
+    // Empty, closed, over-budget and allocation-failed submissions leave the
+    // caller unchanged. Capacity/allocation failures request connection close.
+    void QueueSend(std::vector<char>&& data)
+    {
+        QueueSendImpl(data.data(), data.size(), &data);
+    }
+
+private:
+    void QueueSendImpl(const void* data, size_t size, std::vector<char>* owned)
+    {
         std::lock_guard<std::mutex> lock(sendMutex);
         if (!isConnected || closeRequested || size == 0) return;
-        if (!data || !NetworkPolicy::TryReserveBytes(queuedSendBytes, size, NetworkPolicy::MaxQueuedSendBytes))
+        size_t charged = owned ? owned->capacity() : size;
+        if (!data || !NetworkPolicy::TryReserveBytes(queuedSendBytes, charged, NetworkPolicy::MaxQueuedSendBytes))
         {
             // Never call game callbacks while holding sendMutex. Update closes
             // slow readers and invokes disconnect cleanup on the game thread.
             closeRequested = true;
             return;
         }
-        const char* bytes = static_cast<const char*>(data);
-        sendQueue.emplace(bytes, bytes + size);
+        try
+        {
+            std::vector<char> copy;
+            if (!owned)
+            {
+                const auto* bytes = static_cast<const char*>(data);
+                copy.assign(bytes, bytes + size);
+            }
+            const size_t actual = owned ? owned->capacity() : copy.capacity();
+            if (actual > charged && !NetworkPolicy::TryReserveBytes(
+                    queuedSendBytes, actual - charged, NetworkPolicy::MaxQueuedSendBytes))
+            {
+                queuedSendBytes -= charged;
+                closeRequested = true;
+                return;
+            }
+            charged = actual;
+            // Queue allocation can fail; do it before taking caller storage.
+            sendQueue.emplace();
+            sendQueue.back().swap(owned ? *owned : copy);
+        }
+        catch (const std::exception&)
+        {
+            queuedSendBytes -= charged;
+            closeRequested = true;
+        }
     }
 };
 
@@ -445,6 +490,6 @@ private:
                         return { PacketValidation::SendStatus::WouldBlock, 0 };
                 }
                 return { PacketValidation::SendStatus::Fatal, 0 };
-            }, &session->queuedSendBytes);
+            }, &session->queuedSendBytes, true);
     }
 };

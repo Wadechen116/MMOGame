@@ -17,23 +17,51 @@
 #include <GameTypes.h>
 #include <ItemRules.h>
 #include "GameData.h"
+// Test seam: gameserver_interleave_tests defines MMO_GAMESERVER_FAKE_NETWORK and provides an in-process
+// NetworkSession/NetworkManager (same game-facing API) before including this header. Production never defines it.
+#ifndef MMO_GAMESERVER_FAKE_NETWORK
 #include "../Network/NetworkManager.h"
+#endif
 #include "PersistenceService.h"
 #include "SaveCoordinator.h"
 #include "GuildReconcile.h"
+#include "CharacterLease.h"
+#include "Backends.h"
+#include "RegistrationGate.h"
+#include "WorldAuthority.h"
+#include "WorldService.h"
+#include "RegionStandby.h"  // StandbyBindRefusal
 #include "GuildCache.h"
+#include "MapSocialCore.h"
 #include <random>
 #include "Aoi.h"
+#include "MotionCore.h"
+#include "VitalsCore.h"
+#include <PortalRules.h>  // PortalRules::Valid(S2C_PlayerRespawn)
+#include "PortalTable.h"
+#include "TransferActor.h"
+#include "Crypto.h"  // SHA-256: local ticket single-flight key, connection-bound claim attempt
+#include "../Network/IngressSecurity.h"
+#include <type_traits>
+#include <array>
+#include <tuple>
 #include "TickMetrics.h"
+#include "BenchProfile.h"
+#include "TickTimer.h"
 #include <atomic>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <thread>
+#include <chrono>
 #include <string>
 #include <algorithm>
 #include <cmath>
+#include <cctype>
 #include <cstdio>
+#include <deque>
+#include <variant>
 
 class GameServer
 {
@@ -56,6 +84,53 @@ public:
         uint32_t mapId = 1;       // map content this process serves (D9: one MapService process = one map instance)
         std::string instanceId = "1"; // instance/channel of that map, unique per deployment
         bool spawnRandom = false; // load-test fixture: place players at random positions on the whole map  // square world edge in tiles; > LEGACY_TILE_DUMP_MAX tiles: no full tile dump
+        uint64_t nodeId = 1;      // character lease owner node (--node-id, nonzero)
+        uint64_t bootId = 0;      // --boot-id; 0 = random (standalone only). ONE boot for region + character leases
+        // Registry client (RegistrationGate.h). null = standalone: enforcement OFF. Non-null: bootId != 0 required
+        // (exit 2), Register before any authority (Refused -> exit 4, unreachable for registryWaitMs -> exit 5),
+        // stores opened with requireRegistration ON, heartbeat worker; heartbeat loss -> fail-stop (exit 4).
+        std::shared_ptr<mmo::core::IMapRegistrar> registrar;
+        std::string advertiseIp;          // required with a registrar: explicit numeric IP (not 0.0.0.0 / :: / empty)
+        uint32_t registryCapacity = 1000; // advertised player capacity
+        uint32_t registryWaitMs = 30000;
+        uint32_t registryHeartbeatMs = 3000;
+        uint32_t registryHeartbeatFailMs = 9000;  // < Registry heartbeatFreshMs (10000): stop before routing drops us
+        // Hot standby of the map's region (--standby; registered mode + --boot-id + --map-id, else exit 2): tail the
+        // owner read-only, take over when its lease expires by the DB clock, catch up, restore, publish the ready
+        // proof, and only then bind the player listener (RegionStandby.h). LeaseHeld at startup = keep tailing.
+        bool standby = false;
+        uint32_t standbyPollMs = 500;
+        uint32_t fixtureDropItem = 0; // test fixture (--fixture-drop-item): every kill drops exactly this item; 0 = normal drop policy
+        // Map Gateway ingress (mTLS, registered mode only; main.cpp validates). Requires MMO_HAS_GATEWAY_INGRESS.
+        bool gatewayIngress = false;
+        std::string gatewayCa, gatewayCert, gatewayKey;
+        std::vector<std::pair<uint64_t, uint64_t>> gatewayPeers;  // (node, boot)
+        // Reliable Map social delivery (MapSocialCore.h). null (or socialWorld 0) = legacy chat only; legacy chat
+        // keeps working either way. Game-thread API; GameServer calls Stop() at shutdown / fail-stop.
+        std::shared_ptr<mmo::services::IMapSocialBridge> socialBridge;
+        uint64_t socialWorld = 0;
+        // Motion v1 WorldSnapshot interval in ticks (--motion-snapshot-interval 1..4). MotionReady.tickHz stays the
+        // simulation rate; SelfAck stays per tick. See mmo::motion::IsSnapshotTick for the per-observer phase.
+        uint32_t motionSnapshotInterval = 1;
+        // Map portals (PortalTable.h, TransferActor.h). portalTablePath non-empty: the table is loaded and validated
+        // at startup (any error -> exit 2). Triggers only when portalsEnabled AND the session's ingress is
+        // FrontendTlsAttested (nothing sets that today, so a portal never fires in production yet).
+        bool portalsEnabled = false;
+        std::string portalTablePath;
+        // Player death/respawn (VitalsCore.h). autoRespawnMs 0 = off (players respawn with C2S_Respawn);
+        // N = a dead player is respawned server-side after max(N, minDeadMs). minDeadMs gates C2S_Respawn too.
+        uint64_t autoRespawnMs = 0;
+        uint64_t minDeadMs = 3000;
+#ifdef MMO_GAMESERVER_TEST_SEAM
+        // Test seam: called by the default OnTransferTicketReady (the secret must not be retained by the callee).
+        std::function<void(uint32_t sessionId, const mmo::core::transfer::TransferHandoff&)> testOnTransferTicketReady;
+        mmo::core::transfer::Timeouts testPortalTimeouts;
+        uint64_t testTransferAdmissionMs = 0;  // 0 = kTransferAdmissionMs (target pre-world deadline)
+        // Test seam only (gameserver_interleave_tests): wraps the opened game/world stores (fault injection).
+        std::function<std::unique_ptr<mmo::persist::IGameStore>(std::unique_ptr<mmo::persist::IGameStore>)> testWrapGameStore;
+        std::function<std::unique_ptr<mmo::store::IWorldStore>(std::unique_ptr<mmo::store::IWorldStore>)> testWrapWorldStore;
+        uint32_t testRegionTtlMs = 0, testRegionRenewMs = 0, testRegionMarginMs = 0;  // 0 = production constants
+#endif
     };
 
     bool Initialize(const Options& opt)
@@ -66,23 +141,112 @@ public:
         verbose = opt.verbose;
         world::g_width = world::g_height = opt.mapSize;
         spawnRandom = opt.spawnRandom;
+        motionSnapshotInterval = (std::min)((std::max)(opt.motionSnapshotInterval, 1u), mmo::motion::MaxSnapshotInterval);
+        SetSocialBridge(opt.socialBridge, opt.socialWorld);
         mapContext.mapId = opt.mapId;
         mapContext.instanceId = opt.instanceId;
         printf("[MAP] map_id=%u instance_id=%s\n", mapContext.mapId, mapContext.instanceId.c_str());
+        if (!LoadPortals(opt)) { startupFailureCode = 2; return false; }
+        respawnCfg = mmo::core::vitals::RespawnConfig{};
+        respawnCfg.autoRespawnMs = opt.autoRespawnMs;
+        respawnCfg.minDeadMs = opt.minDeadMs;
+        hpTracker = mmo::core::vitals::HpChangeTracker{};
+        MonsterManager::GetInstance().onPlayerDamaged = [this](uint32_t id, PlayerEntity& p, int32_t damage, uint64_t now) {
+            OnMonsterHitPlayer(id, p, damage, now);
+        };
         spawnRng.seed(opt.seed ? opt.seed : (uint32_t)time(nullptr));
         aoi = mmo::core::AoiGrid(world::W(), world::H(), AOI_CELL);
+        monsterAoi = mmo::core::AoiGrid(world::W(), world::H(), AOI_CELL);  // same cells as `aoi` (Motion v1 only)
+        itemAoi = mmo::core::AoiGrid(world::W(), world::H(), AOI_CELL);     // same cells as `aoi` (ground items)
+        motionClock = mmo::motion::ServerClock(mmo::platform::NowMs());
         srand(opt.seed ? opt.seed : (unsigned int)time(nullptr));
         printf("[FIXTURE] monsters=%d seed=%u verbose=%d tick_hz=%d map=%dx%d aoi_cell=%.0f spawn_random=%d\n", opt.monsters, opt.seed, (int)opt.verbose, TICK_HZ, opt.mapSize, opt.mapSize, AOI_CELL, (int)opt.spawnRandom);
+
+        // Registration BEFORE any authority (RegistrationGate.h): no store is opened, no lease taken until Ok.
+        mmo::core::StartupParams rp;
+        rp.node = opt.nodeId;
+        rp.bootId = opt.bootId;
+        rp.advertised = { opt.advertiseIp, opt.port };  // the player port this process binds below
+        rp.capacity = opt.registryCapacity;
+        rp.waitMs = opt.registryWaitMs;
+        const mmo::core::StartupRegistration reg = mmo::core::RegisterAtStartup(opt.registrar.get(), rp, mmo::core::SteadyGateClock());
+        if (reg.exitCode != 0)
+        {
+            printf("[REGISTRY] FAILED (exit %d) after %d attempt(s): %s\n", reg.exitCode, reg.attempts, reg.detail.c_str());
+            startupFailureCode = reg.exitCode;
+            return false;
+        }
+        bootId = reg.boot;
+        registrationEpoch = reg.registrationEpoch;
+        if (reg.registered)
+            printf("[REGISTRY] registered (ready=false) node=%llu boot=%016llx advertise=%s:%u attempts=%d, enforcement ON\n",
+                (unsigned long long)opt.nodeId, (unsigned long long)bootId, opt.advertiseIp.c_str(), (unsigned)opt.port, reg.attempts);
+        else
+            printf("[REGISTRY] standalone, enforcement OFF\n");
+        // Heartbeat from now on (worker thread), so a slow startup cannot let the registration go stale.
+        if (reg.registered)
+        {
+            mmo::core::RegistrationHeartbeat::Config hc;
+            hc.registrar = opt.registrar;
+            hc.initialReferenceMs = reg.freshnessReferenceMs;
+            hc.intervalMs = opt.registryHeartbeatMs;
+            hc.failAfterMs = opt.registryHeartbeatFailMs;
+            registryHeartbeat = mmo::core::RegistrationHeartbeat::Start(hc);
+            if (!registryHeartbeat)
+            {
+                printf("[REGISTRY] FAILED: invalid heartbeat configuration\n");
+                startupFailureCode = 2;
+                return false;
+            }
+        }
+
+        if (opt.standby && (!reg.registered || !registryHeartbeat || opt.bootId == 0 || opt.mapId == 0))
+        {
+            printf("[STANDBY] --standby requires full registered mode, --boot-id and --map-id\n");
+            startupFailureCode = 2;
+            return false;
+        }
 
         mmo::persist::PersistenceService::Config cfg;
         cfg.dbPath = dbPath;
         cfg.kdfIterations = kdfIterations;
         // --db accepts a file path, sqlite:<path> or postgres:<conninfo without password> (see StoreFactory.h).
+        // Both stores come from the SAME url and the SAME StoreOptions (single call site): a mixed game/world
+        // backend or enforcement setting is impossible.
         {
-            const std::string url = dbPath;
-            const uint32_t kdf = kdfIterations;
-            cfg.opener = [url, kdf](std::string& error) { return mmo::store::OpenGameStore(url, kdf, error); };
+            const mmo::core::BackendOpeners openers = mmo::core::MakeBackendOpeners(dbPath, kdfIterations, reg.storeOptions);
+            cfg.opener = openers.game;
+            worldOpener = openers.world;
+            if (reg.registered) proofOpener = openers.proof;
+#ifdef MMO_GAMESERVER_TEST_SEAM
+            if (opt.testWrapGameStore)
+            {
+                auto inner = cfg.opener;
+                auto wrap = opt.testWrapGameStore;
+                cfg.opener = [inner, wrap](std::string& e) -> std::unique_ptr<mmo::persist::IGameStore> {
+                    auto s = inner(e);
+                    if (!s) return nullptr;
+                    return wrap(std::move(s));
+                };
+            }
+            if (opt.testWrapWorldStore)
+            {
+                auto inner = worldOpener;
+                auto wrap = opt.testWrapWorldStore;
+                worldOpener = [inner, wrap](std::string& e) -> std::unique_ptr<mmo::store::IWorldStore> {
+                    auto s = inner(e);
+                    if (!s) return nullptr;
+                    return wrap(std::move(s));
+                };
+            }
+#endif
         }
+        // Character leases: one writer process (node, boot) per character, epoch-fenced in the DB.
+        cfg.node.node = opt.nodeId;
+        cfg.node.boot = bootId;
+        cfg.characterLeaseTtlMs = mmo::core::kCharacterLeaseTtlMs;
+        printf("[LEASE] node=%llu boot=%016llx character_lease_ttl_ms=%u\n", (unsigned long long)cfg.node.node,
+            (unsigned long long)cfg.node.boot, cfg.characterLeaseTtlMs);
         auto svc = mmo::persist::PersistenceService::Start(cfg);
         if (!svc)
         {
@@ -95,14 +259,66 @@ public:
         listenPort = port;
 
         ItemDatabase::GetInstance().Initialize();
+        fixtureDropItem = opt.fixtureDropItem;
+        if (fixtureDropItem)
+        {
+            ItemData probe;
+            if (!ItemDatabase::GetInstance().GetItemData(fixtureDropItem, probe))
+            {
+                printf("[FIXTURE] fixture_drop_item=%u is not a known item\n", fixtureDropItem);
+                startupFailureCode = 2;
+                return false;
+            }
+            printf("[FIXTURE] fixture_drop_item=%u (every kill drops this item through CommitKill)\n", fixtureDropItem);
+        }
         MonsterManager::GetInstance().Initialize(opt.monsters);
+        // Shared-world authority BEFORE accepting players: region lease + restore/persist monsters and ground items.
+        if (!StartWorldAuthority(opt)) return false;
 
         auto& network = NetworkManager::GetInstance();
         network.onConnect = std::bind(&GameServer::OnConnect, this, std::placeholders::_1);
         network.onReceive = std::bind(&GameServer::OnReceive, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3, std::placeholders::_4);
         network.onDisconnect = std::bind(&GameServer::OnDisconnect, this, std::placeholders::_1);
 
-        return network.Initialize(port);
+        if (opt.gatewayIngress)
+        {
+#if defined(MMO_USE_ASIO) && defined(MMO_HAS_GATEWAY_INGRESS)
+            mmo::net::GatewayIngressConfig gc;
+            gc.localNode = opt.nodeId;
+            gc.localBoot = bootId;
+            gc.caFile = opt.gatewayCa;
+            gc.certificateFile = opt.gatewayCert;
+            gc.privateKeyFile = opt.gatewayKey;
+            for (const auto& p : opt.gatewayPeers) gc.allowedGateways.push_back({ p.first, p.second });
+            if (!opt.registrar || registrationEpoch == 0 || !network.ConfigureGatewayIngress(gc))
+            {
+                printf("[GATEWAY] FAILED to configure gateway ingress (registered mode, TLS files and peers required)\n");
+                startupFailureCode = 2;
+                return false;
+            }
+            gatewayIngress = true;
+            printf("[GATEWAY] ingress configured: mTLS, %zu allowed gateway peer(s), no plaintext fallback\n", gc.allowedGateways.size());
+#else
+            printf("[GATEWAY] this build has no gateway ingress\n");
+            startupFailureCode = 2;
+            return false;
+#endif
+        }
+        // Standby takeover: the ready proof must be Ok BEFORE the player listener exists (no player can reach a
+        // node that has not proven its recovery). Refusal or no Ok -> exit 4.
+        if (opt.standby && !PublishStandbyProof()) return false;
+        if (!network.Initialize(port)) return false;
+        if (opt.standby)
+        {
+            standbyTiming.listenMs = mmo::platform::NowMs();
+            printf("[STANDBY] Serving: listener bound port=%u proof_ms=%llu\n", (unsigned)port,
+                (unsigned long long)(standbyTiming.proofOkMs - standbyTiming.restoredMs));
+            return true;
+        }
+        // Ready only after region recovery (StartWorldAuthority) AND the player listener is bound: publish the region
+        // ready proof through the DAL (path A). Not routable until it succeeds; definitive refusal -> fail-stop.
+        if (registrationEpoch != 0) PostReadyProof();
+        return true;
     }
 
     // Returns the process exit code: 0 when everything is durable, 3 when snapshots had to be quarantined.
@@ -113,66 +329,150 @@ public:
 
         uint64_t lastHeartbeatCheck = 0;
         uint64_t lastAutosave = mmo::platform::NowMs();
-        uint64_t nextTick = mmo::platform::NowMs();
-        metrics.Reset(nextTick);
+        metrics.Reset(mmo::platform::NowMs());
+        // The tick schedule runs on the microsecond steady clock (QueryPerformanceCounter on Windows), not on NowMs:
+        // on Windows NowMs is GetTickCount64, which only advances every 15.6 ms. Game logic keeps receiving NowMs.
+        mmo::core::HighResTickTimer tickTimer;  // scoped to the game loop: releases its timer / timer period on exit
+        printf("[TICK] %d Hz, wait mode: %s\n", TICK_HZ, tickTimer.ModeName());
+        uint64_t nextTickUs = mmo::platform::NowUs();
 
         while (!stopRequested.load())
         {
             // Sleep only until the next tick or until the network has something for us.
-            uint64_t now = mmo::platform::NowMs();
-            if (now < nextTick) NetworkManager::GetInstance().WaitForEvents((uint32_t)(nextTick - now));
+            uint64_t nowUs = mmo::platform::NowUs();
+            if (nowUs < nextTickUs)
+            {
+                const uint64_t remainUs = nextTickUs - nowUs;
+                const uint64_t marginUs = tickTimer.CoarseWaits() ? tickTimer.CoarseWaitUs() : 0;
+                if (remainUs > marginUs + 1000)
+                {
+                    // Event-driven wait. Its timeout may overshoot by the wait granularity, so with coarse waits it
+                    // stops a margin early; the rest is slept precisely below (in short slices between ingress passes).
+                    // Rounded down (>= 1 ms here: a 0 ms timeout would return at once and spin); the sub-ms rest is
+                    // slept precisely on a later pass.
+                    NetworkManager::GetInstance().WaitForEvents((uint32_t)((remainUs - marginUs) / 1000));
+                }
+                else
+                    tickTimer.SleepUs(std::min<uint64_t>(remainUs, PRECISE_SLICE_US));
+            }
             const uint64_t ingressStart = mmo::platform::NowUs();
-            NetworkManager::GetInstance().Update();  // inputs are applied on arrival; their broadcast waits for the tick
-            ProcessPersistenceReplies();
-            ReconcileStale(mmo::platform::NowMs(), false);
-            saves->Retry(mmo::platform::NowMs(), false);
+            PumpIngress();
             metrics.Ingress(mmo::platform::NowUs() - ingressStart);
 
-            now = mmo::platform::NowMs();
-            if (now < nextTick) continue;
+            nowUs = mmo::platform::NowUs();
+            if (nowUs < nextTickUs) continue;
 
             // Fixed-rate simulation tick. If we fell behind by more than a few ticks, drop the backlog instead of
             // running a burst (a burst would add latency for everyone).
-            if (now - nextTick > TICK_MS * 4)
+            if (nowUs - nextTickUs > TICK_US * 4)
             {
-                metrics.DroppedTime(now - nextTick);
-                nextTick = now;
+                metrics.DroppedTime((nowUs - nextTickUs) / 1000);
+                nextTickUs = nowUs;
             }
             const uint64_t tickStart = mmo::platform::NowUs();
-            metrics.Late(now - nextTick);  // how late this tick started vs its schedule
-            nextTick += TICK_MS;
+            metrics.Late((nowUs - nextTickUs) / 1000);  // how late this tick started vs its schedule (ms)
+            nextTickUs += TICK_US;
             tickIndex++;
 
-            MonsterManager::GetInstance().Update();
-            ExpireGroundItems(now);
-            FlushWorldSync();
-
-            if (now - lastAutosave >= AUTOSAVE_INTERVAL_MS)
-            {
-                AutosaveDirty();
-                lastAutosave = now;
-            }
-            if (now - lastHeartbeatCheck > HEARTBEAT_INTERVAL_MS)
-            {
-                CheckTimeouts();
-                lastHeartbeatCheck = now;
-            }
+            const uint64_t now = mmo::platform::NowMs();
+            SimulationTick(now, lastAutosave, lastHeartbeatCheck);
 
             const uint64_t tickUs = mmo::platform::NowUs() - tickStart;
-            metrics.Tick(tickUs, tickUs > TICK_MS * 1000);
+            metrics.Tick(tickUs, tickUs > TICK_US);
             if (now - metrics.WindowStartMs() >= METRICS_INTERVAL_MS) EmitMetrics(now);
         }
 
-        return ShutdownGracefully();
+        const int code = ShutdownGracefully();
+        if (registryHeartbeat) registryHeartbeat->Stop();  // after the final saves (no further heartbeats needed)
+        return worldFailStop ? 4 : code;  // 4: world authority was lost (fail-stop); characters were saved first
     }
+
+    // Exit code for a failed Initialize: 2 = bad configuration (e.g. registrar without --boot-id), 4 = the region lease
+    // is held by another live process or the Registry refused this boot, 5 = Registry unreachable, else 1.
+    int StartupFailureCode() const { return startupFailureCode; }
 
     // Safe to call from a console control handler thread.
     static void RequestStop() { stopRequested.store(true); }
 
+    // Thread-safe authority probe for a Map social worker thread (call after a successful Initialize):
+    // registration heartbeat healthy (not failed, now < deadline) && !worldFailStop && no stop requested.
+    // Reads only atomics / RegistrationHeartbeat::GetHealth(). Valid until Run() returns: ShutdownGracefully's
+    // StopSocial joins the worker before the heartbeat stops, and registryHeartbeat is never reset.
+    std::function<bool()> SocialAuthorityProbe() const
+    {
+        const mmo::core::RegistrationHeartbeat* hb = registryHeartbeat.get();
+        const std::atomic<bool>* failStop = &worldFailStop;
+        return [hb, failStop] {
+            if (stopRequested.load() || failStop->load()) return false;
+            if (!hb) return true;  // standalone: no registration to lose
+            const auto h = hb->GetHealth();
+            return !h.failed && mmo::platform::NowMs() < h.deadlineMs;
+        };
+    }
+
 private:
+#ifdef MMO_GAMESERVER_TEST_SEAM
+    friend struct GameServerTestPeer;  // gameserver_interleave_tests drives PumpIngress/SimulationTick directly
+#endif
+
+    // One ingress pass of the game loop: lease deadlines, network input, persistence/world replies, deferred kills,
+    // authority checks, stale reconciliation and save retries (in this order).
+    void PumpIngress()
+    {
+        CheckCharacterLeaseDeadlines();  // freeze before any input of this loop is applied
+        DisconnectLostLeases();
+        NetworkManager::GetInstance().Update();  // inputs are applied on arrival; their broadcast waits for the tick
+        ProcessPersistenceReplies();
+        PumpPortals(mmo::platform::NowMs());
+        PumpTransferAdmissions(mmo::platform::NowMs());
+        PumpPortalClosing(mmo::platform::NowMs());
+        ProcessWorldReplies();
+        RefreshSocialTargets();  // lease renewals extend usableUntilMs; before any delivery of this pass
+        PumpSocial();
+        PumpDeferredKills(mmo::platform::NowMs());
+        CheckWorldLease();
+        CheckRegistration();
+        CheckReadyProof();
+        PublishGatewayAuthority();
+        CheckCharacterLeaseDeadlines();
+        DisconnectLostLeases();
+        ReconcileStale(mmo::platform::NowMs(), false);
+        saves->Retry(mmo::platform::NowMs(), false);
+    }
+
+    // One fixed-rate simulation tick (monsters, ground item expiry, world sync, autosave, heartbeat timeouts).
+    void SimulationTick(uint64_t now, uint64_t& lastAutosave, uint64_t& lastHeartbeatCheck)
+    {
+        { MMO_BENCH_SCOPE(Monsters); MonsterManager::GetInstance().Update(); }
+        DrainHpNotifications();  // monster hits of this tick: self (and observers for public fields), hp == 0 = death
+        AutoRespawnDue(now);
+        { MMO_BENCH_SCOPE(MarkMoved); MarkMovedMonsters(); }
+        { MMO_BENCH_SCOPE(GroundItems); ExpireGroundItems(now); }
+        motionTick.Advance();
+        { MMO_BENCH_SCOPE(ApplyMotion); ApplyMotionInputs(now); }  // Motion v1: at most one queued MoveInput per opted-in session
+        CheckPortalTriggers(now);  // committed positions of this tick (legacy moves + Motion v1 inputs)
+        DrainHpNotifications();  // any other hp/mp change of this tick (handlers already sent theirs: deduped)
+        FlushWorldSync();
+
+        if (now - lastAutosave >= AUTOSAVE_INTERVAL_MS)
+        {
+            AutosaveDirty();
+            lastAutosave = now;
+        }
+        if (now - lastHeartbeatCheck > HEARTBEAT_INTERVAL_MS)
+        {
+            CheckTimeouts();
+            lastHeartbeatCheck = now;
+        }
+    }
+
     static constexpr uint64_t AUTOSAVE_INTERVAL_MS = 60000;
     static constexpr int TICK_HZ = 30;
-    static constexpr uint64_t TICK_MS = 1000 / TICK_HZ;  // 33 ms
+    // 33 ms (the former TICK_MS = 1000 / TICK_HZ), deliberately not 33333 us: Motion v1 applies at most one queued
+    // MoveInput per tick, so the tick must run slightly faster than clients send (30 Hz) for an input backlog
+    // created by network jitter to drain. Measured: 33333 us left standing one-tick queues (input->ack p95 +15 ms).
+    static constexpr uint64_t TICK_US = (1000 / TICK_HZ) * 1000;
+    static constexpr uint64_t PRECISE_SLICE_US = 2000;  // precise final wait: ingress is pumped at least every 2 ms
     static constexpr uint64_t METRICS_INTERVAL_MS = 10000;
     static constexpr float AOI_CELL = 16.0f;
     static constexpr size_t LEGACY_TILE_DUMP_MAX = 256 * 256;  // 64 KiB tile packet
@@ -185,6 +485,53 @@ private:
     mmo::core::AoiGrid aoi{ (float)MAP_WIDTH, (float)MAP_HEIGHT, AOI_CELL };  // rebuilt in Initialize for --map-size
     mmo::core::InterestManager interest{ 1 };
     std::unordered_map<uint32_t, uint8_t> movedThisTick;
+    // ---- Motion v1 (opt-in per session, C2S_MotionCapabilities after entering the world) ----
+    // Non-opted-in sessions keep the exact legacy protocol; every Motion v1 path is skipped while `motion` is empty.
+    struct MotionPeer
+    {
+        mmo::motion::MotionSession input;     // bounded queue (MaxQueuedInputs), monotonic seq
+        std::unordered_set<uint32_t> seenMonsters;  // monster ids announced (MonsterSpawn) and inside the AOI
+        bool pendingAck = false;              // an input was applied this tick: SelfAck at the flush
+        uint32_t ackSeq = 0;
+        uint8_t ackFlags = 0;
+        // Snapshot interval > 1: players that left this observer's view since its last snapshot. If one is back in
+        // view at the next send tick (leave + PlayerEnter in between), that snapshot is a keyframe: the builder's
+        // last-sent state for it predates the PlayerEnter and a delta could omit it.
+        std::vector<uint32_t> leftSinceSnapshot;
+    };
+    uint32_t motionSnapshotInterval = 1;  // Options::motionSnapshotInterval
+    // Ground items in the AOI (all sessions, legacy and v1). itemAoi: ground items on the player cell grid. A session
+    // gets an item's S2C_ItemDrop when the item is in its 3x3 cells (at the drop, at login, or when it walks in later:
+    // the ground-item AOI enter), and its removal (S2C_ItemPickup) only if it got the drop. There is no item leave
+    // packet: a seen item stays known to the client until it is removed (bounded by MAX_ITEMS_PER_MAP).
+    mmo::core::AoiGrid itemAoi{ (float)MAP_WIDTH, (float)MAP_HEIGHT, AOI_CELL };
+    struct ItemView { std::unordered_set<uint32_t> seen; int cell = -1; uint64_t version = 0; };
+    std::unordered_map<uint32_t, ItemView> itemViews;  // session -> ground items it was sent
+    std::unordered_map<uint32_t, MotionPeer> motion;    // session -> Motion v1 state (opted-in sessions only)
+    std::unordered_map<uint32_t, uint8_t> motionDir;    // player -> last direction (recorded while `motion` non-empty)
+    // Snapshot interval > 1: player -> tick of its last applied move. A player that moved on any tick of the last
+    // interval is reported as moving (state 1), so a mover does not flicker idle on send ticks it happened not to move.
+    std::unordered_map<uint32_t, mmo::motion::ServerTick> motionLastMove;
+    mmo::motion::TickCounter motionTick;
+    mmo::motion::ServerClock motionClock{ 0 };
+    mmo::motion::SnapshotBuilder snapshots;
+    struct MotionPlayerEnt { bool present = false; mmo::motion::SnapshotBuilder::Prepared e{}; };
+    std::unordered_map<uint32_t, MotionPlayerEnt> motionPlayerEnts;   // FlushMotion scratch (per tick, ids >= MotionDenseIds)
+    static constexpr uint32_t MotionDenseIds = 1u << 16;              // player ids below this use the dense stamped table
+    std::vector<MotionPlayerEnt> motionPlayerDense;                    // FlushMotion scratch: id -> entry, valid if stamp matches
+    std::vector<uint64_t> motionPlayerStamp;
+    uint64_t motionFlushStamp = 0;
+    std::unordered_map<uint32_t, mmo::motion::SnapshotBuilder::Prepared> motionMonsterEnts; // FlushMotion scratch (per tick)
+    std::vector<mmo::motion::SnapshotBuilder::Prepared> motionEnts;                  // FlushMotion scratch (per observer)
+    std::vector<uint64_t> motionCellStamp;                            // FlushMotion scratch: monster-AOI cell -> flush stamp
+    std::vector<std::vector<uint32_t>> motionCellMonsters;            // FlushMotion scratch: cell -> sorted near monster ids
+    mmo::motion::SnapshotResult motionSnapResult;                     // FlushMotion scratch (parts buffers reused)
+    // Monsters on the same cell grid as players, rebuilt per flush while any session is opted in: the monster part
+    // of an opted-in observer's AOI (same map, same 3x3 cells). Legacy sessions never use it.
+    mmo::core::AoiGrid monsterAoi{ (float)MAP_WIDTH, (float)MAP_HEIGHT, AOI_CELL };
+    std::unordered_map<uint32_t, const MonsterEntity*> monsterById;  // per-flush scratch
+    uint64_t motionSnapshotErrors = 0;
+    bool IsMotion(uint32_t sid) const { return !motion.empty() && motion.count(sid) != 0; }
     struct Outbox { std::shared_ptr<NetworkSession> session; std::vector<char> bytes; };
     std::unordered_map<uint32_t, Outbox> outbox;  // per-session frames batched during FlushWorldSync
     bool batching = false;
@@ -208,6 +555,7 @@ private:
     std::unordered_map<mmo::persist::Ticket, PendingRequest> pending;      // ticket -> requesting session
     std::unordered_set<uint32_t> busySessions;                              // one auth/select request per session
     std::unordered_map<int64_t, uint32_t> onlineAccounts;                   // accountDbId -> sessionId
+    mmo::core::LocalLeaseTracker characterLeases;                           // online characters' local lease deadlines
     std::unordered_map<uint32_t, mmo::persist::CharacterRecord> lastSaved;  // sessionId -> last posted save
     std::unique_ptr<mmo::core::SaveCoordinator> saves;  // owns all not-yet-durable snapshots + economy fences
     // Stale reconciliation: online characters whose snapshot was refused as StaleSnapshot and that must be
@@ -223,6 +571,7 @@ private:
     // Characters whose paid transaction answered Io (outcome unknown, e.g. a lost COMMIT reply): the economy fence
     // stays until the authoritative reload is applied (or the character went offline).
     std::unordered_set<int64_t> unknownOutcome;
+    mmo::core::GuildAdminInflight guildAdminInflight;  // actor characters with a guild admin request in flight
     std::string dbPath;
     std::string DbForLog() const { return mmo::store::RedactConninfo(dbPath); }
 
@@ -232,6 +581,7 @@ private:
 
     void OnConnect(std::shared_ptr<NetworkSession> session)
     {
+        SessionGeneration(session->sessionId);  // fresh, never reused generation for this connection
         if (verbose) printf("[CONNECT] Player connected: session %u\n", session->sessionId);
         if (verbose) printf("[CONNECT] Total players online: %zu\n", PlayerManager::GetInstance().GetPlayerCount() + 1);
     }
@@ -244,10 +594,12 @@ private:
         // one-time transition. Gameplay is unavailable before both transitions.
         if (type != PacketType::C2S_Login && type != PacketType::C2S_Register &&
             type != PacketType::C2S_CreateCharacter && type != PacketType::C2S_Heartbeat &&
-            type != PacketType::C2S_Logout)
+            type != PacketType::C2S_Logout && type != PacketType::C2S_PortalCapabilities &&
+            type != PacketType::C2S_ClaimTransfer && type != PacketType::C2S_FinalizeTransfer)
         {
             const auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
             if (!player || !player->characterCreated) return;
+            if (portalFrozen.count(session->sessionId)) return;  // in a portal transfer: no movement / actions / chat
             if (RefusedWhileReconciling(type) && saves->IsHeld(player->characterDbId))
             {
                 // The in-memory character is stale until the DB row is reloaded: anything touching items, economy or
@@ -298,17 +650,61 @@ private:
         case PacketType::C2S_GuildLeave:
             HandleGuildLeave(session, payload, size);
             break;
+        case PacketType::C2S_GuildSetRank:
+            HandleGuildSetRank(session, payload, size);
+            break;
+        case PacketType::C2S_GuildTransferLeader:
+            HandleGuildTransferLeader(session, payload, size);
+            break;
         case PacketType::C2S_GuildChat:
             HandleGuildChat(session, payload, size);
             break;
         case PacketType::C2S_Leaderboard:
             HandleLeaderboard(session, payload, size);
             break;
+        case PacketType::C2S_SocialCapabilities:
+            HandleSocialCapabilities(session, payload, size);
+            break;
+        case PacketType::C2S_SocialReceipt:
+            HandleSocialReceipt(session, payload, size);
+            break;
+        case PacketType::C2S_SocialPublish:
+            HandleSocialPublish(session, payload, size);
+            break;
         case PacketType::C2S_Heartbeat:
             HandleHeartbeat(session, payload, size);
             break;
         case PacketType::C2S_Logout:
             HandleLogout(session, payload, size);
+            break;
+        case PacketType::C2S_MotionCapabilities:
+            HandleMotionCapabilities(session, payload, size);
+            break;
+        case PacketType::C2S_MoveInput:
+            HandleMoveInput(session, payload, size);
+            break;
+        case PacketType::C2S_ActionV1:
+            HandleActionV1(session, payload, size);
+            break;
+        case PacketType::C2S_TimeSync:
+            HandleTimeSync(session, payload, size);
+            break;
+        case PacketType::C2S_Respawn:
+            if (size == 0) HandleRespawnRequest(session);  // empty body; anything else is ignored
+            break;
+        case PacketType::C2S_PortalCapabilities:
+            HandlePortalCapabilities(session, payload, size);
+            break;
+        case PacketType::C2S_UsePortal:
+            HandleUsePortal(session, payload, size);
+            break;
+        case PacketType::C2S_ClaimTransfer:
+            HandleClaimTransfer(session, payload, size);
+            break;
+        case PacketType::C2S_FinalizeTransfer:
+            HandleFinalizeTransfer(session, payload, size);
+            break;
+        default:
             break;
         }
     }
@@ -339,7 +735,45 @@ private:
             box.bytes.insert(box.bytes.end(), buffer.begin(), buffer.end());
             return;
         }
-        session->QueueSend(buffer.data(), buffer.size());
+        QueueOwned(*session, buffer);  // exact-size frame: its allocation moves to the transport (same bytes)
+    }
+
+    // Hands `bytes` to the session. A transport with QueueSend(std::vector<char>&&) takes the allocation (accepted:
+    // `bytes` becomes empty; rejected: `bytes` is left intact and the transport requests the close itself, exactly as
+    // the copying overload does); others (test fakes, older transports) get the copying QueueSend(data, size). The wire
+    // bytes are identical either way. The transport charges a moved buffer by its capacity, so a buffer with much
+    // more slack than payload is copied instead (the copy is charged by its exact size): the send budget a session can
+    // reach never grows beyond what the copy path allowed by more than the slack bound below.
+    template <typename S>
+    static auto QueueOwnedImpl(S& s, std::vector<char>& bytes, int) -> decltype(s.QueueSend(std::move(bytes)), void())
+    {
+        if (bytes.capacity() - bytes.size() <= bytes.size() + 4096) s.QueueSend(std::move(bytes));
+        else s.QueueSend(bytes.data(), bytes.size());
+    }
+    template <typename S>
+    static void QueueOwnedImpl(S& s, std::vector<char>& bytes, long) { s.QueueSend(bytes.data(), bytes.size()); }
+    template <typename S>
+    static void QueueOwned(S& s, std::vector<char>& bytes) { QueueOwnedImpl(s, bytes, 0); }
+
+    // SendPacket without the temporary frame vector: while batching, the header and payload are appended straight
+    // into the session's outbox (same bytes, same metrics). Used by the Motion v1 flush.
+    // `box` (optional) is the caller's cached outbox[session->sessionId] for this flush.
+    void SendFramed(const std::shared_ptr<NetworkSession>& session, PacketType type, const void* payload, size_t payloadSize,
+                    Outbox** box = nullptr)
+    {
+        if (!batching) { SendPacket(session, type, payload, payloadSize); return; }
+        PacketHeader header{};
+        header.type = type;
+        header.size = (uint32_t)payloadSize;
+        metrics.Out(1, sizeof(PacketHeader) + payloadSize);
+        Outbox* b = box ? *box : nullptr;
+        if (!b) { b = &outbox[session->sessionId]; if (box) *box = b; }
+        Outbox& out = *b;
+        if (out.bytes.empty()) out.session = session;
+        const char* h = reinterpret_cast<const char*>(&header);
+        const char* p = static_cast<const char*>(payload);
+        out.bytes.insert(out.bytes.end(), h, h + sizeof(PacketHeader));
+        out.bytes.insert(out.bytes.end(), p, p + payloadSize);
     }
 
     void FlushOutbox()
@@ -347,12 +781,16 @@ private:
         size_t sends = 0;
         for (auto& kv : outbox)
         {
-            if (!kv.second.bytes.empty() && kv.second.session && kv.second.session->IsLive())
+            std::vector<char>& bytes = kv.second.bytes;
+            if (!bytes.empty() && kv.second.session && kv.second.session->IsLive())
             {
-                kv.second.session->QueueSend(kv.second.bytes.data(), kv.second.bytes.size());
+                const size_t n = bytes.size();
+                QueueOwned(*kv.second.session, bytes);  // counted as before, whether the transport accepted it or not
                 sends++;
+                // Moved out: pre-size for the next tick (one allocation, as the copy path made inside the transport).
+                if (bytes.capacity() == 0) bytes.reserve(n);
             }
-            kv.second.bytes.clear();  // keep capacity across ticks
+            bytes.clear();  // keep capacity across ticks (a rejected buffer is still intact here)
             kv.second.session.reset();
         }
         metrics.Sends(sends);
@@ -369,6 +807,107 @@ private:
         size_t receivers = PlayerManager::GetInstance().GetPlayerCount();  // estimate: logged-in sessions
         if (excludeId && receivers) receivers--;
         metrics.Out(receivers, receivers * buffer.size());
+    }
+
+    // ---------------- Combat fan-out (AOI) ----------------
+    // Combat packets go to the subject player and the players that see it (its AOI view as of the last world-sync
+    // tick), never to the whole server. Views are symmetric (same grid, same radius, all recomputed in one Tick), so
+    // every observer listed in ViewOf(subject) has already received the subject's PlayerEnter in an earlier flush:
+    // a client never gets combat for a player it has not seen enter. Monsters are not in the AOI; every client gets
+    // all monster spawns at login / respawn (global), so the target is always known. Sent directly (not via the
+    // world-sync outbox) so the order against other immediate packets of the same tick (e.g. MonsterDie) is kept.
+    // Optional v1 frame (v1Payload != nullptr): Motion v1 recipients get it instead of the legacy frame.
+    void SendToSubjectAndObservers(uint32_t subjectId, PacketType type, const void* payload, size_t payloadSize,
+                                   PacketType v1Type = PacketType::C2S_Heartbeat, const void* v1Payload = nullptr, size_t v1Size = 0)
+    {
+        auto frame = [](PacketType t, const void* body, size_t n) {
+            std::vector<char> buffer(sizeof(PacketHeader) + n);
+            PacketHeader* header = (PacketHeader*)buffer.data();
+            header->type = t;
+            header->size = (uint32_t)n;
+            memcpy(buffer.data() + sizeof(PacketHeader), body, n);
+            return buffer;
+        };
+        const std::vector<char> buffer = frame(type, payload, payloadSize);
+        const bool split = v1Payload != nullptr && !motion.empty();
+        const std::vector<char> v1Buffer = split ? frame(v1Type, v1Payload, v1Size) : std::vector<char>();
+        auto& net = NetworkManager::GetInstance();
+        size_t receivers = 0, bytes = 0;
+        auto send = [&](const std::shared_ptr<NetworkSession>& to, uint32_t id) {
+            const std::vector<char>& b = split && motion.count(id) ? v1Buffer : buffer;
+            to->QueueSend(b.data(), b.size());
+            receivers++;
+            bytes += b.size();
+        };
+        if (auto self = net.GetSession(subjectId); self && self->IsLive()) send(self, subjectId);
+        if (const auto* view = interest.ViewOf(mmo::core::MakeKey(mmo::core::EntityKind::Player, subjectId)))
+            for (auto k : *view)
+            {
+                if (mmo::core::KindOf(k) != mmo::core::EntityKind::Player) continue;
+                auto to = net.GetSession(mmo::core::IdOf(k));
+                if (!to || !to->IsLive()) continue;
+                send(to, mmo::core::IdOf(k));
+            }
+        metrics.Out(receivers, bytes);
+    }
+
+    static S2C_PlayerUpdate MakePlayerUpdate(uint32_t playerId, const PlayerEntity& p)
+    {
+        S2C_PlayerUpdate u{};
+        u.playerId = playerId;
+        u.level = p.level;
+        u.hp = p.hp;
+        u.maxHp = p.currentStats.maxHp;
+        u.mp = p.mp;
+        u.maxMp = p.currentStats.maxMp;
+        u.attack = p.currentStats.attack;
+        u.defense = p.currentStats.defense;
+        return u;
+    }
+    // Fields other players display (hp bar, level, stats). MP is the owner's own resource.
+    static bool SamePublicStats(const S2C_PlayerUpdate& a, const S2C_PlayerUpdate& b)
+    {
+        return a.level == b.level && a.hp == b.hp && a.maxHp == b.maxHp && a.attack == b.attack && a.defense == b.defense;
+    }
+    static bool SameStats(const S2C_PlayerUpdate& a, const S2C_PlayerUpdate& b)
+    {
+        return SamePublicStats(a, b) && a.mp == b.mp && a.maxMp == b.maxMp;
+    }
+    struct SentStats { S2C_PlayerUpdate self{}, pub{}; bool hasSelf = false, hasPub = false; };
+    std::unordered_map<uint32_t, SentStats> sentStats;  // session -> last PlayerUpdate sent (owner / observers)
+
+    // Always sends the owner its full stats (login / reload snapshot) and records them as sent.
+    void SendPlayerUpdateSnapshot(const std::shared_ptr<NetworkSession>& session, const PlayerEntity& p)
+    {
+        const S2C_PlayerUpdate u = MakePlayerUpdate(session->sessionId, p);
+        SendPacket(session, PacketType::S2C_PlayerUpdate, &u, sizeof(u));
+        auto& s = sentStats[session->sessionId];
+        s.self = u;
+        s.hasSelf = true;
+        hpTracker.MarkSent(session->sessionId, p.vitals);
+    }
+
+    // PlayerUpdate only on change: the owner when any field changed since its last one; the owner and its AOI
+    // observers when a public field (hp/level/stats) changed since the observers' last one. MP-only -> owner only.
+    void SendPlayerUpdateIfChanged(const std::shared_ptr<NetworkSession>& session, const PlayerEntity& p)
+    {
+        const uint32_t id = session->sessionId;
+        const S2C_PlayerUpdate u = MakePlayerUpdate(id, p);
+        auto& s = sentStats[id];
+        const bool selfChanged = !s.hasSelf || !SameStats(s.self, u);
+        const bool pubChanged = !s.hasPub || !SamePublicStats(s.pub, u);
+        if (pubChanged)
+        {
+            SendToSubjectAndObservers(id, PacketType::S2C_PlayerUpdate, &u, sizeof(u));  // includes the owner
+            s.pub = u;
+            s.hasPub = true;
+        }
+        else if (selfChanged)
+        {
+            SendPacket(session, PacketType::S2C_PlayerUpdate, &u, sizeof(u));
+        }
+        s.self = u;
+        s.hasSelf = true;
     }
 
     // ---------------- Auth / character selection (async via PersistenceService) ----------------
@@ -413,7 +952,8 @@ private:
     void HandleLogin(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
     {
         const C2S_Login* login = (const C2S_Login*)data;
-        if (PlayerManager::GetInstance().GetPlayer(session->sessionId) || busySessions.count(session->sessionId))
+        if (PlayerManager::GetInstance().GetPlayer(session->sessionId) || busySessions.count(session->sessionId) ||
+            TransferAdmissionLive(session->sessionId))  // a ticket admission owns this session until it ends
         {
             SendLoginResult(session, PacketType::S2C_LoginResult, false, "Session already logged in");
             return;
@@ -437,7 +977,7 @@ private:
     void HandleRegister(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
     {
         const C2S_Register* reg = (const C2S_Register*)data;
-        if (busySessions.count(session->sessionId))
+        if (busySessions.count(session->sessionId) || TransferAdmissionLive(session->sessionId))
         {
             SendLoginResult(session, PacketType::S2C_RegisterResult, false, "Request already in progress");
             return;
@@ -458,6 +998,12 @@ private:
         if (!player || player->characterCreated || player->accountDbId == 0 || busySessions.count(session->sessionId) ||
             create->name[0] == '\0' || create->characterClass > (uint8_t)CharacterClass::Assassin)
             return;
+        if (TransferSlotHolding(player->accountDbId, 0))
+        {
+            // A same-node select would reuse (Keep) the claimed lease epoch and invalidate the ticket.
+            SendError(session, 409, "Account already online");
+            return;
+        }
 
         printf("[CREATE_CHAR] Session %u: name='%s', class=%u\n", session->sessionId, create->name, create->characterClass);
         mmo::persist::Ticket t = TrackRequest(session);
@@ -472,9 +1018,45 @@ private:
     {
         for (auto& rep : persistence->DrainReplies())
         {
+            // Op ids exhausted: the write was refused (nothing written) and no fenced write can succeed any more.
+            if (rep.error == mmo::persist::Error::OpIdsExhausted)
+                FailStopWorld("persistence CharacterOp ids exhausted");
+            if (rep.kind == mmo::persist::Reply::Kind::LookupCharacterByName ||
+                rep.kind == mmo::persist::Reply::Kind::LookupCharacterNames)
+            {
+                OnSocialLookupReply(rep);
+                continue;
+            }
+            if (rep.kind == mmo::persist::Reply::Kind::IssueTransferTicket)
+            {
+                OnPortalIssueReply(rep);  // wipes rep.transferSecret
+                continue;
+            }
+            if (rep.kind == mmo::persist::Reply::Kind::ClaimTransferTicket ||
+                rep.kind == mmo::persist::Reply::Kind::FinalizeTransferClaim)
+            {
+                OnTransferAdmissionReply(rep);
+                continue;
+            }
+            if (rep.kind == mmo::persist::Reply::Kind::LeaseLost)
+            {
+                OnCharacterLeaseLost(rep.character.id, rep.error);
+                continue;
+            }
+            if (rep.kind == mmo::persist::Reply::Kind::Release)
+            {
+                if (rep.error != mmo::persist::Error::Ok)
+                    printf("[LEASE] release of character %lld: %s (expires by TTL)\n", (long long)rep.character.id, mmo::persist::ToString(rep.error));
+                continue;
+            }
             if (rep.kind == mmo::persist::Reply::Kind::Save)
             {
                 saves->OnSaveReply(rep, mmo::platform::NowMs());
+                continue;
+            }
+            if (rep.kind == mmo::persist::Reply::Kind::Reload && transferRpc.count(rep.ticket))
+            {
+                OnTransferAdmissionReply(rep);  // pre-entry read of a finalized transfer (stale reloads use ticket 0)
                 continue;
             }
             if (rep.kind == mmo::persist::Reply::Kind::Reload)
@@ -493,8 +1075,13 @@ private:
                 continue;
             }
             if (rep.kind == mmo::persist::Reply::Kind::GuildCreate || rep.kind == mmo::persist::Reply::Kind::GuildJoin ||
-                rep.kind == mmo::persist::Reply::Kind::GuildLeave)
+                rep.kind == mmo::persist::Reply::Kind::GuildLeave || rep.kind == mmo::persist::Reply::Kind::GuildSetRank ||
+                rep.kind == mmo::persist::Reply::Kind::GuildTransferLeader)
             {
+                if (rep.kind == mmo::persist::Reply::Kind::GuildSetRank || rep.kind == mmo::persist::Reply::Kind::GuildTransferLeader)
+                    guildAdminInflight.End(rep.character.id);
+                // Lease lost on the fenced GuildCreate: drop snapshots first, so EndFence posts nothing.
+                if (mmo::core::IsLeaseLoss(rep.error)) OnCharacterLeaseLost(rep.character.id, rep.error);
                 std::shared_ptr<NetworkSession> live;
                 auto pit = pending.find(rep.ticket);
                 if (pit != pending.end())
@@ -518,6 +1105,8 @@ private:
                 !session->IsLive())
             {
                 printf("[PERSIST] Dropping reply for closed session %u\n", req.sessionId);
+                if (rep.kind == mmo::persist::Reply::Kind::SelectOrCreate && rep.error == mmo::persist::Error::Ok)
+                    saves->ReleaseWhenSaved(rep.character.id, rep.account);  // nobody plays it: free the lease
                 continue;
             }
 
@@ -559,13 +1148,14 @@ private:
                 rep.error == mmo::persist::Error::InvalidCredentials ? "Invalid credentials" : "Server error");
             return;
         }
-        if (saves->AccountHasUnsafeSave(rep.account))
+        if (saves->AccountHasUnsafeSave(rep.account) || PortalIssuePendingForAccount(rep.account))
         {
             printf("[LOGIN] Session %u: DEFERRED account %lld has an unsaved previous session\n", req.sessionId, (long long)rep.account);
             SendLoginResult(session, PacketType::S2C_LoginResult, false, "Saving previous session, try again shortly");
             return;
         }
-        if (onlineAccounts.count(rep.account) || PlayerManager::GetInstance().GetPlayer(req.sessionId))
+        if (onlineAccounts.count(rep.account) || PlayerManager::GetInstance().GetPlayer(req.sessionId) ||
+            TransferSlotHolding(rep.account, 0))  // reserved by a map-transfer admission on this node
         {
             printf("[LOGIN] Session %u: FAILED account %lld already online\n", req.sessionId, (long long)rep.account);
             SendLoginResult(session, PacketType::S2C_LoginResult, false, "Account already online");
@@ -583,6 +1173,75 @@ private:
     // ---------------- Stale snapshot reconciliation ----------------
     // A save refused as StaleSnapshot means the DB committed a grant (WorldStore kill/pickup) after the snapshot was
     // taken. The DB row is authoritative: reload it, never retry or overwrite with the stale in-memory state.
+
+    // ---------------- Character leases ----------------
+    // A lost lease (taken over / expired / revoked) is final: snapshots dropped, the character is disconnected
+    // without a save (DisconnectLostLeases) and the new owner's DB row stands.
+    void OnCharacterLeaseLost(int64_t characterDbId, mmo::persist::Error why)
+    {
+        int64_t accountId = 0;
+        uint32_t sid = 0;
+        if (PlayerEntity* p = FindOnlineCharacter(characterDbId, sid)) accountId = p->accountDbId;
+        printf("[LEASE] LOST character %lld: %s\n", (long long)characterDbId, mmo::persist::ToString(why));
+        EndSocialForCharacter(characterDbId);  // no delivery to / publish from a character this process lost
+        saves->OnLeaseLost(characterDbId, accountId);
+    }
+
+    // Local lease deadline (see CharacterLease.h): independent of the persistence worker. A character past its
+    // deadline is frozen now (SaveCoordinator refuses its saves, never written as owner) and disconnected with 410
+    // by DisconnectLostLeases; the worker is told to stop renewing it.
+    void CheckCharacterLeaseDeadlines()
+    {
+        std::vector<int64_t> online;
+        PlayerManager::GetInstance().ForEachPlayer([&](uint32_t sid, PlayerEntity& p) {
+            if (p.characterCreated && p.characterDbId != 0 && characterLeases.Tracks(p.characterDbId) &&
+                !portalCommitted.count(sid))  // lease released by the issue transaction
+                online.push_back(p.characterDbId);
+        });
+        auto lookup = [this](int64_t id, mmo::core::LeaseDeadline& d) {
+            if (persistence->LeaseDeadlineOf(id, d)) return true;
+            // Portal issue in flight: the worker drops the lease right after the (possibly committed) transaction,
+            // before its reply is drained. Until the reply decides, the deadline taken at the post stands.
+            auto run = portalRuns.find(id);
+            if (run != portalRuns.end() && run->second.issuing) { d = run->second.deadlineAtIssue; return true; }
+            return false;
+        };
+        for (int64_t id : characterLeases.Poll(online, lookup, std::chrono::steady_clock::now()))
+        {
+            persistence->AbandonLease(id, characterLeases.EpochOf(id));
+            printf("[LEASE] character %lld passed its local lease deadline: frozen\n", (long long)id);
+            OnCharacterLeaseLost(id, mmo::persist::Error::LeaseExpired);
+        }
+    }
+
+    void DisconnectLostLeases()
+    {
+        for (int64_t id : saves->TakeLeaseLost())
+        {
+            reloads.erase(id);
+            FinishReconcile(id);  // ends a stale hold / unknown-outcome fence; nothing stale is written
+            uint32_t sid = 0;
+            const bool online = FindOnlineCharacter(id, sid) != nullptr;
+            if (mmo::core::PlanLeaseLost(online) != mmo::core::LeaseLostAction::Disconnect) continue;
+            printf("[LEASE] character %lld lost its lease: disconnecting session %u without saving\n", (long long)id, sid);
+            if (auto session = NetworkManager::GetInstance().GetSession(sid))
+            {
+                SendError(session, 410, "character is online on another server");
+                HandleLogout(session, nullptr, 0);  // save is dropped (lease lost); player removed: no more commands
+            }
+            else if (PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid))
+            {
+                if (p->accountDbId != 0) onlineAccounts.erase(p->accountDbId);
+                lastSaved.erase(sid);
+                sentStats.erase(sid);
+                hpTracker.Forget(sid);
+                itemViews.erase(sid);
+                ForgetMotion(sid);
+                ForgetPortalSession(sid);
+                PlayerManager::GetInstance().RemovePlayer(sid);  // session already gone: just drop the player
+            }
+        }
+    }
 
     PlayerEntity* FindOnlineCharacter(int64_t characterDbId, uint32_t& sessionId)
     {
@@ -695,15 +1354,20 @@ private:
             FinishReconcile(id);
             return;
         }
-        // TODO(character lease): once distributed character leases exist, verify here that this process still owns
-        // the character lease. If not: disconnect the session and refuse further commands for it (do not apply the
-        // row and do not save).
+        if (saves->IsLeaseLost(id))
+        {
+            // This process no longer owns the character: never apply the row or save (DisconnectLostLeases runs).
+            reloads.erase(it);
+            FinishReconcile(id);
+            return;
+        }
         mmo::persist::CharacterRecord rec = rep.character;
         if (mmo::core::ReloadApplicable(rep))  // a guild read failure (guildError) is a failed reload: retry
         {
             // Live position and transient combat state stay from memory; everything else comes from the DB row.
             const float x = player->x, y = player->y;
             const int32_t hp = player->hp, mp = player->mp;
+            const mmo::core::vitals::Vitals liveVitals = player->vitals;  // dead stays dead, deathMs kept
             rec.x = x;
             rec.y = y;
             rec.hp = (std::max)(1, hp);
@@ -716,8 +1380,9 @@ private:
             {
                 player->x = x;
                 player->y = y;
-                player->hp = (std::min)(hp, player->currentStats.maxHp);  // may be 0: a dead player stays dead
-                player->mp = (std::min)((std::max)(0, mp), player->currentStats.maxMp);
+                player->vitals = liveVitals;  // in-memory hp/mp (may be 0: a dead player stays dead)
+                mmo::core::vitals::SetMax(player->vitals, player->currentStats.maxHp, player->currentStats.maxMp);
+                MirrorVitals(*player);
                 reloads.erase(it);
                 FinishReconcile(id);
                 SendReconciledState(session, *player);
@@ -743,16 +1408,7 @@ private:
     // sees the corrected value with the next gold-bearing update.
     void SendReconciledState(const std::shared_ptr<NetworkSession>& session, const PlayerEntity& player)
     {
-        S2C_PlayerUpdate update{};
-        update.playerId = session->sessionId;
-        update.level = player.level;
-        update.hp = player.hp;
-        update.maxHp = player.currentStats.maxHp;
-        update.mp = player.mp;
-        update.maxMp = player.currentStats.maxMp;
-        update.attack = player.currentStats.attack;
-        update.defense = player.currentStats.defense;
-        SendPacket(session, PacketType::S2C_PlayerUpdate, &update, sizeof(update));
+        SendPlayerUpdateSnapshot(session, player);
         SendExpUpdate(session);
         for (int i = 0; i < MAX_INVENTORY_SLOTS; i++) SendInventorySlot(session, player, i);  // empty slots clear
         for (int i = 0; i < MAX_EQUIP_SLOTS; i++)
@@ -771,20 +1427,56 @@ private:
     void CompleteSelectOrCreate(const std::shared_ptr<NetworkSession>& session, const mmo::persist::Reply& rep)
     {
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
-        if (!player || player->characterCreated || player->accountDbId != rep.account) return;
+        if (!player || player->characterCreated || player->accountDbId != rep.account)
+        {
+            if (rep.error == mmo::persist::Error::Ok)
+            {
+                saves->OnLeaseAcquired(rep.character.id);  // the lease just acquired is live: clear any old lost_ mark
+                saves->ReleaseWhenSaved(rep.character.id, rep.account);  // unused lease
+            }
+            return;
+        }
+        if (rep.error == mmo::persist::Error::Ok)
+            if (TransferSlot* ts = TransferSlotHolding(0, rep.character.id))
+            {
+                // Race: this select's Acquire committed while a transfer claim of the same character was live (Keep
+                // on the same node/boot: same epoch, ticket invalidated). The select owns the lease now: the slot
+                // must never release it, and its admission ends.
+                ts->leaseHeld = false;
+                ts->adm.Abort(mmo::core::transfer::Reason::LeaseLost);
+                printf("[TRANSFER] session %u: claimed character %lld selected normally meanwhile: admission ended\n",
+                    ts->sessionId, (long long)rep.character.id);
+                if (auto other = ts->session.lock(); other && other->IsLive())
+                {
+                    SendTransferResult(other, TransferStatus::Refused, ts->attemptId, nullptr, 0);
+                    CloseTransferSession(other);  // `ts` may be gone after this
+                }
+            }
         if (rep.error != mmo::persist::Error::Ok)
         {
             printf("[CREATE_CHAR] Session %u: FAILED %s\n", session->sessionId, mmo::persist::ToString(rep.error));
-            SendError(session, 409,
-                rep.error == mmo::persist::Error::NameTaken ? "Character name already taken" :
-                rep.error == mmo::persist::Error::InvalidInput ? "Name must be 2-15 chars [A-Za-z0-9_]" :
-                "Server error");
+            SendError(session, 409, mmo::core::SelectErrorMessage(rep.error));  // LeaseHeld: online on another server
             return;
         }
+        // WrongMap: an existing character durably placed on another map must not enter this one (otherwise the next
+        // save would silently move it here). mapId 0 = unassigned legacy row; a just-created row is placed here.
+        if (!rep.created && rep.character.mapId != 0 && (uint32_t)rep.character.mapId != mapContext.mapId)
+        {
+            printf("[CREATE_CHAR] Session %u: REFUSED character %lld is on map %d, this server is map %u\n",
+                session->sessionId, (long long)rep.character.id, (int)rep.character.mapId, mapContext.mapId);
+            SendWrongMapHint(session, (uint32_t)rep.character.mapId);  // authorized owner only; before the 421
+            SendError(session, 421, "Character is on another map");
+            saves->OnLeaseAcquired(rep.character.id);  // live lease: clear any old lost_ mark so the release happens
+            saves->ReleaseWhenSaved(rep.character.id, rep.account);  // unused lease: free it at once
+            return;
+        }
+        saves->OnLeaseAcquired(rep.character.id);  // this process owns the character again
+        if (rep.leaseEpoch != 0) characterLeases.OnAcquired(rep.character.id, rep.leaseEpoch);  // new session
         if (!ApplyRecord(*player, rep.character, rep.created))
         {
             printf("[CREATE_CHAR] Session %u: FAILED stored character %lld is invalid\n", session->sessionId, (long long)rep.character.id);
             SendError(session, 500, "Stored character data is invalid");
+            saves->ReleaseWhenSaved(rep.character.id, rep.account);
             return;
         }
         player->characterCreated = true;  // SaveCharacter requires it; EnterWorld sets it as well
@@ -802,6 +1494,7 @@ private:
         printf("[CREATE_CHAR] Session %u: %s character %lld '%s' level=%u pos=(%.1f,%.1f)\n", session->sessionId,
             rep.created ? "CREATED" : "SELECTED", (long long)player->characterDbId, player->name, player->level, player->x, player->y);
         EnterWorld(session, *player);
+        BeginSocialSession(session->sessionId, *player, rep.leaseEpoch);
         if (guildState == mmo::core::SelectGuild::Unknown)
         {
             printf("[CREATE_CHAR] Session %u: guild state of character %lld unknown (%s): holding for reload\n",
@@ -903,12 +1596,17 @@ private:
             p.hp = (std::min)(r.hp, p.currentStats.maxHp);
             p.mp = (std::min)(r.mp, p.currentStats.maxMp);
         }
+        // Authoritative vitals from here on (hp > 0 at login: logged-out-dead revives above, as before).
+        p.vitals = mmo::core::vitals::Init(p.hp, p.currentStats.maxHp, p.mp, p.currentStats.maxMp,
+                                           mmo::platform::NowMs(), p.x, p.y);
+        MirrorVitals(p);
         return true;
     }
 
     void SaveCharacter(uint32_t sessionId, const PlayerEntity& p)
     {
         if (!p.characterCreated || p.characterDbId == 0) return;
+        if (PortalBlocksPersistence(sessionId, p.characterDbId)) return;  // the issue transaction is (or was) the save
         mmo::persist::CharacterRecord rec = ToRecord(p);
         lastSaved[sessionId] = rec;
         saves->Save(std::move(rec));
@@ -929,12 +1627,17 @@ private:
 
     int ShutdownGracefully()
     {
+        ClearGatewayAuthority();  // before anything else: no new Gateway routes during shutdown
         printf("[SHUTDOWN] stopping\n");
+        StopSocial();  // before the persistence service stops: no delivery during the final saves
+        StopWorldAuthority();  // finish queued world writes, apply their replies, release the region lease
         EmitMetrics(mmo::platform::NowMs());  // final window for load reports
         int saved = 0;
         PlayerManager::GetInstance().ForEachPlayer([&](uint32_t id, PlayerEntity& p) {
             if (!p.characterCreated || p.characterDbId == 0) return;
             SaveCharacter(id, p);
+            if (!PortalBlocksPersistence(id, p.characterDbId))
+                saves->ReleaseWhenSaved(p.characterDbId, p.accountDbId);  // final save first, then the lease
             saved++;
         });
         // Drain until every snapshot is ACKed and every paid transaction answered; bounded retries.
@@ -944,6 +1647,7 @@ private:
             saves->Retry(mmo::platform::NowMs(), true);
             persistence->Flush();
             ProcessPersistenceReplies();  // all kinds: guild answers release economy fences
+            DisconnectLostLeases();
             ReconcileStale(mmo::platform::NowMs(), true);
             persistence->Flush();
             ProcessPersistenceReplies();  // reload answers post fresh snapshots, drained by the next round
@@ -953,6 +1657,11 @@ private:
         const size_t unresolved = saves->HoldCount();  // stale characters never reconciled (their DB row stands)
         if (unresolved != 0)
             printf("[SHUTDOWN] CRITICAL: %zu characters were not reconciled after a stale snapshot\n", unresolved);
+        if (saves->LeaseLostCount() != 0)
+            printf("[SHUTDOWN] %zu characters lost their lease (not saved by this process; listed in quarantine if written)\n",
+                saves->LeaseLostCount());
+        if (saves->ReleasingCount() != 0)
+            printf("[SHUTDOWN] %zu character leases not released (unsaved); they expire by TTL\n", saves->ReleasingCount());
         if (unsaved != 0 || unresolved != 0)
         {
             exitCode = 3;
@@ -992,6 +1701,7 @@ private:
 
         SendMapData(session);
         SendNearbyMonsters(session);  // monsters are not in the AOI yet (legacy protocol)
+        SendGroundItems(session);     // items existing before this client joined (incl. restored ones)
 
         // Restore snapshot for the owning client.
         S2C_PlayerMove self{};
@@ -1000,16 +1710,7 @@ private:
         self.y = player.y;
         SendPacket(session, PacketType::S2C_PlayerMove, &self, sizeof(self));
 
-        S2C_PlayerUpdate update{};
-        update.playerId = session->sessionId;
-        update.level = player.level;
-        update.hp = player.hp;
-        update.maxHp = player.currentStats.maxHp;
-        update.mp = player.mp;
-        update.maxMp = player.currentStats.maxMp;
-        update.attack = player.currentStats.attack;
-        update.defense = player.currentStats.defense;
-        SendPacket(session, PacketType::S2C_PlayerUpdate, &update, sizeof(update));
+        SendPlayerUpdateSnapshot(session, player);
         SendExpUpdate(session);
         for (int i = 0; i < MAX_INVENTORY_SLOTS; i++)
             if (player.inventory[i].itemId != 0) SendInventorySlot(session, player, i);
@@ -1038,8 +1739,10 @@ private:
         C2S_Move* move = (C2S_Move*)data;
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
         if (!player) return;
+        if (IsMotion(session->sessionId)) return;  // Motion v1 session: movement only via C2S_MoveInput
+        // Dead: refused (hp 0 to MovementRules = position unchanged); the self PlayerMove correction still goes out.
         MovementRules::Move(player->movement, player->x, player->y, move->x, move->y,
-            mmo::platform::NowMs(), player->hp, PLAYER_MOVE_SPEED,
+            mmo::platform::NowMs(), MoveGateHp(*player), PLAYER_MOVE_SPEED,
             0.5f, 0.5f, world::W() - 0.5f, world::H() - 0.5f);
 
         // Authoritative position is updated now; observers and the sender get ONE PlayerMove per tick
@@ -1085,9 +1788,17 @@ private:
         auto& players = PlayerManager::GetInstance();
         size_t dirty = movedThisTick.size();
         batching = true;
+        {
+        MMO_BENCH_SCOPE(InterestTick);
         interest.Tick(aoi, [&](mmo::core::EntityKey observer, const mmo::core::InterestManager::Delta& d) {
             auto to = net.GetSession(mmo::core::IdOf(observer));
             if (!to || !to->IsLive()) return;
+            const bool v1Observer = IsMotion(mmo::core::IdOf(observer));  // positions come in its WorldSnapshot
+            if (v1Observer && motionSnapshotInterval > 1 && !d.leave.empty())
+            {
+                auto& left = motion[mmo::core::IdOf(observer)].leftSinceSnapshot;
+                for (auto k : d.leave) left.push_back(mmo::core::IdOf(k));
+            }
             for (auto k : d.leave)
             {
                 S2C_PlayerLeave leave{};
@@ -1096,21 +1807,40 @@ private:
             }
             for (auto k : d.enter)
                 if (auto* p = players.GetPlayer(mmo::core::IdOf(k))) SendPlayerEnterTo(to, mmo::core::IdOf(k), *p);
-            for (auto k : d.update)
+            if (!v1Observer) for (auto k : d.update)
             {
                 const uint32_t id = mmo::core::IdOf(k);
                 auto* p = players.GetPlayer(id);
                 auto mv = movedThisTick.find(id);
                 if (p && mv != movedThisTick.end()) SendPlayerMoveTo(to, id, *p, mv->second);
             }
+        }, [&](mmo::core::EntityKey observer) {
+            // Motion v1 observers ignore Delta::update (positions come in their WorldSnapshot): skip computing it.
+            return !IsMotion(mmo::core::IdOf(observer));
         });
+        }
+        if (!respawnedThisTick.empty())
+        {
+            for (uint32_t id : respawnedThisTick) ForgetMotionObserversOf(id);  // the view after the respawn jump
+            respawnedThisTick.clear();
+        }
+        { MMO_BENCH_SCOPE(GroundViews); SyncGroundItemViews(); }  // after the player AOI of this tick: items the players walked near
+        {
+        MMO_BENCH_SCOPE(MovedLoop);
         for (const auto& mv : movedThisTick)
         {
             auto self = net.GetSession(mv.first);
             auto* p = players.GetPlayer(mv.first);
-            if (self && p && self->IsLive()) SendPlayerMoveTo(self, mv.first, *p, mv.second);
+            if (self && p && self->IsLive() && !IsMotion(mv.first)) SendPlayerMoveTo(self, mv.first, *p, mv.second);  // v1: SelfAck
+            if (!motion.empty())
+            {
+                motionDir[mv.first] = mv.second <= 3 ? mv.second : 0;
+                if (motionSnapshotInterval > 1) motionLastMove[mv.first] = motionTick.tick;
+            }
             metrics.MoveApplied();
         }
+        }
+        if (!motion.empty()) FlushMotion();
         size_t pairs = 0;
         players.ForEachPlayer([&](uint32_t id, PlayerEntity& p) {
             if (!p.characterCreated) return;
@@ -1119,6 +1849,7 @@ private:
         metrics.World(pairs, dirty);
         movedThisTick.clear();
         batching = false;
+        MMO_BENCH_SCOPE(FlushOutbox);
         FlushOutbox();
     }
 
@@ -1127,233 +1858,1771 @@ private:
         std::string j = metrics.Json(now, tickIndex, TICK_HZ);
         j.insert(1, "\"map_id\":" + std::to_string(mapContext.mapId) + ",\"instance_id\":\"" + mapContext.instanceId + "\",");
         printf("[METRICS] %s\n", j.c_str());
+#ifdef MMO_ENABLE_BENCH
+        printf("[PROFILE] %s\n", mmo::core::bench::Profile::Get().Json(metrics.SimulatedTicks()).c_str());
+        mmo::core::bench::Profile::Get().Reset();
+#endif
         metrics.Reset(now);
+    }
+
+    // ---------------- Shared-world authority (WorldService worker + WorldAuthority decisions) ----------------
+    // This process holds the region lease of its map and is the only writer of its monsters and ground items.
+    // Spawns/respawns, kills and pickups are committed in the DB first (see WorldAuthority.h); rewards, drops and
+    // inventory grants are applied only from the committed reply. Lease lost or not renewed in time -> fail-stop.
+    std::function<std::unique_ptr<mmo::store::IWorldStore>(std::string&)> worldOpener;  // from MakeBackendOpeners
+    std::unique_ptr<mmo::core::WorldService> worldSvc;
+    std::unique_ptr<mmo::core::world::WorldLedger> worldLedger;
+    mmo::core::world::MonsterMoveThrottle monsterMoveThrottle{0.5f};  // position checkpoint dirty-rate bound (game thread)
+    mmo::core::world::WorldItemIndex worldItems;           // ground item wire id <-> DB identity
+    mmo::core::world::ExpiryBatcher worldExpiry;           // despawned items -> ExpireGroundItems (one in flight)
+    // Kills waiting until the killer's saves are durable (per-character ordering of world grants, see
+    // WorldAuthority GateWorldGrant). The monster is dead locally but not announced; nothing is granted.
+    struct DeferredKill { mmo::core::world::PendingKill k; mmo::store::KillRequest req; uint64_t since = 0; };
+    std::vector<DeferredKill> deferredKills;
+    std::unordered_map<int64_t, int> worldGrantsInFlight;  // characterDbId -> posted, unanswered world grants
+    std::atomic<bool> worldFailStop{false};  // game-thread writes; atomic so SocialAuthorityProbe() may read it
+    bool worldResyncWanted = false, worldResyncInflight = false;
+    uint64_t worldResyncNotBefore = 0;
+    int startupFailureCode = 1;
+    uint64_t registrationEpoch = 0;  // from Register; 0 = standalone (no ready proof)
+    std::function<std::unique_ptr<mmo::store::IReadyProofPublisher>(std::string&)> proofOpener;  // registered only
+    uint64_t bootId = 0;  // registered (or standalone) boot of this process: region + character leases
+    std::unique_ptr<mmo::core::RegistrationHeartbeat> registryHeartbeat;
+    uint32_t fixtureDropItem = 0;  // see Options::fixtureDropItem
+    bool gatewayIngress = false;         // ConfigureGatewayIngress succeeded
+    bool gatewayPublished = false;       // last snapshot handed to the network (cleared = false)
+    mmo::core::world::WorldAuthoritySnapshot gatewayLast;
+
+    // Game thread, each loop: the WorldService snapshot (validUntil = the LeaseUsable deadline, capped by the
+    // registration cutoff; never now + TTL) -> network, only when it changed.
+    void PublishGatewayAuthority()
+    {
+        if (!gatewayIngress) return;
+        if (!worldSvc || worldFailStop) { ClearGatewayAuthority(); return; }
+        const mmo::core::world::WorldAuthoritySnapshot s = worldSvc->GetAuthoritySnapshot();
+        if (!s.ready && !worldSvc->LeaseUsableNow()) { ClearGatewayAuthority(); return; }  // lease loss
+        if (gatewayPublished && s.region.world == gatewayLast.region.world && s.region.map == gatewayLast.region.map &&
+            s.region.region == gatewayLast.region.region && s.ownerNode == gatewayLast.ownerNode &&
+            s.ownerBoot == gatewayLast.ownerBoot && s.ownerEpoch == gatewayLast.ownerEpoch &&
+            s.validUntilMs == gatewayLast.validUntilMs && s.ready == gatewayLast.ready)
+            return;
+#if defined(MMO_USE_ASIO) && defined(MMO_HAS_GATEWAY_INGRESS)
+        mmo::net::GatewayAuthoritySnapshot g;
+        g.region = mmo::services::ControlRegion{ s.region.world, s.region.map, s.region.region };
+        g.ownerNode = s.ownerNode;
+        g.ownerBoot = s.ownerBoot;
+        g.ownerEpoch = s.ownerEpoch;
+        g.validUntilMs = s.validUntilMs;
+        g.ready = s.ready;
+        NetworkManager::GetInstance().PublishGatewayAuthority(g);
+#endif
+        gatewayLast = s;
+        gatewayPublished = true;
+    }
+
+    void ClearGatewayAuthority()
+    {
+        if (!gatewayIngress) return;
+#if defined(MMO_USE_ASIO) && defined(MMO_HAS_GATEWAY_INGRESS)
+        NetworkManager::GetInstance().ClearGatewayAuthority();
+#endif
+        gatewayPublished = false;
+    }
+
+    bool StartWorldAuthority(const Options& opt)
+    {
+        namespace w = mmo::core::world;
+        auto& monsters = MonsterManager::GetInstance().GetMonsters();
+        if (opt.mapId == 0 || opt.mapId > w::kMaxMapId || monsters.size() > w::kMaxMonsterWire)
+        {
+            printf("[WORLD] FAILED: map id %u or monster count %zu out of range\n", opt.mapId, monsters.size());
+            return false;
+        }
+        mmo::core::WorldService::Config wc;
+        wc.opener = worldOpener;
+        wc.proofOpener = proofOpener;
+        wc.region = w::RegionOf(opt.mapId);
+        wc.node = { opt.nodeId, bootId };  // the same (registered) boot as the character leases
+        wc.ttlMs = w::kRegionLeaseTtlMs;
+        wc.renewMs = w::kRegionRenewMs;
+        wc.marginMs = w::kRegionSafetyMarginMs;
+#ifdef MMO_GAMESERVER_TEST_SEAM
+        if (opt.testRegionTtlMs) wc.ttlMs = opt.testRegionTtlMs;
+        if (opt.testRegionRenewMs) wc.renewMs = opt.testRegionRenewMs;
+        if (opt.testRegionMarginMs) wc.marginMs = opt.testRegionMarginMs;
+#endif
+        if (registryHeartbeat)
+        {
+            // The heartbeat object outlives worldSvc's last snapshot read (both game thread; Stop only joins).
+            mmo::core::RegistrationHeartbeat* hb = registryHeartbeat.get();
+            wc.registrationHealth = [hb] {
+                const auto h = hb->GetHealth();
+                return w::RegistrationHealth{ h.failed, h.deadlineMs };
+            };
+        }
+        wc.standby = opt.standby;
+        wc.standbyPollMs = opt.standbyPollMs;
+        wc.stopRequested = [this] { return stopRequested.load(); };
+        if (opt.standby) printf("[STANDBY] tailing map %u region (poll_ms=%u)\n", opt.mapId, opt.standbyPollMs);
+        auto st = mmo::core::WorldService::Start(wc);
+        if (!st.service && opt.standby)
+        {
+            printf("[STANDBY] takeover failed for map %u: %s (exit %d)\n", opt.mapId, st.message.c_str(), st.standbyExitCode);
+            startupFailureCode = st.standbyExitCode;
+            return false;
+        }
+        if (!st.service)
+        {
+            printf("[WORLD] FAILED to take world authority for map %u: %s (%s)\n", opt.mapId, mmo::store::ToString(st.error), st.message.c_str());
+            if (st.error == mmo::store::WErr::NotOwner && opt.registrar)
+            {
+                printf("[WORLD] region lease refused: this boot is not (or no longer) the node's active registration (exit 4)\n");
+                startupFailureCode = 4;
+            }
+            if (st.error == mmo::store::WErr::LeaseHeld)
+            {
+                printf("[WORLD] another live server is the authoritative copy of map %u: refusing to start (exit 4)\n", opt.mapId);
+                startupFailureCode = 4;
+            }
+            return false;
+        }
+        worldSvc = std::move(st.service);
+        if (opt.standby)
+        {
+            standbyTiming.expiryObservedMs = st.standbyExpiryObservedMs;
+            standbyTiming.acquiredMs = st.standbyAcquiredMs;
+            standbyTiming.caughtUpMs = st.standbyReadyMs;
+        }
+        if (!RestoreRegion(opt, wc.node, st.lease, st.snapshot)) return false;
+        if (opt.standby)
+        {
+            standbyTiming.restoredMs = mmo::platform::NowMs();
+            printf("[STANDBY] Ready: epoch=%llu tailed_through=%llu catchup_ms=%llu restore_ms=%llu\n",
+                (unsigned long long)st.lease.epoch, (unsigned long long)st.standbyTailedThrough,
+                (unsigned long long)(standbyTiming.caughtUpMs - standbyTiming.acquiredMs),
+                (unsigned long long)(standbyTiming.restoredMs - standbyTiming.caughtUpMs));
+        }
+        return true;
+    }
+
+    // Shared restore path of a fresh owner and a standby takeover: apply the region snapshot (the ONLY authoritative
+    // state: monsters incl. HP checkpoints, ground items), persist missing spawn entries, mark the region ready.
+    bool RestoreRegion(const Options& opt, const mmo::store::NodeIdentity& node, const mmo::store::Lease& lease,
+                       const mmo::store::RegionSnapshot& snapshot)
+    {
+        namespace w = mmo::core::world;
+        auto& monsters = MonsterManager::GetInstance().GetMonsters();
+        worldLedger = std::make_unique<w::WorldLedger>(node.boot);
+        w::RegionPlan plan = w::PlanRegion(snapshot, opt.mapId, (uint32_t)monsters.size());
+        const uint64_t now = mmo::platform::NowMs();
+        int restoredDead = 0;
+        monsterMoveThrottle.Reset(monsters.size());
+        for (size_t i = 0; i < monsters.size(); i++)
+        {
+            const w::MonsterLife& life = plan.monsters[i];
+            MonsterEntity& m = monsters[i];
+            if (life.generation == 0) { monsterMoveThrottle.Note(i, m.x, m.y); continue; }  // new: persisted below
+            if (life.hasState && life.state.x > 0 && life.state.y > 0 && life.state.x < world::W() && life.state.y < world::H())
+            {
+                m.x = m.patrolX = life.state.x;
+                m.y = m.patrolY = life.state.y;
+            }
+            if (life.alive) m.hp = w::RestoredMonsterHp(life, m.maxHp);  // durable HP checkpoint (schema v8)
+            float cx = 0, cy = 0;
+            if (life.alive && w::RestoredMonsterPos(life, world::W(), world::H(), cx, cy))
+            {
+                // Durable position checkpoint (schema v11): resume where this life was, patrol anchored there.
+                m.x = m.patrolX = cx;
+                m.y = m.patrolY = cy;
+            }
+            monsterMoveThrottle.Note(i, m.x, m.y);  // restored position = last mark (no boot-time burst)
+            if (!life.alive)
+            {
+                // Dead in the DB: stays dead until its respawn (generation + 1) is committed. The death time is not
+                // stored, so the respawn timer restarts at boot.
+                m.isAlive = false;
+                m.hp = 0;
+                m.respawnTime = now + RESPAWN_TIME_MS;
+                restoredDead++;
+            }
+        }
+        // Spawn table entries missing in the DB: persist as generation 1 (chunks of the Append limit), synchronously.
+        const size_t kChunk = 4096;
+        for (size_t at = 0; at < plan.create.size(); at += kChunk)
+        {
+            std::vector<mmo::store::EntityState> ups;
+            for (size_t k = at; k < plan.create.size() && k < at + kChunk; k++)
+            {
+                const uint32_t wire = plan.create[k];
+                const MonsterEntity& m = monsters[wire - 1];
+                ups.push_back({ w::MonsterEntityId(opt.mapId, wire), w::kMonsterKind, 1, 1, true,
+                                w::EncodeMonsterState({ (uint32_t)m.type, m.x, m.y, m.maxHp }) });
+            }
+            const std::string ev = "spawn count=" + std::to_string(ups.size());
+            if (!worldSvc->PostAppend(0, worldLedger->NextRequest(), { { 0, 0, w::kEventSpawn, ev } }, std::move(ups)))
+            {
+                printf("[WORLD] FAILED: cannot queue the initial spawn\n");
+                return false;
+            }
+            worldSvc->Flush();
+            for (const auto& rep : worldSvc->DrainReplies())
+                if (rep.error != mmo::store::WErr::Ok)
+                {
+                    printf("[WORLD] FAILED to persist initial monsters: %s\n", mmo::store::ToString(rep.error));
+                    return false;
+                }
+        }
+        for (uint32_t wire : plan.create)
+        {
+            plan.monsters[wire - 1].generation = 1;
+            plan.monsters[wire - 1].version = 1;
+            plan.monsters[wire - 1].alive = true;
+        }
+        worldLedger->SetMonsters(std::move(plan.monsters));
+        // Ground items still on the ground (expired and picked-up items are tombstones the store never returns).
+        // Placed at their stored drop position (schema v6); rows without one fall back to the dropping monster's
+        // patrol point, then the map center. The despawn time is not stored: a restored item gets a full lifetime.
+        size_t restoredItems = 0;
+        for (const auto& it : plan.items)
+        {
+            ItemData d;
+            if (it.itemId <= 0 || !ItemDatabase::GetInstance().GetItemData((uint32_t)it.itemId, d)) continue;
+            const bool haveMonster = it.monsterWire != 0;
+            float x = 0, y = 0;
+            w::PlaceRestoredItem(it, world::W(), world::H(), haveMonster,
+                haveMonster ? monsters[it.monsterWire - 1].patrolX : 0.f, haveMonster ? monsters[it.monsterWire - 1].patrolY : 0.f, x, y);
+            if (ShowWorldItem(it.entityId, it.generation, (uint32_t)it.itemId, x, y, false)) restoredItems++;
+        }
+        MonsterManager::GetInstance().respawnGate = [this](MonsterEntity& m) { return OnRespawnDue(m); };
+        printf("[WORLD] authority for map %u: node=%llu boot=%016llx epoch=%llu seq=%llu monsters=%zu (new %zu, dead %d, ignored %zu) ground_items=%zu/%zu\n",
+            opt.mapId, (unsigned long long)node.node, (unsigned long long)node.boot,
+            (unsigned long long)lease.epoch, (unsigned long long)worldSvc->CommittedSeq(), monsters.size(),
+            plan.create.size(), restoredDead, plan.ignored, restoredItems, plan.items.size());
+        worldSvc->MarkRegionReady();  // region recovery applied (monsters + ground items restored)
+        return true;
+    }
+
+    // Standby takeover timing (platform::NowMs()); printed by the takeover and read by tests.
+    struct StandbyTiming { uint64_t expiryObservedMs = 0, acquiredMs = 0, caughtUpMs = 0, restoredMs = 0, proofOkMs = 0, listenMs = 0; };
+    StandbyTiming standbyTiming;
+
+    // Standby only (Initialize, before the listener): publish the ready proof synchronously. Only Ok counts.
+    bool PublishStandbyProof()
+    {
+        using mmo::store::WErr;
+        for (int attempt = 1; attempt <= kProofMaxAttempts; attempt++)
+        {
+            if (!worldSvc->PostReadyProof(registrationEpoch, worldSvc->CommittedSeq()))
+            {
+                printf("[STANDBY] FAILED: cannot queue the ready proof (exit 4)\n");
+                break;
+            }
+            worldSvc->Flush();
+            WErr e = WErr::Io;
+            for (const auto& rep : worldSvc->DrainReplies())
+                if (rep.kind == mmo::core::WorldService::Reply::Kind::Proof) e = rep.error;
+            if (e == WErr::Ok)
+            {
+                standbyTiming.proofOkMs = mmo::platform::NowMs();
+                proofAttempts = attempt;
+                // A late Ok (after the registration cutoff or the lease usable cutoff, or after stop) must not bind
+                // the listener, even if the main loop has not polled yet: recheck everything right here.
+                mmo::core::StandbyBindCheck bc;
+                bc.stop = stopRequested.load();
+                bc.registrationPresent = registryHeartbeat != nullptr;
+                if (registryHeartbeat)
+                {
+                    const auto h = registryHeartbeat->GetHealth();
+                    bc.registrationFailed = h.failed;
+                    bc.registrationDeadlineMs = h.deadlineMs;
+                }
+                const mmo::core::world::WorldAuthoritySnapshot as = worldSvc->GetAuthoritySnapshot();
+                bc.authorityReady = as.ready;
+                bc.validUntilMs = as.validUntilMs;
+                bc.nowMs = mmo::platform::NowMs();  // sampled last: every input is at least this old
+                if (const char* refusal = mmo::core::StandbyBindRefusal(bc))
+                {
+                    const std::string why = std::string("ready proof Ok but ") + refusal + "; no listener";
+                    printf("[STANDBY] FAIL-STOP: %s (exit 4)\n", why.c_str());
+                    FailStopWorld(why.c_str());  // clears the Gateway authority first
+                    worldFailStop = true;
+                    startupFailureCode = 4;
+                    return false;
+                }
+                printf("[REGISTRY] region ready proof published (registration_epoch=%llu attempt=%d): routable\n",
+                    (unsigned long long)registrationEpoch, attempt);
+                return true;
+            }
+            if (e == WErr::NotOwner || e == WErr::StaleEpoch || worldSvc->LeaseLost() || stopRequested.load())
+            {
+                printf("[STANDBY] FAIL-STOP: ready proof refused: %s (exit 4)\n", mmo::store::ToString(e));
+                break;
+            }
+            printf("[STANDBY] ready proof attempt %d failed: %s; retrying\n", attempt, mmo::store::ToString(e));
+            std::this_thread::sleep_for(std::chrono::milliseconds(kProofRetryMs));
+        }
+        worldFailStop = true;  // never Serving: leave the lease to expire (no release of an unproven takeover)
+        startupFailureCode = 4;
+        return false;
+    }
+
+    void StopWorldAuthority()
+    {
+        if (!worldSvc) return;
+        PumpWorldExpiry(mmo::platform::NowMs());  // queued despawns go out before the lease is released
+        worldSvc->Flush();
+        ProcessWorldReplies();  // committed kills/pickups reach the characters before their final save
+        PumpWorldExpiry(mmo::platform::NowMs());  // an Io batch gets one more attempt (same RequestId)
+        worldSvc->Flush();
+        ProcessWorldReplies();
+        if (worldExpiry.HasBatch() || worldExpiry.Queued() != 0)
+            printf("[WORLD] UNRESOLVED at shutdown: %zu ground item expiry record(s) not confirmed by the DB (in-flight batch %zu, "
+                "queued %zu); the items stay on the ground in the DB and are restored by the next owner\n",
+                worldExpiry.Backlog(), worldExpiry.HasBatch() ? worldExpiry.Batch().size() : (size_t)0, worldExpiry.Queued());
+        for (const auto& d : deferredKills)
+            printf("[WORLD] UNRESOLVED at shutdown: deferred kill of monster %u by character %lld never posted (no reward)\n",
+                d.k.monsterWire, (long long)d.k.killerCharacterId);
+        deferredKills.clear();
+        worldSvc->Stop(!worldFailStop);
+        worldSvc.reset();
+        MonsterManager::GetInstance().respawnGate = nullptr;
+    }
+
+    void FailStopWorld(const char* why)
+    {
+        if (worldFailStop) return;
+        ClearGatewayAuthority();  // first: the Gateway must stop routing here before anything else happens
+        worldFailStop = true;
+        StopSocial();  // forget every recipient and stop the bridge: no social delivery from a failing node
+        printf("[WORLD] FAIL-STOP: %s. No more world writes; saving characters and shutting down (exit 4)\n", why);
+        PlayerManager::GetInstance().ForEachPlayer([&](uint32_t sid, PlayerEntity&) {
+            if (auto session = NetworkManager::GetInstance().GetSession(sid))
+                SendError(session, 503, "World authority lost: server is shutting down");
+        });
+        RequestStop();
+    }
+
+    // Registry heartbeat lost (Refused, or no Ok within registryHeartbeatFailMs): same fail-stop as a lost region lease.
+    void CheckRegistration()
+    {
+        if (!registryHeartbeat || worldFailStop) return;
+        std::string why;
+        if (registryHeartbeat->ShouldFailStop(why))
+        {
+            const std::string msg = "registration lost (" + why + ")";
+            FailStopWorld(msg.c_str());
+        }
+    }
+
+    void CheckWorldLease()
+    {
+        if (!worldSvc || worldFailStop) return;
+        if (!worldSvc->LeaseUsableNow())
+            FailStopWorld(worldSvc->LeaseLost() ? "region lease lost" : "region lease not renewed within TTL minus safety margin");
+        if (worldResyncWanted && !worldResyncInflight && mmo::platform::NowMs() >= worldResyncNotBefore && worldSvc->PostLoad(0))
+        {
+            worldResyncWanted = false;
+            worldResyncInflight = true;
+        }
+    }
+
+    void RequestWorldResync() { worldResyncWanted = true; }
+
+    // Adds a committed ground item to the view. False if already shown or the view is full.
+    // broadcast: send the drop now to the players whose AOI (3x3 cells) contains it, and always to the killer.
+    bool ShowWorldItem(uint64_t entityId, uint64_t generation, uint32_t itemId, float x, float y, bool broadcast,
+                       uint32_t killerSession = 0)
+    {
+        if (worldItems.KnowsEntity(entityId)) return false;
+        const uint64_t now = mmo::platform::NowMs();
+        const uint32_t wire = groundItems.Spawn(itemId, x, y, now);
+        if (!wire)
+        {
+            // Never a permanent invisible drop: the committed item is despawned durably right away.
+            printf("[WORLD] ground item %llu committed but not shown (view full): expiring it\n", (unsigned long long)entityId);
+            QueueWorldExpiry({ entityId, generation });
+            return false;
+        }
+        if (!worldItems.Add(wire, entityId, generation))
+        {
+            groundItems.Remove(wire);
+            return false;
+        }
+        itemAoi.Upsert(mmo::core::MakeKey(mmo::core::EntityKind::Item, wire), x, y);
+        if (broadcast)
+        {
+            aoi.ForEachNearPoint(x, y, 1, [&](mmo::core::EntityKey k) {
+                if (mmo::core::KindOf(k) == mmo::core::EntityKind::Player) SendItemDropTo(mmo::core::IdOf(k), wire);
+            });
+            if (killerSession) SendItemDropTo(killerSession, wire);
+        }
+        return true;
+    }
+
+    // S2C_ItemDrop of a ground item to one session, once (recorded in its ItemView). False if not sent.
+    bool SendItemDropTo(uint32_t sid, uint32_t wire)
+    {
+        const auto* g = groundItems.Find(wire);
+        if (!g) return false;
+        auto to = NetworkManager::GetInstance().GetSession(sid);
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid);
+        if (!to || !to->IsLive() || !p || !p->characterCreated) return false;
+        if (!itemViews[sid].seen.insert(wire).second) return false;
+        ItemData itemData;
+        ItemDatabase::GetInstance().GetItemData(g->itemId, itemData);
+        S2C_ItemDrop drop{};
+        drop.itemEntityId = wire;
+        drop.itemId = g->itemId;
+        mmo::platform::CopyStr(drop.itemName, itemData.name);
+        drop.rarity = itemData.rarity;
+        drop.x = g->x;
+        drop.y = g->y;
+        SendPacket(to, PacketType::S2C_ItemDrop, &drop, sizeof(drop));
+        return true;
+    }
+
+    // Ground-item AOI enter: every live player gets the items of its 3x3 cells it was not sent yet. Rescans only
+    // when the player changed cell or the item grid changed (no per-tick work otherwise).
+    void SyncGroundItemViews()
+    {
+        if (itemViews.empty() && itemAoi.Size() == 0) return;
+        const uint64_t ver = itemAoi.Version();
+        PlayerManager::GetInstance().ForEachPlayer([&](uint32_t sid, PlayerEntity& p) {
+            if (!p.characterCreated) return;
+            ItemView& v = itemViews[sid];
+            const int cell = itemAoi.CellOf(p.x, p.y);
+            if (v.cell == cell && v.version == ver) return;
+            v.cell = cell;
+            v.version = ver;
+            itemAoi.ForEachNearPoint(p.x, p.y, 1, [&](mmo::core::EntityKey k) { SendItemDropTo(sid, mmo::core::IdOf(k)); });
+        });
+    }
+
+    // Removal of a ground item: S2C_ItemPickup to exactly the sessions that were sent its drop.
+    void SendItemGone(uint32_t wire, uint32_t playerId)
+    {
+        itemAoi.Remove(mmo::core::MakeKey(mmo::core::EntityKind::Item, wire));
+        S2C_ItemPickup gone{};
+        gone.itemEntityId = wire;
+        gone.playerId = playerId;
+        auto& net = NetworkManager::GetInstance();
+        for (auto& kv : itemViews)
+        {
+            if (!kv.second.seen.erase(wire)) continue;
+            if (auto to = net.GetSession(kv.first); to && to->IsLive()) SendPacket(to, PacketType::S2C_ItemPickup, &gone, sizeof(gone));
+        }
+    }
+
+    // Drops the DB identity of a wire id unless a pickup of it is still pending (its reply needs it).
+    void ForgetWorldItem(uint32_t wire)
+    {
+        worldItems.Forget(wire, worldLedger && worldLedger->PickupPending(wire));
+    }
+
+    // Removes an item for everyone (taken). playerId 0 = taken elsewhere / unknown.
+    void RemoveWorldItem(uint32_t wire, uint32_t playerId)
+    {
+        if (groundItems.Remove(wire)) SendItemGone(wire, playerId);
+        ForgetWorldItem(wire);
+    }
+
+    static bool HasRoomFor(const PlayerEntity& p, uint32_t itemId)
+    {
+        for (int i = 0; i < MAX_INVENTORY_SLOTS; i++)
+            if ((p.inventory[i].itemId == 0 && p.inventory[i].quantity == 0) || (p.inventory[i].itemId == itemId && p.inventory[i].quantity > 0))
+                return true;
+        return false;
+    }
+
+    // LevelUp: the player and the players that see it (AOI), never the whole server.
+    void SendLevelUp(uint32_t sid, const PlayerEntity& p)
+    {
+        S2C_LevelUp levelUp;
+        levelUp.playerId = sid;
+        levelUp.newLevel = p.level;
+        levelUp.newMaxHp = p.currentStats.maxHp;
+        levelUp.newMaxMp = p.currentStats.maxMp;
+        levelUp.newAttack = p.currentStats.attack;
+        levelUp.newDefense = p.currentStats.defense;
+        SendToSubjectAndObservers(sid, PacketType::S2C_LevelUp, &levelUp, sizeof(levelUp));
+    }
+
+    void BroadcastMonsterDie(uint32_t wire, uint32_t killerSession, uint32_t exp, uint32_t gold)
+    {
+        S2C_MonsterDie diePacket;
+        diePacket.monsterId = wire;
+        diePacket.killerId = killerSession;
+        diePacket.expReward = exp;
+        diePacket.goldReward = gold;
+        // Legacy sessions: the players near the monster (3x3 AOI cells of its position) and the killer (its reward).
+        // Opted-in (v1) sessions: only if the monster is in their AOI (announced and not left).
+        std::vector<char> buffer(sizeof(PacketHeader) + sizeof(diePacket));
+        PacketHeader* header = (PacketHeader*)buffer.data();
+        header->type = PacketType::S2C_MonsterDie;
+        header->size = (uint32_t)sizeof(diePacket);
+        memcpy(buffer.data() + sizeof(PacketHeader), &diePacket, sizeof(diePacket));
+        auto& net = NetworkManager::GetInstance();
+        size_t receivers = 0;
+        std::unordered_set<uint32_t> sent;
+        auto sendTo = [&](uint32_t id) {
+            if (!sent.insert(id).second) return;
+            auto to = net.GetSession(id);
+            if (!to || !to->IsLive()) return;
+            const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(id);
+            if (!p || !p->characterCreated) return;
+            to->QueueSend(buffer.data(), buffer.size());
+            receivers++;
+        };
+        if (const MonsterEntity* m = MonsterManager::GetInstance().GetMonster(wire))
+            aoi.ForEachNearPoint(m->x, m->y, 1, [&](mmo::core::EntityKey k) {
+                if (mmo::core::KindOf(k) == mmo::core::EntityKind::Player && !IsMotion(mmo::core::IdOf(k))) sendTo(mmo::core::IdOf(k));
+            });
+        if (killerSession && !IsMotion(killerSession)) sendTo(killerSession);
+        for (const auto& kv : motion)
+            if (kv.second.seenMonsters.count(wire)) sendTo(kv.first);
+        metrics.Out(receivers, receivers * buffer.size());
+    }
+
+    // ---- per-character ordering of world grants (WorldAuthority GateWorldGrant) ----
+    // A kill reward / pickup is committed against the character's committed DB row (ActorFence::expectedDataVersion,
+    // checked in the world transaction). It is posted only when every ordinary save of the character is durable and
+    // memory equals the last posted snapshot; while it is deferred or in flight the character's item/economy
+    // mutations are refused, so no older snapshot can race it (StaleSnapshot) and roll an item mutation back.
+    bool WorldGrantBusy(int64_t characterDbId) const
+    {
+        auto it = worldGrantsInFlight.find(characterDbId);
+        if (it != worldGrantsInFlight.end() && it->second > 0) return true;
+        for (const auto& d : deferredKills)
+            if (d.k.killerCharacterId == characterDbId) return true;
+        return false;
+    }
+
+    // Refuses an item/economy mutation while a world grant of the character is deferred or in flight.
+    bool RefuseIfWorldGrantBusy(const std::shared_ptr<NetworkSession>& session, const PlayerEntity& p)
+    {
+        if (p.characterDbId == 0 || !WorldGrantBusy(p.characterDbId)) return false;
+        SendError(session, 409, "Busy: a reward is being committed, try again");
+        return true;
+    }
+
+    // Economy part of the character (what a world grant or an item mutation changes) differs from the last
+    // posted snapshot.
+    bool EconomyDirty(uint32_t sid, const PlayerEntity& p)
+    {
+        auto it = lastSaved.find(sid);
+        if (it == lastSaved.end()) return true;
+        const mmo::persist::CharacterRecord r = ToRecord(p);
+        const auto& a = it->second;
+        return a.id != r.id || a.level != r.level || a.exp != r.exp || a.gold != r.gold || a.inventory != r.inventory ||
+            a.equipment != r.equipment || a.dataVersion != r.dataVersion;
+    }
+
+    // The ActorFence of the character's held lease (PersistenceService, thread-safe). False: no valid local lease.
+    bool ActorFenceOf(const PlayerEntity& p, mmo::store::ActorFence& out)
+    {
+        const int64_t id = p.characterDbId;
+        if (!persistence || !persistence->LeasesEnabled() || !characterLeases.Tracks(id) || characterLeases.IsLost(id)) return false;
+        mmo::core::LeaseDeadline d;
+        if (!persistence->LeaseDeadlineOf(id, d)) return false;
+        const uint64_t epoch = characterLeases.EpochOf(id);
+        if (!mmo::core::LocalLeaseUsable(true, d, epoch, std::chrono::steady_clock::now())) return false;
+        const mmo::store::NodeIdentity node = persistence->CharacterNode();
+        out = { id, node.node, node.boot, epoch, p.dataVersion };
+        return true;
+    }
+
+    mmo::core::world::GrantGate GateGrant(int64_t characterDbId, uint32_t session, uint64_t waitedMs, uint64_t maxWaitMs, bool selfInFlight)
+    {
+        mmo::core::world::GrantGateInput in;
+        uint32_t sid = 0;
+        PlayerEntity* p = FindOnlineCharacter(characterDbId, sid);
+        mmo::store::ActorFence f;
+        in.online = p != nullptr && sid == session;
+        in.leaseLost = saves->IsLeaseLost(characterDbId) || characterLeases.IsLost(characterDbId);
+        in.leaseUsable = p && ActorFenceOf(*p, f);
+        in.held = saves->IsHeld(characterDbId);
+        in.fenced = saves->IsFenced(characterDbId);
+        in.reloadInFlight = reloads.count(characterDbId) != 0;
+        in.savesPending = saves->HasPending(characterDbId);
+        in.economyDirty = p && EconomyDirty(sid, *p);
+        auto g = worldGrantsInFlight.find(characterDbId);
+        in.grantInFlight = selfInFlight || (g != worldGrantsInFlight.end() && g->second > 0);
+        in.waitedMs = waitedMs;
+        in.maxWaitMs = maxWaitMs;
+        const auto gate = mmo::core::world::GateWorldGrant(in);
+        // Flush: a dirty economy state is saved now so the grant can go out once that save is durable.
+        if (gate == mmo::core::world::GrantGate::Wait && p && in.economyDirty && !in.held && !in.fenced) SaveCharacter(sid, *p);
+        return gate;
+    }
+
+    // The monster's life was not ended in the DB (refused / never posted): it stays alive locally (never announced
+    // dead without a committed kill), HP from its durable state clamped to >= 1.
+    void KeepMonsterAlive(uint32_t wire)
+    {
+        MonsterEntity* m = MonsterManager::GetInstance().GetMonster(wire);
+        if (!m) return;
+        int32_t hp = m->maxHp;
+        if (worldLedger)
+            if (const auto* life = worldLedger->Monster(wire))
+                if (life->hasState && life->state.hp > 0) hp = (std::min)(life->state.hp, m->maxHp);
+        m->isAlive = true;
+        m->hp = (std::max)(1, hp);
+        m->respawnTime = 0;
+    }
+
+    // A hit left this monster alive (or it moved, see MarkMovedMonsters): record its HP + position for the next
+    // durable checkpoint (WorldService batches; never per hit / per step).
+    void MarkMonsterHpDirty(const MonsterEntity& m)
+    {
+        if (!worldSvc || worldFailStop || !worldLedger || !m.isAlive || m.hp <= 0) return;
+        const auto* life = worldLedger->Monster(m.id);
+        if (!life || life->generation == 0 || !life->alive || life->killPending || life->respawnPending) return;
+        worldSvc->MarkMonsterHp(mmo::core::world::MonsterEntityId(mapContext.mapId, m.id), life->generation, m.hp, m.x, m.y);
+        if (m.id >= 1) monsterMoveThrottle.Note(m.id - 1, m.x, m.y);
+    }
+
+    // Once per tick: alive monsters that moved more than the throttle threshold since their last mark are marked
+    // dirty (schema v11 position checkpoint), bounding the dirty rate by distance, not by tick.
+    void MarkMovedMonsters()
+    {
+        if (!worldSvc || worldFailStop || !worldLedger) return;
+        for (const MonsterEntity& m : MonsterManager::GetInstance().GetMonsters())
+            if (m.isAlive && m.id >= 1 && monsterMoveThrottle.Moved(m.id - 1, m.x, m.y)) MarkMonsterHpDirty(m);
+    }
+
+    // Called once when a monster's HP reached 0 in memory. Defers/posts CommitKill; grants and announces nothing yet.
+    void OnMonsterKilled(uint32_t killerSession, const PlayerEntity& killer, const MonsterEntity& monster)
+    {
+        namespace w = mmo::core::world;
+        if (!worldSvc)
+        {
+            BroadcastMonsterDie(monster.id, killerSession, 0, 0);  // no world authority configured: legacy, no reward
+            return;
+        }
+        w::MonsterLife* life = worldLedger ? worldLedger->Monster(monster.id) : nullptr;
+        if (worldFailStop || !life || killer.characterDbId <= 0)
+        {
+            KeepMonsterAlive(monster.id);
+            return;
+        }
+        w::PendingKill k;
+        k.request = worldLedger->NextRequest();
+        k.monsterWire = monster.id;
+        k.entityId = w::MonsterEntityId(mapContext.mapId, monster.id);
+        k.generation = life->generation;
+        k.killerCharacterId = killer.characterDbId;
+        k.killerSession = killerSession;
+        k.exp = monster.expReward;
+        k.gold = monster.goldReward;
+        const uint32_t itemId = fixtureDropItem ? fixtureDropItem
+            : ItemDatabase::GetInstance().RollDrop(monster);  // RNG resolved here, never re-rolled
+        ItemData itemData;
+        uint64_t dropId = 0;
+        if (itemId && ItemDatabase::GetInstance().GetItemData(itemId, itemData) &&
+            w::DropEntityId(mapContext.mapId, monster.id, k.generation, 0, dropId))
+        {
+            w::DropPlan d;
+            d.entityId = dropId;
+            d.itemId = (int32_t)itemId;
+            d.count = 1;
+            d.x = monster.x + ((float)rand() / RAND_MAX - 0.5f) * 2;
+            d.y = monster.y + ((float)rand() / RAND_MAX - 0.5f) * 2;
+            k.drops.push_back(d);
+        }
+        mmo::store::KillRequest req;
+        req.request = k.request;
+        req.entityId = k.entityId;
+        req.generation = k.generation;
+        req.killerCharacterId = k.killerCharacterId;
+        req.expReward = k.exp;
+        req.goldReward = k.gold;
+        for (const auto& d : k.drops) req.drops.push_back({ d.entityId, 1, d.itemId, d.count, d.x, d.y });  // position stored
+        req.finalState = w::EncodeMonsterState({ (uint32_t)monster.type, monster.x, monster.y, 0 });
+        req.eventPayload = "kill monster=" + std::to_string(k.entityId) + " gen=" + std::to_string(k.generation) +
+            " by=" + std::to_string(k.killerCharacterId);
+        if (!worldLedger->BeginKill(k))
+        {
+            KeepMonsterAlive(monster.id);
+            return;
+        }
+        const uint64_t now = mmo::platform::NowMs();
+        deferredKills.push_back({ k, std::move(req), now });
+        PumpDeferredKills(now);
+    }
+
+    // Posts deferred kills whose killer is ready (saves durable, no other grant in flight); refuses those that
+    // waited too long or whose killer left / lost the lease (no reward, monster alive again). Every loop.
+    void PumpDeferredKills(uint64_t now)
+    {
+        namespace w = mmo::core::world;
+        if (deferredKills.empty()) return;
+        std::vector<DeferredKill> work;
+        work.swap(deferredKills);
+        std::vector<DeferredKill> keep;
+        std::unordered_set<int64_t> postedNow;
+        for (auto& d : work)
+        {
+            const int64_t cid = d.k.killerCharacterId;
+            auto abort = [&](const char* why) {
+                w::PendingKill undo;
+                worldLedger->TakeKill(d.k.request, undo);
+                worldLedger->AbortKill(d.k.monsterWire);
+                KeepMonsterAlive(d.k.monsterWire);
+                printf("[WORLD] kill of monster %u by character %lld not committed (%s): no reward, monster stays alive\n",
+                    d.k.monsterWire, (long long)cid, why);
+                // Fail closed: the killer's DB row decides its state, the region read confirms the monster's life.
+                uint32_t ksid = 0;
+                if (PlayerEntity* kp = FindOnlineCharacter(cid, ksid))
+                    if (!saves->IsLeaseLost(cid) && !characterLeases.IsLost(cid) && !saves->IsHeld(cid)) saves->HoldForReload(cid, kp->accountDbId);
+                if (worldSvc && !worldFailStop) RequestWorldResync();
+            };
+            if (!worldSvc || worldFailStop)
+            {
+                abort("world authority stopped");
+                continue;
+            }
+            const auto gate = GateGrant(cid, d.k.killerSession, now - d.since, w::kMaxGrantWaitMs, postedNow.count(cid) != 0);
+            if (gate == w::GrantGate::Wait)
+            {
+                keep.push_back(std::move(d));
+                continue;
+            }
+            uint32_t sid = 0;
+            PlayerEntity* p = FindOnlineCharacter(cid, sid);
+            mmo::store::ActorFence fence;
+            if (gate == w::GrantGate::Refuse || !p || !ActorFenceOf(*p, fence))
+            {
+                abort("killer not ready: offline, lease not usable or saves not durable in time");
+                continue;
+            }
+            d.req.actor = fence;
+            if (w::PendingKill* pk = worldLedger->FindKill(d.k.request))
+            {
+                pk->leaseEpoch = fence.epoch;
+                pk->expectedDataVersion = fence.expectedDataVersion;
+            }
+            if (!worldSvc->PostKill(d.k.monsterWire, std::move(d.req)))
+            {
+                abort("world queue full");
+                continue;
+            }
+            worldGrantsInFlight[cid]++;
+            postedNow.insert(cid);
+        }
+        // Kills deferred while this ran (none today) stay after the ones kept, in order.
+        for (auto& d : deferredKills) keep.push_back(std::move(d));
+        deferredKills.swap(keep);
+    }
+
+    // A world grant reply was taken: the character may get its next grant.
+    void EndWorldGrant(int64_t characterDbId)
+    {
+        auto it = worldGrantsInFlight.find(characterDbId);
+        if (it == worldGrantsInFlight.end()) return;
+        if (--it->second <= 0) worldGrantsInFlight.erase(it);
+    }
+
+    // A committed grant: returns the online player when the delta may be applied in memory (same session, same
+    // lease epoch, dataVersion exactly the grant's before-version; the caller then sets dataVersion =
+    // expectedBefore + 1). Otherwise holds + reloads the character (the DB row already has the grant) or does nothing
+    // (offline / lease lost). Never guesses.
+    PlayerEntity* CommittedGrantTarget(int64_t characterDbId, uint32_t postSession, uint64_t postEpoch, int64_t expectedBefore,
+        int64_t committedAfter, uint32_t& sid)
+    {
+        namespace w = mmo::core::world;
+        PlayerEntity* p = FindOnlineCharacter(characterDbId, sid);
+        w::GrantApplyInput in;
+        in.online = p != nullptr;
+        in.sameSession = p && sid == postSession;
+        in.postedEpoch = postEpoch;
+        in.currentEpoch = characterLeases.Tracks(characterDbId) ? characterLeases.EpochOf(characterDbId) : 0;
+        in.leaseLost = saves->IsLeaseLost(characterDbId) || characterLeases.IsLost(characterDbId);
+        in.held = saves->IsHeld(characterDbId);
+        in.reloadInFlight = reloads.count(characterDbId) != 0;
+        in.memVersion = p ? p->dataVersion : 0;
+        in.expectedBefore = expectedBefore;
+        in.committedAfter = committedAfter;
+        switch (w::DecideGrantApply(in))
+        {
+        case w::GrantApply::InMemory: return p;
+        case w::GrantApply::Reload:
+            saves->HoldForReload(characterDbId, p->accountDbId);  // the DB row is authoritative
+            printf("[WORLD] character %lld: committed grant applied through an authoritative reload (session %u/%u, "
+                "dataVersion %lld, grant before %lld)\n", (long long)characterDbId, sid, postSession, (long long)p->dataVersion,
+                (long long)expectedBefore);
+            return nullptr;
+        case w::GrantApply::Nothing: return nullptr;
+        }
+        return nullptr;
+    }
+
+    // Every kill/pickup RequestId is issued once by WorldLedger and this is its first reply: a Conflict means the
+    // id already exists in world_requests with other content, i.e. a RequestId collision with another process.
+    static void LogFirstUseRequestConflict(const char* what, const mmo::store::RequestId& r)
+    {
+        printf("[WORLD] ERROR: %s request id hi=%016llx lo=%016llx refused with Conflict on FIRST use: RequestId "
+               "collision with an earlier process (same boot id + nonce?)\n", what,
+               (unsigned long long)r.hi, (unsigned long long)r.lo);
+    }
+    void OnKillReply(const mmo::core::WorldService::Reply& rep)
+    {
+        namespace w = mmo::core::world;
+        w::PendingKill k;
+        if (!worldLedger->TakeKill(rep.request, k)) return;  // duplicate/replayed reply: already handled, grant nothing
+        EndWorldGrant(k.killerCharacterId);
+        switch (w::Classify(rep.error))
+        {
+        case w::WriteClass::Committed:
+        {
+            worldLedger->ResolveKill(k.monsterWire);
+            if (w::MonsterLife* life = worldLedger->Monster(k.monsterWire)) life->version++;
+            BroadcastMonsterDie(k.monsterWire, k.killerSession, (uint32_t)k.exp, (uint32_t)k.gold);
+            uint32_t sid = 0;
+            if (PlayerEntity* p = CommittedGrantTarget(k.killerCharacterId, k.killerSession, k.leaseEpoch, k.expectedDataVersion,
+                    rep.kill.characterDataVersion, sid))
+            {
+                const uint16_t previousLevel = p->level;
+                p->GainExp((uint32_t)k.exp);  // writes hp/mp on a level-up; the vitals decide below
+                if (p->level > previousLevel) LevelUpVitals(sid, *p);
+                else MirrorVitals(*p);
+                p->gold = (uint32_t)(std::min)((uint64_t)UINT32_MAX, (uint64_t)p->gold + (uint64_t)k.gold);
+                p->dataVersion = k.expectedDataVersion + 1;  // CommitKill: data_version = before + 1 (checked)
+                auto session = NetworkManager::GetInstance().GetSession(sid);
+                if (session) SendExpUpdate(session);
+                if (p->level > previousLevel)
+                {
+                    printf("[LEVELUP] Session %u: Level %u -> %u\n", sid, previousLevel, p->level);
+                    SendLevelUp(sid, *p);
+                }
+                SaveCharacter(sid, *p);
+            }
+            for (const auto& d : k.drops) ShowWorldItem(d.entityId, 1, (uint32_t)d.itemId, d.x, d.y, true, k.killerSession);
+            if (verbose) printf("[WORLD] kill committed monster=%u gen=%llu seq=%llu replayed=%d\n", k.monsterWire,
+                (unsigned long long)k.generation, (unsigned long long)rep.kill.seq, (int)rep.kill.replayed);
+            break;
+        }
+        case w::WriteClass::Refused:
+        {
+            // Nothing was written: no reward, the monster is NOT announced dead (alive again locally; the region
+            // read confirms its DB life). An actor refusal (character lease / data_version) also reloads the killer.
+            worldLedger->AbortKill(k.monsterWire);
+            KeepMonsterAlive(k.monsterWire);
+            if (rep.error == mmo::store::WErr::Conflict) LogFirstUseRequestConflict("kill", rep.request);
+            printf("[WORLD] kill of monster %u gen %llu refused: %s (no reward, monster stays alive)\n", k.monsterWire,
+                (unsigned long long)k.generation, mmo::store::ToString(rep.error));
+            if (w::IsActorRefusal(rep.error))
+            {
+                uint32_t sid = 0;
+                if (PlayerEntity* p = FindOnlineCharacter(k.killerCharacterId, sid))
+                    if (!saves->IsLeaseLost(k.killerCharacterId)) saves->HoldForReload(k.killerCharacterId, p->accountDbId);
+            }
+            RequestWorldResync();
+            break;
+        }
+        case w::WriteClass::Unknown:
+        {
+            // The DB decides: hold + reload the killer, read the region to learn whether the kill and drops exist.
+            // The death is announced only if the region read shows the kill committed.
+            worldLedger->ParkUnknownKill(k);
+            uint32_t sid = 0;
+            if (PlayerEntity* p = FindOnlineCharacter(k.killerCharacterId, sid))
+                if (!saves->IsLeaseLost(k.killerCharacterId)) saves->HoldForReload(k.killerCharacterId, p->accountDbId);
+            printf("[WORLD] kill of monster %u outcome unknown (Io): reloading killer %lld and the region\n", k.monsterWire, (long long)k.killerCharacterId);
+            RequestWorldResync();
+            break;
+        }
+        case w::WriteClass::LeaseLost:
+            FailStopWorld(mmo::store::ToString(rep.error));
+            break;
+        }
+    }
+
+    void OnPickupReply(const mmo::core::WorldService::Reply& rep)
+    {
+        namespace w = mmo::core::world;
+        w::PendingPickup p;
+        if (!worldLedger->TakePickup(rep.request, p)) return;  // duplicate reply: nothing
+        EndWorldGrant(p.characterId);
+        auto session = NetworkManager::GetInstance().GetSession(p.session);
+        switch (w::ClassifyPickup(rep.error))
+        {
+        case w::PickupAction::Grant:
+        {
+            worldLedger->ResolvePickup(p.itemWire);
+            uint32_t sid = 0;
+            PlayerEntity* player = CommittedGrantTarget(p.characterId, p.session, p.leaseEpoch, p.expectedDataVersion,
+                rep.pickup.characterDataVersion, sid);
+            RemoveWorldItem(p.itemWire, player ? sid : p.session);
+            if (player)
+            {
+                // Same slot as the DB when it is consistent here; otherwise any slot (the next save rewrites the
+                // DB inventory from memory, which carries dataVersion + 1).
+                int slot = rep.pickup.slot;
+                auto fits = [&](int i) {
+                    return i >= 0 && i < MAX_INVENTORY_SLOTS && ((player->inventory[i].itemId == 0 && player->inventory[i].quantity == 0) ||
+                        (player->inventory[i].itemId == (uint32_t)p.itemId && player->inventory[i].quantity > 0));
+                };
+                if (!fits(slot))
+                {
+                    slot = -1;
+                    for (int i = 0; i < MAX_INVENTORY_SLOTS && slot < 0; i++)
+                        if (fits(i)) slot = i;
+                }
+                if (slot < 0)
+                {
+                    saves->HoldForReload(p.characterId, player->accountDbId);  // memory cannot hold it: DB row wins
+                    break;
+                }
+                player->inventory[slot].itemId = (uint32_t)p.itemId;
+                player->inventory[slot].quantity += (uint32_t)p.count;
+                player->dataVersion = p.expectedDataVersion + 1;  // CommitPickup: data_version = before + 1 (checked)
+                if (auto s = NetworkManager::GetInstance().GetSession(sid)) SendInventorySlot(s, *player, slot);
+                SaveCharacter(sid, *player);
+            }
+            break;
+        }
+        case w::PickupAction::Gone:
+            worldLedger->ResolvePickup(p.itemWire);
+            RemoveWorldItem(p.itemWire, 0);
+            if (session) SendError(session, 409, "Item already taken");
+            break;
+        case w::PickupAction::InventoryFull:
+            worldLedger->ResolvePickup(p.itemWire);
+            worldItems.FinalizePickup(p.itemWire, groundItems.Find(p.itemWire) != nullptr);  // expired meanwhile: drop identity
+            if (session) SendError(session, 409, "Inventory full");
+            break;
+        case w::PickupAction::Refused:
+            worldLedger->ResolvePickup(p.itemWire);
+            worldItems.FinalizePickup(p.itemWire, groundItems.Find(p.itemWire) != nullptr);
+            if (rep.error == mmo::store::WErr::Conflict) LogFirstUseRequestConflict("pickup", rep.request);
+            printf("[WORLD] pickup of item %llu refused: %s\n", (unsigned long long)p.entityId, mmo::store::ToString(rep.error));
+            if (w::IsActorRefusal(rep.error))
+            {
+                uint32_t sid = 0;
+                if (PlayerEntity* pl = FindOnlineCharacter(p.characterId, sid))
+                    if (!saves->IsLeaseLost(p.characterId)) saves->HoldForReload(p.characterId, pl->accountDbId);
+            }
+            if (session) SendError(session, 409, "Pickup failed");
+            break;
+        case w::PickupAction::Unknown:
+        {
+            worldLedger->ParkUnknownPickup(p);  // item stays pending until the region read decides
+            uint32_t sid = 0;
+            if (PlayerEntity* pl = FindOnlineCharacter(p.characterId, sid))
+                if (!saves->IsLeaseLost(p.characterId)) saves->HoldForReload(p.characterId, pl->accountDbId);
+            printf("[WORLD] pickup of item %llu outcome unknown (Io): reloading character %lld and the region\n",
+                (unsigned long long)p.entityId, (long long)p.characterId);
+            RequestWorldResync();
+            break;
+        }
+        case w::PickupAction::FailStop:
+            FailStopWorld(mmo::store::ToString(rep.error));
+            break;
+        }
+    }
+
+    // Respawn timer due: commit the next life first (same entity id, generation + 1).
+    bool OnRespawnDue(MonsterEntity& m)
+    {
+        namespace w = mmo::core::world;
+        if (!worldSvc || worldFailStop) return false;
+        w::MonsterLife* life = worldLedger->Monster(m.id);
+        if (!life || life->killPending || life->respawnPending || life->generation == 0) return false;
+        const uint64_t next = life->generation + 1;
+        mmo::store::EntityState u{ w::MonsterEntityId(mapContext.mapId, m.id), w::kMonsterKind, next, 1, true,
+            w::EncodeMonsterState({ (uint32_t)m.type, m.patrolX, m.patrolY, m.maxHp }) };
+        if (!worldSvc->PostAppend(m.id, worldLedger->NextRequest(), { { 0, 0, w::kEventRespawn, "respawn monster=" + std::to_string(u.entityId) } }, { u }))
+        {
+            m.respawnTime = mmo::platform::NowMs() + 1000;  // queue full: try again later
+            return false;
+        }
+        life->respawnPending = true;
+        life->respawnGeneration = next;
+        return false;
+    }
+
+    void OnRespawnReply(const mmo::core::WorldService::Reply& rep)
+    {
+        namespace w = mmo::core::world;
+        if (rep.tag == 0) return;  // startup spawn batches are consumed by StartWorldAuthority
+        w::MonsterLife* life = worldLedger->Monster((uint32_t)rep.tag);
+        MonsterEntity* m = MonsterManager::GetInstance().GetMonster((uint32_t)rep.tag);
+        if (!life || !m || !life->respawnPending) return;
+        life->respawnPending = false;
+        switch (w::Classify(rep.error))
+        {
+        case w::WriteClass::Committed:
+            if (life->generation < life->respawnGeneration)
+            {
+                life->generation = life->respawnGeneration;
+                life->version = 1;
+                life->alive = true;
+                MonsterManager::GetInstance().Respawn(*m);
+            }
+            break;
+        case w::WriteClass::LeaseLost:
+            FailStopWorld(mmo::store::ToString(rep.error));
+            break;
+        default:
+            // Refused (e.g. the DB already has that generation after an unknown outcome) or unknown: re-read the
+            // region and retry the timer.
+            m->respawnTime = mmo::platform::NowMs() + RESPAWN_TIME_MS;
+            RequestWorldResync();
+            break;
+        }
+    }
+
+    // Region read after an unknown outcome or a refused respawn: the DB state wins.
+    void OnWorldLoadReply(const mmo::core::WorldService::Reply& rep)
+    {
+        namespace w = mmo::core::world;
+        worldResyncInflight = false;
+        if (rep.error != mmo::store::WErr::Ok)
+        {
+            worldResyncWanted = true;
+            worldResyncNotBefore = mmo::platform::NowMs() + 1000;
+            return;
+        }
+        const auto& snap = rep.snapshot;
+        for (const auto& e : snap.entities)
+        {
+            uint32_t wire = 0;
+            if (e.kind != w::kMonsterKind || !w::MonsterWireOf(mapContext.mapId, e.entityId, wire)) continue;
+            w::MonsterLife* life = worldLedger->Monster(wire);
+            MonsterEntity* m = MonsterManager::GetInstance().GetMonster(wire);
+            if (!life || !m || life->respawnPending || life->killPending) continue;
+            if (e.generation > life->generation)
+            {
+                life->generation = e.generation;
+                life->version = e.version;
+                life->alive = e.alive;
+                if (e.alive && !m->isAlive) MonsterManager::GetInstance().Respawn(*m);
+            }
+            else if (e.generation == life->generation && !e.alive && m->isAlive)
+            {
+                // This life is dead in the DB (e.g. a refused kill whose life another commit had already ended).
+                life->alive = false;
+                life->version = e.version;
+                m->isAlive = false;
+                m->hp = 0;
+                m->respawnTime = mmo::platform::NowMs() + RESPAWN_TIME_MS;
+                BroadcastMonsterDie(wire, 0, 0, 0);
+            }
+        }
+        for (const auto& k : worldLedger->TakeUnknownKills())
+        {
+            const bool committed = w::KillCommittedIn(snap, k.entityId, k.generation);
+            if (committed)
+            {
+                worldLedger->ResolveKill(k.monsterWire);
+                BroadcastMonsterDie(k.monsterWire, k.killerSession, 0, 0);  // reward reaches the killer through its reload
+                for (const auto& d : k.drops)
+                    if (w::ItemOnGroundIn(snap, d.entityId)) ShowWorldItem(d.entityId, 1, (uint32_t)d.itemId, d.x, d.y, true, k.killerSession);
+            }
+            else
+            {
+                worldLedger->AbortKill(k.monsterWire);
+                KeepMonsterAlive(k.monsterWire);
+            }
+            printf("[WORLD] unknown kill of monster %u resolved: %s\n", k.monsterWire, committed ? "committed" : "not committed");
+        }
+        for (const auto& p : worldLedger->TakeUnknownPickups())
+        {
+            worldLedger->ResolvePickup(p.itemWire);
+            const bool onGround = w::ItemOnGroundIn(snap, p.entityId);
+            if (!onGround) RemoveWorldItem(p.itemWire, 0);  // taken: the character reload shows whether by us
+            else worldItems.FinalizePickup(p.itemWire, groundItems.Find(p.itemWire) != nullptr);  // expired locally meanwhile
+            printf("[WORLD] unknown pickup of item %llu resolved: %s\n", (unsigned long long)p.entityId, onGround ? "not taken" : "taken");
+        }
+    }
+
+    // ---------------- Ready proof (registered Map only) ----------------
+    static constexpr int kProofMaxAttempts = 20;
+    static constexpr uint64_t kProofRetryMs = 1000;
+    int proofAttempts = 0;
+    uint64_t proofRetryAt = 0;  // 0 = no retry pending
+    bool proofInflight = false;
+
+    void PostReadyProof()
+    {
+        if (!worldSvc || worldFailStop || proofInflight) return;
+        // replayedThrough = committed sequence after recovery: only this epoch's events can follow it.
+        if (worldSvc->PostReadyProof(registrationEpoch, worldSvc->CommittedSeq()))
+        {
+            proofInflight = true;
+            proofAttempts++;
+            proofRetryAt = 0;
+        }
+        else proofRetryAt = mmo::platform::NowMs() + kProofRetryMs;  // queue full: try again
+    }
+
+    void OnProofReply(const mmo::core::WorldService::Reply& rep)
+    {
+        proofInflight = false;
+        using mmo::store::WErr;
+        if (rep.error == WErr::Ok)
+        {
+            printf("[REGISTRY] region ready proof published (registration_epoch=%llu attempt=%d): routable\n",
+                (unsigned long long)registrationEpoch, proofAttempts);
+            return;
+        }
+        if (rep.error == WErr::NotOwner || rep.error == WErr::StaleEpoch)
+        {
+            const std::string why = std::string("ready proof refused: ") + mmo::store::ToString(rep.error);
+            FailStopWorld(why.c_str());
+            return;
+        }
+        if (proofAttempts >= kProofMaxAttempts)
+        {
+            printf("[REGISTRY] ready proof NOT published after %d attempts (%s): node stays unroutable\n", proofAttempts,
+                mmo::store::ToString(rep.error));
+            return;
+        }
+        printf("[REGISTRY] ready proof attempt %d failed: %s; retrying\n", proofAttempts, mmo::store::ToString(rep.error));
+        proofRetryAt = mmo::platform::NowMs() + kProofRetryMs;
+    }
+
+    void CheckReadyProof()
+    {
+        if (!worldSvc || worldFailStop || registrationEpoch == 0) return;
+        if (worldSvc->ProofRefused()) { FailStopWorld("ready proof re-publish refused (registration or lease superseded)"); return; }
+        if (proofRetryAt != 0 && mmo::platform::NowMs() >= proofRetryAt) PostReadyProof();
+    }
+
+    void ProcessWorldReplies()
+    {
+        if (!worldSvc) return;
+        for (auto& rep : worldSvc->DrainReplies())
+        {
+            if (worldFailStop) continue;  // nothing is applied after fail-stop; committed grants are in the DB rows
+            switch (rep.kind)
+            {
+            case mmo::core::WorldService::Reply::Kind::Append: OnRespawnReply(rep); break;
+            case mmo::core::WorldService::Reply::Kind::Kill: OnKillReply(rep); break;
+            case mmo::core::WorldService::Reply::Kind::Pickup: OnPickupReply(rep); break;
+            case mmo::core::WorldService::Reply::Kind::Load: OnWorldLoadReply(rep); break;
+            case mmo::core::WorldService::Reply::Kind::Expire: OnExpireReply(rep); break;
+            case mmo::core::WorldService::Reply::Kind::Proof: OnProofReply(rep); break;
+            }
+        }
+    }
+
+    // ---------------- Combat: one set of rules for legacy (C2S_Attack / C2S_UseSkill) and Motion v1 (ActionV1) ----
+    // Check* validates without side effects (a rejected input spends nothing); Execute* applies a passed check.
+    // Legacy rejects stay silent; ActionV1 replies the exact reason. Check order = the legacy order.
+    using ActionCode = mmo::motion::ActionResultCode;
+    struct CombatCheck
+    {
+        ActionCode code = ActionCode::Ok;
+        uint32_t cooldownRemainMs = 0;  // reject: time left; Ok: the cooldown just started by Execute
+        MonsterEntity* monster = nullptr;
+        SkillInfo* skill = nullptr;
+        SkillData data{};
+        bool damage = false;            // skill deals damage (needs the monster target)
+        uint64_t now = 0;
+    };
+
+    static uint32_t RemainMs(uint64_t now, uint64_t last, uint64_t cooldown)
+    {
+        const uint64_t elapsed = now >= last ? now - last : 0;
+        return elapsed >= cooldown ? 0u : (uint32_t)(std::min<uint64_t>)(cooldown - elapsed, UINT32_MAX);
+    }
+
+    CombatCheck CheckAttack(const PlayerEntity& player, uint32_t targetId)
+    {
+        CombatCheck c;
+        c.now = mmo::platform::NowMs();
+        if (Refused(player, mmo::core::vitals::GatedAction::Attack)) { c.code = ActionCode::Dead; return c; }
+        if (!player.CanAttack())
+        {
+            c.code = ActionCode::Cooldown;
+            c.cooldownRemainMs = (std::max)(1u, RemainMs(c.now, player.lastAttackTime, (uint64_t)PLAYER_ATTACK_COOLDOWN_MS));
+            return c;
+        }
+        c.monster = MonsterManager::GetInstance().GetMonster(targetId);
+        if (!c.monster || !c.monster->isAlive) { c.monster = nullptr; c.code = ActionCode::Target; return c; }
+        const float dx = c.monster->x - player.x;
+        const float dy = c.monster->y - player.y;
+        if (sqrt(dx * dx + dy * dy) > ATTACK_RANGE + 1.0f) { c.code = ActionCode::Range; return c; }
+        c.cooldownRemainMs = (uint32_t)PLAYER_ATTACK_COOLDOWN_MS;
+        return c;
+    }
+
+    void ExecuteAttack(const std::shared_ptr<NetworkSession>& session, PlayerEntity& player, uint32_t targetId, const CombatCheck& c)
+    {
+        MonsterEntity* monster = c.monster;
+        player.lastAttackTime = mmo::platform::NowMs();
+
+        bool isCritical;
+        int32_t damage = player.CalculateDamage(isCritical);
+
+        if (verbose) printf("[ATTACK] Session %u -> Monster %u: damage=%d, critical=%s\n", session->sessionId, targetId, damage, isCritical ? "YES" : "no");
+
+        MonsterManager::GetInstance().DamageMonster(targetId, damage, session->sessionId);
+        EmitDamage(session->sessionId, targetId, damage, isCritical, false, monster->hp);
+
+        MarkMonsterHpDirty(*monster);
+        if (monster->hp <= 0)
+        {
+            printf("[ATTACK] Session %u: Monster %u killed! EXP=%u, Gold=%u (pending DB commit)\n", session->sessionId, targetId, monster->expReward, monster->goldReward);
+            OnMonsterKilled(session->sessionId, player, *monster);  // reward/drops only after CommitKill
+        }
+
+        SendPlayerUpdateIfChanged(session, player);
+    }
+
+    CombatCheck CheckSkill(PlayerEntity& player, uint32_t skillId, uint32_t targetId)
+    {
+        CombatCheck c;
+        if (Refused(player, mmo::core::vitals::GatedAction::UseSkill)) { c.code = ActionCode::Dead; return c; }
+        for (auto& s : player.skills)
+            if (s.skillId == skillId) { c.skill = &s; break; }
+        if (!c.skill) { c.code = ActionCode::Unknown; return c; }
+        bool found = false;
+        for (auto& s : ItemDatabase::GetInstance().GetClassSkills(player.characterClass))
+            if (s.id == skillId) { c.data = s; found = true; break; }
+        if (!found) { c.code = ActionCode::Unknown; return c; }
+        if (player.mp < c.data.mpCost) { c.code = ActionCode::Mp; return c; }
+        c.now = mmo::platform::NowMs();
+        if (c.now - c.skill->lastUsedTime < c.data.cooldown)
+        {
+            c.code = ActionCode::Cooldown;
+            c.cooldownRemainMs = (std::max)(1u, RemainMs(c.now, c.skill->lastUsedTime, c.data.cooldown));
+            return c;
+        }
+        // Validate the target BEFORE spending MP / starting cooldown: a rejected cast (missing/dead target, out of
+        // range) must cost nothing.
+        c.damage = c.data.type == (uint8_t)SkillType::Attack || c.data.type == (uint8_t)SkillType::Ultimate;
+        if (c.damage)
+        {
+            c.monster = MonsterManager::GetInstance().GetMonster(targetId);
+            if (!c.monster || !c.monster->isAlive) { c.monster = nullptr; c.code = ActionCode::Target; return c; }
+            const float dx = c.monster->x - player.x;
+            const float dy = c.monster->y - player.y;
+            if (sqrt(dx * dx + dy * dy) > c.data.range) { c.code = ActionCode::Range; return c; }
+        }
+        c.cooldownRemainMs = c.data.cooldown;
+        return c;
+    }
+
+    void ExecuteSkill(const std::shared_ptr<NetworkSession>& session, PlayerEntity& player, uint32_t targetId, const CombatCheck& c)
+    {
+        const SkillData& skillData = c.data;
+        namespace vit = mmo::core::vitals;
+        vit::ApplyMp(player.vitals, -(int64_t)skillData.mpCost);
+        NoteVitals(session->sessionId, player, vit::HpSource::Skill);
+        c.skill->lastUsedTime = c.now;
+
+        if (c.damage)
+        {
+            MonsterEntity* monster = c.monster;
+            bool isCritical;
+            int32_t baseDamage = player.CalculateDamage(isCritical);
+            int32_t damage = (int32_t)(baseDamage * skillData.damageMultiplier / 100.0f);
+
+            MonsterManager::GetInstance().DamageMonster(targetId, damage, session->sessionId);
+            EmitDamage(session->sessionId, targetId, damage, isCritical, true, monster->hp);
+
+            MarkMonsterHpDirty(*monster);
+            if (monster->hp <= 0)
+                OnMonsterKilled(session->sessionId, player, *monster);  // reward/drops only after CommitKill
+        }
+        else if (skillData.type == (uint8_t)SkillType::Heal)
+        {
+            ChangeVitals(session->sessionId, player, (int32_t)(player.currentStats.maxHp * 0.3f), 0, vit::HpSource::Skill);
+        }
+        else if (skillData.type == (uint8_t)SkillType::Buff)
+        {
+            ChangeVitals(session->sessionId, player, (int32_t)(player.currentStats.maxHp * 0.1f),
+                         (int32_t)(player.currentStats.maxMp * 0.1f), vit::HpSource::Skill);
+        }
+
+        SendPlayerUpdateIfChanged(session, player);
+    }
+
+    // Damage fan-out (AOI): legacy recipients get S2C_DamageResult, Motion v1 recipients S2C_CombatEvent.
+    void EmitDamage(uint32_t attackerId, uint32_t targetId, int32_t damage, bool isCritical, bool isSkill, int32_t targetHp)
+    {
+        S2C_DamageResult dmgResult;
+        dmgResult.attackerId = attackerId;
+        dmgResult.targetId = targetId;
+        dmgResult.damage = damage;
+        dmgResult.isCritical = isCritical;
+        dmgResult.isSkill = isSkill;
+        S2C_CombatEvent ev{};
+        const bool v1 = !motion.empty() &&
+            mmo::motion::BuildCombatEvent(motionTick.tick, attackerId, targetId, damage,
+                (uint8_t)((isCritical ? mmo::motion::CombatCritical : 0) | (isSkill ? mmo::motion::CombatSkill : 0)), targetHp, ev);
+        if (!v1)
+            SendToSubjectAndObservers(attackerId, PacketType::S2C_DamageResult, &dmgResult, sizeof(dmgResult));
+        else
+            SendToSubjectAndObservers(attackerId, PacketType::S2C_DamageResult, &dmgResult, sizeof(dmgResult),
+                                      PacketType::S2C_CombatEvent, &ev, sizeof(ev));
     }
 
     void HandleAttack(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
     {
-        C2S_Attack* attack = (C2S_Attack*)data;
+        if (size < sizeof(C2S_Attack)) return;
+        C2S_Attack attack;
+        memcpy(&attack, data, sizeof(attack));
+        const uint32_t targetId = attack.targetId;
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
-        if (!player || player->hp <= 0 || !player->CanAttack()) return;
-
-        auto* monster = MonsterManager::GetInstance().GetMonster(attack->targetId);
-        if (!monster || !monster->isAlive) return;
-
-        float dx = monster->x - player->x;
-        float dy = monster->y - player->y;
-        float dist = sqrt(dx * dx + dy * dy);
-        if (dist > ATTACK_RANGE + 1.0f) return;
-
-        player->lastAttackTime = mmo::platform::NowMs();
-
-        bool isCritical;
-        int32_t damage = player->CalculateDamage(isCritical);
-
-        printf("[ATTACK] Session %u -> Monster %u: damage=%d, critical=%s\n", session->sessionId, attack->targetId, damage, isCritical ? "YES" : "no");
-
-        MonsterManager::GetInstance().DamageMonster(attack->targetId, damage, session->sessionId);
-
-        S2C_DamageResult dmgResult;
-        dmgResult.attackerId = session->sessionId;
-        dmgResult.targetId = attack->targetId;
-        dmgResult.damage = damage;
-        dmgResult.isCritical = isCritical;
-        dmgResult.isSkill = false;
-        BroadcastPacket(PacketType::S2C_DamageResult, &dmgResult, sizeof(dmgResult));
-
-        if (monster->hp <= 0)
-        {
-            printf("[ATTACK] Session %u: Monster %u killed! EXP=%u, Gold=%u\n", session->sessionId, attack->targetId, monster->expReward, monster->goldReward);
-
-            S2C_MonsterDie diePacket;
-            diePacket.monsterId = monster->id;
-            diePacket.killerId = session->sessionId;
-            diePacket.expReward = monster->expReward;
-            diePacket.goldReward = monster->goldReward;
-            BroadcastPacket(PacketType::S2C_MonsterDie, &diePacket, sizeof(diePacket));
-
-            const uint16_t previousLevel = player->level;
-            player->GainExp(monster->expReward);
-            player->gold += monster->goldReward;
-
-            SendExpUpdate(session);
-
-            if (player->level > previousLevel)
-            {
-                S2C_LevelUp levelUp;
-                levelUp.playerId = session->sessionId;
-                levelUp.newLevel = player->level;
-                levelUp.newMaxHp = player->currentStats.maxHp;
-                levelUp.newMaxMp = player->currentStats.maxMp;
-                levelUp.newAttack = player->currentStats.attack;
-                levelUp.newDefense = player->currentStats.defense;
-                printf("[LEVELUP] Session %u: Level %u -> %u\n", session->sessionId, previousLevel, player->level);
-                BroadcastPacket(PacketType::S2C_LevelUp, &levelUp, sizeof(levelUp));
-            }
-
-            SpawnMonsterDrop(*monster);
-        }
-
-        S2C_PlayerUpdate update;
-        update.playerId = session->sessionId;
-        update.level = player->level;
-        update.hp = player->hp;
-        update.maxHp = player->currentStats.maxHp;
-        update.mp = player->mp;
-        update.maxMp = player->currentStats.maxMp;
-        update.attack = player->currentStats.attack;
-        update.defense = player->currentStats.defense;
-        BroadcastPacket(PacketType::S2C_PlayerUpdate, &update, sizeof(update));
+        if (!player) return;
+        const CombatCheck c = CheckAttack(*player, targetId);
+        if (c.code != ActionCode::Ok) return;  // legacy: silent
+        ExecuteAttack(session, *player, targetId, c);
     }
 
     void HandleUseSkill(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
     {
-        C2S_UseSkill* skill = (C2S_UseSkill*)data;
+        if (size < sizeof(C2S_UseSkill)) return;
+        C2S_UseSkill skill;
+        memcpy(&skill, data, sizeof(skill));
+        const uint32_t skillId = skill.skillId, targetId = skill.targetId;
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
-        if (!player || player->hp <= 0) return;
+        if (!player) return;
+        const CombatCheck c = CheckSkill(*player, skillId, targetId);
+        if (c.code != ActionCode::Ok) return;  // legacy: silent
+        ExecuteSkill(session, *player, targetId, c);
+    }
 
-        SkillInfo* playerSkill = nullptr;
-        SkillData skillData{};
-        bool foundSkillData = false;
-        for (auto& s : player->skills)
+    // ---------------- Motion v1 handlers ----------------
+
+    // ---------------- Vitals (VitalsCore.h): the only hp/mp mutation path ----------------
+    mmo::core::vitals::RespawnConfig respawnCfg;
+    mmo::core::vitals::HpChangeTracker hpTracker;
+    struct VitalsStats { uint64_t deaths = 0, respawns = 0, autoRespawns = 0, respawnRefused = 0; } vitalsStats;
+
+    static void MirrorVitals(PlayerEntity& p) { p.hp = p.vitals.hp; p.mp = p.vitals.mp; }
+    static bool Refused(const PlayerEntity& p, mmo::core::vitals::GatedAction a)
+    {
+        return mmo::core::vitals::CheckAction(p.vitals, a) != mmo::core::vitals::VitalsRefusal::None;
+    }
+    // MovementRules refuses a move for hp <= 0; the dead gate decides through CheckAction (same outcome as before).
+    static int32_t MoveGateHp(const PlayerEntity& p) { return Refused(p, mmo::core::vitals::GatedAction::Move) ? 0 : p.hp; }
+
+    void NoteVitals(uint32_t id, PlayerEntity& p, mmo::core::vitals::HpSource src, bool died = false)
+    {
+        MirrorVitals(p);
+        hpTracker.Note(id, p.vitals, src, died);
+        if (died)
         {
-            if (s.skillId == skill->skillId)
-            {
-                playerSkill = &s;
-                break;
-            }
+            vitalsStats.deaths++;
+            if (verbose) printf("[DEATH] Session %u died at (%.1f,%.1f)\n", id, p.x, p.y);
         }
-
-        if (!playerSkill) return;
-
-        auto skills = ItemDatabase::GetInstance().GetClassSkills(player->characterClass);
-        for (auto& s : skills)
+    }
+    void ChangeVitals(uint32_t id, PlayerEntity& p, int64_t dHp, int64_t dMp, mmo::core::vitals::HpSource src)
+    {
+        const auto d = mmo::core::vitals::ApplyHp(p.vitals, dHp, mmo::platform::NowMs(), p.x, p.y);
+        mmo::core::vitals::ApplyMp(p.vitals, dMp);
+        NoteVitals(id, p, src, d.died);
+    }
+    // After RecalculateStats (equip, level): clamp to the new maxima; never kills or revives.
+    void SyncMaxVitals(uint32_t id, PlayerEntity& p)
+    {
+        mmo::core::vitals::SetMax(p.vitals, p.currentStats.maxHp, p.currentStats.maxMp);
+        NoteVitals(id, p, mmo::core::vitals::HpSource::Stats);
+    }
+    // Level-up keeps its full restore, through the vitals (refused while dead: a deferred kill reward does not revive).
+    void LevelUpVitals(uint32_t id, PlayerEntity& p)
+    {
+        mmo::core::vitals::SetMax(p.vitals, p.currentStats.maxHp, p.currentStats.maxMp);
+        ChangeVitals(id, p, p.vitals.maxHp, p.vitals.maxMp, mmo::core::vitals::HpSource::Stats);
+    }
+    void OnMonsterHitPlayer(uint32_t id, PlayerEntity& p, int32_t damage, uint64_t now)
+    {
+        const auto d = mmo::core::vitals::ApplyDamage(p.vitals, damage, now, p.x, p.y);
+        NoteVitals(id, p, mmo::core::vitals::HpSource::MonsterDamage, d.died);
+    }
+    // Self always gets its PlayerUpdate (Motion v1 snapshots exclude self); public fields also go to the observers.
+    // hp == 0 is the death signal. SendPlayerUpdateIfChanged dedupes against what the handlers already sent.
+    void DrainHpNotifications()
+    {
+        if (hpTracker.PendingCount() == 0) return;
+        auto& net = NetworkManager::GetInstance();
+        for (const auto& n : hpTracker.Drain())
         {
-            if (s.id == skill->skillId)
-            {
-                skillData = s;
-                foundSkillData = true;
-                break;
-            }
+            auto session = net.GetSession(n.playerId);
+            PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(n.playerId);
+            if (!session || !session->IsLive() || !p || !p->characterCreated) continue;
+            SendPlayerUpdateIfChanged(session, *p);
         }
+    }
 
-        if (!foundSkillData || player->mp < skillData.mpCost) return;
+    std::vector<uint32_t> respawnedThisTick;  // FlushWorldSync: v1 observers of the new view get a keyframe
+    void ForgetMotionObserversOf(uint32_t subject)
+    {
+        if (motion.empty()) return;
+        if (const auto* view = interest.ViewOf(mmo::core::MakeKey(mmo::core::EntityKind::Player, subject)))
+            for (auto k : *view)
+                if (mmo::core::KindOf(k) == mmo::core::EntityKind::Player && IsMotion(mmo::core::IdOf(k)))
+                    snapshots.ForgetObserver(mmo::core::IdOf(k));
+    }
 
-        uint64_t now = mmo::platform::NowMs();
-        if (now - playerSkill->lastUsedTime < skillData.cooldown) return;
+    mmo::core::vitals::MapRespawn MapRespawnPoint() const
+    {
+        mmo::core::vitals::MapRespawn m;  // the safe-zone centre (town), kept inside the walkable map
+        m.hasRespawnPoint = true;
+        m.respawnX = (std::min)((std::max)(MonsterManager::SAFE_ZONE_X, 0.5f), world::W() - 0.5f);
+        m.respawnY = (std::min)((std::max)(MonsterManager::SAFE_ZONE_Y, 0.5f), world::H() - 0.5f);
+        m.spawnX = m.respawnX;
+        m.spawnY = m.respawnY;
+        return m;
+    }
 
-        player->mp -= skillData.mpCost;
-        playerSkill->lastUsedTime = now;
-
-        if (skillData.type == (uint8_t)SkillType::Attack || skillData.type == (uint8_t)SkillType::Ultimate)
+    // Respawn as a same-map teleport. seq: server-side per-player counter (vitals::NextAutoSeq); C2S_Respawn has no seq.
+    bool RespawnPlayer(uint32_t sid, PlayerEntity& p, uint32_t seq, uint64_t now)
+    {
+        namespace vit = mmo::core::vitals;
+        const vit::RespawnResult r = vit::TryRespawn(p.vitals, respawnCfg, MapRespawnPoint(), now, seq, p.exp, p.GetRequiredExp());
+        if (!r.ok() || r.duplicate) return false;
+        p.exp -= (std::min)(p.exp, r.xpLoss);
+        p.x = r.x;
+        p.y = r.y;
+        p.movement.Reset(now);  // the jump is not a speed violation
+        NoteVitals(sid, p, vit::HpSource::Respawn);
+        // Observers: S2C_PlayerRespawn to the current view (old position) now; the AOI flush of this tick sends
+        // PlayerMove (legacy, still in view) or PlayerLeave/PlayerEnter (far jump), v1 observers see it in the snapshot.
+        S2C_PlayerRespawn msg{};
+        msg.playerId = sid;
+        msg.x = p.x;
+        msg.y = p.y;
+        msg.hp = p.vitals.hp;
+        msg.maxHp = p.vitals.maxHp;
+        msg.mp = p.vitals.mp;
+        msg.maxMp = p.vitals.maxMp;
+        if (PortalRules::Valid(msg)) SendToSubjectAndObservers(sid, PacketType::S2C_PlayerRespawn, &msg, sizeof(msg));
+        const auto key = mmo::core::MakeKey(mmo::core::EntityKind::Player, sid);
+        aoi.Upsert(key, p.x, p.y);
+        interest.MarkDirty(key);
+        movedThisTick[sid] = 0;      // legacy self + legacy observers in view: PlayerMove at the flush
+        snapshots.ForgetObserver(sid);  // its next WorldSnapshot is a keyframe at the new position
+        // Observers: their next WorldSnapshot is a keyframe too (old view now, new view after this tick's AOI pass in
+        // FlushWorldSync). S2C_PlayerRespawn is never sent while batching, so it precedes every part of that snapshot
+        // in the same ordered stream, and follows every part of the earlier ones (flushed whole by an earlier tick).
+        ForgetMotionObserversOf(sid);
+        respawnedThisTick.push_back(sid);
+        if (auto mp = motion.find(sid); mp != motion.end())
         {
-            auto* monster = MonsterManager::GetInstance().GetMonster(skill->targetId);
-            if (monster && monster->isAlive)
+            mp->second.input.DropQueued();   // pre-respawn inputs never apply; the seq is NOT reset (stays monotonic)
+            mp->second.pendingAck = false;   // the first SelfAck after respawn is for a post-respawn input (new position)
+        }
+        if (IsMotion(sid))
+            if (auto session = NetworkManager::GetInstance().GetSession(sid); session && session->IsLive())
+                SendPlayerMoveTo(session, sid, p, 0);  // v1 self gets no PlayerMove at the flush (SelfAck only)
+        if (auto session = NetworkManager::GetInstance().GetSession(sid); session && session->IsLive())
+            SendPlayerUpdateIfChanged(session, p);  // hp > 0: alive again (deduped against the tracker drain)
+        if (r.needSave) SaveCharacter(sid, p);  // normal SaveCoordinator path
+        vitalsStats.respawns++;
+        printf("[RESPAWN] Session %u respawned at (%.1f,%.1f) hp=%d\n", sid, p.x, p.y, p.hp);
+        return true;
+    }
+
+    // C2S_Respawn (34, empty body) -> S2C_PlayerRespawn (1039). Accepted only in game, dead, and after minDeadMs;
+    // anything else (alive, too early, repeated) is ignored silently. Idempotent: once respawned, a repeat finds the
+    // player alive (NotDead) and changes nothing.
+    void HandleRespawnRequest(const std::shared_ptr<NetworkSession>& session)
+    {
+        PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(session->sessionId);
+        if (!p || !p->characterCreated || !p->vitals.dead) { vitalsStats.respawnRefused++; return; }
+        if (!RespawnPlayer(session->sessionId, *p, mmo::core::vitals::NextAutoSeq(p->vitals), mmo::platform::NowMs()))
+            vitalsStats.respawnRefused++;
+    }
+
+    void AutoRespawnDue(uint64_t now)
+    {
+        if (respawnCfg.autoRespawnMs == 0) return;
+        std::vector<uint32_t> due;
+        PlayerManager::GetInstance().ForEachPlayer([&](uint32_t id, PlayerEntity& p) {
+            if (p.characterCreated && !portalFrozen.count(id) && mmo::core::vitals::AutoRespawnDue(p.vitals, respawnCfg, now))
+                due.push_back(id);
+        });
+        for (uint32_t id : due)
+            if (PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(id))
+                if (RespawnPlayer(id, *p, mmo::core::vitals::NextAutoSeq(p->vitals), now)) vitalsStats.autoRespawns++;
+    }
+
+    void HandleMotionCapabilities(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        if (size != sizeof(C2S_MotionCapabilities)) return;
+        C2S_MotionCapabilities caps;
+        memcpy(&caps, data, sizeof(caps));
+        const uint16_t version = caps.version;
+        S2C_MotionReady ready{};  // version 0 (all zero) = not supported: the client stays on the legacy protocol
+        if (MotionRules::Valid(caps) && version == mmo::motion::ProtocolVersion)
+        {
+            auto ins = motion.try_emplace(session->sessionId);
+            if (ins.second)
             {
-                float dx = monster->x - player->x;
-                float dy = monster->y - player->y;
-                float dist = sqrt(dx * dx + dy * dy);
-                if (dist <= skillData.range)
+                ins.first->second.input.Enable(version);
+                snapshots.ForgetObserver(session->sessionId);  // first snapshot is a keyframe
+            }
+            if (!mmo::motion::BuildMotionReady(motionTick.tick, motionClock.TimeMs(mmo::platform::NowMs()), (uint16_t)TICK_HZ, ready))
+                ready = S2C_MotionReady{};
+        }
+        SendPacket(session, PacketType::S2C_MotionReady, &ready, sizeof(ready));
+    }
+
+    void HandleMoveInput(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        if (size != sizeof(C2S_MoveInput)) return;
+        auto it = motion.find(session->sessionId);
+        if (it == motion.end()) return;  // not opted in
+        C2S_MoveInput in;
+        memcpy(&in, data, sizeof(in));
+        it->second.input.Push(in);  // stale / duplicate / invalid dropped; full queue drops the oldest
+    }
+
+    void HandleActionV1(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        if (size != sizeof(C2S_ActionV1)) return;
+        if (!IsMotion(session->sessionId)) return;
+        C2S_ActionV1 a;
+        memcpy(&a, data, sizeof(a));
+        const uint32_t castSeq = a.castSeq, skillId = a.skillId, targetId = a.targetId;
+        const uint8_t kind = a.kind;
+        if (castSeq == 0) return;  // cannot be answered
+        auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
+        if (!player) return;
+        CombatCheck c;
+        if (!MotionRules::Valid(a)) c.code = ActionCode::Unknown;
+        else if (kind == 1) c = CheckAttack(*player, targetId);
+        else c = CheckSkill(*player, skillId, targetId);
+        S2C_ActionResult res{};
+        if (mmo::motion::BuildActionResult(castSeq, c.code, motionTick.tick, c.cooldownRemainMs, res))
+            SendPacket(session, PacketType::S2C_ActionResult, &res, sizeof(res));
+        if (c.code != ActionCode::Ok) return;
+        if (kind == 1) ExecuteAttack(session, *player, targetId, c);
+        else ExecuteSkill(session, *player, targetId, c);
+    }
+
+    void HandleTimeSync(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        if (size != sizeof(C2S_TimeSync)) return;
+        if (!IsMotion(session->sessionId)) return;
+        C2S_TimeSync t;
+        memcpy(&t, data, sizeof(t));
+        const uint32_t clientTimeMs = t.clientTimeMs;
+        const S2C_TimeSync r = mmo::motion::BuildTimeSync(clientTimeMs, motionTick.tick, motionClock.TimeMs(mmo::platform::NowMs()));
+        SendPacket(session, PacketType::S2C_TimeSync, &r, sizeof(r));
+    }
+
+    // Simulation tick: at most one queued input per opted-in session, through the same MovementRules budget as
+    // C2S_Move (server time only; clientTimeMs never earns movement). The SelfAck goes out at the flush.
+    void ApplyMotionInputs(uint64_t now)
+    {
+        if (motion.empty()) return;
+        auto& players = PlayerManager::GetInstance();
+        for (auto& kv : motion)
+        {
+            auto popped = kv.second.input.PopForTick();
+            if (!popped) continue;
+            auto* player = players.GetPlayer(kv.first);
+            if (!player || !player->characterCreated) continue;
+            if (portalFrozen.count(kv.first)) continue;  // queued before the portal froze the character: dropped
+            const C2S_MoveInput in = popped->input;
+            const float rx = in.x, ry = in.y;
+            const uint8_t dir = in.direction;
+            const bool ok = MovementRules::Move(player->movement, player->x, player->y, rx, ry,
+                now, MoveGateHp(*player), PLAYER_MOVE_SPEED, 0.5f, 0.5f, world::W() - 0.5f, world::H() - 0.5f);  // dead: rejected SelfAck
+            uint8_t flags = 0;
+            if (!ok) flags |= mmo::motion::SelfAckRejected;
+            else if (player->x != rx || player->y != ry) flags |= mmo::motion::SelfAckClamped;
+            kv.second.pendingAck = true;
+            kv.second.ackSeq = popped->ackSeq;
+            kv.second.ackFlags = flags;
+            metrics.MoveReceived(false);
+            movedThisTick[kv.first] = dir;
+            const auto key = mmo::core::MakeKey(mmo::core::EntityKind::Player, kv.first);
+            aoi.Upsert(key, player->x, player->y);
+            interest.MarkDirty(key);
+        }
+    }
+
+    void SendMonsterSpawnTo(const std::shared_ptr<NetworkSession>& to, const MonsterEntity& monster)
+    {
+        S2C_MonsterSpawn spawn;
+        spawn.monsterId = monster.id;
+        spawn.monsterType = (uint8_t)monster.type;
+        spawn.x = monster.x;
+        spawn.y = monster.y;
+        spawn.level = monster.level;
+        spawn.hp = monster.hp;
+        spawn.maxHp = monster.maxHp;
+        SendPacket(to, PacketType::S2C_MonsterSpawn, &spawn, sizeof(spawn));
+    }
+
+    // Inside FlushWorldSync (batched, after the AOI enter/leave of this tick): per opted-in session, SelfAck for an
+    // applied input, MonsterSpawn for monsters entering its AOI, then its WorldSnapshot parts (players of its AOI view
+    // + monsters in the same 3x3 cells). Spawn metadata always precedes the first snapshot mention; a monster leaving
+    // the AOI (or dying) forces a keyframe, which removes it (there is no monster leave packet).
+    void FlushMotion()
+    {
+        namespace mc = mmo::core;
+        auto& net = NetworkManager::GetInstance();
+        auto& players = PlayerManager::GetInstance();
+        monsterById.clear();
+        {
+        MMO_BENCH_SCOPE(MotionMonsterAoi);
+        for (const MonsterEntity& m : MonsterManager::GetInstance().GetMonsters())
+        {
+            const auto key = mc::MakeKey(mc::EntityKind::Monster, m.id);
+            if (m.isAlive && m.id != 0)
+            {
+                monsterAoi.Upsert(key, m.x, m.y);
+                monsterById[m.id] = &m;
+            }
+            else if (monsterAoi.Contains(key)) monsterAoi.Remove(key);
+        }
+        }
+        MMO_BENCH_SCOPE(MotionObservers);
+        const mmo::motion::ServerTick tick = motionTick.tick;
+        // Per-tick player table (filled lazily, once per player): one lookup per (observer, subject) pair instead of
+        // GetPlayer + motionDir + movedThisTick each time. Scratch buffers are members, reused across ticks.
+        auto& playerEnts = motionPlayerEnts;
+        auto& ents = motionEnts;
+        auto& monsterEnts = motionMonsterEnts;
+        if (!playerEnts.empty()) playerEnts.clear();
+        monsterEnts.clear();
+        ++motionFlushStamp;  // invalidates every dense player slot filled by an earlier flush
+        for (auto& kv : motion)
+        {
+            const uint32_t sid = kv.first;
+            MotionPeer& peer = kv.second;
+            auto to = net.GetSession(sid);
+            PlayerEntity* self = players.GetPlayer(sid);
+            if (!to || !to->IsLive() || !self || !self->characterCreated) { peer.pendingAck = false; continue; }
+            Outbox* box = nullptr;  // outbox[sid], looked up on first send (unordered_map references survive rehash)
+            if (peer.pendingAck)
+            {
+                S2C_SelfAck ack{};
+                if (mmo::motion::BuildSelfAck(peer.ackSeq, tick, self->x, self->y, peer.ackFlags, ack))
+                    SendFramed(to, PacketType::S2C_SelfAck, &ack, sizeof(ack), &box);
+                peer.pendingAck = false;
+            }
+            // Snapshot interval: SelfAck above goes every tick; spawn metadata + snapshot only on this observer's
+            // send ticks (seenMonsters is compared on send ticks only, so a monster leaving on a skipped tick still
+            // forces the next sent snapshot to be a keyframe).
+            if (!mmo::motion::IsSnapshotTick(tick, sid, motionSnapshotInterval)) continue;
+            bool reentered = false;
+            if (!peer.leftSinceSnapshot.empty())
+            {
+                if (const auto* view = interest.ViewOf(mc::MakeKey(mc::EntityKind::Player, sid)))
+                    for (uint32_t id : peer.leftSinceSnapshot)
+                        if (std::binary_search(view->begin(), view->end(), mc::MakeKey(mc::EntityKind::Player, id))) { reentered = true; break; }
+                peer.leftSinceSnapshot.clear();
+            }
+            ents.clear();
+            if (const auto* view = interest.ViewOf(mc::MakeKey(mc::EntityKind::Player, sid)))
+                for (auto k : *view)
                 {
-                    bool isCritical;
-                    int32_t baseDamage = player->CalculateDamage(isCritical);
-                    int32_t damage = (int32_t)(baseDamage * skillData.damageMultiplier / 100.0f);
-
-                    MonsterManager::GetInstance().DamageMonster(skill->targetId, damage, session->sessionId);
-
-                    S2C_DamageResult dmgResult;
-                    dmgResult.attackerId = session->sessionId;
-                    dmgResult.targetId = skill->targetId;
-                    dmgResult.damage = damage;
-                    dmgResult.isCritical = isCritical;
-                    dmgResult.isSkill = true;
-                    BroadcastPacket(PacketType::S2C_DamageResult, &dmgResult, sizeof(dmgResult));
-
-                    if (monster->hp <= 0)
+                    if (mc::KindOf(k) != mc::EntityKind::Player) continue;
+                    const uint32_t id = mc::IdOf(k);
+                    MotionPlayerEnt* slot;
+                    bool fresh;
+                    if (id < MotionDenseIds)
                     {
-                        S2C_MonsterDie diePacket;
-                        diePacket.monsterId = monster->id;
-                        diePacket.killerId = session->sessionId;
-                        diePacket.expReward = monster->expReward;
-                        diePacket.goldReward = monster->goldReward;
-                        BroadcastPacket(PacketType::S2C_MonsterDie, &diePacket, sizeof(diePacket));
-
-                        const uint16_t previousLevel = player->level;
-                        player->GainExp(monster->expReward);
-                        player->gold += monster->goldReward;
-                        SendExpUpdate(session);
-
-                        if (player->level > previousLevel)
-                        {
-                            S2C_LevelUp levelUp;
-                            levelUp.playerId = session->sessionId;
-                            levelUp.newLevel = player->level;
-                            levelUp.newMaxHp = player->currentStats.maxHp;
-                            levelUp.newMaxMp = player->currentStats.maxMp;
-                            levelUp.newAttack = player->currentStats.attack;
-                            levelUp.newDefense = player->currentStats.defense;
-                            BroadcastPacket(PacketType::S2C_LevelUp, &levelUp, sizeof(levelUp));
-                        }
-
-                        SpawnMonsterDrop(*monster);
+                        if (motionPlayerStamp.size() <= id) { motionPlayerStamp.resize(size_t(id) + 1, 0); motionPlayerDense.resize(size_t(id) + 1); }
+                        slot = &motionPlayerDense[id];
+                        fresh = motionPlayerStamp[id] != motionFlushStamp;
+                        motionPlayerStamp[id] = motionFlushStamp;
                     }
+                    else
+                    {
+                        auto ins = playerEnts.try_emplace(id);
+                        slot = &ins.first->second;
+                        fresh = ins.second;
+                    }
+                    MotionPlayerEnt& pe = *slot;
+                    if (fresh)
+                    {
+                        const PlayerEntity* p = players.GetPlayer(id);
+                        pe.present = p != nullptr;
+                        if (p)
+                        {
+                            auto d = motionDir.find(id);
+                            bool moving = movedThisTick.count(id) != 0;
+                            if (!moving && motionSnapshotInterval > 1)
+                            {
+                                auto lm = motionLastMove.find(id);
+                                moving = lm != motionLastMove.end() && mmo::motion::TickDiff(tick, lm->second) < (int32_t)motionSnapshotInterval;
+                            }
+                            const uint8_t state = p->hp <= 0 ? 3 : moving ? 1 : 0;
+                            pe.e = mmo::motion::SnapshotBuilder::Prepare({ id, (uint8_t)mc::EntityKind::Player, p->x, p->y, d == motionDir.end() ? (uint8_t)0 : d->second, state });
+                        }
+                    }
+                    if (pe.present) ents.push_back(pe.e);
                 }
+            // Near-monster list depends only on the observer's cell: computed once per cell per flush.
+            const size_t cell = (size_t)monsterAoi.CellOf(self->x, self->y);
+            if (motionCellStamp.size() != monsterAoi.CellCount()) { motionCellStamp.assign(monsterAoi.CellCount(), 0); motionCellMonsters.assign(monsterAoi.CellCount(), {}); }
+            std::vector<uint32_t>& nearMonsters = motionCellMonsters[cell];
+            if (motionCellStamp[cell] != motionFlushStamp)
+            {
+                motionCellStamp[cell] = motionFlushStamp;
+                nearMonsters.clear();
+                monsterAoi.ForEachNearPoint(self->x, self->y, 1, [&](mc::EntityKey k) { nearMonsters.push_back(mc::IdOf(k)); });
+                std::sort(nearMonsters.begin(), nearMonsters.end());
             }
+            bool monsterLeft = false;
+            for (auto it = peer.seenMonsters.begin(); it != peer.seenMonsters.end();)
+            {
+                if (!std::binary_search(nearMonsters.begin(), nearMonsters.end(), *it)) { it = peer.seenMonsters.erase(it); monsterLeft = true; }
+                else ++it;
+            }
+            for (uint32_t id : nearMonsters)
+            {
+                auto m = monsterById.find(id);
+                if (m == monsterById.end()) continue;
+                if (peer.seenMonsters.insert(id).second) SendMonsterSpawnTo(to, *m->second);
+                auto mp = monsterEnts.try_emplace(id);
+                if (mp.second) mp.first->second = mmo::motion::SnapshotBuilder::Prepare({ id, (uint8_t)mc::EntityKind::Monster, m->second->x, m->second->y, 0, 0 });
+                ents.push_back(mp.first->second);
+            }
+            mmo::motion::SnapshotResult& res = motionSnapResult;
+            MMO_BENCH_SCOPE(MotionBuild);
+            snapshots.BuildPreparedInto(sid, tick, ents.data(), ents.size(), monsterLeft || reentered || mmo::motion::IsKeyframeSlot(tick, sid, motionSnapshotInterval), res);
+            if (!res.ok())
+            {
+                if (motionSnapshotErrors++ < 16)
+                    printf("[MOTION] snapshot for session %u failed: %s (%zu entities)\n", sid, mmo::motion::ToString(res.error), ents.size());
+                continue;
+            }
+            for (const auto& part : res.parts) SendFramed(to, PacketType::S2C_WorldSnapshot, part.data(), part.size(), &box);
         }
-        else if (skillData.type == (uint8_t)SkillType::Heal)
-        {
-            player->hp = std::min(player->currentStats.maxHp, player->hp + (int32_t)(player->currentStats.maxHp * 0.3f));
-        }
-        else if (skillData.type == (uint8_t)SkillType::Buff)
-        {
-            player->hp = std::min(player->currentStats.maxHp, player->hp + (int32_t)(player->currentStats.maxHp * 0.1f));
-            player->mp = std::min(player->currentStats.maxMp, player->mp + (int32_t)(player->currentStats.maxMp * 0.1f));
-        }
+    }
 
-        S2C_PlayerUpdate update;
-        update.playerId = session->sessionId;
-        update.level = player->level;
-        update.hp = player->hp;
-        update.maxHp = player->currentStats.maxHp;
-        update.mp = player->mp;
-        update.maxMp = player->currentStats.maxMp;
-        update.attack = player->currentStats.attack;
-        update.defense = player->currentStats.defense;
-        BroadcastPacket(PacketType::S2C_PlayerUpdate, &update, sizeof(update));
+    void ForgetMotion(uint32_t sid)
+    {
+        motionDir.erase(sid);
+        motionLastMove.erase(sid);
+        if (motion.erase(sid)) snapshots.ForgetObserver(sid);
     }
 
     void HandleUseItem(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
     {
         C2S_UseItem* useItem = (C2S_UseItem*)data;
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
-        if (!player || player->hp <= 0) return;
+        if (!player || Refused(*player, mmo::core::vitals::GatedAction::UseItem)) return;
+        if (RefuseIfWorldGrantBusy(session, *player)) return;
 
         ItemData itemData;
         if (!ItemDatabase::GetInstance().GetItemData(useItem->itemId, itemData) ||
             itemData.type != (uint8_t)ItemType::Potion) return;
         const int slot = ItemRules::Consume(useItem->itemId, player->inventory);
         if (slot < 0) return;
-        player->hp = std::min(player->currentStats.maxHp, player->hp + 50);
-        player->mp = std::min(player->currentStats.maxMp, player->mp + 30);
+        ChangeVitals(session->sessionId, *player, 50, 30, mmo::core::vitals::HpSource::Potion);
         SendInventorySlot(session, *player, slot);
 
-        S2C_PlayerUpdate update;
-        update.playerId = session->sessionId;
-        update.level = player->level;
-        update.hp = player->hp;
-        update.maxHp = player->currentStats.maxHp;
-        update.mp = player->mp;
-        update.maxMp = player->currentStats.maxMp;
-        update.attack = player->currentStats.attack;
-        update.defense = player->currentStats.defense;
-        SendPacket(session, PacketType::S2C_PlayerUpdate, &update, sizeof(update));
+        SendPlayerUpdateIfChanged(session, *player);
     }
 
     void HandleEquipItem(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
     {
         C2S_EquipItem* equip = (C2S_EquipItem*)data;
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
-        if (!player || player->hp <= 0) return;
+        if (!player || Refused(*player, mmo::core::vitals::GatedAction::EquipItem)) return;
+        if (RefuseIfWorldGrantBusy(session, *player)) return;
 
         ItemData itemData;
         if (!ItemDatabase::GetInstance().GetItemData(equip->itemId, itemData)) return;
@@ -1371,6 +3640,7 @@ private:
         const auto result = ItemRules::Equip(equip->itemId, slotIndex, player->inventory, player->equipment);
         if (result.source < 0) return;
         player->RecalculateStats();
+        SyncMaxVitals(session->sessionId, *player);
         SendInventorySlot(session, *player, result.source);
         if (result.returned >= 0 && result.returned != result.source)
             SendInventorySlot(session, *player, result.returned);
@@ -1380,18 +3650,9 @@ private:
         equipUpdate.slotIndex = slotIndex;
         equipUpdate.itemId = equip->itemId;
         mmo::platform::CopyStr(equipUpdate.itemName, itemData.name);
-        BroadcastPacket(PacketType::S2C_EquipUpdate, &equipUpdate, sizeof(equipUpdate));
+        SendToSubjectAndObservers(session->sessionId, PacketType::S2C_EquipUpdate, &equipUpdate, sizeof(equipUpdate));  // AOI only
 
-        S2C_PlayerUpdate update{};
-        update.playerId = session->sessionId;
-        update.level = player->level;
-        update.hp = player->hp;
-        update.maxHp = player->currentStats.maxHp;
-        update.mp = player->mp;
-        update.maxMp = player->currentStats.maxMp;
-        update.attack = player->currentStats.attack;
-        update.defense = player->currentStats.defense;
-        BroadcastPacket(PacketType::S2C_PlayerUpdate, &update, sizeof(update));
+        SendPlayerUpdateIfChanged(session, *player);
     }
 
     void HandleChat(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
@@ -1415,20 +3676,64 @@ private:
     {
         C2S_PickupItem* pickup = (C2S_PickupItem*)data;
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
-        if (!player || player->isInDungeon) return;
+        if (!player || player->isInDungeon || !player->characterCreated || player->characterDbId == 0) return;
+        if (Refused(*player, mmo::core::vitals::GatedAction::PickupItem)) return;
 
         const auto* drop = groundItems.Find(pickup->itemEntityId);
         ItemData itemData;
         if (!drop || !ItemDatabase::GetInstance().GetItemData(drop->itemId, itemData)) return;
-        const int slot = groundItems.Pickup(pickup->itemEntityId, player->x, player->y,
-            player->hp, ATTACK_RANGE, mmo::platform::NowMs(), player->inventory);
-        if (slot < 0) return;
-
-        S2C_ItemPickup pickupPacket{};
-        pickupPacket.itemEntityId = pickup->itemEntityId;
-        pickupPacket.playerId = session->sessionId;
-        BroadcastPacket(PacketType::S2C_ItemPickup, &pickupPacket, sizeof(pickupPacket));
-        SendInventorySlot(session, *player, slot);
+        const auto* meta = worldItems.Find(pickup->itemEntityId);
+        if (!meta || !worldSvc || worldFailStop) return;
+        if (!groundItems.InReach(pickup->itemEntityId, player->x, player->y, player->hp, ATTACK_RANGE, mmo::platform::NowMs()))
+            return;
+        if (RefuseIfWorldGrantBusy(session, *player)) return;  // one world grant per character at a time
+        if (worldLedger->PickupPending(pickup->itemEntityId))
+        {
+            SendError(session, 409, "Item is already being picked up");  // second attempt refused locally
+            return;
+        }
+        if (!HasRoomFor(*player, drop->itemId))
+        {
+            SendError(session, 409, "Inventory full");
+            return;
+        }
+        // Per-character ordering: saves durable, no other grant in flight, valid character lease (ActorFence).
+        mmo::store::ActorFence fence;
+        if (GateGrant(player->characterDbId, session->sessionId, 0, 1, false) != mmo::core::world::GrantGate::Post ||
+            !ActorFenceOf(*player, fence))
+        {
+            SendError(session, 409, "Busy: try again");
+            return;
+        }
+        // The DB decides: CAS on the ground item + inventory insert in one transaction. Nothing changes here yet.
+        mmo::core::world::PendingPickup p;
+        p.request = worldLedger->NextRequest();
+        p.itemWire = pickup->itemEntityId;
+        p.entityId = meta->entityId;
+        p.generation = meta->generation;
+        p.characterId = player->characterDbId;
+        p.session = session->sessionId;
+        p.itemId = (int32_t)drop->itemId;
+        p.leaseEpoch = fence.epoch;
+        p.expectedDataVersion = fence.expectedDataVersion;
+        mmo::store::PickupRequest req;
+        req.actor = fence;
+        req.request = p.request;
+        req.entityId = p.entityId;
+        req.generation = p.generation;
+        req.characterId = p.characterId;
+        req.maxSlots = MAX_INVENTORY_SLOTS;
+        req.eventPayload = "pickup item=" + std::to_string(p.entityId) + " by=" + std::to_string(p.characterId);
+        if (!worldLedger->BeginPickup(p)) return;
+        if (!worldSvc->PostPickup(p.itemWire, std::move(req)))
+        {
+            mmo::core::world::PendingPickup undo;
+            worldLedger->TakePickup(p.request, undo);
+            worldLedger->ResolvePickup(p.itemWire);
+            SendError(session, 503, "Server busy");
+            return;
+        }
+        worldGrantsInFlight[p.characterId]++;
     }
 
     void SendInventorySlot(std::shared_ptr<NetworkSession> session, const PlayerEntity& player, int slot)
@@ -1448,37 +3753,82 @@ private:
         SendPacket(session, PacketType::S2C_InventoryUpdate, &update, sizeof(update));
     }
 
+    // Despawn: hidden locally at once; the DB tombstone is written by ONE batched ExpireGroundItems request through
+    // the world worker (never blocks the tick). Io -> the item stays hidden and the same batch (same RequestId) is
+    // posted again later; a pending pickup of the item is ordered before the expiry by the worker queue (whichever
+    // commits first wins; the expiry records a taken item as a no-op).
     void ExpireGroundItems(uint64_t now)
     {
         for (const uint32_t entityId : groundItems.Expire(now))
         {
+            if (const auto* wi = worldItems.Find(entityId)) QueueWorldExpiry({ wi->entityId, wi->generation });
+            ForgetWorldItem(entityId);
             // Existing clients already remove a ground entity on ItemPickup.
             // playerId == 0 means expiry, with no inventory awarded.
-            S2C_ItemPickup expired{};
-            expired.itemEntityId = entityId;
-            BroadcastPacket(PacketType::S2C_ItemPickup, &expired, sizeof(expired));
+            SendItemGone(entityId, 0);
+        }
+        PumpWorldExpiry(now);
+    }
+
+    // Every despawn record reaches the batcher or the authority fail-stops (backlog cap): never silently dropped.
+    void QueueWorldExpiry(const mmo::store::ItemKey& k)
+    {
+        if (worldExpiry.Add(k)) return;
+        printf("[WORLD] expiry backlog full (%zu records): item %llu gen %llu not queued\n", worldExpiry.Backlog(),
+            (unsigned long long)k.entityId, (unsigned long long)k.generation);
+        FailStopWorld("ground item expiry backlog overflow");
+    }
+
+    void PumpWorldExpiry(uint64_t now)
+    {
+        if (!worldSvc || worldFailStop || !worldLedger) return;
+        mmo::store::RequestId id;
+        std::vector<mmo::store::ItemKey> items;
+        if (!worldExpiry.Next(worldSvc->LeaseUsableNow(), now, [this] { return worldLedger->NextRequest(); }, id, items)) return;
+        if (worldSvc->PostExpire(0, id, std::move(items))) worldExpiry.Posted();
+        else worldExpiry.PostFailed(now);  // world queue full: same batch later
+    }
+
+    void OnExpireReply(const mmo::core::WorldService::Reply& rep)
+    {
+        namespace w = mmo::core::world;
+        const size_t n = worldExpiry.Batch().size();
+        switch (worldExpiry.OnReply(rep.request, rep.error, mmo::platform::NowMs()))
+        {
+        case w::ExpireAction::Done:
+            if (verbose) printf("[WORLD] %zu ground item(s) expired in the DB, seq=%llu\n", n, (unsigned long long)rep.seq);
+            break;
+        case w::ExpireAction::Retry:
+            printf("[WORLD] expiry of %zu ground item(s) outcome unknown (Io): retrying with the same request\n", n);
+            break;
+        case w::ExpireAction::Dropped:
+            printf("[WORLD] expiry of %zu ground item(s) refused: %s\n", n, mmo::store::ToString(rep.error));
+            break;
+        case w::ExpireAction::FailStop:
+            FailStopWorld(mmo::store::ToString(rep.error));
+            break;
+        case w::ExpireAction::Stale:
+            break;
         }
     }
 
-    void SpawnMonsterDrop(const MonsterEntity& monster)
+    // Ground items near a client entering the world (its 3x3 cells, incl. items restored after a restart). Items
+    // further away arrive by the ground-item AOI enter (SyncGroundItemViews) when the player walks near them.
+    void SendGroundItems(const std::shared_ptr<NetworkSession>& session)
     {
-        const uint32_t itemId = ItemDatabase::GetInstance().RollDrop(monster);
-        ItemData itemData;
-        if (!itemId || !ItemDatabase::GetInstance().GetItemData(itemId, itemData)) return;
-        const uint64_t now = mmo::platform::NowMs();
-        ExpireGroundItems(now);
-        const float x = monster.x + ((float)rand() / RAND_MAX - 0.5f) * 2;
-        const float y = monster.y + ((float)rand() / RAND_MAX - 0.5f) * 2;
-        const uint32_t entityId = groundItems.Spawn(itemId, x, y, now);
-        if (!entityId) return;
-        S2C_ItemDrop drop{};
-        drop.itemEntityId = entityId;
-        drop.itemId = itemId;
-        mmo::platform::CopyStr(drop.itemName, itemData.name);
-        drop.rarity = itemData.rarity;
-        drop.x = x;
-        drop.y = y;
-        BroadcastPacket(PacketType::S2C_ItemDrop, &drop, sizeof(drop));
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(session->sessionId);
+        itemViews.erase(session->sessionId);  // fresh client state: nothing sent yet
+        if (!p) return;
+        std::vector<uint32_t> wires;
+        itemAoi.ForEachNearPoint(p->x, p->y, 1, [&](mmo::core::EntityKey k) { wires.push_back(mmo::core::IdOf(k)); });
+        std::sort(wires.begin(), wires.end());
+        int count = 0;
+        for (const uint32_t wire : wires)
+            if (SendItemDropTo(session->sessionId, wire)) count++;
+        ItemView& v = itemViews[session->sessionId];
+        v.cell = itemAoi.CellOf(p->x, p->y);
+        v.version = itemAoi.Version();
+        if (verbose) printf("[NEARBY] Session %u: sending %d ground items\n", session->sessionId, count);
     }
 
     // ---------------- Guilds (DB authoritative via PersistenceService; GuildManager is the cache) ----------------
@@ -1546,6 +3896,7 @@ private:
         const C2S_GuildCreate* create = (const C2S_GuildCreate*)data;
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
         if (!player || player->characterDbId == 0 || busySessions.count(session->sessionId)) return;
+        if (RefuseIfWorldGrantBusy(session, *player)) return;
         if (player->guildId != 0)
         {
             SendError(session, 2, "Already in a guild");
@@ -1601,6 +3952,54 @@ private:
         }
     }
 
+    // Guild administration: the target session is resolved NOW to its durable character id; the DAL authorizes
+    // the actor in-tx (fenced). One request per actor in flight (the wire has no request id): a second one is Busy.
+    void PostGuildAdmin(std::shared_ptr<NetworkSession> session, uint32_t targetSession, bool transfer, uint8_t rank)
+    {
+        auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
+        if (!player || player->characterDbId == 0) return;
+        // Checked BEFORE the per-session request guard: the actor's own in-flight admin request also marks its session
+        // busy, and the second request must be answered Busy, not dropped without a reply.
+        if (guildAdminInflight.Busy(player->characterDbId))
+        {
+            SendError(session, 409, "Busy: a guild change is in progress, try again");
+            return;
+        }
+        if (busySessions.count(session->sessionId)) return;
+        const mmo::core::GuildAdminTarget pre = mmo::core::PrecheckGuildAdmin(*player, targetSession, transfer, rank);
+        if (pre.check != mmo::core::GuildAdminCheck::Ok)
+        {
+            SendError(session, 409, mmo::core::GuildAdminCheckMessage(pre.check));
+            return;
+        }
+        guildAdminInflight.TryBegin(player->characterDbId);
+        mmo::persist::Ticket t = TrackRequest(session);
+        const bool posted = transfer
+            ? persistence->PostGuildTransferLeader(t, pre.guildId, player->characterDbId, pre.targetCharacter)
+            : persistence->PostGuildSetRank(t, pre.guildId, player->characterDbId, pre.targetCharacter,
+                  rank == 1 ? mmo::persist::GuildRank::Officer : mmo::persist::GuildRank::Member);
+        if (!posted)
+        {
+            UntrackRequest(t);
+            guildAdminInflight.End(player->characterDbId);
+            SendError(session, 503, "Server busy, try again");
+        }
+    }
+
+    void HandleGuildSetRank(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        C2S_GuildSetRank req;
+        std::memcpy(&req, data, sizeof(req));  // size validated by InspectClientPacket
+        PostGuildAdmin(session, req.memberId, false, req.rank);
+    }
+
+    void HandleGuildTransferLeader(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        C2S_GuildTransferLeader req;
+        std::memcpy(&req, data, sizeof(req));
+        PostGuildAdmin(session, req.newLeaderId, true, 0);
+    }
+
     // Guild replies update the cache even when the requesting session is gone (the DB already changed).
     void OnGuildReply(const mmo::persist::Reply& rep, const std::shared_ptr<NetworkSession>& session)
     {
@@ -1638,6 +4037,14 @@ private:
                     rep.error == mmo::persist::Error::NameTaken ? "Guild name already taken" :
                     rep.error == mmo::persist::Error::InvalidInput ? "Guild name must be 2-15 chars [A-Za-z0-9_]" :
                     rep.error == mmo::persist::Error::AlreadyInGuild ? "Already in a guild" : "Server error");
+            return;
+        }
+        const bool admin = rep.kind == K::GuildSetRank || rep.kind == K::GuildTransferLeader;
+        if (rep.error != mmo::persist::Error::Ok && admin)
+        {
+            if (plan.applyGuild) SyncGuild(guildId, rep.guildExists, rep.guild);  // resync cache with the DB
+            if (session && !mmo::core::IsLeaseLoss(rep.error))  // lease loss: 410 + disconnect via OnCharacterLeaseLost
+                SendError(session, 409, mmo::core::GuildAdminErrorMessage(rep.error));
             return;
         }
         if (rep.error != mmo::persist::Error::Ok)
@@ -1707,6 +4114,26 @@ private:
                 if (actor) SendGuildCleared(actor);
             }
             break;
+        case K::GuildSetRank:
+        case K::GuildTransferLeader:
+        {
+            // Authoritative snapshot already synced: every online member gets GuildInfo (masterId may have moved)
+            // plus upserts for the changed members (target; on transfer also the former leader).
+            printf("[GUILD] %u: character %lld %s character %lld\n", guildId, (long long)rep.character.id,
+                rep.kind == K::GuildTransferLeader ? "transferred leadership to" : "changed rank of", (long long)rep.target);
+            Guild* guild = GuildManager::GetInstance().GetGuild(guildId);
+            if (!guild) break;
+            for (auto& to : guild->members)
+            {
+                if (!to.playerId) continue;
+                if (auto sess = NetworkManager::GetInstance().GetSession(to.playerId)) SendGuildInfo(sess, guildId);
+                for (auto& m : guild->members)
+                    if (m.playerId && (m.characterDbId == rep.target ||
+                                       (rep.kind == K::GuildTransferLeader && m.characterDbId == rep.character.id)))
+                        SendGuildMemberUpdate(to.playerId, guildId, 0, m.playerId, m.name, (uint8_t)m.rank);
+            }
+            break;
+        }
         default:
             break;
         }
@@ -1736,6 +4163,422 @@ private:
                 SendPacket(sess, PacketType::S2C_GuildChat, &msg, sizeof(msg));
             }
         }
+    }
+
+    // ---------------- Reliable social delivery (MapSocialCore.h, optional IMapSocialBridge) ----------------
+    // Game thread only. Legacy C2S_Chat / C2S_GuildChat are untouched and work with or without a bridge.
+    std::shared_ptr<mmo::services::IMapSocialBridge> socialBridge;  // null: legacy chat only
+    uint64_t socialWorld = 0;
+    bool socialStopped = false;
+    mmo::core::social::TokenCounter socialTokens;
+    std::unordered_map<uint32_t, mmo::core::social::Session> socialSessions;  // sessionId -> entered-world state
+    std::unordered_map<int64_t, uint32_t> socialByCharacter;                   // character -> sessionId
+    mmo::core::social::NameCache socialNames;
+    std::unordered_set<uint64_t> socialNameInflight;  // sender ids with a PostLookupCharacterNames in flight
+    std::vector<uint64_t> socialNameWanted;           // sender ids to post at the end of this pass
+    std::deque<mmo::services::MapSocialCompletion> socialCarry;  // drained, not yet handled (<= one Drain())
+    struct SocialLookup
+    {
+        bool whisper = false;
+        uint32_t sessionId = 0;
+        uint64_t token = 0;
+        int64_t character = 0;
+        std::string text;               // whisper
+        std::vector<uint64_t> senders;  // name lookup
+    };
+    std::unordered_map<mmo::persist::Ticket, SocialLookup> socialLookups;
+    static constexpr size_t kSocialNameInflightMax = 1024;
+
+public:
+    // Game thread, before Initialize or between passes. world 0 disables the bridge (legacy chat only).
+    void SetSocialBridge(std::shared_ptr<mmo::services::IMapSocialBridge> bridge, uint64_t world)
+    {
+        socialBridge = world != 0 ? std::move(bridge) : nullptr;
+        socialWorld = socialBridge ? world : 0;
+        socialStopped = false;
+    }
+
+private:
+    bool SocialOn() const { return socialBridge != nullptr && !socialStopped; }
+
+    bool SocialRegistrationHealthy() const
+    {
+        if (worldFailStop) return false;
+        if (!registryHeartbeat) return true;  // standalone: no registration to lose
+        const auto h = registryHeartbeat->GetHealth();
+        return !h.failed && mmo::platform::NowMs() < h.deadlineMs;
+    }
+
+    // Local lease deadline of (character, epoch) in the platform::NowMs() domain; false if not usable now.
+    bool SocialLeaseDeadline(int64_t character, uint64_t epoch, uint64_t& deadlineMs)
+    {
+        if (!persistence || !saves || epoch == 0 || characterLeases.IsLost(character) || saves->IsLeaseLost(character) ||
+            characterLeases.EpochOf(character) != epoch)
+            return false;
+        mmo::persist::PersistenceService::LeaseDeadline d;
+        if (!persistence->LeaseDeadlineOf(character, d) || d.epoch != epoch) return false;
+        const uint64_t platformNow = mmo::platform::NowMs();
+        const auto steadyNow = std::chrono::steady_clock::now();  // read after platformNow: conservative
+        if (d.usableUntil <= steadyNow) return false;
+        deadlineMs = platformNow + (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(d.usableUntil - steadyNow).count();
+        return deadlineMs > platformNow;
+    }
+
+    // After EnterWorld (lease acquired): a new token; TrackRecipient when the bridge is on and the lease is usable.
+    void BeginSocialSession(uint32_t sid, const PlayerEntity& player, uint64_t leaseEpoch)
+    {
+        EndSocialSession(sid);
+        if (auto old = socialByCharacter.find(player.characterDbId); old != socialByCharacter.end())
+            EndSocialSession(old->second);
+        mmo::core::social::Session s;
+        s.sessionId = sid;
+        s.target.character = (uint64_t)player.characterDbId;
+        s.target.leaseEpoch = leaseEpoch;
+        s.target.sessionToken = socialTokens.Next();  // 0 = token space exhausted: never tracked (fail closed)
+        uint64_t deadline = 0;
+        if (s.target.sessionToken != 0 && SocialOn() && SocialLeaseDeadline(player.characterDbId, leaseEpoch, deadline))
+        {
+            s.target.usableUntilMs = deadline;
+            s.tracked = socialBridge->TrackRecipient(s.target);
+        }
+        socialByCharacter[player.characterDbId] = sid;
+        socialSessions[sid] = std::move(s);
+    }
+
+    // Logout / disconnect / lease loss: ForgetRecipient with THIS session's token (never a newer one's).
+    void EndSocialSession(uint32_t sid)
+    {
+        auto it = socialSessions.find(sid);
+        if (it == socialSessions.end()) return;
+        const auto& t = it->second.target;
+        if (it->second.tracked && SocialOn()) socialBridge->ForgetRecipient(t.character, t.sessionToken);
+        auto c = socialByCharacter.find((int64_t)t.character);
+        if (c != socialByCharacter.end() && c->second == sid) socialByCharacter.erase(c);
+        socialSessions.erase(it);
+    }
+
+    void EndSocialForCharacter(int64_t character)
+    {
+        auto c = socialByCharacter.find(character);
+        if (c != socialByCharacter.end()) EndSocialSession(c->second);
+    }
+
+    // Shutdown / fail-stop: forget every recipient, then stop the bridge (idempotent).
+    void StopSocial()
+    {
+        if (!SocialOn()) return;
+        for (auto& kv : socialSessions)
+        {
+            if (kv.second.tracked) socialBridge->ForgetRecipient(kv.second.target.character, kv.second.target.sessionToken);
+            kv.second.tracked = false;
+            kv.second.pendingName.clear();
+        }
+        socialBridge->Stop();
+        socialStopped = true;
+        socialCarry.clear();
+        printf("[SOCIAL] bridge stopped\n");
+    }
+
+    // Lease renewals move the local deadline: refresh the worker's usableUntilMs (coalesced per character).
+    void RefreshSocialTargets()
+    {
+        if (!SocialOn()) return;
+        for (auto& kv : socialSessions)
+        {
+            auto& s = kv.second;
+            if (!s.tracked) continue;
+            uint64_t deadline = 0;
+            if (!SocialLeaseDeadline((int64_t)s.target.character, s.target.leaseEpoch, deadline)) continue;
+            if (deadline < s.target.usableUntilMs + 1000) continue;  // renewals move it by seconds; ignore jitter
+            mmo::services::MapSocialTarget next = s.target;
+            next.usableUntilMs = deadline;
+            if (socialBridge->TrackRecipient(next)) s.target = next;
+        }
+    }
+
+    // Every check of an offer, run when queued AND again right before network Send.
+    mmo::core::social::Session* SocialRecipient(const mmo::services::MapSocialDeliveryEvent& e,
+                                                std::shared_ptr<NetworkSession>& out)
+    {
+        if (!SocialOn() || !mmo::core::social::EventShapeOk(e, socialWorld)) return nullptr;
+        auto c = socialByCharacter.find((int64_t)e.target.character);
+        if (c == socialByCharacter.end()) return nullptr;
+        auto it = socialSessions.find(c->second);
+        if (it == socialSessions.end()) return nullptr;
+        auto& s = it->second;
+        if (!s.tracked || s.capability != mmo::core::social::Capability::V1 || s.target.character != e.target.character ||
+            s.target.leaseEpoch != e.target.leaseEpoch || s.target.sessionToken != e.target.sessionToken)
+            return nullptr;
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(s.sessionId);
+        if (!p || !p->characterCreated || (uint64_t)p->characterDbId != s.target.character) return nullptr;
+        auto session = NetworkManager::GetInstance().GetSession(s.sessionId);
+        if (!session || !session->IsLive()) return nullptr;
+        uint64_t deadline = 0;
+        if (!SocialLeaseDeadline(p->characterDbId, s.target.leaseEpoch, deadline) || mmo::platform::NowMs() >= deadline)
+            return nullptr;
+        if (!SocialRegistrationHealthy()) return nullptr;
+        out = std::move(session);
+        return &s;
+    }
+
+    void OfferSocialDelivery(const mmo::services::MapSocialDeliveryEvent& e, bool queueOnMiss)
+    {
+        std::shared_ptr<NetworkSession> session;
+        mmo::core::social::Session* s = SocialRecipient(e, session);
+        if (!s) return;  // stale / not deliverable: dropped (the bridge redelivers unacknowledged messages)
+        const std::string* name = socialNames.Find(e.delivery.sender);
+        if (!name)
+        {
+            if (!queueOnMiss || s->pendingName.size() >= mmo::core::social::kPendingPerSession) return;
+            const uint64_t sender = e.delivery.sender;
+            if (!socialNameInflight.count(sender))
+            {
+                if (socialNameInflight.size() >= kSocialNameInflightMax) return;
+                socialNameInflight.insert(sender);
+                socialNameWanted.push_back(sender);
+            }
+            s->pendingName.push_back(e);
+            return;
+        }
+        S2C_SocialDelivery pkt;
+        if (!mmo::core::social::BuildDelivery(e.delivery, *name, pkt)) return;
+        // Recheck immediately before Send (nothing above may have changed it, but the rule is explicit).
+        session.reset();
+        s = SocialRecipient(e, session);
+        if (!s) return;
+        SendPacket(session, PacketType::S2C_SocialDelivery, &pkt, sizeof(pkt));
+        s->offered.Add({ e.delivery.server.hi, e.delivery.server.lo, e.delivery.recipientSequence });
+    }
+
+    void PostSocialNameLookups()
+    {
+        size_t at = 0;
+        while (at < socialNameWanted.size())
+        {
+            const size_t n = std::min(mmo::core::social::kNameLookupBatch, socialNameWanted.size() - at);
+            std::vector<uint64_t> batch(socialNameWanted.begin() + (std::ptrdiff_t)at, socialNameWanted.begin() + (std::ptrdiff_t)(at + n));
+            at += n;
+            std::vector<mmo::persist::CharacterId> ids(batch.begin(), batch.end());
+            const mmo::persist::Ticket t = nextTicket++;
+            if (persistence && persistence->PostLookupCharacterNames(t, std::move(ids)))
+            {
+                SocialLookup l;
+                l.senders = std::move(batch);
+                socialLookups[t] = std::move(l);
+            }
+            else
+            {
+                for (uint64_t id : batch) socialNameInflight.erase(id);  // pending entries are dropped below
+                ResolvePendingSocial();
+            }
+        }
+        socialNameWanted.clear();
+    }
+
+    // Pending deliveries whose sender name is now known are offered (fully revalidated); those whose lookup ended
+    // without a name are dropped; the rest keep waiting.
+    void ResolvePendingSocial()
+    {
+        for (auto& kv : socialSessions)
+        {
+            auto& q = kv.second.pendingName;
+            if (q.empty()) continue;
+            std::deque<mmo::services::MapSocialDeliveryEvent> keep, ready;
+            for (auto& e : q)
+            {
+                if (socialNames.Find(e.delivery.sender)) ready.push_back(std::move(e));
+                else if (socialNameInflight.count(e.delivery.sender)) keep.push_back(std::move(e));
+            }
+            q.swap(keep);
+            for (const auto& e : ready) OfferSocialDelivery(e, false);
+        }
+    }
+
+    void PumpSocial()
+    {
+        if (!SocialOn()) return;
+        if (socialCarry.empty())
+            for (auto& c : socialBridge->Drain()) socialCarry.push_back(std::move(c));
+        for (size_t n = 0; n < mmo::core::social::kDrainPerPump && !socialCarry.empty() && SocialOn(); n++)
+        {
+            mmo::services::MapSocialCompletion c = std::move(socialCarry.front());
+            socialCarry.pop_front();
+            if (auto* e = std::get_if<mmo::services::MapSocialDeliveryEvent>(&c))
+            {
+                OfferSocialDelivery(*e, true);
+                continue;
+            }
+            const auto& pub = std::get<mmo::services::MapSocialPublished>(c);
+            if (pub.receipt.status == mmo::services::SocialStatus::Ok) continue;
+            auto ch = socialByCharacter.find((int64_t)pub.target.character);
+            if (ch == socialByCharacter.end()) continue;
+            auto it = socialSessions.find(ch->second);
+            if (it == socialSessions.end() || it->second.target.sessionToken != pub.target.sessionToken) continue;
+            if (auto session = NetworkManager::GetInstance().GetSession(it->second.sessionId))
+                SendError(session, 503, "Message was not delivered");
+        }
+        PostSocialNameLookups();
+    }
+
+    void HandleSocialCapabilities(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        if (size < sizeof(C2S_SocialCapabilities)) return;
+        C2S_SocialCapabilities req;
+        std::memcpy(&req, data, sizeof(req));
+        if (!SocialPlayerRules::Valid(req)) return;
+        auto it = socialSessions.find(session->sessionId);
+        if (it == socialSessions.end() || it->second.capability != mmo::core::social::Capability::None) return;  // one-shot
+        auto& s = it->second;
+        S2C_SocialReady ready;
+        std::memset(&ready, 0, sizeof(ready));
+        if (SocialOn() && s.tracked)
+        {
+            ready.version = 1;
+            ready.world = socialWorld;
+            ready.character = s.target.character;
+            s.capability = mmo::core::social::Capability::V1;
+        }
+        else
+            s.capability = mmo::core::social::Capability::Legacy;
+        SendPacket(session, PacketType::S2C_SocialReady, &ready, sizeof(ready));
+    }
+
+    void HandleSocialReceipt(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        if (size < sizeof(C2S_SocialReceipt) || !SocialOn()) return;
+        C2S_SocialReceipt req;
+        std::memcpy(&req, data, sizeof(req));
+        if (!SocialPlayerRules::Valid(req)) return;
+        auto it = socialSessions.find(session->sessionId);
+        if (it == socialSessions.end()) return;
+        auto& s = it->second;
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(session->sessionId);
+        uint64_t world = 0, recipient = 0;
+        const mmo::core::social::OfferedId id = mmo::core::social::ReceiptId(req, world, recipient);
+        if (!p || !s.tracked || s.capability != mmo::core::social::Capability::V1 || world != socialWorld ||
+            recipient != s.target.character || (uint64_t)p->characterDbId != recipient)
+            return;
+        uint64_t deadline = 0;
+        if (!SocialLeaseDeadline(p->characterDbId, s.target.leaseEpoch, deadline) || !SocialRegistrationHealthy()) return;
+        if (!s.offered.Take(id)) return;  // never offered to this session (or already acknowledged): dropped
+        mmo::services::SocialAck ack;
+        ack.world = socialWorld;
+        ack.recipient = recipient;
+        ack.recipientLeaseEpoch = s.target.leaseEpoch;
+        ack.server = { id.hi, id.lo };
+        ack.recipientSequence = id.seq;
+        if (!socialBridge->Acknowledge(s.target, ack)) s.offered.Add(id);  // not queued: a repeated receipt may retry
+    }
+
+    void HandleSocialPublish(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        if (size < sizeof(C2S_SocialPublish)) return;
+        C2S_SocialPublish req;
+        std::memcpy(&req, data, sizeof(req));
+        if (!SocialPlayerRules::Valid(req)) return;
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(session->sessionId);
+        auto it = socialSessions.find(session->sessionId);
+        if (!p || it == socialSessions.end() || !SocialOn() || it->second.capability != mmo::core::social::Capability::V1 ||
+            !SocialRegistrationHealthy())
+        {
+            SendError(session, 503, "Social messaging unavailable");
+            return;
+        }
+        auto& s = it->second;
+        const uint16_t textLength = req.textLength;
+        std::string text(req.text, textLength);
+        if (req.scope == (uint8_t)mmo::services::ChatScope::Guild)
+        {
+            bool member = false;
+            if (p->guildId != 0)
+                if (Guild* g = GuildManager::GetInstance().GetGuild(p->guildId))
+                    for (const auto& m : g->members) member = member || m.characterDbId == p->characterDbId;
+            if (!member)
+            {
+                SendError(session, 409, "You are not in a guild");
+                return;
+            }
+            if (!socialBridge->Publish(s.target, mmo::services::ChatScope::Guild, (uint64_t)p->guildId, text))
+                SendError(session, 503, "Social messaging busy, try again");
+            return;
+        }
+        // Whisper: the name passed SocialPlayerRules::Name (terminated, 2-15 [A-Za-z0-9_]).
+        const std::string name(req.targetName);
+        bool self = name.size() == std::strlen(p->name);
+        for (size_t i = 0; self && i < name.size(); i++)
+            self = std::tolower((unsigned char)name[i]) == std::tolower((unsigned char)p->name[i]);
+        if (self)
+        {
+            SendError(session, 400, "You cannot whisper yourself");
+            return;
+        }
+        if (s.lookups >= mmo::core::social::kLookupsPerSession)
+        {
+            SendError(session, 503, "Social messaging busy, try again");
+            return;
+        }
+        const mmo::persist::Ticket t = nextTicket++;
+        if (!persistence->PostLookupCharacterByName(t, name))
+        {
+            SendError(session, 503, "Social messaging busy, try again");
+            return;
+        }
+        SocialLookup l;
+        l.whisper = true;
+        l.sessionId = session->sessionId;
+        l.token = s.target.sessionToken;
+        l.character = p->characterDbId;
+        l.text = std::move(text);
+        socialLookups[t] = std::move(l);
+        s.lookups++;
+    }
+
+    void OnSocialLookupReply(const mmo::persist::Reply& rep)
+    {
+        auto lit = socialLookups.find(rep.ticket);
+        if (lit == socialLookups.end()) return;
+        SocialLookup l = std::move(lit->second);
+        socialLookups.erase(lit);
+        if (!l.whisper)
+        {
+            for (uint64_t id : l.senders) socialNameInflight.erase(id);
+            if (rep.error == mmo::persist::Error::Ok)
+                for (const auto& n : rep.names) socialNames.Put((uint64_t)n.id, n.name);
+            ResolvePendingSocial();
+            return;
+        }
+        // Revalidate the requester: same session, same token, same character, still opted in.
+        auto it = socialSessions.find(l.sessionId);
+        if (it == socialSessions.end() || it->second.target.sessionToken != l.token) return;
+        auto& s = it->second;
+        if (s.lookups) s.lookups--;
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(l.sessionId);
+        auto session = NetworkManager::GetInstance().GetSession(l.sessionId);
+        if (!p || p->characterDbId != l.character || (uint64_t)l.character != s.target.character || !session ||
+            !session->IsLive())
+            return;
+        if (!SocialOn() || s.capability != mmo::core::social::Capability::V1 || !SocialRegistrationHealthy())
+        {
+            SendError(session, 503, "Social messaging unavailable");
+            return;
+        }
+        if (rep.error != mmo::persist::Error::Ok)
+        {
+            SendError(session, 503, "Character directory unavailable");
+            return;
+        }
+        if (!rep.lookup.found)
+        {
+            SendError(session, 404, "Player not found");
+            return;
+        }
+        if (rep.lookup.characterId == l.character)
+        {
+            SendError(session, 400, "You cannot whisper yourself");
+            return;
+        }
+        if (!socialBridge->Publish(s.target, mmo::services::ChatScope::Whisper, (uint64_t)rep.lookup.characterId, l.text))
+            SendError(session, 503, "Social messaging busy, try again");
     }
 
     void HandleLeaderboard(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
@@ -1789,6 +4632,1019 @@ private:
         }
     }
 
+    // ---------------- Map portals (source side; docs/design/map-transfer.md) ----------------
+    // A character whose committed position (after this tick's moves) lies in a portal rect of this map, on a session
+    // whose ingress is FrontendTlsAttested, is frozen (no movement / actions / chat; heartbeat and logout still work),
+    // waits until its saves are durable, then PostIssueTransferTicket moves it, stores the ticket hash and releases
+    // the lease in ONE fenced transaction. Ok: the secret goes ONLY to OnTransferTicketReady and is wiped; the
+    // character then leaves this map's AOI and stays frozen until the session ends (no save, no lease: it lives on
+    // the destination now). Refused: the character is unfrozen (reason logged). Unknown (Io / fence lost): lease-lost
+    // path (disconnect without saving, normal re-authentication). The secret and its hash are never logged.
+    //
+    // Player wire (portal v1; everything behind portalsEnabled AND FrontendTlsAttested ingress):
+    //   C2S32 PortalCapabilities{version 1}: an authenticated session (pre-character or in game) records portal v1.
+    //     A session that never sent it is never issued a ticket and never gets a WrongMapHint.
+    //   Trigger choice: the server-side trigger (committed position inside a portal rect at the tick) stays, but only
+    //     for sessions with the capability; C2S30 UsePortal{portalId} is an explicit request for the same flow, checked
+    //     against the committed position (rect + kPortalUseTolerance), VitalsCore EnterPortal, the capability and the
+    //     ingress. A refused UsePortal gets S2C_Error 403 (503 while saves / transactions of the character settle).
+    //   S2C1036 MapTransfer: built by the default OnTransferTicketReady, validated with PortalRules::Valid, queued,
+    //     wiped (volatile); the session closes once its transport queue drained (bounded by kPortalCloseGraceMs).
+    //   Target side (TransferSlot below): C2S31 ClaimTransfer / C2S33 FinalizeTransfer -> S2C1038 TransferResult.
+    //   S2C1037 WrongMapHint precedes the 421 of a select whose owned character is durably on another map (capable
+    //     sessions only: a legacy client never receives an id it does not know).
+    struct PortalRun
+    {
+        uint32_t sessionId = 0;
+        int64_t accountId = 0;
+        uint32_t portalId = 0;
+        mmo::persist::TransferDestination dest;
+        float tx = 0, ty = 0;
+        bool issuing = false;
+        mmo::core::LeaseDeadline deadlineAtIssue{};
+    };
+    struct PortalOrphan { int64_t characterId = 0; int64_t accountId = 0; uint32_t sessionId = 0; };
+    bool portalsEnabled = false;
+    mmo::core::PortalTable portals;
+    mmo::core::transfer::SourceTransferTable portalActors;
+    mmo::core::transfer::Timeouts portalTimeouts;
+    std::unordered_map<int64_t, PortalRun> portalRuns;                    // character -> live run (actor in portalActors)
+    std::unordered_set<uint32_t> portalFrozen;                            // sessions frozen by a portal
+    std::unordered_set<uint32_t> portalCommitted;                         // sessions whose character moved away (no lease)
+    std::unordered_map<mmo::persist::Ticket, PortalOrphan> portalOrphans; // issue replies nobody waits for any more
+    uint64_t portalAttemptSeq = 0;
+    struct PortalStats { uint64_t ingressRefused = 0, started = 0, handed = 0, failed = 0, orphaned = 0; } portalStats;
+#ifdef MMO_GAMESERVER_TEST_SEAM
+    std::function<void(uint32_t, const mmo::core::transfer::TransferHandoff&)> testOnTransferTicketReady;
+#endif
+
+    template <typename S>
+    static auto IngressOf(const S& s, int) -> decltype(s.GetIngressSecurity()) { return s.GetIngressSecurity(); }
+    // Test transports without the property: never attested.
+    template <typename S>
+    static mmo::net::IngressSecurity IngressOf(const S&, long) { return mmo::net::IngressSecurity::Unknown; }
+    static mmo::net::IngressSecurity SessionIngress(const NetworkSession& s)
+    {
+#ifndef MMO_GAMESERVER_FAKE_NETWORK
+        static_assert(std::is_same<decltype(s.GetIngressSecurity()), mmo::net::IngressSecurity>::value,
+            "production NetworkSession must expose GetIngressSecurity()");
+#endif
+        return IngressOf(s, 0);
+    }
+
+    bool LoadPortals(const Options& opt)
+    {
+#ifdef MMO_GAMESERVER_TEST_SEAM
+        testOnTransferTicketReady = opt.testOnTransferTicketReady;
+        portalTimeouts = opt.testPortalTimeouts;
+        transferAdmissionMs = opt.testTransferAdmissionMs ? opt.testTransferAdmissionMs : kTransferAdmissionMs;
+#endif
+        portalsEnabled = false;
+        if (opt.portalsEnabled && opt.portalTablePath.empty())
+        {
+            printf("[PORTAL] portals enabled without a portal table (--portals FILE)\n");
+            return false;
+        }
+        if (opt.portalTablePath.empty()) return true;
+        mmo::core::PortalTable::Config cfg;
+        cfg.mapSizes[opt.mapId] = { (float)opt.mapSize, (float)opt.mapSize };
+        const auto res = portals.LoadFile(opt.portalTablePath, cfg);
+        if (!res.ok())
+        {
+            printf("[PORTAL] portal table rejected: %s\n", res.Describe().c_str());  // never echoes file contents
+            return false;
+        }
+        portalsEnabled = opt.portalsEnabled;
+        printf("[PORTAL] table loaded: %zu portal(s), enabled=%d (trigger requires FrontendTlsAttested ingress)\n",
+            portals.Size(), (int)portalsEnabled);
+        return true;
+    }
+
+    // Sessions whose character must not be saved / released by the normal paths: the issue transaction is the save
+    // and the lease release (in flight, orphaned, or committed).
+    bool PortalBlocksPersistence(uint32_t sid, int64_t characterDbId) const
+    {
+        if (portalCommitted.count(sid)) return true;
+        auto run = portalRuns.find(characterDbId);
+        if (run != portalRuns.end() && run->second.issuing && run->second.sessionId == sid) return true;
+        for (const auto& kv : portalOrphans) if (kv.second.characterId == characterDbId) return true;
+        return false;
+    }
+    bool PortalIssuePendingForAccount(int64_t accountId) const
+    {
+        for (const auto& kv : portalOrphans) if (kv.second.accountId == accountId) return true;
+        for (const auto& kv : portalRuns) if (kv.second.issuing && kv.second.accountId == accountId) return true;
+        return false;
+    }
+
+    void CheckPortalTriggers(uint64_t now)
+    {
+        if (!portalsEnabled || portals.Size() == 0 || movedThisTick.empty()) return;
+        std::vector<uint32_t> moved;
+        moved.reserve(movedThisTick.size());
+        for (const auto& kv : movedThisTick) moved.push_back(kv.first);
+        for (uint32_t sid : moved) TryEnterPortal(sid, now);
+    }
+
+    // Automatic trigger (committed position at the tick): only for sessions that advertised portal v1.
+    void TryEnterPortal(uint32_t sid, uint64_t now)
+    {
+        if (!portalCapable.count(sid)) return;
+        PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid);
+        if (!p || !p->characterCreated || p->characterDbId == 0) return;
+        if (portalFrozen.count(sid) || portalCommitted.count(sid)) return;  // already transferring: retry storm ignored
+        const mmo::core::PortalDef* d = portals.Find(mapContext.mapId, p->x, p->y);
+        if (!d) return;
+        StartPortal(sid, *d, now);
+    }
+
+    enum class PortalStart { Started, Ignored, Busy, Refused };
+    // The shared start of a portal run (automatic trigger and C2S30 UsePortal). Refused: this request cannot start
+    // (no capability, dead, ingress, level, leases off); Busy: the character's saves / transactions must settle first
+    // (the next committed move or request retries); Ignored: a run already exists.
+    PortalStart StartPortal(uint32_t sid, const mmo::core::PortalDef& def, uint64_t now)
+    {
+        const mmo::core::PortalDef* d = &def;
+        PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid);
+        if (!p || !p->characterCreated || p->characterDbId == 0) return PortalStart::Refused;
+        if (portalFrozen.count(sid) || portalCommitted.count(sid)) return PortalStart::Ignored;
+        if (!portalCapable.count(sid)) return PortalStart::Refused;  // never a ticket without the advertised capability
+        if (Refused(*p, mmo::core::vitals::GatedAction::EnterPortal)) return PortalStart::Refused;
+        auto session = NetworkManager::GetInstance().GetSession(sid);
+        if (!session || !session->IsLive()) return PortalStart::Refused;
+        const mmo::net::IngressSecurity ingress = SessionIngress(*session);
+        if (ingress != mmo::net::IngressSecurity::FrontendTlsAttested)
+        {
+            portalStats.ingressRefused++;
+            if (verbose) printf("[PORTAL] session %u: portal %u ignored (ingress not attested)\n", sid, d->id);
+            return PortalStart::Refused;
+        }
+        if (d->minLevel != 0 && p->level < d->minLevel) return PortalStart::Refused;
+        const int64_t id = p->characterDbId;
+        mmo::store::ActorFence fence;
+        if (!persistence->LeasesEnabled() || !ActorFenceOf(*p, fence)) return PortalStart::Refused;
+        if (saves->IsLeaseLost(id) || saves->IsHeld(id) || saves->IsFenced(id) || unknownOutcome.count(id) ||
+            reloads.count(id) || guildAdminInflight.Busy(id) || busySessions.count(sid))
+            return PortalStart::Busy;  // the next committed move inside the rect (or request) retries
+        const mmo::core::transfer::ActorKey key{ id, portalAttemptSeq + 1, sid };
+        const auto admit = portalActors.Request(key, ingress, now, portalTimeouts);
+        if (admit != mmo::core::transfer::SourceTransferTable::Admit::Started)
+        {
+            if (verbose) printf("[PORTAL] character %lld: portal request not started (admit=%d)\n", (long long)id, (int)admit);
+            return PortalStart::Busy;
+        }
+        portalAttemptSeq++;
+        PortalRun run;
+        run.sessionId = sid;
+        run.accountId = p->accountDbId;
+        run.portalId = d->id;
+        run.dest = { d->world, d->map, d->region };
+        run.tx = d->tx;
+        run.ty = d->ty;
+        portalRuns[id] = run;
+        portalFrozen.insert(sid);
+        portalStats.started++;
+        printf("[PORTAL] character %lld session %u entered portal %u -> map %u: frozen\n", (long long)id, sid, d->id, d->map);
+        PumpPortal(id, now);
+        return PortalStart::Started;
+    }
+
+    // C2S32: authenticated (logged in, before or after character selection); version 1 only.
+    void HandlePortalCapabilities(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        if (size != sizeof(C2S_PortalCapabilities)) return;
+        C2S_PortalCapabilities req;
+        memcpy(&req, data, sizeof(req));
+        if (!PortalRules::Valid(req)) return;
+        const auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
+        if (!player || player->accountDbId == 0) return;  // not authenticated: ignored
+        portalCapable.insert(session->sessionId);
+    }
+
+    // C2S30: explicit request for the portal the committed position stands in (server-authoritative check).
+    void HandleUsePortal(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        if (size != sizeof(C2S_UsePortal)) return;
+        C2S_UsePortal req;
+        memcpy(&req, data, sizeof(req));
+        if (!PortalRules::Valid(req)) return;
+        const uint32_t sid = session->sessionId;
+        auto refuse = [&](const char* why) {
+            printf("[PORTAL] session %u: UsePortal %u refused (%s)\n", sid, req.portalId, why);
+            SendError(session, 403, "Portal not available");
+        };
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid);
+        if (!p || !p->characterCreated) return;  // OnReceive already requires both
+        if (!portalsEnabled) return refuse("portals disabled");
+        if (!portalCapable.count(sid)) return refuse("no portal capability");
+        if (SessionIngress(*session) != mmo::net::IngressSecurity::FrontendTlsAttested) return refuse("ingress not attested");
+        if (Refused(*p, mmo::core::vitals::GatedAction::EnterPortal)) return refuse("dead");
+        const mmo::core::PortalDef* d = portals.ById(req.portalId);
+        if (!d || d->srcMap != mapContext.mapId) return refuse("unknown portal");
+        const float t = kPortalUseTolerance;
+        if (!(p->x >= d->x0 - t && p->x < d->x1 + t && p->y >= d->y0 - t && p->y < d->y1 + t))
+            return refuse("not at the portal");
+        switch (StartPortal(sid, *d, mmo::platform::NowMs()))
+        {
+        case PortalStart::Started:
+        case PortalStart::Ignored:
+            return;
+        case PortalStart::Busy:
+            SendError(session, 503, "Portal busy, try again");
+            return;
+        case PortalStart::Refused:
+            return refuse("not allowed");
+        }
+    }
+
+    void PumpPortals(uint64_t now)
+    {
+        if (portalRuns.empty()) return;
+        std::vector<int64_t> ids;
+        ids.reserve(portalRuns.size());
+        for (const auto& kv : portalRuns) ids.push_back(kv.first);
+        for (int64_t id : ids) PumpPortal(id, now);
+    }
+
+    void PumpPortal(int64_t id, uint64_t now)
+    {
+        namespace tr = mmo::core::transfer;
+        auto run = portalRuns.find(id);
+        tr::SourceTransferActor* a = portalActors.Find(id);
+        if (run == portalRuns.end() || !a) return;
+        const uint32_t sid = run->second.sessionId;
+        if (a->Tick(now)) { FinishPortal(id); return; }
+        if (a->state() != tr::State::Requested) return;
+        PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid);
+        auto session = NetworkManager::GetInstance().GetSession(sid);
+        if (!p || p->characterDbId != id || !session || !session->IsLive())
+        {
+            a->Abort(tr::Reason::Disconnected);
+            FinishPortal(id);
+            return;
+        }
+        if (SessionIngress(*session) != mmo::net::IngressSecurity::FrontendTlsAttested)
+        {
+            a->Abort(tr::Reason::IngressNotAttested);
+            FinishPortal(id);
+            return;
+        }
+        mmo::store::ActorFence fence;
+        if (saves->IsLeaseLost(id) || characterLeases.IsLost(id) || !ActorFenceOf(*p, fence))
+        {
+            a->Abort(tr::Reason::LeaseLost);
+            FinishPortal(id);
+            return;
+        }
+        // Flush first: every earlier snapshot ACKed, no paid transaction / grant / reload of this character pending.
+        if (saves->HasPending(id) || saves->IsFenced(id) || saves->IsHeld(id) || WorldGrantBusy(id) ||
+            reloads.count(id) || unknownOutcome.count(id) || guildAdminInflight.Busy(id))
+            return;
+        mmo::core::LeaseDeadline dl;
+        if (!persistence->LeaseDeadlineOf(id, dl)) return;  // re-checked by the lease poll
+        const mmo::persist::Ticket t = nextTicket++;
+        if (!persistence->PostIssueTransferTicket(t, ToRecord(*p), run->second.dest, run->second.tx, run->second.ty))
+            return;  // budget full: retried next pass (bounded by the request timeout)
+        a->StartIssue(t, now);
+        run->second.issuing = true;
+        run->second.deadlineAtIssue = dl;
+    }
+
+    // The actor reached a terminal state: apply its outcome to the character and forget the run.
+    void FinishPortal(int64_t id)
+    {
+        namespace tr = mmo::core::transfer;
+        auto run = portalRuns.find(id);
+        tr::SourceTransferActor* a = portalActors.Find(id);
+        if (run == portalRuns.end() || !a) { portalRuns.erase(id); portalActors.Erase(id); return; }
+        const PortalRun r = run->second;
+        const tr::State st = a->state();
+        const tr::Reason why = a->reason();
+        const mmo::persist::Error err = a->LastError();
+        const mmo::persist::Ticket ticket = a->ticket();
+        portalRuns.erase(run);
+        portalActors.Erase(id);
+        if (st == tr::State::Done) return;  // handled by OnPortalIssueReply
+        portalStats.failed++;
+        printf("[PORTAL] character %lld session %u portal %u: transfer %s reason=%s error=%s\n", (long long)id,
+            r.sessionId, r.portalId, tr::StateName(st), tr::ReasonName(why), mmo::persist::ToString(err));
+        if (r.issuing && (why == tr::Reason::IssueTimeout || why == tr::Reason::Disconnected))
+        {
+            // Outcome not known yet: the late reply decides (lease release / reload); the character stays frozen.
+            portalOrphans[ticket] = { id, r.accountId, why == tr::Reason::Disconnected ? 0u : r.sessionId };
+            portalStats.orphaned++;
+            return;
+        }
+        ApplyPortalFailure(id, r.sessionId, r.accountId, err, why == tr::Reason::IssueUnknown || why == tr::Reason::LeaseLost);
+    }
+
+    // A failed / refused issue. leaseGone: unknown outcome or the fence is gone -> lease-lost path (disconnect
+    // without saving; the DB row / ticket decide, the player re-authenticates). Otherwise the lease is still held.
+    void ApplyPortalFailure(int64_t id, uint32_t sid, int64_t accountId, mmo::persist::Error err, bool leaseGone)
+    {
+        if (err == mmo::persist::Error::NotOwner || err == mmo::persist::Error::LeaseExpired || err == mmo::persist::Error::Io)
+            leaseGone = true;
+        uint32_t onlineSid = 0;
+        PlayerEntity* p = FindOnlineCharacter(id, onlineSid);
+        const bool sameSession = p && onlineSid == sid && sid != 0;
+        if (leaseGone)
+        {
+            if (!saves->IsLeaseLost(id)) OnCharacterLeaseLost(id, err == mmo::persist::Error::Ok ? mmo::persist::Error::LeaseExpired : err);
+            return;  // DisconnectLostLeases disconnects the session (still frozen until then)
+        }
+        if (err == mmo::persist::Error::StaleSnapshot && sameSession)
+            saves->HoldForReload(id, p->accountDbId);  // a grant committed meanwhile: the DB row wins
+        if (sameSession)
+            portalFrozen.erase(sid);  // back to normal play; the lease is still ours
+        else if (err != mmo::persist::Error::Ok)
+            saves->ReleaseWhenSaved(id, accountId);  // nobody plays it any more: free the still-held lease
+    }
+
+    void OnPortalIssueReply(mmo::persist::Reply& rep)
+    {
+        namespace tr = mmo::core::transfer;
+        const uint64_t now = mmo::platform::NowMs();
+        const int64_t id = rep.character.id;
+        auto orphan = portalOrphans.find(rep.ticket);
+        if (orphan != portalOrphans.end())
+        {
+            const PortalOrphan o = orphan->second;
+            portalOrphans.erase(orphan);
+            tr::Wipe(rep.transferSecret);  // nobody can receive it any more
+            printf("[PORTAL] character %lld: late issue reply %s (actor ended)\n", (long long)o.characterId,
+                mmo::persist::ToString(rep.error));
+            if (rep.error == mmo::persist::Error::Ok)
+            {
+                // Committed: the character is on the destination and its lease is released. A still-connected
+                // session cannot get the secret: it must re-authenticate (disconnect, no save).
+                uint32_t onlineSid = 0;
+                if (FindOnlineCharacter(o.characterId, onlineSid) && onlineSid == o.sessionId && o.sessionId != 0)
+                {
+                    portalCommitted.insert(o.sessionId);
+                    if (auto s = NetworkManager::GetInstance().GetSession(o.sessionId))
+                    {
+                        SendError(s, 410, "Character moved to another map, sign in again");
+                        HandleLogout(s, nullptr, 0);
+                    }
+                }
+                return;
+            }
+            ApplyPortalFailure(o.characterId, o.sessionId, o.accountId, rep.error, false);
+            return;
+        }
+        tr::SourceTransferActor* a = portalActors.Find(id);
+        auto run = portalRuns.find(id);
+        if (!a || run == portalRuns.end() || a->ticket() != rep.ticket || a->state() != tr::State::Issuing)
+        {
+            tr::Wipe(rep.transferSecret);
+            printf("[PORTAL] character %lld: unexpected issue reply dropped (%s)\n", (long long)id, mmo::persist::ToString(rep.error));
+            return;
+        }
+        run->second.issuing = false;  // the reply decided: no deadline fallback any more
+        a->OnIssueReply(rep.ticket, rep.error, rep.transferId, rep.transferSecret, rep.transferResultVersion,
+            rep.transferDest, rep.transferX, rep.transferY, now);  // wipes rep.transferSecret
+        if (a->state() != tr::State::Issued) { FinishPortal(id); return; }
+        const uint32_t sid = run->second.sessionId;
+        portalCommitted.insert(sid);  // lease released in the transaction: no more saves / releases / lease polls
+        auto session = NetworkManager::GetInstance().GetSession(sid);
+        {
+            tr::TransferHandoff h;
+            a->TakeHandoff(h, now);  // the actor's slot is wiped here
+            if (session && session->IsLive()) OnTransferTicketReady(session, h);
+        }  // h wipes its copy
+        a->Complete();
+        portalStats.handed++;
+        printf("[PORTAL] character %lld session %u: ticket issued for map %u (handoff delivered to hook)\n",
+            (long long)id, sid, run->second.dest.map);
+        portalRuns.erase(run);
+        portalActors.Erase(id);
+        // Leave this map's world: observers get a PlayerLeave at the next tick; the session stays frozen (heartbeat /
+        // logout only) until the hook's close (after MapTransfer is flushed) or until it ends.
+        EndSocialForCharacter(id);
+        ForgetMotion(sid);
+        const auto key = mmo::core::MakeKey(mmo::core::EntityKind::Player, sid);
+        aoi.Remove(key);
+        interest.RemoveObserver(key);
+        movedThisTick.erase(sid);
+        lastSaved.erase(sid);
+    }
+
+    // The session ends (logout / disconnect / lease-lost kick) while a portal run exists.
+    void PortalOnLogout(uint32_t sid, const PlayerEntity& p)
+    {
+        namespace tr = mmo::core::transfer;
+        const int64_t id = p.characterDbId;
+        auto run = portalRuns.find(id);
+        if (run != portalRuns.end() && run->second.sessionId == sid)
+        {
+            if (tr::SourceTransferActor* a = portalActors.Find(id)) a->Abort(tr::Reason::Disconnected);
+            FinishPortal(id);  // Issuing -> orphan (keeps blocking save / release until the reply)
+        }
+        portalFrozen.erase(sid);
+    }
+
+    void ForgetPortalSession(uint32_t sid)
+    {
+        portalFrozen.erase(sid);
+        portalCommitted.erase(sid);
+        portalCapable.erase(sid);
+        portalClosing.erase(sid);
+        DetachTransferSlot(sid);
+        sessionGenerations.erase(sid);
+    }
+
+    // ---------------- Map transfer admission (target side; docs/design/map-transfer.md) ----------------
+    // A fresh FrontendTlsAttested session with no login / character presents C2S31 ClaimTransfer{ticket, attemptId}.
+    // One TransferSlot per session (single flight): the DB attempt is derived from (session generation, attemptId),
+    // so only this very connection can ever replay it. Another live session presenting the same ticket (same local
+    // SHA-256 key; never logged) is Refused without a DB call. Claim results -> S2C1038 TransferResult:
+    //   Ok -> Claimed{transferId, attemptId, sessionId}; LeaseHeld / Io / budget full -> RetryLater (500..2000 ms; the
+    //   same attempt may then be re-posted on this session); TicketInvalid -> Invalid; TicketExpired -> Expired;
+    //   TicketConsumed -> Consumed; disabled / not attested / logged in / second attempt / other socket -> Refused.
+    //   The same claim again on this session after Claimed resends the cached Claimed (same sessionId, no DB call).
+    // C2S33 FinalizeTransfer{transferId, attemptId} only after Claimed on this session; Ok -> the character enters the
+    // world exactly like a normal select (CompleteSelectOrCreate), then TransferResult Complete. Finalize failure ->
+    // Refused and the session closes (normal re-authentication). A pre-world deadline from the first claim
+    // (kTransferAdmissionMs, never reset by replays) closes the session. A lease obtained by a claim nobody will use
+    // (session gone, deadline, refused finalize) is released once, by the slot that owns it.
+    static constexpr uint64_t kTransferAdmissionMs = 20000;  // below the DAL's 30 s normal-login override window
+    static constexpr size_t kMaxTransferAdmissions = 256;
+    static constexpr float kPortalUseTolerance = 0.5f;       // tiles around the rect for an explicit UsePortal
+    static constexpr uint64_t kPortalCloseGraceMs = 2000;    // MapTransfer flush bound before the forced close
+    struct TransferSlot
+    {
+        std::weak_ptr<NetworkSession> session;
+        uint32_t sessionId = 0;
+        uint64_t generation = 0;
+        std::array<uint8_t, 32> ticketKey{};  // SHA-256 of the presented ticket: local single-flight key only
+        std::array<uint8_t, 16> attemptId{};  // as sent by the client
+        mmo::persist::TransferAttempt dbAttempt{};
+        mmo::core::transfer::TargetAdmission adm;
+        mmo::persist::Ticket inflight = 0;    // posted claim / finalize not answered yet
+        bool retryable = false;               // last claim answer was RetryLater: this attempt may be re-posted
+        bool leaseHeld = false;               // claim Ok: this process holds the claimed character lease
+        bool detached = false;                // the session ended (or was closed): release when the reply arrives
+        mmo::persist::Reply claim;            // transferId, account, character record, lease epoch of the claim
+    };
+    uint64_t nextSessionGeneration = 0;
+    std::unordered_map<uint32_t, uint64_t> sessionGenerations;  // live session -> connection generation
+    std::unordered_set<uint32_t> portalCapable;                 // sessions that sent C2S32 v1
+    std::unordered_map<uint32_t, uint64_t> portalClosing;       // MapTransfer queued: close after flush / deadline
+    uint64_t nextTransferSlot = 0;
+    std::unordered_map<uint64_t, TransferSlot> transferSlots;    // slot id -> admission (incl. detached ones)
+    std::unordered_map<uint32_t, uint64_t> transferSlotOf;       // live session -> its slot
+    std::unordered_map<mmo::persist::Ticket, uint64_t> transferRpc;  // posted claim / finalize -> slot
+    uint64_t transferAdmissionMs = kTransferAdmissionMs;
+    std::mt19937 portalRng{ std::random_device{}() };
+    struct TransferStats { uint64_t claims = 0, claimed = 0, entered = 0, refused = 0, released = 0; } transferStats;
+
+    uint64_t SessionGeneration(uint32_t sid)
+    {
+        auto it = sessionGenerations.find(sid);
+        if (it != sessionGenerations.end()) return it->second;
+        const uint64_t g = ++nextSessionGeneration;
+        sessionGenerations[sid] = g;
+        return g;
+    }
+    bool TransferAdmissionLive(uint32_t sid) const
+    {
+        auto it = transferSlotOf.find(sid);
+        if (it == transferSlotOf.end()) return false;
+        auto s = transferSlots.find(it->second);
+        return s != transferSlots.end() && !s->second.adm.Terminal();
+    }
+    mmo::persist::TransferDestination ThisDestination() const
+    {
+        const mmo::store::RegionKey r = mmo::core::world::RegionOf(mapContext.mapId);
+        return { r.world, (uint32_t)r.map, r.region };
+    }
+    static TransferStatus ClaimStatusOf(mmo::persist::Error e)
+    {
+        using E = mmo::persist::Error;
+        switch (e)
+        {
+        case E::LeaseHeld:
+        case E::Io: return TransferStatus::RetryLater;
+        case E::TicketInvalid: return TransferStatus::Invalid;
+        case E::TicketExpired: return TransferStatus::Expired;
+        case E::TicketConsumed: return TransferStatus::Consumed;
+        default: return TransferStatus::Refused;
+        }
+    }
+    // The DB attempt: SHA-256(generation LE64 || attemptId) truncated to 16 bytes (bound to this connection).
+    static bool DeriveAttempt(uint64_t generation, const std::array<uint8_t, 16>& attemptId, mmo::persist::TransferAttempt& out)
+    {
+        uint8_t in[8 + 16];
+        for (int i = 0; i < 8; i++) in[i] = (uint8_t)(generation >> (8 * i));
+        memcpy(in + 8, attemptId.data(), 16);
+        try
+        {
+            const mmo::persist::crypto::Bytes h = mmo::persist::crypto::Sha256(in, sizeof(in));
+            if (h.size() < out.size()) return false;
+            memcpy(out.data(), h.data(), out.size());
+            return true;
+        }
+        catch (const mmo::persist::crypto::CryptoError&) { return false; }
+    }
+    static bool TicketKey(const uint8_t (&ticket)[32], std::array<uint8_t, 32>& out)
+    {
+        try
+        {
+            mmo::persist::crypto::Bytes h = mmo::persist::crypto::Sha256(ticket, sizeof(ticket));
+            if (h.size() != out.size()) return false;
+            memcpy(out.data(), h.data(), out.size());
+            mmo::core::transfer::Wipe(h.data(), h.size());
+            return true;
+        }
+        catch (const mmo::persist::crypto::CryptoError&) { return false; }
+    }
+
+    void SendTransferResult(const std::shared_ptr<NetworkSession>& session, TransferStatus st,
+                            const std::array<uint8_t, 16>& attemptId, const mmo::persist::TransferId* transferId, uint32_t newSession)
+    {
+        S2C_TransferResult r{};
+        r.status = (uint16_t)st;
+        memcpy(r.attemptId, attemptId.data(), sizeof(r.attemptId));
+        if (transferId) memcpy(r.transferId, transferId->data(), sizeof(r.transferId));
+        r.sessionId = newSession;
+        if (st == TransferStatus::RetryLater) r.retryAfterMs = std::uniform_int_distribution<uint32_t>(500, 2000)(portalRng);
+        if (!PortalRules::Valid(r))
+        {
+            printf("[TRANSFER] session %u: result status %u not sent (failed validation)\n", session->sessionId, (unsigned)st);
+            return;
+        }
+        if (st == TransferStatus::Refused) transferStats.refused++;
+        SendPacket(session, PacketType::S2C_TransferResult, &r, sizeof(r));
+    }
+
+    // Owner-controlled release of a claimed lease nobody will play (exactly once per slot), fenced to the claim's
+    // own epoch: if the worker holds the character under any other epoch nothing is released. A same-node normal
+    // select that reused the epoch (Keep) clears leaseHeld first (CompleteSelectOrCreate), so it is never released.
+    void ReleaseClaimLease(TransferSlot& s)
+    {
+        if (!s.leaseHeld) return;
+        s.leaseHeld = false;
+        transferStats.released++;
+        if (!persistence->PostReleaseFenced(0, s.claim.character.id, s.claim.leaseEpoch))
+            printf("[TRANSFER] character %lld: claim lease release not posted (budget): expires by TTL\n",
+                (long long)s.claim.character.id);
+    }
+    // While a slot holds a claimed lease, its account and character are reserved like an online player: a normal
+    // login / select of either is refused on this node until the slot ends (entered, released or failed).
+    TransferSlot* TransferSlotHolding(int64_t accountId, int64_t characterId)
+    {
+        for (auto& kv : transferSlots)
+            if (kv.second.leaseHeld && ((accountId && kv.second.claim.account == accountId) ||
+                                        (characterId && kv.second.claim.character.id == characterId)))
+                return &kv.second;
+        return nullptr;
+    }
+    void EraseTransferSlot(uint64_t id)
+    {
+        auto it = transferSlots.find(id);
+        if (it == transferSlots.end()) return;
+        auto own = transferSlotOf.find(it->second.sessionId);
+        if (own != transferSlotOf.end() && own->second == id) transferSlotOf.erase(own);
+        transferSlots.erase(it);
+    }
+    // Session ended / closed: an answered slot is released now; one with a reply outstanding releases at the reply.
+    void DetachTransferSlot(uint32_t sid)
+    {
+        auto own = transferSlotOf.find(sid);
+        if (own == transferSlotOf.end()) return;
+        const uint64_t id = own->second;
+        transferSlotOf.erase(own);
+        auto it = transferSlots.find(id);
+        if (it == transferSlots.end()) return;
+        TransferSlot& s = it->second;
+        s.detached = true;
+        s.adm.Abort(mmo::core::transfer::Reason::Disconnected);
+        if (s.inflight) return;  // OnTransferAdmissionReply releases / erases
+        ReleaseClaimLease(s);
+        transferSlots.erase(it);
+    }
+    void CloseTransferSession(const std::shared_ptr<NetworkSession>& session)
+    {
+        const uint32_t sid = session->sessionId;
+        DetachTransferSlot(sid);
+        portalClosing[sid] = mmo::platform::NowMs() + kPortalCloseGraceMs;  // the result frame goes out first
+    }
+
+    void HandleClaimTransfer(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        namespace tr = mmo::core::transfer;
+        if (size != sizeof(C2S_ClaimTransfer)) return;
+        C2S_ClaimTransfer req;
+        memcpy(&req, data, sizeof(req));
+        struct WipeOnExit { C2S_ClaimTransfer& r; ~WipeOnExit() { tr::Wipe(r.ticket, sizeof(r.ticket)); } } wipe{ req };
+        if (!PortalRules::Valid(req)) return;  // zero ticket / attempt: nothing a result could refer to
+        std::array<uint8_t, 16> attempt;
+        memcpy(attempt.data(), req.attemptId, attempt.size());
+        const uint32_t sid = session->sessionId;
+        const uint64_t now = mmo::platform::NowMs();
+        auto refuse = [&](const char* why) {
+            printf("[TRANSFER] session %u: claim refused (%s)\n", sid, why);
+            SendTransferResult(session, TransferStatus::Refused, attempt, nullptr, 0);
+        };
+        transferStats.claims++;
+        if (!portalsEnabled) return refuse("portals disabled");
+        if (SessionIngress(*session) != mmo::net::IngressSecurity::FrontendTlsAttested) return refuse("ingress not attested");
+        if (PlayerManager::GetInstance().GetPlayer(sid) || busySessions.count(sid) || portalClosing.count(sid))
+            return refuse("session not fresh");
+        std::array<uint8_t, 32> key;
+        if (!TicketKey(req.ticket, key)) return refuse("crypto unavailable");
+        auto own = transferSlotOf.find(sid);
+        if (own != transferSlotOf.end())
+        {
+            auto it = transferSlots.find(own->second);
+            if (it == transferSlots.end()) return refuse("admission ended");
+            TransferSlot& s = it->second;
+            if (s.attemptId != attempt || s.ticketKey != key || s.adm.Terminal()) return refuse("second attempt on this session");
+            switch (s.adm.state())
+            {
+            case tr::AdmitState::Claimed:
+            case tr::AdmitState::Finalizing:
+            case tr::AdmitState::Finalized:
+                // Cached receipt of THIS admission: same session id, no DB call, never a second session.
+                SendTransferResult(session, TransferStatus::Claimed, attempt, &s.claim.transferId, sid);
+                return;
+            case tr::AdmitState::Claiming:
+                if (s.inflight) return;  // the first post is still being answered
+                if (!s.retryable) return refuse("claim not retryable");
+                s.adm.RepostClaim();
+                PostTransferClaim(own->second, req.ticket);
+                return;
+            default:
+                return refuse("admission ended");
+            }
+        }
+        for (const auto& kv : transferSlots)
+            if ((!kv.second.adm.Terminal() || kv.second.detached) && kv.second.ticketKey == key)
+                return refuse("ticket admitted on another session");
+        if (transferSlots.size() >= kMaxTransferAdmissions)
+        {
+            SendTransferResult(session, TransferStatus::RetryLater, attempt, nullptr, 0);
+            return;
+        }
+        TransferSlot slot;
+        slot.session = session;
+        slot.sessionId = sid;
+        slot.generation = SessionGeneration(sid);
+        slot.ticketKey = key;
+        slot.attemptId = attempt;
+        if (!DeriveAttempt(slot.generation, attempt, slot.dbAttempt)) return refuse("crypto unavailable");
+        if (!slot.adm.Begin(tr::ActorKey{ 0, 0, slot.generation }, SessionIngress(*session), now, transferAdmissionMs))
+            return refuse("ingress not attested");
+        const uint64_t id = ++nextTransferSlot;
+        transferSlots.emplace(id, std::move(slot));
+        transferSlotOf[sid] = id;
+        PostTransferClaim(id, req.ticket);
+    }
+
+    void PostTransferClaim(uint64_t id, const uint8_t (&ticket)[32])
+    {
+        TransferSlot& s = transferSlots.at(id);
+        std::array<uint8_t, mmo::persist::kTransferSecretBytes> secret;
+        memcpy(secret.data(), ticket, secret.size());
+        const mmo::persist::Ticket t = nextTicket++;
+        const bool posted = persistence->PostClaimTransferTicket(t, secret, s.dbAttempt, ThisDestination());
+        mmo::core::transfer::Wipe(secret.data(), secret.size());
+        if (!posted)
+        {
+            s.retryable = true;  // budget full: nothing was claimed, the same attempt may come again
+            if (auto session = s.session.lock()) SendTransferResult(session, TransferStatus::RetryLater, s.attemptId, nullptr, 0);
+            return;
+        }
+        s.inflight = t;
+        s.retryable = false;
+        transferRpc[t] = id;
+    }
+
+    void HandleFinalizeTransfer(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        namespace tr = mmo::core::transfer;
+        if (size != sizeof(C2S_FinalizeTransfer)) return;
+        C2S_FinalizeTransfer req;
+        memcpy(&req, data, sizeof(req));
+        if (!PortalRules::Valid(req)) return;
+        std::array<uint8_t, 16> attempt;
+        memcpy(attempt.data(), req.attemptId, attempt.size());
+        mmo::persist::TransferId transferId;
+        memcpy(transferId.data(), req.transferId, transferId.size());
+        const uint32_t sid = session->sessionId;
+        auto own = transferSlotOf.find(sid);
+        TransferSlot* s = nullptr;
+        if (own != transferSlotOf.end())
+        {
+            auto it = transferSlots.find(own->second);
+            if (it != transferSlots.end()) s = &it->second;
+        }
+        const bool matches = s && s->attemptId == attempt && s->claim.transferId == transferId;
+        if (!portalsEnabled || SessionIngress(*session) != mmo::net::IngressSecurity::FrontendTlsAttested || !matches ||
+            PlayerManager::GetInstance().GetPlayer(sid))
+        {
+            printf("[TRANSFER] session %u: finalize refused (no claimed admission on this session)\n", sid);
+            SendTransferResult(session, TransferStatus::Refused, attempt, nullptr, 0);
+            return;
+        }
+        if (s->inflight && (s->adm.state() == tr::AdmitState::Finalizing || s->adm.state() == tr::AdmitState::Finalized))
+            return;  // duplicate while the finalize / entry read is in flight
+        if (s->adm.state() == tr::AdmitState::Claimed) s->adm.StartFinalize();
+        if (s->adm.state() != tr::AdmitState::Finalizing)
+        {
+            SendTransferResult(session, TransferStatus::Refused, attempt, nullptr, 0);
+            return;
+        }
+        const mmo::persist::Ticket t = nextTicket++;
+        if (!persistence->PostFinalizeTransferClaim(t, s->claim.character.id, s->claim.transferId, s->dbAttempt))
+        {
+            SendTransferResult(session, TransferStatus::RetryLater, attempt, nullptr, 0);  // Finalize may come again
+            return;
+        }
+        s->inflight = t;
+        transferRpc[t] = own->second;
+    }
+
+    void OnTransferAdmissionReply(mmo::persist::Reply& rep)
+    {
+        namespace tr = mmo::core::transfer;
+        using E = mmo::persist::Error;
+        auto r = transferRpc.find(rep.ticket);
+        if (r == transferRpc.end()) return;
+        const uint64_t id = r->second;
+        transferRpc.erase(r);
+        auto it = transferSlots.find(id);
+        if (it == transferSlots.end()) return;
+        TransferSlot& s = it->second;
+        s.inflight = 0;
+        auto session = s.session.lock();
+        const bool live = !s.detached && session && session->IsLive() &&
+            NetworkManager::GetInstance().GetSession(s.sessionId) == session &&
+            SessionIngress(*session) == mmo::net::IngressSecurity::FrontendTlsAttested;
+        const bool claimReply = rep.kind == mmo::persist::Reply::Kind::ClaimTransferTicket;
+        if (claimReply && rep.error == E::Ok)
+        {
+            // The worker granted the lease to this process: from here this slot owns exactly one release.
+            s.claim = rep;
+            s.leaseHeld = true;
+        }
+        if (!live)
+        {
+            if (!claimReply && (rep.error == E::NotOwner || rep.error == E::LeaseExpired)) s.leaseHeld = false;  // dropped
+            ReleaseClaimLease(s);
+            printf("[TRANSFER] session %u: %s reply %s after the session ended: released\n", s.sessionId,
+                claimReply ? "claim" : "finalize", mmo::persist::ToString(rep.error));
+            EraseTransferSlot(id);
+            return;
+        }
+        if (claimReply) OnTransferClaimReply(id, s, rep, session);
+        else if (rep.kind == mmo::persist::Reply::Kind::Reload) OnTransferEntryReply(id, s, rep, session);
+        else OnTransferFinalizeReply(id, s, rep, session);
+    }
+
+    void OnTransferClaimReply(uint64_t id, TransferSlot& s, const mmo::persist::Reply& rep, const std::shared_ptr<NetworkSession>& session)
+    {
+        namespace tr = mmo::core::transfer;
+        using E = mmo::persist::Error;
+        (void)id;
+        if (s.adm.state() != tr::AdmitState::Claiming)
+        {
+            ReleaseClaimLease(s);  // late reply for an admission that already ended
+            return;
+        }
+        // LeaseHeld: nothing was claimed; like Io the same attempt may be re-posted (RetryLater).
+        const E e = rep.error == E::LeaseHeld ? E::Io : rep.error;
+        if (s.adm.OnClaimReply(e, rep.transferAlreadyClaimed, rep.transferId, rep.character.id, rep.leaseEpoch))
+        {
+            transferStats.claimed++;
+            printf("[TRANSFER] session %u: claimed character %lld lease epoch %llu (finalize pending)\n", s.sessionId,
+                (long long)rep.character.id, (unsigned long long)rep.leaseEpoch);
+            SendTransferResult(session, TransferStatus::Claimed, s.attemptId, &s.claim.transferId, s.sessionId);
+            return;
+        }
+        if (rep.error == E::Ok)
+        {
+            // alreadyClaimed on a first post / another character: the claim belongs to another admission. Never a
+            // session from it, and no release here (its fence may be the primary admission's).
+            s.leaseHeld = false;
+            printf("[TRANSFER] session %u: claim refused (receipt not owned by this admission)\n", s.sessionId);
+            SendTransferResult(session, TransferStatus::Refused, s.attemptId, nullptr, 0);
+            return;
+        }
+        if (!s.adm.Terminal())
+        {
+            s.retryable = true;
+            printf("[TRANSFER] session %u: claim %s: retry later\n", s.sessionId, mmo::persist::ToString(rep.error));
+            SendTransferResult(session, TransferStatus::RetryLater, s.attemptId, nullptr, 0);
+            return;
+        }
+        printf("[TRANSFER] session %u: claim failed: %s\n", s.sessionId, mmo::persist::ToString(rep.error));
+        SendTransferResult(session, ClaimStatusOf(rep.error), s.attemptId, nullptr, 0);
+    }
+
+    void OnTransferFinalizeReply(uint64_t id, TransferSlot& s, const mmo::persist::Reply& rep, const std::shared_ptr<NetworkSession>& session)
+    {
+        using E = mmo::persist::Error;
+        const uint32_t sid = s.sessionId;
+        if (!s.adm.OnFinalizeReply(rep.error))
+        {
+            if (rep.error == E::NotOwner || rep.error == E::LeaseExpired) s.leaseHeld = false;  // the worker dropped it
+            printf("[TRANSFER] session %u: finalize failed: %s: closing (normal re-authentication)\n", sid,
+                mmo::persist::ToString(rep.error));
+            SendTransferResult(session, TransferStatus::Refused, s.attemptId, nullptr, 0);
+            CloseTransferSession(session);  // releases a still-held lease once
+            return;
+        }
+        // Finalized: read the authoritative row + guild (the claim did not read the guild) so the world entry is the
+        // exact normal-select path with a definitive guild state. Nothing of the world is sent before this answers.
+        const mmo::persist::Ticket t = nextTicket++;
+        if (!persistence->PostReload(t, s.claim.character.id))
+        {
+            printf("[TRANSFER] session %u: entry read not posted (budget): closing\n", sid);
+            SendTransferResult(session, TransferStatus::Refused, s.attemptId, nullptr, 0);
+            CloseTransferSession(session);
+            return;
+        }
+        s.inflight = t;
+        transferRpc[t] = id;
+    }
+
+    void OnTransferEntryReply(uint64_t id, TransferSlot& s, const mmo::persist::Reply& rep, const std::shared_ptr<NetworkSession>& session)
+    {
+        using E = mmo::persist::Error;
+        const uint32_t sid = s.sessionId;
+        if (rep.error != E::Ok || rep.character.id != s.claim.character.id || !s.adm.TakeWorldEntry())
+        {
+            printf("[TRANSFER] session %u: entry read failed: %s: closing (normal re-authentication)\n", sid,
+                mmo::persist::ToString(rep.error));
+            SendTransferResult(session, TransferStatus::Refused, s.attemptId, nullptr, 0);
+            CloseTransferSession(session);  // releases the still-held lease once
+            return;
+        }
+        const mmo::persist::Reply c = s.claim;
+        const std::array<uint8_t, 16> attempt = s.attemptId;
+        if (onlineAccounts.count(c.account) || PlayerManager::GetInstance().GetPlayer(sid))
+        {
+            printf("[TRANSFER] session %u: account %lld already online: refused\n", sid, (long long)c.account);
+            SendTransferResult(session, TransferStatus::Refused, attempt, nullptr, 0);
+            CloseTransferSession(session);
+            return;
+        }
+        // World entry exactly like a normal select, from the authoritative row + guild just read.
+        PlayerEntity* player = PlayerManager::GetInstance().CreatePlayer(sid, sid);
+        player->accountDbId = c.account;
+        mmo::platform::CopyStr(player->name, c.character.name.c_str());
+        onlineAccounts[c.account] = sid;
+        session->MarkAuthenticated();
+        s.leaseHeld = false;  // the session owns the lease now: normal logout saves and releases it
+        transferSlotOf.erase(sid);
+        transferSlots.erase(id);  // `s` is gone from here on
+        mmo::persist::Reply sel = rep;  // character + guildId / guildExists / guild (definitive: rep.error == Ok)
+        sel.kind = mmo::persist::Reply::Kind::SelectOrCreate;
+        sel.ticket = 0;
+        sel.error = E::Ok;
+        sel.guildError = E::Ok;
+        sel.created = false;
+        sel.account = c.account;
+        sel.leaseEpoch = c.leaseEpoch;
+        // Agreed order (Qt contract): TransferResult Complete FIRST, then exactly the packets a normal select sends
+        // (CompleteSelectOrCreate unchanged); nothing of the world precedes Complete. The claim already checked the
+        // row's map == this map, so a refusal inside (invalid stored row) is the only post-Complete failure: the
+        // session is then closed and the client falls back to normal login.
+        SendTransferResult(session, TransferStatus::Complete, attempt, &c.transferId, sid);
+        CompleteSelectOrCreate(session, sel);
+        if (!player->characterCreated)
+        {
+            printf("[TRANSFER] session %u: world entry refused after finalize: closing\n", sid);
+            portalClosing[sid] = mmo::platform::NowMs() + kPortalCloseGraceMs;  // lease already released inside
+            return;
+        }
+        transferStats.entered++;
+        printf("[TRANSFER] session %u: character %lld entered the world by transfer\n", sid, (long long)player->characterDbId);
+    }
+
+    // Pre-world deadline (from the first claim, never reset): close the session; the lease is released once.
+    void PumpTransferAdmissions(uint64_t now)
+    {
+        if (transferSlots.empty()) return;
+        std::vector<uint32_t> expired;
+        for (auto& kv : transferSlots)
+            if (!kv.second.detached && kv.second.adm.Tick(now)) expired.push_back(kv.second.sessionId);
+        for (uint32_t sid : expired)
+        {
+            auto own = transferSlotOf.find(sid);
+            if (own == transferSlotOf.end()) continue;
+            auto it = transferSlots.find(own->second);
+            if (it == transferSlots.end()) continue;
+            const std::array<uint8_t, 16> attempt = it->second.attemptId;
+            printf("[TRANSFER] session %u: admission deadline passed before world entry: closing\n", sid);
+            if (auto session = NetworkManager::GetInstance().GetSession(sid))
+            {
+                SendTransferResult(session, TransferStatus::Refused, attempt, nullptr, 0);
+                CloseTransferSession(session);
+            }
+            else
+                DetachTransferSlot(sid);
+        }
+    }
+
+    // S2C1037 before the 421: only to a capable session (the caller already authorized the owned character).
+    void SendWrongMapHint(const std::shared_ptr<NetworkSession>& session, uint32_t mapId)
+    {
+        if (!portalCapable.count(session->sessionId) || mapId == 0) return;
+        const mmo::store::RegionKey r = mmo::core::world::RegionOf(mapId);
+        S2C_WrongMapHint h{};
+        h.world = r.world;
+        h.map = (uint32_t)r.map;
+        h.region = r.region;
+        if (PortalRules::Valid(h)) SendPacket(session, PacketType::S2C_WrongMapHint, &h, sizeof(h));
+    }
+
+protected:
+    // Delivery of a freshly issued ticket (the ONLY place the secret leaves Core). `h` is wiped right after the call:
+    // an override must copy what it sends into the transport buffer and keep nothing else. The default sends S2C1036
+    // MapTransfer and closes the session once the frame left the transport queue. Tests may override it (or observe
+    // it through the test seam, which runs before the send).
+    virtual void OnTransferTicketReady(const std::shared_ptr<NetworkSession>& session, const mmo::core::transfer::TransferHandoff& h)
+    {
+#ifdef MMO_GAMESERVER_TEST_SEAM
+        if (testOnTransferTicketReady) testOnTransferTicketReady(session->sessionId, h);
+#endif
+        SendMapTransfer(session, h);
+    }
+private:
+    // Builds, validates and queues S2C1036; every local copy of the secret (message, frame) is wiped (volatile) on
+    // every path. Not attested at send time / invalid payload: nothing is sent, the session still closes (the character
+    // already lives on the destination: normal re-authentication). Never logs the ticket, its hash or the transfer id.
+    bool SendMapTransfer(const std::shared_ptr<NetworkSession>& session, const mmo::core::transfer::TransferHandoff& h)
+    {
+        namespace tr = mmo::core::transfer;
+        const uint32_t sid = session->sessionId;
+        const uint64_t now = mmo::platform::NowMs();
+        bool sent = false;
+        if (SessionIngress(*session) != mmo::net::IngressSecurity::FrontendTlsAttested)
+            printf("[PORTAL] session %u: MapTransfer aborted (ingress not attested at send time)\n", sid);
+        else
+        {
+            S2C_MapTransfer msg{};
+            msg.version = PortalRules::Version;
+            memcpy(msg.transferId, h.transferId.data(), sizeof(msg.transferId));
+            msg.world = h.destination.world;
+            msg.map = h.destination.map;
+            msg.region = h.destination.region;
+            static_assert(sizeof(msg.ticket) == std::tuple_size<tr::Secret>::value, "ticket size");
+            memcpy(msg.ticket, h.secret.data(), sizeof(msg.ticket));
+            const uint64_t elapsed = now >= h.issuedAtMs ? now - h.issuedAtMs : 0;
+            const uint64_t ttl = mmo::persist::kTransferTicketTtlMs;
+            msg.remainingMs = elapsed < ttl ? (uint32_t)(ttl - elapsed) : 0;
+            if (!PortalRules::Valid(msg))
+                printf("[PORTAL] session %u: MapTransfer aborted (payload failed validation)\n", sid);
+            else
+            {
+                char frame[sizeof(PacketHeader) + sizeof(S2C_MapTransfer)];
+                PacketHeader header{};
+                header.type = PacketType::S2C_MapTransfer;
+                header.size = (uint32_t)sizeof(msg);
+                memcpy(frame, &header, sizeof(header));
+                memcpy(frame + sizeof(header), &msg, sizeof(msg));
+                metrics.Out(1, sizeof(frame));
+                session->QueueSend(frame, sizeof(frame));  // copying overload: the transport owns its own copy
+                tr::Wipe(reinterpret_cast<uint8_t*>(frame), sizeof(frame));
+                sent = true;
+            }
+            tr::Wipe(reinterpret_cast<uint8_t*>(&msg), sizeof(msg));
+        }
+        printf("[PORTAL] session %u: MapTransfer %s; closing after the transport queue drains\n", sid, sent ? "queued" : "not sent");
+        portalClosing[sid] = now + kPortalCloseGraceMs;
+        return sent;
+    }
+
+    // Transports that report their queued bytes close as soon as the MapTransfer left; others (test fakes) at once.
+    template <typename S>
+    static auto QueuedBytesOf(const S& s, int) -> decltype(size_t(s.QueuedSendBytes())) { return s.QueuedSendBytes(); }
+    template <typename S>
+    static size_t QueuedBytesOf(const S&, long) { return 0; }
+
+    void PumpPortalClosing(uint64_t now)
+    {
+        if (portalClosing.empty()) return;
+        std::vector<uint32_t> due;
+        for (auto it = portalClosing.begin(); it != portalClosing.end();)
+        {
+            auto session = NetworkManager::GetInstance().GetSession(it->first);
+            if (!session) { it = portalClosing.erase(it); continue; }
+            if (QueuedBytesOf(*session, 0) == 0 || now >= it->second) due.push_back(it->first);
+            ++it;
+        }
+        for (uint32_t sid : due)
+        {
+            portalClosing.erase(sid);
+            if (auto session = NetworkManager::GetInstance().GetSession(sid)) HandleLogout(session, nullptr, 0);
+        }
+    }
+
+private:
+
     void HandleHeartbeat(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
     {
         session->lastHeartbeat = mmo::platform::NowMs();
@@ -1798,6 +5654,8 @@ private:
 
     void HandleLogout(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
     {
+        EndSocialSession(session->sessionId);  // ForgetRecipient with this session's token
+        ForgetMotion(session->sessionId);
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
         if (player)
         {
@@ -1808,7 +5666,11 @@ private:
                 GuildManager::GetInstance().SetMemberSession(player->guildId, player->characterDbId, 0);
             }
 
-            SaveCharacter(session->sessionId, *player);
+            PortalOnLogout(session->sessionId, *player);  // before the save: an in-flight issue keeps the lease
+            SaveCharacter(session->sessionId, *player);  // dropped by SaveCoordinator if the lease was lost
+            if (player->characterCreated && player->characterDbId != 0 &&
+                !PortalBlocksPersistence(session->sessionId, player->characterDbId))
+                saves->ReleaseWhenSaved(player->characterDbId, player->accountDbId);  // after the final save is ACKed
             lastSaved.erase(session->sessionId);
             if (player->accountDbId != 0) onlineAccounts.erase(player->accountDbId);
 
@@ -1822,8 +5684,12 @@ private:
             }
 
             outbox.erase(session->sessionId);
+            sentStats.erase(session->sessionId);
+            hpTracker.Forget(session->sessionId);
+            itemViews.erase(session->sessionId);
             PlayerManager::GetInstance().RemovePlayer(session->sessionId);
         }
+        ForgetPortalSession(session->sessionId);
 
         session->Disconnect();
     }

@@ -1,0 +1,92 @@
+# Native Qt client
+
+`MMOGameQtClient` uses C++17, Qt 6 Widgets and Qt Network. It builds separately from the server and needs neither MFC nor PostgreSQL libraries. `Client/` remains the legacy regression client.
+
+The client includes account registration/sign-in, saved character selection, a map view, movement, attacks and four class skills, inventory/equipment, guild administration, rankings and chat. WASD/arrows move, click ground to walk, right-click a monster or press Space to attack, E picks up the nearest item, and 1–4 use skills. Select a monster before attacking. Server-side features that are still incomplete, including terrain collision and dungeons, remain incomplete here.
+
+Death shows an overlay and stops movement and combat input; chat and logout remain available. The **Respawn** button becomes available after a three-second local cooldown and sends an empty `C2S_Respawn` request. It remains disabled while a reply is pending. After five seconds without a reply, the UI permits a manual retry; it does not retry automatically. The server remains authoritative for respawn eligibility and position. An accepted respawn clears stale prediction while preserving the connection's monotonically increasing movement sequence.
+
+`../ClientCore/Motion.h` contains pure C++ movement prediction, acknowledgement replay, remote interpolation and bounded multipart snapshot assembly. `../ClientCore/PacketStream.h` now also owns incremental server framing and validated client frame encoding (1 MiB body / 2 MiB buffered limit), with no Qt dependency. Qt handles sockets, the current session model and UI. Further extraction of the session/transport model into ClientCore is pending. Motion v1 is negotiated after character entry; servers that explicitly decline it with version 0 retain legacy movement. Servers predating capability negotiation must be upgraded with the shared protocol changes. Social v2 is also negotiated, with bounded in-memory delivery deduplication and receipts after chat display. This is not a durable client inbox across restarts. The Map bridge worker/main injection is implemented and tested with two real Map processes, a Social service and PostgreSQL. A standalone Windows Qt recipient has also passed display-once plus durable UI-receipt verification. Maps must enable their complete registered Social configuration; see ../docs/design/social-wire.md.
+
+Rendering currently uses QPainter with procedural terrain and placeholder skeleton figures. A 16 ms repaint timer is independent of the 34 ms movement-input timer; these are scheduling targets, not a measured frame-rate guarantee. Motion v1 predicts self movement using the shared movement rules, replays pending inputs after acknowledgements, smooths small corrections, and snaps large corrections. Remote entities interpolate with a 100 ms buffer and at most 100 ms of extrapolation. Complete keyframes remove monsters outside the current AOI. GPU/RHI rendering, full animation assets and latency/load playtesting are future work.
+
+## Windows build
+
+The verified local toolkit is Qt 6.5.1 `mingw_64` with its matching MinGW 11.2 compiler. Use one matching compiler/Qt SDK pair. From PowerShell with CMake available:
+
+```powershell
+$env:Path = "C:\Qt\Tools\mingw1120_64\bin;C:\Qt\Tools\Ninja;$env:Path"
+cmake -S ClientQt -B build-qt-client-mingw -G Ninja `
+  -DCMAKE_CXX_COMPILER=C:/Qt/Tools/mingw1120_64/bin/g++.exe `
+  -DCMAKE_PREFIX_PATH=C:/Qt/6.5.1/mingw_64 `
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build-qt-client-mingw --parallel
+ctest --test-dir build-qt-client-mingw --output-on-failure
+python tools/package_qt_client.py --client build-qt-client-mingw/MMOGameQtClient.exe `
+  --qt C:/Qt/6.5.1/mingw_64 --output build-reports/QtClient-Windows
+```
+
+Run `build-reports/QtClient-Windows/MMOGameQtClient.exe`, enter the server address/port and account/character fields, and choose **Create account** or **Sign in**. The entire package directory must stay together. `qt.conf` selects the packaged platform plugins; Windows fonts are loaded from the system rather than redistributed. The packaging helper targets this MinGW Widgets configuration; other Qt modules/toolkits need their own matching deployment dependencies.
+
+The Qt SDK's local `windeployqt` classified its MinGW platform plugins as debug and failed release selection. The packaging helper explicitly copies the matching Widgets/Network DLLs, compiler runtime, Windows/offscreen platform plugins and the Schannel TLS plugin and records SHA256 hashes. It does not modify the installed SDK.
+
+The owned real-server smoke test starts a private SQLite server, launches the bundled client offscreen with Qt removed from PATH, verifies login/chat/heartbeat/logout persistence, and saves a PNG. `--require-motion` additionally prepares one nearby monster offline and requires a real snapshot, acknowledged movement and an action result:
+
+```powershell
+python tests/qt_client_smoke.py --server build-asio-win/Debug/MMOGameServer.exe `
+  --client build-reports/QtClient-Windows/MMOGameQtClient.exe --require-motion `
+  --render build-reports/qt-client-windows-game.png
+```
+
+## TLS connection profile
+
+TLS is optional for endpoints that actually terminate player TLS. Launch with:
+
+```powershell
+MMOGameQtClient.exe --host gateway.example --port 9443 --tls `
+  --tls-ca CA.pem --tls-peer-name gateway.example
+```
+
+Both the PEM CA file and expected certificate name are required with `--tls`. The non-secret profile survives the login form rebuilding its request. The client verifies the peer and requires TLS 1.2 or later. Gateway frontend TLS is implemented; its player-facing server authentication is separate from Gateway-to-Map mutual TLS. TLS-only fixed-route endpoints report connected and allow login/game packets after encryption completes.
+
+For a Gateway configured with route prefaces, also supply all three positive destination fields:
+
+```powershell
+MMOGameQtClient.exe --host gateway.example --port 9443 --tls `
+  --tls-ca CA.pem --tls-peer-name gateway.example `
+  --gateway-world 1 --gateway-map 2 --gateway-region 1
+```
+
+World and region IDs must be at most `INT64_MAX`; map IDs must be at most 65535. Partial, zero or out-of-range destinations are rejected before TCP connection. The Gateway must permit the destination in its operator allowlist. The two-map sample uses region 1 on both maps. `Shared/RoutePrefaceCodec.h` defines the credential-free 32-byte `MMRG` selection and 12-byte `MMRR` result shared by Qt and Gateway. The client sends the selection inside verified TLS and waits for route `Ok` before reporting connected, starting heartbeats or sending login/game packets. The Gateway returns `Ok` only after upstream mutual TLS and exact RouteOpen approval. Normal sign-in does not automatically retry failed routes; no profile falls back to plaintext.
+
+TCP connection, TLS handshake and the optional route response share one five-second network setup deadline; loading the local CA file is synchronous and precedes that deadline. Omitting all three destination options preserves the existing fixed-route profile, including explicit plaintext endpoints.
+
+Secure TLS-plus-route-preface profiles automatically send `C2S_PortalCapabilities` version 1 after successful account login and before character selection. On a valid in-game `MapTransfer`, the client retains the original Gateway host, port, CA and peer name, reconnects to that same Gateway with the target destination, then performs Claim and Finalize without resending account credentials. Target `Complete` must arrive first, followed by `CharacterCreated` and the normal world-entry sequence; the target session may have a different player identifier. Early world packets or mismatched results close the transition instead of entering twice.
+
+Transfer tickets live only in a fixed in-memory buffer and are wiped on success, failure, logout, destruction or expiry; transient application buffers are also wiped where owned. This does not promise erasure of every Qt SSL or operating-system copy. A single random attempt and the original deadline govern the entire transition, bounded by the shorter of 30 seconds and the ticket's remaining lifetime. Claim/Finalize `RetryLater` replays use the same socket and attempt with 500–2000 ms backoff; only a valid Gateway route-cache miss before any Claim permits a bounded reconnect. Once Claim has been sent, a broken stream or a refused Finalize returns to normal sign-in, preserving the destination and clearing the UI password. It never replays a possibly claimed ticket on a new socket or silently resends a password.
+
+The Windows bundle includes the matching Schannel TLS plugin and selects it before constructing SSL objects. Schannel also uses Windows system trust: supplying a CA bundle does **not** make it an exclusive certificate pin. No client certificate authentication is implied. The CA file is bounded to 1 MiB; private keys and login passwords are not part of the transport profile.
+
+`qt_client_tls_profiles` uses actual loopback TLS sockets and `WireClient`. Set `MMO_QT_TLS_FIXTURE_DIR` to an owned test directory containing `ca.crt`, `node1.crt`, `node1.key` (RSA), and an unrelated `untrusted-ca.crt`; the leaf name is `node1.mmo.internal`. These certificates are never installed into system trust. Without a fixture directory this optional integration test reports an explicit skip. Deployment validation must provide the fixtures and require zero skips. The isolated feasibility probe under ignored build reports is separate evidence, not the production client test.
+
+The Windows Qt suite passed 7/7 tests in 49.48 seconds. Its real TLS/preface fixture suite passed 32 cases, portal transfer suite 18 cases, and portal UI suite 3 cases, all with zero failures, errors or skips. Coverage includes fragmented/coalesced results, peer and destination rejection, deadlines, same-stream retries, cancellation of stale retry timers, duplicate/late packets, fresh target counters, password-free target admission and normal sign-in fallback. The shared route codec and pure client transfer state also have standalone tests.
+
+The real PostgreSQL portal process test passed 1/1 in 10.78 seconds (CTest total 10.79 seconds), using Registry, two Maps, a TLS Gateway and Qt; the target Map 2 screenshot was checked. The 273 source files tracked for that validation had unchanged hashes before and after the test. This establishes the automatic Claim/Finalize path in a single-host offscreen run. WAN behavior, high availability and manual GUI play have not been validated by that run.
+
+## Linux and macOS
+
+Portable build files are provided. Linux/macOS Qt application builds and GUI operation have not been verified. Per the user's direction, Windows is completed first and Linux verification is deferred. Once a platform has Qt 6 Widgets/Network (and Qt Test for tests):
+
+```sh
+cmake -S ClientQt -B build-qt-client -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build-qt-client --parallel
+ctest --test-dir build-qt-client --output-on-failure
+```
+
+The root server build can optionally add the client with `-DMMO_BUILD_QT_CLIENT=ON`. The default remains OFF so headless server builds do not require Qt.
+
+## Cross-map Social integration test
+
+The root build can opt into the real PostgreSQL/Qt process test without linking Qt into the server. Enable `MMO_ENABLE_SOCIAL_PROCESS_TESTS=ON`, set `MMO_QT_CLIENT_TEST_EXE` to the packaged executable, and configure the existing private PostgreSQL test environment. `pg_social_qt_process` owns Registry, Social and two Map children on dynamic local ports and an isolated schema. It tests whisper/reconnect/guild delivery, then starts QtCourier on the second map and sends UTF-8 chat from the first. The test only creates the smoke release file after PostgreSQL proves the Qt UI receipt was committed. No test-side Ack substitutes for the Qt receipt. The PNG is saved as `qt-social-cross-map.png` in the root build directory.
+
+The `--require-social` and `--smoke-release-file` command-line options are test controls and do not affect the normal GUI login flow.

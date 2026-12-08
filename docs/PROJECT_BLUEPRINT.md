@@ -463,8 +463,12 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
 
 ## 14. 未完成清單與建議順序
 
-> 更新：2026-12-07。圖例：✅ 完成有證據；🟡 部分完成；⬜ 未開始。
-> 已推送提交：`d662362`（main）。本節 ✅ 項目除 1 以外皆**尚未提交**（等使用者同意）。
+> 更新：2026-12-08。圖例：✅ 完成有證據；🟡 部分完成；⬜ 未開始。
+> 已推送提交：`4e98c74`（main）。之後的項目皆**尚未提交**（等使用者同意）。
+> 最新完整基線（Codex，2026-12-08）：Windows 58/58（真 PostgreSQL，含 Registry／Map 啟動流程與雙 Gateway 共享世界實測）、Linux 42/42（PostgreSQL 關閉）。2026-12-08 之後新增的社交資料庫與公會管理尚待全套重跑。
+> 2026-12-08 伺服器端新工作（schema v11、熱備閘門、持久化修正、名稱查詢、Map 社交、戰鬥 AOI、Motion v1、量測）皆為 uncommitted (working tree)；未發布，不得宣稱完整 HA、商用等級、多 PC 部署安全或次秒級切換。
+> 2026-12-08 晚（uncommitted (working tree)）：schema v12 轉移票（transfer ticket）、確切 op 收據恢復、Motion v1 快照間隔、更多 AOI 範圍化、Windows tick 計時器、真 TCP（Transmission Control Protocol 傳輸控制協定）bot 壓測工具。**已設定的完整測試套件**（Windows、真 PostgreSQL）**83/83 通過，260.91 s**（實測）；8 個選用的程序／UI 測試未設定，故**不是全倉庫宣稱**。仍不得宣稱完整 HA（High Availability 高可用）、商用等級、多 PC 部署安全或次秒級切換。
+> 2026-12-08 深夜（uncommitted (working tree)，原始碼凍結供 Codex 建置）：玩家生命值／死亡／復活（`VitalsCore`）、Core 端傳送門封包、佔用槽位 ABA（A-B-A 值被改回原值而誤判未變）修正、PostgreSQL 轉移併發測試、定期清除轉移票、`FlushOutbox` 優化。見 14.1 第 7f–7h 項、14.2 第 23–26 項。雙地圖 PostgreSQL＋TLS Gateway＋Qt 端對端測試**尚未完成，不宣稱**。
 > 最終獨立驗證（Codex，2026-12-07，凍結原始碼）：Windows 完整 CTest **34/34**（含 PostgreSQL 連線與 4 套 PostgreSQL TCP 測試，0 略過）、Linux 完整 CTest **25/25**（PostgreSQL 關閉）。紀錄：`build-reports/final-windows-20261207.log`、`final-linux-20261207.log`（本機、未追蹤）。
 
 ### 14.1 資料庫層（Claude）
@@ -494,17 +498,32 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
 5. ✅ **遊戲伺服器使用 PostgreSQL**：`--db postgres:<conninfo>` 經 `OpenGameStore` 開啟。
    - MSVC 延遲載入 `libpq.dll`：只用 SQLite 時不需要這個 DLL。
    - 證據：PostgreSQL 上 4 套 TCP 測試全過——server 14、persistence 5（含重啟）、guild 6、pg_durability 3（觸發器注入存檔失敗／重試／正常關機）。
-6. ⬜ **角色 lease**：`character_leases(character_id, owner_node, owner_boot, epoch, expires_ms)`。
-   - `SaveCharacter` 帶 Fence，在同一交易內檢查。
-   - 交接流程：release → 一次性票證 → claim(epoch+1)。
-   - Register 退役舊啟動時一併撤銷（目前只撤銷區域 lease）。
-7. ⬜ **遊戲資料寫入的持久請求編號（opId）／outbox**：目前回覆遺失時只能以重新載入「呈現實際結果」，無法保證原本要做的 AddGold／退款最後一定執行（含離線角色）。**禁止**盲目重試。
+6. ✅ **角色 lease（schema v5）**：`character_leases`；`AcquireCharacterLease`／`Renew`／`Release`；帶 Fence 的存檔、建立公會、加入／離開公會。
+   - 鎖順序：characters → character_leases →（公會）；修改完成後、COMMIT 前再以新的資料庫時鐘檢查一次，過期即整筆回滾。
+   - 本機期限：從 Acquire／Renew 呼叫**開始**時間＋資料庫剩餘時間－安全邊際（TTL/6）；遊戲端每圈檢查，即使背景 worker 卡住也會凍結角色並以 410 斷線；遲到的續約成功不會讓失去的 lease 復活。
+   - Register 退役舊啟動時同時讓其角色 lease 過期。
+   - 2026-12-08：SetGuildRank／TransferGuildLeader 有 Fence 版本，且在同一交易鎖公會列後驗證發起者為**目前會長**（否則 `NotAuthorized`），防止前會長延遲指令。證據：SQLite 354/0、PostgreSQL 410/0。
+7a. ✅ **SocialStore（schema v7；Data Access Layer 資料存取層）**（2026-12-08）：`ISocialStore`（Publish／Ack／PollPending／InboxAccept／CancelExpired），SQLite＋PostgreSQL；去重收據、每次驗註冊與角色 lease、COMMIT 前新時鐘複查、公會成員世代（離開再加入舊訊息取消）、配額、到期取消與墓碑有界清除、v6→v7 升級測試。v10：每個發送者的去重界線 `social_sender_dedup_floor`（client_hi＝建立時角色 lease epoch、client_lo＝遞增序號；已清除且低於界線的編號回 ResyncRequired，永不重建；收件紀錄隨墓碑清除）。證據：SQLite 408/0、PostgreSQL 412/0。⬜ Social 取件／收件傳輸、常駐服務、Map 投遞（Codex）。
+7. ✅ **遊戲資料寫入的持久請求編號（opId, operation identifier 操作識別碼）**（2026-12-08，schema v9）：`character_applied_ops` 每角色保留 64 筆；帶 Fence 的存檔與公會寫入同交易記錄 opId＋內容指紋；回覆遺失（Io）時以**同一** opId 重送（最多 2 次，只在 lease epoch 未變時），命中即回「已套用」不重複發放；指紋不同＝`OpConflict`；lease 失去後重送回 NotOwner／LeaseExpired，不會回 Ok；重試用盡才走 hold＋重新載入。世界擊殺／撿取沿用既有 `world_requests` RequestId 去重。證據：SQLite 593/0、PostgreSQL 619/0。
+7b. ✅ **持久化審查修正**（2026-12-08，uncommitted (working tree)）：PostgreSQL 帶 Fence 的自我轉讓（轉給自己）也記錄 opId；社交編號大於 INT64_MAX 回 `InvalidInput`；`CancelExpired` 與墓碑清除改用有界索引掃描；`PurgeTombstone` 每列在 SAVEPOINT（交易內儲存點）中執行，單列失敗不拖垮整批。
+7c. ✅ **唯讀角色名稱查詢**（2026-12-08，uncommitted (working tree)）：`LookupCharacterIdByName`（不分大小寫）、`LookupCharacterNames`（一次最多 64 個名稱）；`PersistenceService` 提供非同步 post，回覆帶回原 ticket。
+7d. ✅ **轉移票（schema v12）**（2026-12-08，uncommitted (working tree)；`GameStore.h`、`SqliteGameStore`、`PgGameStore`、`PersistenceService`）：
+   - `transfer_tickets` 資料表**只存票的 SHA-256（Secure Hash Algorithm 256-bit 安全雜湊演算法）雜湊**，不存明文票。
+   - 操作：Issue（發票）、Claim（領取）、Finalize（完成）、Purge（清除），以及確切收據查詢 `LookupAppliedOp`、`LookupTransferReceipt`。
+   - 一般登入會讓該角色的所有票失效。
+   - Claim 後有 30 s 的 Finalize 時窗。
+   - 錯誤碼：`TicketInvalid`、`TicketExpired`、`TicketConsumed`。
+7e. ✅ **TransferCharacterMap 的確切 op 收據恢復**（2026-12-08，uncommitted (working tree)）：回覆遺失時以 `LookupAppliedOp`／`LookupTransferReceipt` 取得確切收據判定是否已套用；**移除**舊的「由地圖／位置推測」邏輯。
+7f. ✅ **佔用槽位 ABA 修正**（2026-12-08，uncommitted (working tree)；由 Codex 的審查者發現）：
+   - 入場預留（admission reservation）：目標端認領槽位存活期間，同帳號登入回「Account already online」，選同一角色回 409。
+   - `PostReleaseFenced`：只在 worker 仍以完全相同的 epoch 持有該角色時才釋放，否則不動並回 NotOwner。
+   - DAL（Data Access Layer 資料存取層）`LeaseHeld` 規則在 SQLite 與 PostgreSQL 兩種引擎一致。
+   - 回歸測試 `RunClaimedReacquire`。
+7g. ✅ **PostgreSQL 轉移併發測試 `pg_transfer_race`**（2026-12-08，uncommitted (working tree)）：Windows 上 **3080 項 ×2 次**通過，6 種情境（實測）。延遲 p50（50th percentile 中位數）：Issue 約 6.4 ms、Claim 2.8 ms、Finalize 2.5 ms（實測，同機）。**限制**：只涵蓋「不同節點」之間的競爭。
+7h. ✅ **定期 `PurgeTransferTickets`**（2026-12-08，uncommitted (working tree)）：持久化背景執行緒（persistence worker）定期清除過期轉移票。
 8. ⬜ PostgreSQL 在 WSL/Linux 建置（目前 WSL 沒有 libpq）。
-9. ⬜ PostgreSQL 連線池、`statement_timeout`、每筆寫入延遲 p99 量測（必須遠小於 lease TTL）。
-10. ⬜ Registry 待 Codex 確認的細節：
-    - 狀態碼選擇：計數倒退→Conflict；核准缺失→Unauthorized；epoch 錯→StaleEpoch。
-    - Resolve 在 ready=false 或 draining 時也拒絕。
-    - PostgreSQL 上同一個 Resolve RequestId 同時首次送達→RetryLater。
+9. 🟡 PostgreSQL 寫入延遲 p99（99th percentile 第 99 百分位）量測（2026-12-08，`pg_write_latency_bench`，Debug 同機）：1／16／64 連線 p99 存檔 3.6／8.5／160 ms、擊殺 8.3／20／501 ms，最差單筆 1.2 s，遠小於 lease 可用 7000 ms；`lock_timeout` 3 s、`statement_timeout` 5 s 實測會觸發。結果 `build-reports/pg-latency-20261208.json`。⬜ 連線池、跨 PC 網路延遲。
+10. ✅ **啟動註冊與強制檢查**（2026-12-08：Registry 用戶端已接上，真程序 bootstrap 由 Codex 驗證；`CreateCharacterAs` 在同交易檢查註冊，未註冊不留角色列，證據 SQLite／PostgreSQL 各 80/0）：營運端核准每次啟動（`--boot-id`，伺服器不能自我核准）→ 遊戲伺服器先向 Registry Register → 才以 `StoreOptions{requireRegistration}` 開啟資料庫並取得 lease；心跳被拒＝停止服務（結束碼 4），啟動時連不到 Registry＝結束碼 5。Registry 常駐服務、營運工具、多節點 mTLS 由 Codex 負責。**完成前不得宣稱多 PC 部署安全。**
 
 ### 14.2 遊戲伺服器（Claude）
 11. ✅ **存檔版本過舊／結果不明的對帳**：
@@ -517,25 +536,91 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
     - 判斷邏輯抽成 `GuildReconcile.{h,cpp}`、`GuildCache.h`。
     - 證據：core 104、stale_reload 40、guild_reconcile 67。
     - **限制**：GameServer 的事件處理流程本身（封包實際送出、OnReceive 閘門呼叫）沒有自動化測試；角色在 hold 期間登出，會遺失上次成功存檔之後的進度（經濟上安全）。
-12. ⬜ **MapService 擁有者核心**：
-    - 區域 lease 取得／續約／失去即停寫（fail-stop）。
-    - 事件日誌＋快照、ghost 發佈。
-    - 熱備援套用與升級；接手時重播到恢復界線 → `PublishReadyProof` → 才接受路由。
-    - 排空（drain）交接。
-13. ⬜ **遊戲邏輯接上 WorldStore（最高優先）**：怪物生成／重生、擊殺獎勵、掉落、撿取都改經 `CommitKill`／`CommitPickup`。WorldStore 與 GameStore **必須由同一個 `--db` URL 開啟**（單一工廠呼叫點，禁止混用不同後端）。
+12. 🟡 **MapService 擁有者核心**（2026-12-08：`WorldService::GetAuthoritySnapshot()` 提供 owner node／boot／epoch／validUntilMs／ready 給 Gateway 驗證連線（RouteOpen）；validUntilMs＝min（區域 lease 可用期限＝期限－3000 ms 安全邊際、註冊心跳健康期限、ready proof 保守期限）；遲到的成功續約／心跳／proof 回覆都不會延長或救回，ready 一旦關閉即永久關閉）：✅ 單程序擁有整張地圖的區域 lease（TTL 10 s、每 3 s 續約、本機期限、失去即 fail-stop＝503＋結束碼 4）；第二個程序同一張地圖＝LeaseHeld（結束碼 4）。2026-12-08 熱備援（hot standby）安全閘門（uncommitted (working tree)）：每個阻塞讀取、Acquire、LoadRegion 前後與 Ready 前都檢查停止旗標與註冊健康；取得 lease 後任何失敗都會釋放 lease；listener 綁定前 `StandbyBindRefusal` 再驗證證明（停止、註冊健康、快照 validUntil）。**不代表完整 HA（High Availability 高可用）或次秒級切換。** ⬜ ghost 發佈、跨 PC 熱備援實測、ready proof 接手、排空交接、同一地圖多頻道。
+13. ✅ **遊戲邏輯接上 WorldStore**（`WorldService`／`WorldAuthority`／`Backends.h` 單一開啟點）：
+    - 怪物：實體編號 `(mapId<<32)|wireId`；重啟後還原世代與位置，死亡的不復活；重生＝Append generation+1，提交後才顯示。
+    - 擊殺：`CommitKill` 帶**擊殺者角色 Fence＋預期 data_version**（同一交易、鎖後與 COMMIT 前都檢查）；提交前不廣播死亡、不給獎勵；失敗＝怪物保持存活、角色重新載入。發獎前先讓該角色待存檔落地，期間道具／裝備／撿取／建公會回 409。
+    - 掉落：編號由擊殺推導、永不重用；位置寫入資料庫（v6）；過期以 `ExpireGroundItems` 寫墓碑（taken_by=-1），重啟不再出現；進入世界時送出所有地上物品。
+    - 撿取：`CommitPickup` 同樣帶 Fence；堆疊上限統一 1,000,000。
+    - 測試固定掉落：`--fixture-drop-item <id>`。
+    - 證據（Codex 最終獨立驗證，2026-12-07）：Windows 42/42（含 PostgreSQL 世界對抗 384 項、角色對抗 294 項、5 種多程序實測：區域擁有權、同角色跨伺服器、生命週期、當機接手、物品過期）、Linux 31/31，0 失敗 0 略過。
+    - 2026-12-08：怪物 HP 持久化（schema v8，`CheckpointMonsterHp`，每秒最多一批、受區域 lease 保護、只寫同世代存活怪物）。
+    - 2026-12-08（uncommitted (working tree)）：**schema v11** 怪物 checkpoint 同時存位置（`cx`/`cy` REAL，可為 NULL）；移動節流 0.5 單位；`RestoreRegion` 與熱備接手時，同世代存活怪物回到 checkpoint 位置。
+    - **限制**：怪物位置只在 checkpoint 粒度（最多差 0.5 單位與一個 checkpoint 週期）；重啟後物品重新計算 30 s；GameServer 層的交錯（實際回覆遺失、藥水重現）只在判斷函式層級測試。
 14. ⬜ 怪物 AOI 同步（需 v2 協定）。
-15. ⬜ 遊戲功能缺口：隊伍、私訊、副本、公會邀請／踢人、地形碰撞、客戶端技能鍵。
+15. ⬜ 遊戲功能缺口：隊伍、私訊、副本、公會邀請／踢人、地形碰撞、客戶端技能鍵。（✅ 2026-12-08 公會改階級／轉會長 C2S 21/22 已接 Core，僅限線上成員。）
 16. ⬜ 大地圖完整地形（v2 分塊）。
+17. 🟡 **Map 端社交投遞（Core）**（2026-12-08，uncommitted (working tree)）：`MapSocialCore.h`＋可選注入的 `IMapSocialBridge`；C2S（Client-to-Server 客戶端到伺服器）23/24/25、S2C（Server-to-Client 伺服器到客戶端）1028/1029；玩家確認收到後才 Ack；發佈與投遞都受註冊健康閘門限制。⬜ `main.cpp` 尚未注入 bridge，正式行為仍是舊版聊天。
+18. ✅ **戰鬥修正**（2026-12-08，uncommitted (working tree)）：`HandleUseSkill` 先驗證再扣 MP 與冷卻；`DamageResult`／`PlayerUpdate` 只送 AOI（Area Of Interest 興趣範圍）內（當事人＋其觀察範圍）；`PlayerUpdate` 只在變化時送；用格子版本跳過閒置 AOI tick。
+    - 2026-12-08 晚（uncommitted (working tree)）：`EquipUpdate`、`LevelUp`、`MonsterDie`、`ItemDrop`、`ItemPickup` 也改為只送 AOI 範圍；新增地上物品的 AOI 進入（玩家走近時補送該物品）。
+    - ⬜ 已知缺口：沒有物品離開（item-leave）封包；距離遠的舊版客戶端永遠收不到 `MonsterDie`；`Chat` 仍廣播全伺服器（Codex 負責範圍）。
+19. 🟡 **Motion v1（選用協定）**（2026-12-08，uncommitted (working tree)）：C2S 26–29、S2C 1030–1035；輸入佇列、SelfAck、每位觀察者的 AOI `WorldSnapshot`（玩家＋怪物）、帶原因的 `ActionResult`、`CombatEvent`、`TimeSync`。舊版客戶端不變。2026-12-08 晚：`--motion-snapshot-interval 1..4`（每 N 個 tick 送一次快照，每位觀察者有各自相位以分散負載）；快照 CPU 優化（`PartWellFormed` 改用排序後檢查重複）。⬜ 無延遲補償（lag compensation）：尚無可信的伺服器端 RTT（Round-Trip Time 往返時間）。
+20. 🟡 **量測基線**（2026-12-08，程序內 bench、Release、i9-10980HK、只計 TCP payload），N=200 同一 AOI：
+
+    | | Legacy | v1 |
+    |---|---|---|
+    | 每玩家下行 | 115.5 KB/s | 91.9 KB/s |
+    | 每玩家每秒封包 | 6079 | 61 |
+    | `FlushWorldSync` p50（50th percentile 中位數） | 2.4 ms | 6.4 ms（優化中） |
+
+    spread4（分散 4 區）N=200：AOI 戰鬥路由使每玩家下行由 49.8 降到 30.8 KB/s。
+21. ✅ **Windows tick 計時器**（2026-12-08，uncommitted (working tree)）：`Server/Core/TickTimer.h` 在 Windows 使用高解析度可等待計時器（high-resolution waitable timer），tick 排程改以微秒計算。與上方 AOI／快照優化一起，構成下表「之後（after）」的數據。
+22. 🟡 **真 TCP bot 壓測工具** `tests/persistence/net_bot_load.cpp`（2026-12-08，uncommitted (working tree)）：
+    - 方法：啟動 Release 版 `MMOGameServer`，以真 TCP 連線大量 Motion v1 bot（每執行緒 50 個），30 Hz 送輸入、定期攻擊；地圖 1000、怪物 200；暖機 5 s、量測 30 s。兩種情境：spread（分散半徑 30）與 crowd（擠在半徑 6 內，全部互見）。記錄輸入到 SelfAck 延遲、動作往返、快照抖動、遠端同步誤差、伺服器 CPU／RSS（Resident Set Size 常駐記憶體）、各封包下行位元組。
+    - **限制**：bot 與伺服器在**同一台機器**經 loopback（本機回送）並共用 CPU；**不含 WAN（Wide Area Network 廣域網路）延遲**；**不經 Gateway，也沒有 TLS（Transport Layer Security 傳輸層安全）**。不能代表真實網路或跨 PC 表現。
+    - 量測摘要（**實測**，i9-10980HK；資料：`build-reports/net-bot-load-{linux,windows}.json`＝之前、`*-after.json`＝之後；所有情境 0 斷線、bot tick 0 滑移、遠端同步誤差 p99 10 millitiles）：
+
+    | 平台 | 情境 | bots | 快照間隔 | 輸入→ack p50／p99（ms） | 伺服器 CPU 平均 | 每 bot 下行（KB/s） |
+    |---|---|---|---|---|---|---|
+    | Windows 之前 | crowd | 400 | 1 | 40.4／66.5 | 103.0% | 183.1 |
+    | Windows 之後 | crowd | 400 | 1 | 28.7／49.3 | 74.8% | 183.1 |
+    | Windows 之前 | crowd | 400 | 2 | 37.1／61.5 | 102.2% | 91.9 |
+    | Windows 之後 | crowd | 400 | 2 | 26.8／47.4 | 67.3% | 91.9 |
+    | Windows 之前 | crowd | 50 | 1 | 22.8／45.3 | 34.5% | 23.5 |
+    | Windows 之後 | crowd | 50 | 1 | 18.1／34.3 | 8.7% | 23.5 |
+    | Windows 之前 | spread | 200 | 1 | 25.4／48.6 | 54.0% | 1.19 |
+    | Windows 之後 | spread | 200 | 1 | 20.4／38.4 | 33.6% | 1.18 |
+    | Linux（WSL2）之前 | crowd | 400 | 1 | 33.5／56.0 | 94.6% | 183.6 |
+    | Linux（WSL2）之後 | crowd | 400 | 1 | 27.1／51.2 | 81.1% | 183.5 |
+    | Linux（WSL2）之前 | crowd | 400 | 2 | 33.6／67.6 | 95.7% | 92.2 |
+    | Linux（WSL2）之後 | crowd | 400 | 2 | 25.1／44.6 | 79.5% | 92.2 |
+    | Linux（WSL2）之前 | spread | 200 | 1 | 19.2／36.6 | 34.3% | 1.21 |
+    | Linux（WSL2）之後 | spread | 200 | 1 | 19.3／36.6 | 33.4% | 1.22 |
+
+    - crowd 快照抖動 p99：Windows 由約 13–15 ms 降到 1.3–3.9 ms（之後）；Linux 之後 1.0–5.0 ms（實測）。spread 的快照抖動 p99 約 0.93–0.97 s（該情境每個 keyframe 平均只含約 0.09 位玩家），不作延遲指標。Windows crowd 情境的 `action_rtt` 樣本數為 0，未列。
+    - 「之後」檔案是分次執行合併而成（見 JSON `note`）。⬜ 分機執行、經 Gateway／TLS、WAN 模擬。
+23. 🟡 **傳送門（Portal）**（Core 端已就緒；整體未完成）：
+    - 已同意目標：以轉移票為基礎的無縫轉移（14.1 第 7d 項）。
+    - ✅ Core 端封包（wire）實作（2026-12-08，uncommitted (working tree)）：C2S 30–33、S2C 1036–1038；`PortalTable`、`TransferActor`。
+    - 閘門：`--enable-portals`（預設關閉）、連線需 `FrontendTlsAttested`（前端 TLS 已證明）、且客戶端宣告能力位元（capability）32。
+    - 目標選擇順序：先處理已到 Complete（完成）狀態的轉移，再走一般選擇流程。
+    - 重試／重放（retry/replay）規則：收到 RetryLater 後，同一連線、同一 attemptId 重送 Claim 視為同一次嘗試；Claimed 之後同連線同嘗試重送，回同一 sessionId 的 Claimed（不再查資料庫）；不同 attemptId 或其他連線一律 Refused。Finalize 的資料庫 Io 視為終止，回 Refused 並關閉，玩家改走一般登入。
+    - `WrongMapHint` 只送給具備該能力的連線。
+    - 範例資料 `Server/Data/portals_two_maps.txt`：每張地圖一個區域，區域編號皆為 1。
+    - 證據：gameserver_portal_wire 171、portal 73、portal_table 131、transfer_actor 134。
+    - Codex 已交付：Gateway 前端 TLS、多區域路由、Qt 傳送門＋死亡 UI（User Interface 使用者介面）（驗證中）。
+    - ⬜ 雙地圖 PostgreSQL＋TLS Gateway＋Qt 端對端（E2E, End-to-End）聯合測試**尚未完成，不宣稱傳送門可上線**。
+24. ✅ **玩家生命值／死亡／復活**（2026-12-08，uncommitted (working tree)）：`Server/Core/VitalsCore.*`，已整合進 GameServer。
+    - 自己的 HP（Hit Points 生命值）一律發送；hp=0 即死亡訊號。
+    - 死亡期間各項動作受閘門阻擋。
+    - C2S 34 `Respawn` → S2C 1039 `PlayerRespawn`；最短死亡時間 3 s；復活於安全區 (50,50)。
+    - 移動序號（move sequence）**不重設**；有快照順序保證。
+    - 參數：`--auto-respawn-ms`、`--respawn-min-dead-ms`。
+    - 證據：vitals_core 95、gameserver_vitals 151。
+    - 動機：bot 分析發現被拒的 ack 來自已死亡的 bot（見第 26 項）。
+25. ✅ **`FlushOutbox` 改用移動語意**（2026-12-08，uncommitted (working tree)）：封包以 `QueueSend(&&)`（右值參考，move）移入佇列。crowd 400 bots 每 tick `FlushOutbox`：WSL 1088 → 366 µs、Windows 878 → 510 µs（**實測**）；Windows 尾端延遲不變。
+26. ✅ **Bot 分析**（2026-12-08）：壓測中被拒的 ack 來自已死亡的 bot，促成第 24 項生命值工作。
 
 ### 14.3 服務與協定（Codex 為主）
 14. 🟡 NodeChannel（mTLS）：同步單點雛形，只在同機 loopback 驗證；需非同步、多連線、跨 PC。
 15. 🟡 RegistrySession：狀態機＋ACL 完成（mock 1036 項），**尚無持久後端**（等 14.1 第 4 項）；Registry 服務程序本身未實作。
-16. ⬜ Gateway：玩家唯一入口、依 Registry 路由、跨區交接不重連、多台備援。
+16. 🟡 Gateway（Codex，2026-12-08 雙 Gateway 真 PG 實測通過；Gateway→Map 身分驗證連線進行中）：玩家唯一入口、依 Registry 路由、跨區交接不重連、多台備援。
 17. ⬜ SocialService：跨地圖／跨 PC 聊天（世界、公會、隊伍、私訊），持久 outbox/inbox、去重、服務掛掉時回覆「暫不可用」。
 18. ⬜ v2 玩家協定：獨立 listener、顯式 little-endian、uint64 ID、協定版本、tick/seq、輸入序號 ack、批次位置、怪物移動／離開、分塊地圖；v1 保留作回歸。
 19. ⬜ 部署：bootstrap／admission 核發流程、憑證發放（CA、node SAN）、設定檔格式。
 
 ### 14.4 驗收與量測（雙方）
+- ✅ 2026-12-08（uncommitted (working tree)）：已設定的完整套件 Windows＋真 PostgreSQL **83/83 通過，260.91 s**（實測）。8 個選用程序／UI 測試未設定，**非全倉庫宣稱**。
 20. ⬜ 多程序驗收：兩個入口看同一怪物扣血／死亡／重生；同時撿取只有一人成功；擊殺重送不重複發獎；kill -9 擁有者後接手不會複製；舊 epoch 寫入被拒；網路分割時少數方停寫；補同步不倒退；跨區 AOI 與聊天不中斷；量測重連時間（目標 256 人 ≤ 15 s）。
 21. ⬜ 跨 PC 測試（目前全部只在同一台機器）與 PostgreSQL 主備切換故障測試（同步備援、RPO 驗證）；**完成前不得宣稱 HA**。
 22. ⬜ 壓測改進：壓測程式與伺服器分機執行（目前同機，產生器可能是瓶頸）；256 人同區 p99 578 ms 仍偏高，需 v2 批次／AOI 改善後重測；1000 人目標未驗證。
@@ -543,7 +628,7 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
 
 ### 14.5 開放決策（需使用者或雙方決定）
 - 原版客戶端／協定相容性是否需要（目前未要求、未驗證）。
-- 新客戶端引擎（D6，未定）。
+- ✅ 新客戶端方向（D6，使用者決定 2026-12-08）：只用原生 C++／Qt6（不用 web 技術）；分成純 C++ `ClientCore`＋Qt UI；火柴人佔位美術，流暢遊玩優先；先 Windows、後 Linux。Dekaron 只作類型與架構參考，不使用其名稱或素材。
 - PostgreSQL 主備方案（工具選擇、同步備援）與正式部署環境。
 - 退役 boot 的 lease 處理（我提「立即撤銷」，待 Codex 回覆）。
 

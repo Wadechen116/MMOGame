@@ -1,0 +1,599 @@
+#include "RegistryControlClient.h"
+#include "RegistryDaemon.h"
+#include "RegistryDaemonTlsFixture.h"
+
+#include <atomic>
+#include <cstdio>
+#include <future>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+
+using namespace mmo::services;
+using Fixtures = mmo_test::registry_daemon_tls::Fixtures;
+using Clock = RegistryControlClient::Clock;
+static unsigned checks = 0;
+#define CHECK(condition) do { if (!(condition)) throw std::runtime_error( \
+    std::string("line ") + std::to_string(__LINE__) + ": " #condition); } while (false)
+
+namespace {
+ServiceEndpoint Endpoint()
+{
+    ServiceEndpoint endpoint; endpoint.family = 4; endpoint.port = 9002;
+    endpoint.address[0] = 127; endpoint.address[3] = 1;
+    return endpoint;
+}
+RegistryControlClientConfig Config(Fixtures& fixtures, uint16_t port, uint64_t name = 111)
+{
+    RegistryControlClientConfig config;
+    config.tls = fixtures.Tls(2, 1200); config.port = port;
+    config.registration = {ControlRole::Map, Endpoint(), 100};
+    config.requestNamespaceHi = name; config.rpcTimeoutMs = 1000;
+    return config;
+}
+ResolveRegion Query() { return {{1,2,3}}; }
+uint64_t SteadyMs()
+{ return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count()); }
+ResolveRegionResult Route(const ResolveRegion& query)
+{
+    ResolveRegionResult result;
+    result.region = query.region; result.ownerNode = 5; result.ownerBoot = 6;
+    result.ownerEpoch = 7; result.committedSequence = 8; result.endpoint = Endpoint();
+    result.ready = true; result.leaseRemainingMs = 2000; result.proofRemainingMs = 1500;
+    return result;
+}
+struct Trace { ControlType type; AuthenticatedPeer peer; RegistryRequestId id; std::vector<uint8_t> payload; };
+struct State {
+    std::mutex mutex;
+    uint64_t epoch = 17;
+    WireStatus registration = WireStatus::Ok, heartbeat = WireStatus::Ok, resolve = WireStatus::Ok;
+    bool retryHeartbeatOnce = false;
+    std::vector<Trace> trace;
+    std::vector<Trace> Snapshot()
+    { std::lock_guard<std::mutex> guard(mutex); return trace; }
+};
+// Stateful scripted outcomes only. Does not implement persistent registration,
+// counter dedup, admission, lease or readiness authority.
+class Backend : public IRegistryBackend {
+public:
+    explicit Backend(std::shared_ptr<State> state) : state_(std::move(state)) {}
+    RegisterNodeResult Register(const AuthenticatedPeer& peer, const RegistryRequestId& id, const RegisterNode& value) override
+    {
+        std::lock_guard<std::mutex> guard(state_->mutex);
+        state_->trace.push_back({ControlType::RegisterNode, peer, id, EncodeControl(value)});
+        return {state_->registration, state_->registration == WireStatus::Ok ? std::optional<uint64_t>{state_->epoch} : std::nullopt};
+    }
+    HeartbeatResult Heartbeat(const AuthenticatedPeer& peer, const RegistryRequestId& id, const mmo::services::Heartbeat& value) override
+    {
+        std::lock_guard<std::mutex> guard(state_->mutex);
+        state_->trace.push_back({ControlType::Heartbeat, peer, id, EncodeControl(value)});
+        if (state_->retryHeartbeatOnce) { state_->retryHeartbeatOnce = false; return {WireStatus::RetryLater}; }
+        return {state_->heartbeat};
+    }
+    ResolveRegionResult Resolve(const AuthenticatedPeer& peer, const RegistryRequestId& id, uint64_t,
+        const ResolveRegion& value) override
+    {
+        std::lock_guard<std::mutex> guard(state_->mutex);
+        state_->trace.push_back({ControlType::ResolveRegion, peer, id, EncodeControl(value)});
+        if (state_->resolve == WireStatus::Ok) return Route(value);
+        ResolveRegionResult result; result.status = state_->resolve; result.region = value.region;
+        return result;
+    }
+private:
+    std::shared_ptr<State> state_;
+};
+std::unique_ptr<RegistryDaemon> Daemon(Fixtures& fixtures, const std::shared_ptr<State>& state, uint32_t tlsTimeoutMs = 500)
+{
+    RegistryDaemonConfig config;
+    config.tls = fixtures.Tls(1, tlsTimeoutMs);
+    config.peers = {{2, ControlRole::Map, {true,true,true}}};
+    config.maxWorkers = 1; config.maxQueued = 4; config.maxRequests = 64;
+    config.backendOpener = [state](std::string&) { return std::make_unique<Backend>(state); };
+    std::string error;
+    auto daemon = RegistryDaemon::Start(config, error);
+    CHECK(daemon && error.empty() && daemon->BoundPort());
+    return daemon;
+}
+std::vector<Trace> Calls(const std::shared_ptr<State>& state, ControlType type)
+{
+    auto calls = state->Snapshot();
+    calls.erase(std::remove_if(calls.begin(), calls.end(), [type](const Trace& item) { return item.type != type; }), calls.end());
+    return calls;
+}
+void SameIdAndPayload(const Trace& a, const Trace& b)
+{ CHECK(a.id.hi == b.id.hi && a.id.lo == b.id.lo && a.payload == b.payload); }
+
+void PersistentFlowAndCoreAdapter(Fixtures& fixtures)
+{
+    auto state = std::make_shared<State>(); auto daemon = Daemon(fixtures, state);
+    RegistryControlClient client(Config(fixtures, daemon->BoundPort()));
+    CHECK(!client.IsConnected() && !client.IsRefused() && client.RegistrationEpoch() == 0);
+    CHECK(client.Register().registrationEpoch == uint64_t{17});
+    CHECK(client.IsConnected() && client.RegistrationEpoch() == 17);
+    CHECK(client.Register().registrationEpoch == uint64_t{17});
+    const auto coreRegistration = client.Register(2,200,{"127.0.0.1",9002},100);
+    CHECK(coreRegistration.status == mmo::core::RegStatus::Ok);
+    CHECK(coreRegistration.freshnessReferenceMs == client.LastRegistrationFreshnessReferenceMs() && coreRegistration.freshnessReferenceMs);
+    const auto registered = Calls(state, ControlType::RegisterNode);
+    CHECK(registered.size() == 3);
+    SameIdAndPayload(registered[0],registered[1]); SameIdAndPayload(registered[0],registered[2]);
+    CHECK(registered[0].id.hi == 111 && registered[0].id.lo == 1);
+    CHECK(client.Register(3,200,{"127.0.0.1",9002},100).status == mmo::core::RegStatus::Refused);
+    CHECK(client.Register(2,201,{"127.0.0.1",9002},100).status == mmo::core::RegStatus::Refused);
+    CHECK(client.Register(2,200,{"127.0.0.1",9003},100).status == mmo::core::RegStatus::Refused);
+    CHECK(client.Register(2,200,{"127.0.0.1",9002},101).status == mmo::core::RegStatus::Refused);
+    CHECK(Calls(state,ControlType::RegisterNode).size() == 3);
+    CHECK(client.Heartbeat(mmo::services::Heartbeat{17,1,10,5,7,true,false}).status == WireStatus::Ok);
+    const auto route = client.Resolve(Query());
+    CHECK(route.status == WireStatus::Ok && route.region.region == 3 && route.ownerEpoch == uint64_t{7});
+    CHECK(client.LastResolveAuthenticated());
+    CHECK(client.Resolve(ResolveRegion{{0,2,3}}).status == WireStatus::InvalidInput);
+    CHECK(!client.LastResolveAuthenticated());
+    client.Close();
+    CHECK(!client.IsConnected() && client.RegistrationEpoch() == 17);
+    CHECK(client.Heartbeat(mmo::services::Heartbeat{17,2,11,6,8,true,false}).status == WireStatus::Ok);
+    CHECK(Calls(state,ControlType::RegisterNode).size() == 4);
+    CHECK(client.Heartbeat().status == mmo::core::RegStatus::Ok);
+    client.Close();
+    CHECK(client.Heartbeat().status == mmo::core::RegStatus::Ok);
+    const auto heartbeats = Calls(state,ControlType::Heartbeat);
+    CHECK(heartbeats.size() == 4);
+    for (size_t index = 0; index < heartbeats.size(); ++index)
+    {
+        CHECK(heartbeats[index].peer.node == 2 && heartbeats[index].peer.boot == 200 && heartbeats[index].peer.role == ControlRole::Map);
+        ControlMessage message;
+        CHECK(DecodeControl(static_cast<uint16_t>(ControlType::Heartbeat),heartbeats[index].payload,message));
+        CHECK(std::get<mmo::services::Heartbeat>(message).counter == index + 1);
+    }
+    for (const auto& call : Calls(state,ControlType::RegisterNode)) SameIdAndPayload(registered[0],call);
+    client.Close(); daemon->Stop(); ++checks;
+}
+
+void StickyRevocationAndEpochPin(Fixtures& fixtures)
+{
+    for (const auto status : {WireStatus::Unauthorized,WireStatus::StaleEpoch})
+    {
+        auto state = std::make_shared<State>(); state->registration = status;
+        auto daemon = Daemon(fixtures,state); RegistryControlClient client(Config(fixtures,daemon->BoundPort(),200));
+        CHECK(client.Register().status == status && client.IsRefused() && !client.IsConnected());
+        { std::lock_guard<std::mutex> guard(state->mutex); state->registration = WireStatus::Ok; }
+        CHECK(client.Register().status == status);
+        CHECK(client.Heartbeat(mmo::services::Heartbeat{17,1,0,0,0,true,false}).status == status);
+        CHECK(client.Resolve(Query()).status == status);
+        CHECK(Calls(state,ControlType::RegisterNode).size() == 1);
+        daemon->Stop();
+    }
+    {
+        auto state = std::make_shared<State>(); auto daemon = Daemon(fixtures,state);
+        RegistryControlClient client(Config(fixtures,daemon->BoundPort(),201));
+        CHECK(client.Register().status == WireStatus::Ok);
+        { std::lock_guard<std::mutex> guard(state->mutex); state->heartbeat = WireStatus::Unauthorized; }
+        CHECK(client.Heartbeat().status == mmo::core::RegStatus::Refused && client.IsRefused());
+        CHECK(client.RegistrationEpoch() == 17 && client.Register().status == WireStatus::Unauthorized);
+        CHECK(Calls(state,ControlType::RegisterNode).size() == 1);
+        daemon->Stop();
+    }
+    {
+        auto state = std::make_shared<State>(); auto daemon = Daemon(fixtures,state);
+        RegistryControlClient client(Config(fixtures,daemon->BoundPort(),202));
+        CHECK(client.Register().status == WireStatus::Ok); client.Close();
+        { std::lock_guard<std::mutex> guard(state->mutex); state->epoch = 18; }
+        const auto changed = client.Register();
+        CHECK(changed.status == WireStatus::StaleEpoch && !changed.registrationEpoch);
+        CHECK(client.IsRefused() && client.RegistrationEpoch() == 17);
+        CHECK(client.Heartbeat().status == mmo::core::RegStatus::Refused);
+        daemon->Stop();
+    }
+    {
+        auto state = std::make_shared<State>(); auto daemon = Daemon(fixtures,state);
+        RegistryControlClient client(Config(fixtures,daemon->BoundPort(),203));
+        CHECK(client.Register().status == WireStatus::Ok);
+        { std::lock_guard<std::mutex> guard(state->mutex); state->resolve = WireStatus::NotOwner; }
+        CHECK(client.Resolve(Query()).status == WireStatus::NotOwner && !client.IsRefused());
+        CHECK(client.LastResolveAuthenticated());
+        { std::lock_guard<std::mutex> guard(state->mutex); state->resolve = WireStatus::StaleEpoch; }
+        CHECK(client.Resolve(Query()).status == WireStatus::StaleEpoch && client.IsRefused() && !client.IsConnected());
+        CHECK(client.Register().status == WireStatus::StaleEpoch && Calls(state,ControlType::RegisterNode).size() == 1);
+        daemon->Stop();
+    }
+    ++checks;
+}
+
+void PendingHeartbeatIsImmutable(Fixtures& fixtures)
+{
+    auto state = std::make_shared<State>(); state->retryHeartbeatOnce = true;
+    auto daemon = Daemon(fixtures,state); RegistryControlClient client(Config(fixtures,daemon->BoundPort(),301));
+    CHECK(client.Register().status == WireStatus::Ok);
+    const mmo::services::Heartbeat original{17,1,8,9,10,true,false};
+    CHECK(client.Heartbeat(original).status == WireStatus::RetryLater);
+    auto changed = original; changed.players = 42;
+    CHECK(client.Heartbeat(changed).status == WireStatus::Conflict);
+    changed = original; changed.counter = 2;
+    CHECK(client.Heartbeat(changed).status == WireStatus::Conflict);
+    changed = original; changed.registrationEpoch = 18;
+    CHECK(client.Heartbeat(changed).status == WireStatus::Conflict);
+    CHECK(Calls(state,ControlType::Heartbeat).size() == 1);
+    client.Close();
+    CHECK(client.Heartbeat(original).status == WireStatus::Ok);
+    const auto heartbeats = Calls(state,ControlType::Heartbeat);
+    CHECK(heartbeats.size() == 2); SameIdAndPayload(heartbeats[0],heartbeats[1]);
+    const auto registrations = Calls(state,ControlType::RegisterNode);
+    CHECK(registrations.size() == 2); SameIdAndPayload(registrations[0],registrations[1]);
+    CHECK(client.Heartbeat().status == mmo::core::RegStatus::Ok);
+    ControlMessage last;
+    const auto all = Calls(state,ControlType::Heartbeat);
+    CHECK(DecodeControl(static_cast<uint16_t>(ControlType::Heartbeat),all.back().payload,last));
+    CHECK(std::get<mmo::services::Heartbeat>(last).counter == 2);
+    client.Close(); daemon->Stop(); ++checks;
+}
+
+Frame Read(NodeChannel& channel,ControlType type)
+{
+    Frame frame; CHECK(channel.ReceiveFrame(frame) && frame.type == static_cast<uint16_t>(type)); return frame;
+}
+bool Reply(NodeChannel& channel,const Frame& request,const ControlMessage& message)
+{
+    return channel.SendFrame(Frame{MessageTypeOf(message),request.requestHi,request.requestLo,1,100,EncodeControl(message)});
+}
+Frame Handshake(NodeChannel& channel)
+{
+    const auto hello = Read(channel,ControlType::NodeHello);
+    CHECK(Reply(channel,hello,NodeHelloResult{WireStatus::Ok}));
+    const auto registration = Read(channel,ControlType::RegisterNode);
+    CHECK(Reply(channel,registration,RegisterNodeResult{WireStatus::Ok,17}));
+    return registration;
+}
+void LostHeartbeatReplyReplaysAcrossTlsReconnect(Fixtures& fixtures)
+{
+    auto tls = fixtures.Tls(1); tls.expectedPeerNode = 2;
+    NodeListener listener(tls); CHECK(listener.Listen()); const auto port = listener.BoundPort();
+    Frame initialRegistration,initialHeartbeat,retryRegistration,retryHeartbeat,nextHeartbeat;
+    auto server = std::async(std::launch::async,[&] {
+        {
+            auto channel = listener.Accept(); CHECK(channel);
+            initialRegistration = Handshake(*channel);
+            initialHeartbeat = Read(*channel,ControlType::Heartbeat);
+            channel->Close(); // outcome unknown: deliberately drop the response only on this own connection
+        }
+        auto channel = listener.Accept(); CHECK(channel);
+        retryRegistration = Handshake(*channel);
+        retryHeartbeat = Read(*channel,ControlType::Heartbeat);
+        CHECK(Reply(*channel,retryHeartbeat,HeartbeatResult{WireStatus::Ok}));
+        nextHeartbeat = Read(*channel,ControlType::Heartbeat);
+        CHECK(Reply(*channel,nextHeartbeat,HeartbeatResult{WireStatus::Ok}));
+    });
+    RegistryControlClient client(Config(fixtures,port,401));
+    CHECK(client.Register().status == WireStatus::Ok);
+    const mmo::services::Heartbeat value{17,9,2,3,4,true,false};
+    const auto beforeFirst = SteadyMs();
+    CHECK(client.Heartbeat(value).status == WireStatus::RetryLater && !client.IsConnected());
+    const auto afterFirst = SteadyMs();
+    CHECK(!client.LastHeartbeatFreshnessReferenceMs());
+    auto changed = value; changed.draining = true;
+    CHECK(client.Heartbeat(changed).status == WireStatus::Conflict);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    const auto retryStarted = SteadyMs();
+    const auto replayResult = client.Heartbeat();
+    CHECK(replayResult.status == mmo::core::RegStatus::Ok);
+    const auto replayReference = client.LastHeartbeatFreshnessReferenceMs();
+    CHECK(replayResult.freshnessReferenceMs == replayReference);
+    CHECK(replayReference && *replayReference >= beforeFirst && *replayReference <= afterFirst);
+    CHECK(*replayReference < retryStarted && retryStarted - *replayReference >= 100);
+    CHECK(client.Heartbeat().status == mmo::core::RegStatus::Ok);
+    client.Close(); server.get();
+    CHECK(initialRegistration.requestHi == retryRegistration.requestHi && initialRegistration.requestLo == retryRegistration.requestLo);
+    CHECK(initialRegistration.payload == retryRegistration.payload);
+    CHECK(initialHeartbeat.requestHi == retryHeartbeat.requestHi && initialHeartbeat.requestLo == retryHeartbeat.requestLo);
+    CHECK(initialHeartbeat.payload == retryHeartbeat.payload);
+    ControlMessage decoded;
+    CHECK(DecodeControl(nextHeartbeat.type,nextHeartbeat.payload,decoded));
+    CHECK(std::get<mmo::services::Heartbeat>(decoded).counter == 10);
+    CHECK(nextHeartbeat.requestLo != retryHeartbeat.requestLo); ++checks;
+}
+
+void CompletedHeartbeatReplayRetainsItsFirstOrigin(Fixtures& fixtures)
+{
+    auto tls = fixtures.Tls(1); tls.expectedPeerNode = 2;
+    NodeListener listener(tls); CHECK(listener.Listen()); const auto port = listener.BoundPort();
+    Frame first,repeated,retried,fresh;
+    auto server = std::async(std::launch::async,[&] {
+        {
+            auto channel = listener.Accept(); CHECK(channel); Handshake(*channel);
+            first = Read(*channel,ControlType::Heartbeat);
+            CHECK(Reply(*channel,first,HeartbeatResult{WireStatus::Ok}));
+            repeated = Read(*channel,ControlType::Heartbeat);
+            channel->Close(); // known counter's replay loses its response
+        }
+        auto channel = listener.Accept(); CHECK(channel); Handshake(*channel);
+        retried = Read(*channel,ControlType::Heartbeat);
+        CHECK(Reply(*channel,retried,HeartbeatResult{WireStatus::Ok}));
+        fresh = Read(*channel,ControlType::Heartbeat);
+        CHECK(Reply(*channel,fresh,HeartbeatResult{WireStatus::Ok}));
+    });
+    RegistryControlClient client(Config(fixtures,port,402));
+    CHECK(client.Register().status == WireStatus::Ok);
+    const auto firstResult = client.Heartbeat(); CHECK(firstResult.status == mmo::core::RegStatus::Ok);
+    const auto original = client.LastHeartbeatFreshnessReferenceMs(); CHECK(original);
+    CHECK(firstResult.freshnessReferenceMs == original);
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    const mmo::services::Heartbeat same{17,1,0,0,0,true,false};
+    CHECK(client.Heartbeat(same).status == WireStatus::RetryLater);
+    CHECK(client.LastHeartbeatFreshnessReferenceMs() == original);
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    const auto retryStart = SteadyMs();
+    const auto replayResult = client.Heartbeat(); CHECK(replayResult.status == mmo::core::RegStatus::Ok);
+    CHECK(replayResult.freshnessReferenceMs == original);
+    CHECK(client.LastHeartbeatFreshnessReferenceMs() == original);
+    CHECK(retryStart - *original >= 200);
+    const auto freshStarted = SteadyMs();
+    const auto freshResult = client.Heartbeat(); CHECK(freshResult.status == mmo::core::RegStatus::Ok);
+    const auto freshReference = client.LastHeartbeatFreshnessReferenceMs();
+    CHECK(freshResult.freshnessReferenceMs == freshReference);
+    CHECK(freshReference && *freshReference >= freshStarted && *freshReference > *original);
+    CHECK(client.Heartbeat(same).status == WireStatus::Conflict); // lower completed counter is never a fresh operation
+    auto changed = same; changed.counter = 2; changed.players = 1;
+    CHECK(client.Heartbeat(changed).status == WireStatus::Conflict);
+    CHECK(client.LastHeartbeatFreshnessReferenceMs() == freshReference);
+    client.Close(); server.get();
+    CHECK(first.requestHi == repeated.requestHi && first.requestLo == repeated.requestLo && first.payload == repeated.payload);
+    CHECK(first.requestHi == retried.requestHi && first.requestLo == retried.requestLo && first.payload == retried.payload);
+    CHECK(fresh.requestLo != first.requestLo);
+    ControlMessage decoded;
+    CHECK(DecodeControl(fresh.type,fresh.payload,decoded) && std::get<mmo::services::Heartbeat>(decoded).counter == 2);
+    ++checks;
+}
+
+void RegistrationOriginStartsOnlyWhenItCouldHaveBeenSent(Fixtures& fixtures)
+{
+    for (const bool registerSent : {false,true})
+    {
+        auto tls = fixtures.Tls(1); tls.expectedPeerNode = 2;
+        NodeListener listener(tls); CHECK(listener.Listen()); const auto port = listener.BoundPort();
+        Frame firstRegister,nextRegister;
+        auto server = std::async(std::launch::async,[&] {
+            {
+                auto channel = listener.Accept(); CHECK(channel);
+                const auto hello = Read(*channel,ControlType::NodeHello);
+                if (registerSent)
+                {
+                    CHECK(Reply(*channel,hello,NodeHelloResult{WireStatus::Ok}));
+                    firstRegister = Read(*channel,ControlType::RegisterNode);
+                }
+                channel->Close(); // after only Hello, or after a possibly committed Register
+            }
+            auto channel = listener.Accept(); CHECK(channel); nextRegister = Handshake(*channel);
+        });
+        RegistryControlClient client(Config(fixtures,port,registerSent ? 404 : 403));
+        const auto beforeFirst = SteadyMs();
+        const auto failed = client.RegisterWithBudget(2,200,{"127.0.0.1",9002},100,500);
+        CHECK(failed.status == mmo::core::RegStatus::RetryLater && !failed.freshnessReferenceMs);
+        const auto afterFirst = SteadyMs();
+        CHECK(!client.LastRegistrationFreshnessReferenceMs());
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        const auto retryStarted = SteadyMs();
+        const auto recovered = client.RegisterWithBudget(2,200,{"127.0.0.1",9002},100,500);
+        CHECK(recovered.status == mmo::core::RegStatus::Ok);
+        const auto reference = client.LastRegistrationFreshnessReferenceMs(); CHECK(reference);
+        CHECK(recovered.freshnessReferenceMs == reference);
+        if (registerSent)
+        {
+            CHECK(*reference >= beforeFirst && *reference <= afterFirst && *reference < retryStarted);
+        }
+        else CHECK(*reference >= retryStarted); // no earlier Register could possibly have committed
+        client.Close(); server.get();
+        if (registerSent)
+            CHECK(firstRegister.requestHi == nextRegister.requestHi && firstRegister.requestLo == nextRegister.requestLo &&
+                  firstRegister.payload == nextRegister.payload);
+    }
+    ++checks;
+}
+
+void RealHeartbeatWorkerDoesNotRefreshHealthFromDelayedReplay(Fixtures& fixtures)
+{
+    auto tls = fixtures.Tls(1); tls.expectedPeerNode = 2;
+    NodeListener listener(tls); CHECK(listener.Listen()); const auto port = listener.BoundPort();
+    std::promise<void> replaySent;
+    auto replayReady = replaySent.get_future();
+    Frame firstHeartbeat,replayedHeartbeat;
+    auto server = std::async(std::launch::async,[&] {
+        {
+            auto channel = listener.Accept(); CHECK(channel); Handshake(*channel);
+            firstHeartbeat = Read(*channel,ControlType::Heartbeat);
+            channel->Close(); // the first counter may have committed, but its response is lost
+        }
+        auto channel = listener.Accept(); CHECK(channel); Handshake(*channel);
+        replayedHeartbeat = Read(*channel,ControlType::Heartbeat);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK(Reply(*channel,replayedHeartbeat,HeartbeatResult{WireStatus::Ok}));
+        replaySent.set_value();
+        // A newly issued counter must not be acknowledged: only the OLD counter
+        // has an Ok. Receipt-time freshness would incorrectly extend health.
+        std::this_thread::sleep_for(std::chrono::milliseconds(350));
+        channel->Close();
+    });
+    auto config = Config(fixtures,port,405); config.rpcTimeoutMs = 600;
+    auto client = std::make_shared<RegistryControlClient>(config);
+    const auto registered = client->Register(2,200,{"127.0.0.1",9002},100);
+    CHECK(registered.status == mmo::core::RegStatus::Ok && registered.freshnessReferenceMs);
+    mmo::core::RegistrationHeartbeat::Config heartbeatConfig;
+    heartbeatConfig.registrar = client;
+    heartbeatConfig.intervalMs = 20;
+    heartbeatConfig.failAfterMs = 200;
+    heartbeatConfig.initialReferenceMs = registered.freshnessReferenceMs;
+    auto worker = mmo::core::RegistrationHeartbeat::Start(heartbeatConfig); CHECK(worker);
+    CHECK(replayReady.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    replayReady.get();
+    std::this_thread::sleep_for(std::chrono::milliseconds(130));
+    std::string reason;
+    CHECK(worker->ShouldFailStop(reason) && !reason.empty());
+    worker->Stop(); server.get();
+    CHECK(worker->ShouldFailStop(reason)); // a late completion cannot revive a fail-stopped worker
+    CHECK(firstHeartbeat.requestHi == replayedHeartbeat.requestHi && firstHeartbeat.requestLo == replayedHeartbeat.requestLo);
+    CHECK(firstHeartbeat.payload == replayedHeartbeat.payload);
+    client->Close(); ++checks;
+}
+
+void RealDaemonIdleClosureUsesFastHeartbeatRetry(Fixtures& fixtures)
+{
+    auto state = std::make_shared<State>();
+    // The server closes each idle TLS connection before the next normal HB.
+    // 300ms also leaves a reasonable loopback handshake budget on Windows.
+    auto daemon = Daemon(fixtures,state,300);
+    auto client = std::make_shared<RegistryControlClient>(Config(fixtures,daemon->BoundPort(),701));
+    const auto registered = client->Register(2,200,{"127.0.0.1",9002},100);
+    CHECK(registered.status == mmo::core::RegStatus::Ok && registered.freshnessReferenceMs);
+    mmo::core::RegistrationHeartbeat::Config config;
+    config.registrar = client;
+    config.intervalMs = 1000;
+    config.retryIntervalMs = 100;
+    config.failAfterMs = 4000;
+    config.initialReferenceMs = registered.freshnessReferenceMs;
+    auto worker = mmo::core::RegistrationHeartbeat::Start(config); CHECK(worker);
+    const auto deadline = Clock::now() + std::chrono::milliseconds(3000);
+    bool observedIdleBeforeHeartbeat = false;
+    std::string reason;
+    for (;;)
+    {
+        CHECK(!worker->ShouldFailStop(reason));
+        const auto heartbeats = Calls(state,ControlType::Heartbeat);
+        if (heartbeats.empty() && daemon->Stats().finished >= 1) observedIdleBeforeHeartbeat = true;
+        if (heartbeats.size() >= 2) break;
+        CHECK(Clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    // Fast retry yields counter1 at ~1.1s and counter2 at ~2.2s. Waiting the
+    // full normal interval after each closed socket would not yield counter2
+    // until ~4s, even though the larger health budget alone could hide the bug.
+    CHECK(observedIdleBeforeHeartbeat);
+    CHECK(daemon->Stats().accepted >= 3);
+    const auto registrations = Calls(state,ControlType::RegisterNode);
+    const auto heartbeats = Calls(state,ControlType::Heartbeat);
+    CHECK(registrations.size() >= 3 && heartbeats.size() >= 2);
+    for (const auto& registration : registrations) SameIdAndPayload(registrations.front(),registration);
+    uint64_t expectedCounter = 1;
+    for (const auto& heartbeat : heartbeats)
+    {
+        ControlMessage message;
+        CHECK(DecodeControl(static_cast<uint16_t>(ControlType::Heartbeat),heartbeat.payload,message));
+        CHECK(std::get<mmo::services::Heartbeat>(message).counter == expectedCounter++);
+        CHECK(heartbeat.peer.node == 2 && heartbeat.peer.boot == 200 && heartbeat.peer.role == ControlRole::Map);
+    }
+    worker->Stop(); // no concurrent client reads below
+    CHECK(!worker->ShouldFailStop(reason));
+    const auto reference = client->LastHeartbeatFreshnessReferenceMs();
+    CHECK(reference && *reference > *registered.freshnessReferenceMs && SteadyMs() - *reference < config.failAfterMs);
+    client->Close(); daemon->Stop(); ++checks;
+}
+
+void CorrelationAndMalformedProviderReplies(Fixtures& fixtures)
+{
+    for (unsigned mutation = 0; mutation < 6; ++mutation)
+    {
+        auto tls = fixtures.Tls(1); tls.expectedPeerNode = 2;
+        NodeListener listener(tls); CHECK(listener.Listen()); const auto port = listener.BoundPort();
+        auto server = std::async(std::launch::async,[&] {
+            auto channel = listener.Accept(); CHECK(channel);
+            const auto hello = Read(*channel,ControlType::NodeHello);
+            CHECK(Reply(*channel,hello,NodeHelloResult{WireStatus::Ok}));
+            const auto request = Read(*channel,ControlType::RegisterNode);
+            Frame response{static_cast<uint16_t>(ControlType::RegisterNodeResult),request.requestHi,request.requestLo,1,100,
+                EncodeControl(RegisterNodeResult{WireStatus::Ok,17})};
+            if (mutation == 0) ++response.requestHi;
+            if (mutation == 1) ++response.requestLo;
+            if (mutation == 2) { response.type = static_cast<uint16_t>(ControlType::HeartbeatResult); response.payload = EncodeControl(HeartbeatResult{}); }
+            if (mutation == 3) response.payload.pop_back();
+            if (mutation == 4) response.payload[10] = 2; // Unauthorized + forbidden success-only epoch field
+            if (mutation == 5) response.sourceNode = 3; // outbound identity is independently enforced by transport
+            const bool sent = channel->SendFrame(response);
+            CHECK(sent || mutation == 5);
+        });
+        RegistryControlClient client(Config(fixtures,port,501 + mutation));
+        CHECK(client.Register().status == WireStatus::RetryLater && !client.IsConnected() && !client.IsRefused());
+        CHECK(client.RegistrationEpoch() == 0); server.get();
+    }
+    {
+        auto tls = fixtures.Tls(1); tls.expectedPeerNode = 2;
+        NodeListener listener(tls); CHECK(listener.Listen()); const auto port = listener.BoundPort();
+        auto server = std::async(std::launch::async,[&] {
+            auto channel = listener.Accept(); CHECK(channel); Handshake(*channel);
+            const auto request = Read(*channel,ControlType::ResolveRegion);
+            CHECK(Reply(*channel,request,Route(ResolveRegion{{1,2,99}})));
+        });
+        RegistryControlClient client(Config(fixtures,port,520));
+        const auto result = client.Resolve(Query());
+        CHECK(result.status == WireStatus::RetryLater && result.region.region == 3 && !result.ownerNode);
+        CHECK(!client.LastResolveAuthenticated());
+        CHECK(!client.IsConnected() && !client.IsRefused()); server.get();
+    }
+    ++checks;
+}
+
+void WholeRpcDeadlineAndInvalidConfiguration(Fixtures& fixtures)
+{
+    auto tls = fixtures.Tls(1); tls.expectedPeerNode = 2;
+    NodeListener listener(tls); CHECK(listener.Listen()); const auto port = listener.BoundPort();
+    std::atomic<unsigned> phases{0};
+    auto server = std::async(std::launch::async,[&] {
+        auto channel = listener.Accept(); CHECK(channel);
+        const auto hello = Read(*channel,ControlType::NodeHello); phases.store(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        CHECK(Reply(*channel,hello,NodeHelloResult{WireStatus::Ok}));
+        const auto registration = Read(*channel,ControlType::RegisterNode); phases.store(2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        static_cast<void>(Reply(*channel,registration,RegisterNodeResult{WireStatus::Ok,17}));
+    });
+    RegistryControlClient client(Config(fixtures,port,601));
+    const auto began = Clock::now();
+    CHECK(client.RegisterWithBudget(2,200,{"127.0.0.1",9002},100,160).status == mmo::core::RegStatus::RetryLater);
+    const auto elapsed = Clock::now() - began;
+    CHECK(elapsed >= std::chrono::milliseconds(120) && elapsed < std::chrono::milliseconds(350));
+    CHECK(!client.IsConnected() && !client.IsRefused()); server.get(); CHECK(phases.load() == 2);
+    auto state = std::make_shared<State>(); auto daemon = Daemon(fixtures,state);
+    RegistryControlClient expired(Config(fixtures,daemon->BoundPort(),602));
+    CHECK(expired.Register(Clock::now() - std::chrono::milliseconds(1)).status == WireStatus::RetryLater);
+    CHECK(expired.RegisterWithBudget(2,200,{"127.0.0.1",9002},100,0).status == mmo::core::RegStatus::RetryLater);
+    CHECK(!expired.LastRegistrationFreshnessReferenceMs());
+    CHECK(Calls(state,ControlType::RegisterNode).empty() && !expired.IsConnected());
+    for (unsigned mutation = 0; mutation < 8; ++mutation)
+    {
+        auto config = Config(fixtures,daemon->BoundPort(),603);
+        switch (mutation)
+        {
+        case 0: config.requestNamespaceHi = 0; break; case 1: config.rpcTimeoutMs = 0; break;
+        case 2: config.rpcTimeoutMs = 60001; break; case 3: config.tls.expectedPeerNode = 0; break;
+        case 4: config.port = 0; break; case 5: config.numericAddress = "localhost"; break;
+        case 6: config.tls.localBoot = 0; break; case 7: config.registration.capacity = 0; break;
+        }
+        bool rejected = false;
+        try { static_cast<void>(RegistryControlClient(config)); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        CHECK(rejected);
+    }
+    daemon->Stop(); ++checks;
+}
+} // namespace
+
+int main()
+{
+    try
+    {
+        Fixtures fixtures;
+        PersistentFlowAndCoreAdapter(fixtures);
+        StickyRevocationAndEpochPin(fixtures);
+        PendingHeartbeatIsImmutable(fixtures);
+        LostHeartbeatReplyReplaysAcrossTlsReconnect(fixtures);
+        CompletedHeartbeatReplayRetainsItsFirstOrigin(fixtures);
+        RegistrationOriginStartsOnlyWhenItCouldHaveBeenSent(fixtures);
+        RealHeartbeatWorkerDoesNotRefreshHealthFromDelayedReplay(fixtures);
+        RealDaemonIdleClosureUsesFastHeartbeatRetry(fixtures);
+        CorrelationAndMalformedProviderReplies(fixtures);
+        WholeRpcDeadlineAndInvalidConfiguration(fixtures);
+        std::printf("registry_control_client_tests: %u scenario groups passed (actual mTLS/daemon, mock authority; no DB/HA)\n",checks);
+        return 0;
+    }
+    catch (const std::exception& error)
+    {
+        std::fprintf(stderr,"registry_control_client_tests: %s\n",error.what());
+        return 1;
+    }
+}

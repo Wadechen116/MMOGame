@@ -1,0 +1,10 @@
+# Sample portal table for the two-map portal E2E (map 1 <-> map 2), world 1.
+# Format: portal <id> <srcMap> <x0> <y0> <x1> <y1> -> <world> <map> <region> <tx> <ty> [minLevel]
+# Map size assumed 1000x1000 (--map-size 1000). Target spawns lie outside every portal rect.
+# Region id is 1 on every map (WorldAuthority kRegionId: whole map = one region; RegionKey includes the map).
+# Gateway: --allow-region 1:1:1 and 1:2:1.
+
+# Map 1 east gate -> map 2 west side
+portal 101 1 900 500 908 508 -> 1 2 1 120 504
+# Map 2 west gate -> map 1 east side
+portal 201 2 90 500 98 508 -> 1 1 1 880 504

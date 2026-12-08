@@ -378,6 +378,83 @@ static void TestOutboundBudgetAndManagerLifetime()
     std::puts("PASS transport outbound allocation cap and session use after manager destruction");
 }
 
+static void TestMovedOutput()
+{
+    AsioNetworkManager::Config config;
+    config.maxQueuedSendBytes = 4096;
+    AsioNetworkManager manager(config);
+    CHECK(manager.Initialize(0));
+    Session session;
+    int disconnects = 0;
+    manager.onConnect = [&](Session s) { session = std::move(s); };
+    manager.onDisconnect = [&](Session) { ++disconnects; };
+    Client client(manager.BoundPort());
+    PumpUntil(manager, [&] { return bool(session); });
+    const auto ingress = session->GetIngressSecurity();
+    std::vector<char> empty;
+    empty.reserve(128);
+    const auto* emptyStorage = empty.data();
+    const auto emptyCapacity = empty.capacity();
+    session->QueueSend(std::move(empty));
+    CHECK(empty.empty() && empty.data() == emptyStorage && empty.capacity() == emptyCapacity);
+    CHECK(session->IsLive() && session->QueuedSendBytes() == 0);
+
+    std::vector<char> expected;
+    for (int index = 0; index < 16; ++index)
+    {
+        std::vector<char> bytes(73, static_cast<char>(index));
+        expected.insert(expected.end(), bytes.begin(), bytes.end());
+        if (index % 2) session->QueueSend(bytes.data(), bytes.size());
+        else
+        {
+            session->QueueSend(std::move(bytes));
+            CHECK(bytes.empty() && bytes.capacity() == 0);
+        }
+    }
+    std::vector<char> received;
+    // IO must wake and send without another owner-thread Update.
+    WaitWithoutUpdate([&] { client.ReadAvailable(received); return received.size() == expected.size(); });
+    CHECK(received == expected);
+    WaitWithoutUpdate([&] { return session->QueuedSendBytes() == 0; });
+    auto exact = std::vector<char>(config.maxQueuedSendBytes, 'm');
+    exact.resize(1); // Spare capacity remains charged until completion.
+    expected = exact;
+    session->QueueSend(std::move(exact));
+    CHECK(exact.empty() && exact.capacity() == 0);
+    received.clear();
+    WaitWithoutUpdate([&] { client.ReadAvailable(received); return received.size() == expected.size(); });
+    CHECK(received == expected && session->GetIngressSecurity() == ingress);
+    WaitWithoutUpdate([&] { return session->QueuedSendBytes() == 0; });
+
+    std::vector<char> rejected(config.maxQueuedSendBytes + 1, 'r');
+    rejected.resize(1); // A tiny payload cannot bypass retained-allocation caps.
+    const auto* rejectedStorage = rejected.data();
+    session->QueueSend(std::move(rejected));
+    CHECK(rejected.data() == rejectedStorage && rejected.size() == 1);
+    CHECK(std::all_of(rejected.begin(), rejected.end(), [](char value) { return value == 'r'; }));
+    CHECK(!session->IsLive() && session->QueuedSendBytes() == 0);
+    PumpUntil(manager, [&] { return disconnects == 1; });
+    manager.Shutdown();
+    session->QueueSend(std::move(rejected));
+    CHECK(rejected.data() == rejectedStorage && rejected.size() == 1);
+    CHECK(session->QueuedSendBytes() == 0);
+
+    // Shutdown drains an accepted allocation whether pending or in async_write.
+    AsioNetworkManager pending;
+    CHECK(pending.Initialize(0));
+    Session held;
+    pending.onConnect = [&](Session s) { held = std::move(s); };
+    Client unread(pending.BoundPort());
+    PumpUntil(pending, [&] { return bool(held); });
+    std::vector<char> bulk(NetworkPolicy::MaxQueuedSendBytes, 'q');
+    bulk.resize(1);
+    held->QueueSend(std::move(bulk));
+    CHECK(bulk.empty() && bulk.capacity() == 0);
+    pending.Shutdown();
+    CHECK(!held->IsLive() && held->QueuedSendBytes() == 0);
+    std::puts("PASS transport moved allocations, mixed FIFO bytes, IO wake, bounds and shutdown");
+}
+
 static void TestDeadlines()
 {
     for (int mode = 0; mode < 3; ++mode)
@@ -491,6 +568,7 @@ int main()
         TestDataBeforeFin();
         TestInboundBudgets();
         TestOutboundBudgetAndManagerLifetime();
+        TestMovedOutput();
         TestDeadlines();
         TestWakeups();
     }

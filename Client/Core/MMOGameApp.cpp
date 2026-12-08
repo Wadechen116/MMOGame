@@ -122,7 +122,52 @@ void CMMOGameApp::SetupNetworkHandlers()
         {
         case PacketType::S2C_CharacterCreated:
         {
-            GameState::GetInstance().characterCreated = true;
+            if (size != sizeof(S2C_CharacterCreated)) break;
+            state.characterCreated = true;
+            state.socialReady = false; state.socialWorld = state.socialCharacter = 0;
+            const C2S_SocialCapabilities capability{1};
+            const PacketHeader header{PacketType::C2S_SocialCapabilities,sizeof capability};
+            char bytes[sizeof header+sizeof capability];
+            memcpy(bytes,&header,sizeof header); memcpy(bytes+sizeof header,&capability,sizeof capability);
+            NetworkClient::GetInstance().Send(bytes,sizeof bytes);
+            break;
+        }
+
+        case PacketType::S2C_SocialReady:
+        {
+            if (size != sizeof(S2C_SocialReady)) break;
+            S2C_SocialReady ready{}; memcpy(&ready,data,sizeof ready);
+            if (!SocialPlayerRules::Valid(ready)) break;
+            state.socialReady = ready.version == 1;
+            state.socialWorld = ready.world; state.socialCharacter = ready.character;
+            break;
+        }
+
+        case PacketType::S2C_SocialDelivery:
+        {
+            if (size != sizeof(S2C_SocialDelivery) || !state.socialReady) break;
+            S2C_SocialDelivery delivery{}; memcpy(&delivery,data,sizeof delivery);
+            if (delivery.world != state.socialWorld || delivery.recipientCharacter != state.socialCharacter) break;
+            const auto observation = state.socialInbox.Inspect(delivery);
+            if (observation == SocialInbox::Observation::Invalid || observation == SocialInbox::Observation::Conflict) break;
+            if (observation == SocialInbox::Observation::New)
+            {
+                const int count = MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,delivery.text,delivery.textLength,nullptr,0);
+                if (count <= 0) break;
+                CString message;
+                auto* text = message.GetBuffer(count);
+                const int converted = MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,delivery.text,delivery.textLength,text,count);
+                message.ReleaseBuffer(converted > 0 ? converted : 0);
+                if (converted != count) break;
+                state.AddChatMessage(delivery.scope == 1 ? ChatChannel::Whisper : ChatChannel::Guild,
+                    0,CString(delivery.senderName),message);
+            }
+            if (!state.socialInbox.RememberDisplayed(delivery)) break;
+            const C2S_SocialReceipt receipt{delivery.world,delivery.recipientCharacter,delivery.serverHi,delivery.serverLo,delivery.recipientSeq};
+            const PacketHeader header{PacketType::C2S_SocialReceipt,sizeof receipt};
+            char bytes[sizeof header+sizeof receipt];
+            memcpy(bytes,&header,sizeof header); memcpy(bytes+sizeof header,&receipt,sizeof receipt);
+            NetworkClient::GetInstance().Send(bytes,sizeof bytes);
             break;
         }
 
@@ -471,6 +516,8 @@ void CMMOGameApp::SetupNetworkHandlers()
     NetworkClient::GetInstance().onDisconnect = []() {
         GameState::GetInstance().isLoggedIn = false;
         GameState::GetInstance().isInGame = false;
+        GameState::GetInstance().socialReady = false;
+        GameState::GetInstance().socialWorld = GameState::GetInstance().socialCharacter = 0;
         AfxMessageBox(_T("Disconnected from server"));
     };
 }

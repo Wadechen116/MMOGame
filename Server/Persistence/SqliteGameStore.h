@@ -16,6 +16,7 @@ public:
     Result<AccountId> CreateAccount(const std::string& u, const std::string& p) override { return accounts_.Create(u, p); }
     Result<AccountId> VerifyLogin(const std::string& u, const std::string& p) override { return accounts_.VerifyLogin(u, p); }
     Result<CharacterId> CreateCharacter(AccountId a, const std::string& n, int32_t c) override { return chars_.Create(a, n, c); }
+    Result<CharacterId> CreateCharacterAs(AccountId a, const std::string& n, int32_t c, const store::NodeIdentity& creator) override;
     Result<std::vector<CharacterRecord>> ListCharacters(AccountId a) override { return chars_.ListByAccount(a); }
     Result<CharacterRecord> LoadCharacter(CharacterId id) override { return chars_.Load(id); }
     Result<Unit> SaveCharacter(const CharacterRecord& r) override { return chars_.Save(r); }
@@ -28,8 +29,44 @@ public:
     Result<Unit> TransferGuildLeader(GuildId g, CharacterId m) override { return guilds_.TransferLeader(g, m); }
     Result<GuildRecord> LoadGuild(GuildId g) override { return guilds_.Load(g); }
     Result<GuildId> FindGuildByCharacter(CharacterId c) override { return guilds_.FindByCharacter(c); }
+    // Read-only directory: plain SELECTs (name uses the characters.name UNIQUE COLLATE NOCASE index).
+    Result<CharacterIdLookup> LookupCharacterIdByName(const std::string& name) override;
+    Result<std::vector<CharacterNameEntry>> LookupCharacterNames(const std::vector<CharacterId>& ids) override;
+    Result<AppliedOpLookup> LookupAppliedOp(CharacterId characterId, uint64_t opId) override;
+
+    // Character leases: every lease operation and fenced save is one top-level BEGIN IMMEDIATE transaction (one
+    // writer per file), so the lease row, the DB clock and the write are judged together. Refuses to nest (Io).
+    Result<CharacterLease> AcquireCharacterLease(CharacterId id, const store::NodeIdentity& owner, uint32_t ttlMs) override;
+    Result<CharacterLease> RenewCharacterLease(const CharacterFence& f, uint32_t ttlMs) override;
+    Result<Unit> ReleaseCharacterLease(const CharacterFence& f) override;
+    Result<Unit> SaveCharacter(const CharacterRecord& rec, const CharacterFence& f) override;
+    Result<GuildId> SaveCharacterAndCreateGuild(const CharacterRecord& rec, const std::string& guildName,
+                                                const CharacterFence& f) override;
+    Result<Unit> AddGuildMember(GuildId g, CharacterId m, size_t max, const CharacterFence& f) override;
+    Result<Unit> RemoveGuildMember(GuildId g, CharacterId m, const CharacterFence& f) override;
+    Result<Unit> SetGuildRank(GuildId g, CharacterId m, GuildRank r, const CharacterFence& f) override;
+    Result<Unit> TransferGuildLeader(GuildId g, CharacterId m, const CharacterFence& f) override;
+
+    // Registration enforcement (RegistrationRules.h; default OFF = standalone). When ON, Acquire/RenewCharacterLease
+    // first require the owner boot to be the active registration of an enabled Map node; otherwise Unregistered.
+    void SetRequireRegistration(bool on) { requireRegistration_ = on; }
+
+    Result<Unit> TransferCharacterMap(const CharacterRecord& rec, const CharacterFence& f, uint32_t targetMap, float x,
+                                      float y) override;
+    // Map-transfer handoff tickets (schema v12): one BEGIN IMMEDIATE transaction each (GameStore.h).
+    Result<Unit> IssueTransferTicket(const CharacterRecord& rec, const CharacterFence& f, const TransferTicketIssue& t) override;
+    Result<TransferReceipt> LookupTransferReceipt(const TransferId& transferId) override;
+    Result<TransferClaimResult> ClaimTransferTicket(const TransferClaim& c, const store::NodeIdentity& owner,
+                                                    uint32_t leaseTtlMs) override;
+    Result<Unit> FinalizeTransferClaim(const TransferId& transferId, const TransferAttempt& clientAttempt,
+                                       const CharacterFence& f) override;
+    Result<size_t> PurgeTransferTickets(size_t limit) override;
+    OpApplied LastOpApplied() const override { return lastOp_; }
+    bool ArmNextOp(const CharacterOp& op) override { armed_ = op; return true; }
 
     Database& Db() { return *db_; }  // tests only
+    // Tests only: the next n fenced writes that COMMIT successfully report Io anyway (a lost COMMIT reply).
+    void DropCommitRepliesForTest(int n) { dropReplies_ = n; }
 
 private:
     SqliteGameStore(std::unique_ptr<Database> db, uint32_t kdf)
@@ -38,6 +75,14 @@ private:
     AccountRepo accounts_;  // caches the dummy hash for login timing
     CharacterRepo chars_;
     GuildRepo guilds_;
+    bool requireRegistration_ = false;
+    OpApplied lastOp_;
+    int dropReplies_ = 0;
+    CharacterOp armed_, curOp_;  // armed_: ArmNextOp; curOp_: op of the fenced write in progress
+    Result<Unit> TransferIn(const CharacterRecord& rec, const CharacterFence& f, uint32_t targetMap, float x, float y,
+                            const TransferTicketIssue* ticket);
+    void TakeOp() { lastOp_ = {}; curOp_ = armed_; armed_ = {}; }
+    bool DropReplyForTest() { return dropReplies_ > 0 && dropReplies_-- > 0; }
 };
 
 } // namespace mmo::persist

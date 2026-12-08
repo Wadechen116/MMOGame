@@ -2,6 +2,7 @@
 
 #include "NodeChannel.h"
 #include "RegistrySession.h"
+#include <atomic>
 
 namespace mmo::services {
 
@@ -14,7 +15,7 @@ struct RegistryConnectionConfig {
 
 enum class RegistryConnectionFinish {
     InvalidConfig, RequestLimit, AuthorizationDenied, ProtocolError,
-    PeerIdentity, SessionClosed, ReceiveFailed, SendFailed
+    PeerIdentity, SessionClosed, ReceiveFailed, SendFailed, StopRequested
 };
 
 struct RegistryConnectionResult {
@@ -30,7 +31,13 @@ struct RegistryConnectionResult {
 // their final session reply before closing when a valid reply is available.
 // RetryLater and ordinary business refusals may be retried within maxRequests.
 // Backend lifetime must cover the call. This is not a durable Registry provider.
+// initialFrame may only be a frame already received from this same channel by
+// the trusted acceptor. Its source must equal the certificate-selected PeerNode
+// and the pinned PeerBoot; it is dispatched exactly once and counts as a request.
+// The optional stop flag is observed between bounded I/O/provider operations.
 RegistryConnectionResult RunRegistryConnection(NodeChannel& channel,
-    const RegistryConnectionConfig& config, IRegistryBackend* backend);
+    const RegistryConnectionConfig& config, IRegistryBackend* backend,
+    std::optional<Frame> initialFrame = std::nullopt,
+    const std::atomic<bool>* stopRequested = nullptr);
 
 } // namespace mmo::services

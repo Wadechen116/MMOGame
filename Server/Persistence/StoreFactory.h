@@ -5,6 +5,7 @@
 // Unknown scheme or a backend not compiled in -> nullptr with an error (never a silent fallback).
 #include "GameStore.h"
 #include "IWorldStore.h"
+#include "SocialStore.h"
 
 #include <cctype>
 #include <memory>
@@ -38,9 +39,37 @@ inline BackendUrl ParseBackendUrl(const std::string& url)
 bool ConninfoHasPassword(const std::string& conninfo);
 std::string RedactConninfo(const std::string& conninfo);
 
+// Options shared by the game store and the world store of one process (Backends.h passes the SAME value to both).
+struct StoreOptions {
+    // Registration enforcement (RegistrationRules.h): region and character lease Acquire/Renew require the caller's
+    // boot to be the active registration of an enabled Map node. OFF = standalone (no Registry).
+    bool requireRegistration = false;
+};
+
+// Old overloads: StoreOptions{} (enforcement OFF).
 std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, std::string& error);
+std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, const StoreOptions& options, std::string& error);
 // Game data (accounts/characters/guilds) on the same url rules: SqliteGameStore or PgGameStore.
 // kdfIterations: PBKDF2 work factor for new/rehashed passwords.
 std::unique_ptr<persist::IGameStore> OpenGameStore(const std::string& url, uint32_t kdfIterations, std::string& error);
+std::unique_ptr<persist::IGameStore> OpenGameStore(const std::string& url, uint32_t kdfIterations, const StoreOptions& options,
+                                                   std::string& error);
+
+// Durable SocialStore (SocialStore.h) on the same url rules: SqliteSocialStore or PgSocialStore (bounded conninfo).
+// config.requireRegistration is taken from options (production: ON). Invalid config (social::Validate) -> nullptr.
+std::unique_ptr<social::ISocialStore> OpenSocialStore(const std::string& url, const social::SocialConfig& config,
+                                                      const StoreOptions& options, std::string& error);
+
+// Ready-proof publication of a registered Map (path A): the Map writes its region ready proof directly through the
+// DAL, validated by the shared Registry engine (RegistryCore PublishReadyProof) on the SAME url. Deliberately exposes
+// nothing else of the Registry (no policy / admission calls from a Map). One instance = one connection = one thread.
+class IReadyProofPublisher {
+public:
+    virtual ~IReadyProofPublisher() = default;
+    // Errors as RegistryEngine::PublishReadyProof: NotOwner / StaleEpoch definitive, ExpiredLease / Conflict
+    // (recovery barrier) / Io retryable.
+    virtual WErr PublishReadyProof(const Fence& f, uint64_t registrationEpoch, uint64_t replayedThrough, uint32_t ttlMs) = 0;
+};
+std::unique_ptr<IReadyProofPublisher> OpenReadyProofPublisher(const std::string& url, std::string& error);
 
 } // namespace mmo::store

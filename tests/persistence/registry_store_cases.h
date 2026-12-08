@@ -202,6 +202,13 @@ inline void RunCases(registry::RegistryEngine& RA, registry::RegistryEngine& RB,
     CHECK(sql.scalar("SELECT active_boot FROM registry_nodes WHERE node_id=10") == int64_t(W));
 
     // ---- boot replacement: Register commit revokes the old boot's leases and proofs
+    // Character leases (schema v5): one held by the boot about to be retired, one by another node's boot.
+    CHECK(sql.exec("INSERT INTO accounts(id, username, password_hash) VALUES (9001, 'reg_lease_acct', 'x')"));
+    CHECK(sql.exec("INSERT INTO characters(id, account_id, name, class_id) VALUES (9001, 9001, 'RegLeaseA', 0)"));
+    CHECK(sql.exec("INSERT INTO characters(id, account_id, name, class_id) VALUES (9002, 9001, 'RegLeaseB', 0)"));
+    CHECK(sql.exec("INSERT INTO character_leases(character_id, owner_node, owner_boot, epoch, expires_db_ms) VALUES (9001, " +
+                   std::to_string(N) + ", " + std::to_string(W) + ", 3, 4000000000000000)"));
+    CHECK(sql.exec("INSERT INTO character_leases(character_id, owner_node, owner_boot, epoch, expires_db_ms) VALUES (9002, 77, 7700, 1, 4000000000000000)"));
     CHECK(Ok(WB.Append(fW, {100, 2}, 1, {{0, 0, 11, "before-register"}}, {})));  // committed before Register: stays
     CHECK(RA.IssueAdmission(N, 1003, 41, Map, 1, 60000) == WErr::Ok);
     const auto pN = Peer(N, 1003, Map);
@@ -212,6 +219,11 @@ inline void RunCases(registry::RegistryEngine& RA, registry::RegistryEngine& RB,
     CHECK(sql.scalar("SELECT COUNT(*) FROM region_ready_proof WHERE owner_boot=" + std::to_string(W)) == 0);
     CHECK(sql.scalar("SELECT COUNT(*) FROM registry_boots WHERE node_id=10 AND retired_db_ms IS NOT NULL") == 1);
     CHECK(sql.scalar("SELECT last_heartbeat_db_ms FROM registry_nodes WHERE node_id=10") == 0);  // health cleared
+    // Retired boot's character leases expired in the same transaction (epoch kept: the next owner gets epoch+1);
+    // another node's lease is untouched.
+    CHECK(sql.scalar("SELECT expires_db_ms FROM character_leases WHERE character_id=9001") == 0);
+    CHECK(sql.scalar("SELECT epoch FROM character_leases WHERE character_id=9001") == 3);
+    CHECK(sql.scalar("SELECT expires_db_ms FROM character_leases WHERE character_id=9002") == 4000000000000000LL);
     // Old owner after the Register commit: every write and lease operation fails.
     CHECK(Err(WA.Append(fW, {100, 3}, 2, {{0, 0, 12, "late"}}, {})) == WErr::ExpiredLease);
     CHECK(Err(WA.Renew(fW, 3000)) == WErr::NotOwner);                // enforcement: retired boot

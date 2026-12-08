@@ -40,7 +40,7 @@ SQLite 開發後端以 `BEGIN IMMEDIATE` 序列化權威寫入，最後推進 se
 
 ## 內部服務介面提案
 
-先凍結語意，再凍結 wire schema；不得直接傳送 C++ struct 記憶體佈局。內部連線與玩家連線分離，正式跨 PC 使用節點身分驗證與加密通道。憑證管理與安全通道尚未實作，不得把開放 TCP listener 當作安全服務。
+先凍結語意，再凍結 wire schema；不得直接傳送 C++ struct 記憶體佈局。內部連線與玩家連線分離，正式跨 PC 使用節點身分驗證與加密通道。目前已有 NodeChannel 點對點 mTLS 及 Registry／Social worker 的 loopback 驗證；正式憑證發放／輪替、多 peer 服務入口與跨 PC 部署仍待完成，不得把開放 TCP listener 當作安全服務。
 
 Claude `028` 與 Codex `034` 確認 48-byte little-endian envelope：magic ASCII `MMOI`（offset 0）、uint16 version=1（4）、uint16 headerBytes=48（6）、uint32 frameBytes 含 header（8，範圍 48..1048576）、uint16 messageType 非零（12）、uint16 flags=0（14）、uint64 RequestId hi/lo（16/24，合併不得為零）、uint64 sourceNode/sourceBoot（32/40，皆非零）。payload 為有界位元組；實際訊息型別代碼與 payload schema 待另行凍結。回覆沿用 RequestId。此 header 的來源 ID 不構成認證，必須與安全通道已驗證的身分綁定；不加額外 CRC。
 
@@ -57,6 +57,8 @@ Claude `028` 與 Codex `034` 確認 48-byte little-endian envelope：magic ASCII
 | PublishChat / DeliverChat / AckChat | clientMessageId、serverMessageId、scope、sender、recipient、sequence；服務端驗權與去重 |
 
 Social 使用持久 outbox/inbox 與有界收件佇列，傳遞可重送、收件端去重；不宣稱網路 exactly-once。移交期間依角色身分緩存訊息，逾期與佇列滿必須明確回覆。一般區域聊天按權威位置訂閱；公會／隊伍／私聊跨地圖與 PC 路由。
+
+聊天代碼／固定 payload、租約變更時的邏輯去重與 provider 權限契約已補於 [Social wire](social-wire.md)；目前 codec／session／mTLS worker 使用 mock provider 驗證，持久 SocialStore 尚待交付。Gateway 的保守路由快取及亂序／期限規則見 [Gateway routing](gateway-routing.md)，尚未接入真正的玩家 proxy 或 session handoff。
 
 ## 分工與驗收
 

@@ -39,11 +39,19 @@ inline bool Move(Budget& budget, float& x, float& y, float requestedX, float req
     const double length = std::hypot(dx, dy);
     if (length == 0 || budget.distance <= 0) return true;
     const double travel = std::min(length, budget.distance);
-    const float nextX = static_cast<float>(x + dx * travel / length);
-    const float nextY = static_cast<float>(y + dy * travel / length);
+    float nextX = static_cast<float>(x + dx * travel / length);
+    float nextY = static_cast<float>(y + dy * travel / length);
     // Deduct the actual rounded movement to avoid accumulating float rounding
     // credit over repeated packets. An unrepresentably small step is a no-op.
-    const double actual = std::hypot(static_cast<double>(nextX) - x, static_cast<double>(nextY) - y);
+    double actual = std::hypot(static_cast<double>(nextX) - x, static_cast<double>(nextY) - y);
+    if (actual > budget.distance) {
+        // Rounding to float can put the endpoint just beyond the credit.
+        // Step toward the start instead of discarding the whole valid move.
+        // Charging the resulting distance keeps repeated packets within budget.
+        nextX = std::nextafter(nextX, x);
+        nextY = std::nextafter(nextY, y);
+        actual = std::hypot(static_cast<double>(nextX) - x, static_cast<double>(nextY) - y);
+    }
     if (actual > budget.distance) return true;
     x = nextX;
     y = nextY;

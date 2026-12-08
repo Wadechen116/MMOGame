@@ -334,6 +334,52 @@ void MalformedExceptionsAndTimeout(Fixtures& fixtures)
     }
 }
 
+void FirstFrameHandoffAndStop(Fixtures& fixtures)
+{
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        std::atomic<bool> stop{mode == 1};
+        struct StoppingBackend : Backend {
+            std::atomic<bool>& stop;
+            bool stopAfterRegister;
+            StoppingBackend(std::atomic<bool>& flag, bool after) : stop(flag), stopAfterRegister(after) {}
+            RegisterNodeResult Register(const AuthenticatedPeer& peer, const RegistryRequestId& id,
+                                       const RegisterNode& value) override {
+                auto result = Backend::Register(peer, id, value);
+                if (stopAfterRegister) stop.store(true);
+                return result;
+            }
+        } backend(stop, mode == 3);
+        NodeListener listener(fixtures.Tls(1));
+        CHECK(listener.Listen());
+        const auto port = listener.BoundPort();
+        auto server = std::async(std::launch::async, [&] {
+            auto channel = listener.Accept();
+            CHECK(channel && channel->PeerNode() == 2 && channel->PeerBoot() == 0);
+            Frame initial;
+            CHECK(channel->ReceiveFrame(initial));
+            CHECK(channel->PeerNode() == 2 && channel->PeerBoot() == 200);
+            if (mode == 2) initial.sourceBoot = 201; // Trusted handoff must not cross identities.
+            return RunRegistryConnection(*channel, Config(mode == 3 ? 8 : 2), &backend,
+                                         std::move(initial), &stop);
+        });
+        auto client = NodeChannel::Connect(fixtures.Tls(2), "127.0.0.1", port);
+        CHECK(client);
+        if (mode == 0 || mode == 3) {
+            CHECK(Exchange<NodeHelloResult>(*client, NodeHello{ControlRole::Map}, 1).status == WireStatus::Ok);
+            CHECK(Exchange<RegisterNodeResult>(*client, Registration(), 2).registrationEpoch == uint64_t{17});
+        } else CHECK(client->SendFrame(Request(NodeHello{ControlRole::Map}, 1)));
+        NoMoreReplies(*client);
+        const auto result = server.get();
+        if (mode == 0 || mode == 3) {
+            CHECK(result.received == 2 && result.dispatched == 2 && result.replies == 2 && backend.registers == 1);
+            CHECK(result.finish == (mode == 3 ? RegistryConnectionFinish::StopRequested : RegistryConnectionFinish::RequestLimit));
+        } else {
+            CHECK(result.received == 0 && result.dispatched == 0 && result.replies == 0 && backend.registers == 0);
+            CHECK(result.finish == (mode == 1 ? RegistryConnectionFinish::StopRequested : RegistryConnectionFinish::PeerIdentity));
+        }
+    }
+}
+
 #ifdef MMO_TEST_REGISTRY_STORAGE
 // Each worker constructs and destroys its own persistent provider/connection on
 // that worker. The calling thread owns a separate trusted deployment connection.
@@ -473,6 +519,7 @@ int main()
         SuccessfulFlowAndLimit(fixtures);
         RejectionAndRevocation(fixtures);
         MalformedExceptionsAndTimeout(fixtures);
+        FirstFrameHandoffAndStop(fixtures);
         std::puts("registry_connection_tests: PASS actual loopback mTLS/session integration (mock provider; no DB/HA)");
 #ifdef MMO_TEST_REGISTRY_STORAGE
         PersistentSqliteRevocationAndRecovery(fixtures);

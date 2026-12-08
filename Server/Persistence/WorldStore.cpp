@@ -2,6 +2,7 @@
 // their authoritative transactions; every write re-checks the lease inside the transaction.
 #include "WorldStore.h"
 #include "WorldStoreCommon.h"
+#include "RegistrationRules.h"
 
 #include "sqlite3.h"
 
@@ -25,6 +26,9 @@ const char* ToString(WErr e)
     case WErr::InventoryFull: return "InventoryFull";
     case WErr::LeaseHeld: return "LeaseHeld";
     case WErr::Io: return "Io";
+    case WErr::ActorNotOwner: return "ActorNotOwner";
+    case WErr::ActorLeaseExpired: return "ActorLeaseExpired";
+    case WErr::ActorVersionMismatch: return "ActorVersionMismatch";
     }
     return "Unknown";
 }
@@ -41,10 +45,13 @@ public:
     Q& operator=(const Q&) = delete;
     bool ok() const { return s_ != nullptr; }
     Q& B(int i, int64_t v) { sqlite3_bind_int64(s_, i, v); return *this; }
+    Q& D(int i, double v) { sqlite3_bind_double(s_, i, v); return *this; }
+    double F(int c) const { return sqlite3_column_double(s_, c); }
     Q& Blob(int i, const std::string& v) { sqlite3_bind_blob(s_, i, v.data(), int(v.size()), SQLITE_TRANSIENT); return *this; }
     int Step() { return s_ ? sqlite3_step(s_) : SQLITE_ERROR; }
     void Reset() { sqlite3_reset(s_); sqlite3_clear_bindings(s_); }
     int64_t I(int c) const { return sqlite3_column_int64(s_, c); }
+    bool Null(int c) const { return sqlite3_column_type(s_, c) == SQLITE_NULL; }
     std::string Bytes(int c) const
     {
         auto* p = static_cast<const char*>(sqlite3_column_blob(s_, c));
@@ -135,7 +142,11 @@ WErr AdvanceSeq(sqlite3* db, const Fence& f, uint64_t expectedSeq, uint64_t seq)
     q.B(1, S(f.region.world)).B(2, S(f.region.map)).B(3, S(f.region.region)).B(4, S(seq)).B(5, S(f.owner.node))
         .B(6, S(f.owner.boot)).B(7, S(f.epoch)).B(8, S(expectedSeq));
     if (q.Step() != SQLITE_DONE) return WErr::Io;
-    return sqlite3_changes(db) == 1 ? WErr::Ok : WErr::ExpiredLease;
+    if (sqlite3_changes(db) != 1) return WErr::ExpiredLease;
+    // Trigger work runs after the conditional predicate too. A separate read
+    // obtains a fresh clock after that work rather than accepting an expired write.
+    RegionRow finalRow;
+    return CheckFence(db, f, seq, finalRow);
 }
 
 // Step result of a single-row lookup: ROW -> Ok, DONE -> NotFound, anything else -> Io (outcome unknown, retry).
@@ -180,22 +191,70 @@ WErr IdInUse(sqlite3* db, uint64_t world, uint64_t id, bool& used)
     return WErr::Ok;
 }
 
-// Distributed enforcement: caller boot must be the active registration of an enabled Map node. Runs first in the
-// write transaction (lock order registry_nodes -> world_regions; BEGIN IMMEDIATE already excludes Register).
+// Distributed enforcement (RegistrationRules.h): caller boot must be the active registration of an enabled Map node.
+// Runs first in the write transaction (lock order registry_nodes -> world_regions; BEGIN IMMEDIATE already
+// excludes Register).
 WErr CheckRegistration(sqlite3* db, const NodeIdentity& who)
 {
-    Q q(db, "SELECT n.active_boot, n.role, n.registration_epoch, p.enabled, p.authorized_role FROM registry_nodes n"
-            " JOIN registry_node_policy p ON p.node_id = n.node_id WHERE n.node_id=?1");
+    switch (registration::CheckSqlite(db, who)) {
+    case registration::Check::Ok: return WErr::Ok;
+    case registration::Check::Refused: return WErr::NotOwner;
+    case registration::Check::Io: break;
+    }
+    return WErr::Io;
+}
+
+// Actor fence (character lease) with a fresh DB clock. Lock order: the caller already read the characters row in
+// this BEGIN IMMEDIATE transaction; the lease row comes after it. Empty fence (fixture mode) -> Ok.
+WErr CheckActorIn(sqlite3* db, const ActorFence& a)
+{
+    if (a.Empty()) return WErr::Ok;
+    std::string sql = std::string("SELECT owner_node, owner_boot, epoch, expires_db_ms, ") + kDbNowMs +
+                      " FROM character_leases WHERE character_id=?1";
+    Q q(db, sql.c_str());
     if (!q.ok()) return WErr::Io;
-    q.B(1, S(who.node));
+    q.B(1, a.characterId);
+    persist::lease::Row row;
+    int64_t now = 0;
     const int rc = q.Step();
-    if (rc == SQLITE_DONE) return WErr::NotOwner;
-    if (rc != SQLITE_ROW) return WErr::Io;
-    const bool ok = U(q.I(0)) == who.boot && q.I(1) == 3 /*Map*/ && q.I(2) > 0 && q.I(3) != 0 && q.I(4) == 3;
-    return ok ? WErr::Ok : WErr::NotOwner;
+    if (rc == SQLITE_ROW) {
+        row.exists = true;
+        row.node = U(q.I(0)); row.boot = U(q.I(1)); row.epoch = U(q.I(2)); row.expiresDbMs = q.I(3);
+        now = q.I(4);
+    } else if (rc != SQLITE_DONE) {
+        return WErr::Io;
+    }
+    return CheckActorLease(a, row, now);
+}
+
+// Actor fence + data_version precondition (version = current characters.data_version read in this transaction).
+WErr CheckActorAndVersion(sqlite3* db, const ActorFence& a, int64_t version)
+{
+    if (WErr e = CheckActorIn(db, a); e != WErr::Ok) return e;
+    if (!a.Empty() && version != a.expectedDataVersion) return WErr::ActorVersionMismatch;
+    return WErr::Ok;
 }
 
 } // namespace
+
+registration::Check registration::CheckSqlite(sqlite3* db, const NodeIdentity& who)
+{
+    Q q(db, "SELECT n.active_boot, n.role, n.registration_epoch, p.enabled, p.authorized_role FROM registry_nodes n"
+            " JOIN registry_node_policy p ON p.node_id = n.node_id WHERE n.node_id=?1");
+    if (!q.ok()) return Check::Io;
+    q.B(1, S(who.node));
+    const int rc = q.Step();
+    if (rc == SQLITE_DONE) return Check::Refused;  // unknown node or no policy row
+    if (rc != SQLITE_ROW) return Check::Io;
+    Snapshot snap;
+    snap.node = snap.policy = true;
+    snap.activeBoot = U(q.I(0));
+    snap.role = q.I(1);
+    snap.registrationEpoch = q.I(2);
+    snap.enabled = q.I(3) != 0;
+    snap.authorizedRole = q.I(4);
+    return Allowed(snap, who) ? Check::Ok : Check::Refused;
+}
 
 WResult<Lease> WorldStore::Acquire(const RegionKey& r, const NodeIdentity& who, uint32_t ttlMs)
 {
@@ -334,6 +393,7 @@ WResult<KillOutcome> WorldStore::CommitKill(const Fence& f, uint64_t expectedSeq
 {
     std::string fpb;
     if (WErr e = detail::KillFp(f, k, fpb); e != WErr::Ok) return e;
+    if (WErr e = ValidateActor(k.actor, k.killerCharacterId, allowUnfencedActors_); e != WErr::Ok) return e;
     sqlite3* db = db_.Handle();
     WriteTxn t(db);
     if (!t.begun()) return WErr::Io;
@@ -341,7 +401,7 @@ WResult<KillOutcome> WorldStore::CommitKill(const Fence& f, uint64_t expectedSeq
     uint64_t prevSeq = 0;
     int unusedSlot = 0;
     WErr r = LookupRequest(db, k.request, kReqKill, k.entityId, fpb, prevSeq, unusedSlot);
-    if (r == WErr::Ok) return KillOutcome{true, prevSeq};
+    if (r == WErr::Ok) return KillOutcome{true, prevSeq, 0};
     if (r != WErr::NotFound) return r;
     RegionRow row;
     if (WErr e = CheckFence(db, f, expectedSeq, row); e != WErr::Ok) return e;
@@ -354,6 +414,14 @@ WResult<KillOutcome> WorldStore::CommitKill(const Fence& f, uint64_t expectedSeq
     if (U(ent.I(3)) != f.region.map || U(ent.I(4)) != f.region.region) return WErr::NotOwner;
     if (U(ent.I(0)) != k.generation || ent.I(1) == 0) return WErr::Conflict;  // old life or already dead
     const uint64_t version = U(ent.I(2)) + 1;
+
+    // Killer: characters row, then its lease (actor fence) before any write.
+    Q cur(db, "SELECT exp, gold, data_version FROM characters WHERE id=?1");
+    if (!cur.ok()) return WErr::Io;
+    cur.B(1, k.killerCharacterId);
+    if (WErr e = RowOr(cur.Step()); e != WErr::Ok) return e;
+    const int64_t curExp = cur.I(0), curGold = cur.I(1), dataVersion = cur.I(2);
+    if (WErr e = CheckActorAndVersion(db, k.actor, dataVersion); e != WErr::Ok) return e;
 
     const uint64_t seq = expectedSeq + 1;
     Q kill(db, "INSERT INTO world_kills(world_id, entity_id, generation, killer_character_id, request_hi, request_lo, seq)"
@@ -369,13 +437,9 @@ WResult<KillOutcome> WorldStore::CommitKill(const Fence& f, uint64_t expectedSeq
     if (dead.Step() != SQLITE_DONE) return WErr::Io;
 
     {
-        Q cur(db, "SELECT exp, gold FROM characters WHERE id=?1");
-        if (!cur.ok()) return WErr::Io;
-        cur.B(1, k.killerCharacterId);
-        if (WErr e = RowOr(cur.Step()); e != WErr::Ok) return e;
         // Saturate instead of overflowing the game's uint32 fields (checked arithmetic; no REAL promotion).
-        const int64_t exp = std::min(kMaxCharValue, cur.I(0) + k.expReward);
-        const int64_t gold = std::min(kMaxCharValue, cur.I(1) + k.goldReward);
+        const int64_t exp = std::min(kMaxCharValue, curExp + k.expReward);
+        const int64_t gold = std::min(kMaxCharValue, curGold + k.goldReward);
         Q reward(db, "UPDATE characters SET exp=?2, gold=?3, data_version = data_version + 1 WHERE id=?1");
         if (!reward.ok()) return WErr::Io;
         reward.B(1, k.killerCharacterId).B(2, exp).B(3, gold);
@@ -386,31 +450,33 @@ WResult<KillOutcome> WorldStore::CommitKill(const Fence& f, uint64_t expectedSeq
         bool used = false;
         if (WErr e = IdInUse(db, f.region.world, d.entityId, used); e != WErr::Ok) return e;
         if (used) return WErr::Conflict;
-        Q q(db, "INSERT INTO world_ground_items(world_id, entity_id, generation, map_id, region_id, item_id, count)"
-                " VALUES(?1,?2,?3,?4,?5,?6,?7)");
+        Q q(db, "INSERT INTO world_ground_items(world_id, entity_id, generation, map_id, region_id, item_id, count, x, y)"
+                " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)");
         if (!q.ok()) return WErr::Io;
         q.B(1, S(f.region.world)).B(2, S(d.entityId)).B(3, S(d.generation)).B(4, S(f.region.map)).B(5, S(f.region.region))
-            .B(6, d.itemId).B(7, d.count);
+            .B(6, d.itemId).B(7, d.count).D(8, d.x).D(9, d.y);
         if (q.Step() != SQLITE_DONE) return WriteFail(db);
     }
-    if (!InsertEvent(db, f.region, seq, f.epoch, 1 /*kill*/, k.eventPayload)) return WErr::Io;
+    if (!InsertEvent(db, f.region, seq, f.epoch, kEventKill, k.eventPayload)) return WErr::Io;
     if (!RecordRequest(db, k.request, kReqKill, k.entityId, fpb, seq, -1)) return WErr::Io;
     if (WErr e = AdvanceSeq(db, f, expectedSeq, seq); e != WErr::Ok) return e;
+    if (WErr e = CheckActorIn(db, k.actor); e != WErr::Ok) return e;  // final actor check right before COMMIT
     if (!t.Commit()) return WErr::Io;
-    return KillOutcome{false, seq};
+    return KillOutcome{false, seq, dataVersion + 1};
 }
 
 WResult<PickupOutcome> WorldStore::CommitPickup(const Fence& f, uint64_t expectedSeq, const PickupRequest& p)
 {
     std::string fpb;
     if (WErr e = detail::PickupFp(f, p, fpb); e != WErr::Ok) return e;
+    if (WErr e = ValidateActor(p.actor, p.characterId, allowUnfencedActors_); e != WErr::Ok) return e;
     sqlite3* db = db_.Handle();
     WriteTxn t(db);
     if (!t.begun()) return WErr::Io;
     uint64_t prevSeq = 0;
     int prevSlot = -1;
     WErr r = LookupRequest(db, p.request, kReqPickup, p.entityId, fpb, prevSeq, prevSlot);
-    if (r == WErr::Ok) return PickupOutcome{true, prevSeq, prevSlot};
+    if (r == WErr::Ok) return PickupOutcome{true, prevSeq, prevSlot, 0};
     if (r != WErr::NotFound) return r;
     RegionRow row;
     if (WErr e = CheckFence(db, f, expectedSeq, row); e != WErr::Ok) return e;
@@ -423,6 +489,18 @@ WResult<PickupOutcome> WorldStore::CommitPickup(const Fence& f, uint64_t expecte
     if (U(item.I(3)) != f.region.map || U(item.I(4)) != f.region.region) return WErr::NotOwner;
     if (item.I(2) != 0) return WErr::AlreadyTaken;
     const int64_t itemId = item.I(0), count = item.I(1);
+
+    // Picker: characters row, then its lease (actor fence) before any write.
+    int64_t dataVersion = 0;
+    {
+        Q ch(db, "SELECT data_version FROM characters WHERE id=?1");
+        if (!ch.ok()) return WErr::Io;
+        ch.B(1, p.characterId);
+        if (WErr e = RowOr(ch.Step()); e != WErr::Ok) return e;
+        dataVersion = ch.I(0);
+    }
+    if (WErr e = CheckActorAndVersion(db, p.actor, dataVersion); e != WErr::Ok) return e;
+    if (count > kMaxStack) return WErr::InventoryFull;  // legacy row above the shared stack bound: never grant it
 
     // Stack onto the same item if present, otherwise the lowest free slot. Full -> reject, nothing consumed.
     int slot = -1;
@@ -473,11 +551,84 @@ WResult<PickupOutcome> WorldStore::CommitPickup(const Fence& f, uint64_t expecte
     if (take.Step() != SQLITE_DONE || sqlite3_changes(db) != 1) return WErr::AlreadyTaken;
 
     const uint64_t seq = expectedSeq + 1;
-    if (!InsertEvent(db, f.region, seq, f.epoch, 2 /*pickup*/, p.eventPayload)) return WErr::Io;
+    if (!InsertEvent(db, f.region, seq, f.epoch, kEventPickup, p.eventPayload)) return WErr::Io;
     if (!RecordRequest(db, p.request, kReqPickup, p.entityId, fpb, seq, slot)) return WErr::Io;
     if (WErr e = AdvanceSeq(db, f, expectedSeq, seq); e != WErr::Ok) return e;
+    if (WErr e = CheckActorIn(db, p.actor); e != WErr::Ok) return e;  // final actor check right before COMMIT
     if (!t.Commit()) return WErr::Io;
-    return PickupOutcome{false, seq, slot};
+    return PickupOutcome{false, seq, slot, dataVersion + 1};
+}
+
+WResult<uint64_t> WorldStore::ExpireGroundItems(const Fence& f, const RequestId& request, uint64_t expectedSeq,
+                                                const std::vector<ItemKey>& items)
+{
+    std::vector<ItemKey> sorted;
+    std::string fpb;
+    if (WErr e = detail::ExpireFp(f, items, sorted, fpb); e != WErr::Ok) return e;
+    sqlite3* db = db_.Handle();
+    WriteTxn t(db);
+    if (!t.begun()) return WErr::Io;
+    uint64_t prevSeq = 0;
+    int unused = 0;
+    WErr r = LookupRequest(db, request, kReqExpire, f.region.region, fpb, prevSeq, unused);
+    if (r == WErr::Ok) return prevSeq;
+    if (r != WErr::NotFound) return r;
+    RegionRow row;
+    if (WErr e = CheckFence(db, f, expectedSeq, row); e != WErr::Ok) return e;
+
+    std::vector<uint8_t> outcomes(sorted.size(), 0);
+    Q get(db, "SELECT taken_by, map_id, region_id FROM world_ground_items WHERE world_id=?1 AND entity_id=?2 AND generation=?3");
+    Q tomb(db, "UPDATE world_ground_items SET taken_by=?4 WHERE world_id=?1 AND entity_id=?2 AND generation=?3 AND taken_by=0");
+    if (!get.ok() || !tomb.ok()) return WErr::Io;
+    for (size_t i = 0; i < sorted.size(); i++) {
+        const ItemKey& k = sorted[i];
+        get.Reset();
+        get.B(1, S(f.region.world)).B(2, S(k.entityId)).B(3, S(k.generation));
+        if (WErr e = RowOr(get.Step()); e != WErr::Ok) return e;  // unknown item -> NotFound, nothing written
+        if (U(get.I(1)) != f.region.map || U(get.I(2)) != f.region.region) return WErr::NotOwner;
+        const int64_t takenBy = get.I(0);
+        if (takenBy != 0) {
+            outcomes[i] = takenBy == kTakenByExpired ? 2 : 1;  // no-op, recorded
+            continue;
+        }
+        tomb.Reset();
+        tomb.B(1, S(f.region.world)).B(2, S(k.entityId)).B(3, S(k.generation)).B(4, kTakenByExpired);
+        if (tomb.Step() != SQLITE_DONE || sqlite3_changes(db) != 1) return WErr::Io;
+    }
+    const uint64_t seq = expectedSeq + 1;
+    if (!InsertEvent(db, f.region, seq, f.epoch, kEventExpire, detail::ExpirePayload(sorted, outcomes))) return WErr::Io;
+    if (!RecordRequest(db, request, kReqExpire, f.region.region, fpb, seq, -1)) return WErr::Io;
+    if (WErr e = AdvanceSeq(db, f, expectedSeq, seq); e != WErr::Ok) return e;
+    if (!t.Commit()) return WErr::Io;
+    return seq;
+}
+
+WResult<uint32_t> WorldStore::CheckpointMonsterHp(const Fence& f, const std::vector<MonsterHp>& batch)
+{
+    if (WErr e = detail::ValidateHpBatch(batch); e != WErr::Ok) return e;
+    sqlite3* db = db_.Handle();
+    WriteTxn t(db);
+    if (!t.begun()) return WErr::Io;
+    RegionRow row;
+    if (!ReadRegion(db, f.region, row)) return WErr::Io;
+    // Lease fence without a sequence precondition (a checkpoint neither reads nor advances the event sequence).
+    if (WErr e = CheckFence(db, f, row.seq, row); e != WErr::Ok) return e;
+    Q up(db, "UPDATE world_entities SET hp=?4, hp_generation=?3, cx=?7, cy=?8 WHERE world_id=?1 AND entity_id=?2 AND generation=?3"
+             " AND alive=1 AND kind=2 AND map_id=?5 AND region_id=?6");
+    if (!up.ok()) return WErr::Io;
+    uint32_t updated = 0;
+    for (const auto& h : batch) {
+        up.Reset();
+        up.B(1, S(f.region.world)).B(2, S(h.entityId)).B(3, S(h.generation)).B(4, h.hp).B(5, S(f.region.map))
+            .B(6, S(f.region.region)).D(7, h.x).D(8, h.y);
+        if (up.Step() != SQLITE_DONE) return WErr::Io;
+        updated += uint32_t(sqlite3_changes(db));
+    }
+    // Final fence with a fresh DB clock (BEGIN IMMEDIATE: the sequence cannot have moved).
+    RegionRow finalRow;
+    if (WErr e = CheckFence(db, f, row.seq, finalRow); e != WErr::Ok) return e;
+    if (!t.Commit()) return WErr::Io;
+    return updated;
 }
 
 WResult<RegionSnapshot> WorldStore::LoadRegion(const RegionKey& r)
@@ -495,19 +646,25 @@ WResult<RegionSnapshot> WorldStore::LoadRegion(const RegionKey& r)
     snap.lease.expiresAtMs = row.expires;
     snap.lease.dbNowMs = row.now;
     snap.lease.committedSeq = row.seq;
-    Q e(db, "SELECT entity_id, kind, generation, version, alive, state FROM world_entities"
+    Q e(db, "SELECT entity_id, kind, generation, version, alive, state, hp, hp_generation, cx, cy FROM world_entities"
             " WHERE world_id=?1 AND map_id=?2 AND region_id=?3 ORDER BY entity_id");
     if (!e.ok()) return WErr::Io;
     e.B(1, S(r.world)).B(2, S(r.map)).B(3, S(r.region));
     int rc;
-    while ((rc = e.Step()) == SQLITE_ROW)
-        snap.entities.push_back({U(e.I(0)), uint32_t(e.I(1)), U(e.I(2)), U(e.I(3)), e.I(4) != 0, e.Bytes(5)});
+    while ((rc = e.Step()) == SQLITE_ROW) {
+        EntityState st{U(e.I(0)), uint32_t(e.I(1)), U(e.I(2)), U(e.I(3)), e.I(4) != 0, e.Bytes(5)};
+        st.checkpointHp = detail::CheckpointHpOf(st, e.I(6), U(e.I(7)));
+        detail::CheckpointPosOf(st, !e.Null(8) && !e.Null(9), e.F(8), e.F(9));
+        snap.entities.push_back(std::move(st));
+    }
     if (rc != SQLITE_DONE) return WErr::Io;
-    Q g(db, "SELECT entity_id, generation, item_id, count FROM world_ground_items"
+    // taken_by = 0 only: picked-up (> 0) and expired (kTakenByExpired) items are tombstones.
+    Q g(db, "SELECT entity_id, generation, item_id, count, x, y FROM world_ground_items"
             " WHERE world_id=?1 AND map_id=?2 AND region_id=?3 AND taken_by=0 ORDER BY entity_id");
     if (!g.ok()) return WErr::Io;
     g.B(1, S(r.world)).B(2, S(r.map)).B(3, S(r.region));
-    while ((rc = g.Step()) == SQLITE_ROW) snap.items.push_back({U(g.I(0)), U(g.I(1)), int32_t(g.I(2)), int32_t(g.I(3))});
+    while ((rc = g.Step()) == SQLITE_ROW)
+        snap.items.push_back({U(g.I(0)), U(g.I(1)), int32_t(g.I(2)), int32_t(g.I(3)), float(g.F(4)), float(g.F(5))});
     if (rc != SQLITE_DONE) return WErr::Io;
     return snap;
 }
@@ -524,6 +681,24 @@ WResult<std::vector<Event>> WorldStore::ReadEvents(const RegionKey& r, uint64_t 
     while ((rc = q.Step()) == SQLITE_ROW) out.push_back({U(q.I(0)), U(q.I(1)), uint32_t(q.I(2)), q.Bytes(3)});
     if (rc != SQLITE_DONE) return WErr::Io;
     return out;
+}
+
+WResult<RegionHead> WorldStore::ReadRegionHead(const RegionKey& r)
+{
+    // One autocommit SELECT (ReadRegion: region row, or the DB clock alone when the row is missing). Never inside a
+    // caller transaction: refuse to piggy-back on someone else's open transaction.
+    sqlite3* db = db_.Handle();
+    if (!sqlite3_get_autocommit(db)) return WErr::Io;
+    RegionRow row;
+    if (!ReadRegion(db, r, row)) return WErr::Io;
+    RegionHead h;
+    h.exists = row.exists;
+    h.owner = {row.node, row.boot};
+    h.epoch = row.epoch;
+    h.leaseExpiresDbMs = row.expires;
+    h.committedSeq = row.seq;
+    h.dbNowMs = row.now;
+    return h;
 }
 
 } // namespace mmo::store

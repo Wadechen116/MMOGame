@@ -1,0 +1,674 @@
+// Combat input validation ordering (owner: Claude). Usage: gameserver_combat_tests <scratch dir>
+// A rejected skill cast (unknown/dead target, out of range) must not spend MP or start the cooldown; a rejected basic
+// attack must not start the attack cooldown. Real GameServer + SQLite, the in-process fake transport of
+// map_social_core_tests (copied: each test file is a standalone executable).
+#define MMO_GAMESERVER_TEST_SEAM 1
+#define MMO_GAMESERVER_FAKE_NETWORK 1
+// Compile the Gateway-authority calls of GameServer against the fake transport (scenario 7).
+#ifndef MMO_USE_ASIO
+#define MMO_USE_ASIO 1
+#endif
+#ifndef MMO_HAS_GATEWAY_INGRESS
+#define MMO_HAS_GATEWAY_INGRESS 1
+#endif
+
+#include <Protocol.h>
+#include "../../Server/Network/GatewayIngress.h"
+#include "../../Server/Platform/Platform.h"
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+// ---------------------------------------------------------------- fake transport ----------------------------------
+
+struct NetEvent {
+    enum class Kind { Packet, Disconnect, GatewayPublish, GatewayClear } kind = Kind::Packet;
+    uint32_t session = 0;
+    PacketType type{};
+    std::vector<char> payload;
+};
+
+struct NetLog {
+    std::mutex mu;
+    std::vector<NetEvent> events;
+    void Add(NetEvent e) { std::lock_guard<std::mutex> lk(mu); events.push_back(std::move(e)); }
+    size_t Mark() { std::lock_guard<std::mutex> lk(mu); return events.size(); }
+    std::vector<NetEvent> Since(size_t mark)
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        return std::vector<NetEvent>(events.begin() + (std::ptrdiff_t)mark, events.end());
+    }
+};
+static NetLog g_net;
+
+class NetworkSession
+{
+public:
+    explicit NetworkSession(uint32_t id) : sessionId(id) {}
+    const uint32_t sessionId;
+    std::atomic<bool> isConnected{true};
+    std::atomic<bool> closeRequested{false};
+    std::atomic<uint64_t> lastHeartbeat{0};
+    bool authenticated = false;
+
+    bool IsLive() const { return isConnected && !closeRequested.load(); }
+    void MarkAuthenticated() { authenticated = true; }
+    // Parses the byte stream into frames (a world-sync flush concatenates several) and records each one.
+    void QueueSend(const void* data, size_t size)
+    {
+        if (!IsLive() || size == 0) return;
+        const char* p = (const char*)data;
+        size_t at = 0;
+        while (at + sizeof(PacketHeader) <= size) {
+            PacketHeader h;
+            std::memcpy(&h, p + at, sizeof(h));
+            NetEvent e;
+            e.session = sessionId;
+            e.type = h.type;
+            e.payload.assign(p + at + sizeof(h), p + at + sizeof(h) + h.size);
+            g_net.Add(std::move(e));
+            at += sizeof(h) + h.size;
+        }
+    }
+    void Disconnect()
+    {
+        if (closeRequested.exchange(true)) return;
+        NetEvent e;
+        e.kind = NetEvent::Kind::Disconnect;
+        e.session = sessionId;
+        g_net.Add(std::move(e));
+    }
+};
+
+class NetworkManager
+{
+public:
+    static NetworkManager& GetInstance() { static NetworkManager m; return m; }
+    bool Initialize(uint16_t) { return true; }
+    bool ConfigureGatewayIngress(const mmo::net::GatewayIngressConfig&) { return true; }
+    void PublishGatewayAuthority(const mmo::net::GatewayAuthoritySnapshot& s)
+    {
+        NetEvent e;
+        e.kind = NetEvent::Kind::GatewayPublish;
+        e.session = s.ready ? 1u : 0u;
+        g_net.Add(std::move(e));
+    }
+    void ClearGatewayAuthority()
+    {
+        NetEvent e;
+        e.kind = NetEvent::Kind::GatewayClear;
+        g_net.Add(std::move(e));
+    }
+    // Dispatches queued connects / inputs / disconnects in order, then reports sessions the server closed.
+    void Update()
+    {
+        std::vector<Input> work;
+        work.swap(inputs_);
+        for (auto& in : work) {
+            auto it = sessions_.find(in.session);
+            if (it == sessions_.end()) continue;
+            auto s = it->second;
+            if (in.kind == Input::Kind::Connect) { if (onConnect) onConnect(s); continue; }
+            if (in.kind == Input::Kind::Disconnect) {
+                s->isConnected = false;
+                sessions_.erase(it);
+                if (onDisconnect) onDisconnect(s);
+                continue;
+            }
+            if (!s->IsLive()) continue;
+            if (onReceive) onReceive(s, in.type, in.payload.data(), in.payload.size());
+        }
+        for (auto it = sessions_.begin(); it != sessions_.end();) {
+            if (it->second->closeRequested.load()) {
+                auto s = it->second;
+                s->isConnected = false;
+                it = sessions_.erase(it);
+                if (onDisconnect) onDisconnect(s);
+            } else ++it;
+        }
+    }
+    void WaitForEvents(uint32_t) {}
+    void Shutdown() { sessions_.clear(); }
+    void Broadcast(const void* data, size_t size, uint32_t excludeId = 0)
+    {
+        for (auto& kv : sessions_)
+            if (kv.first != excludeId && kv.second->IsLive()) kv.second->QueueSend(data, size);
+    }
+    void SendTo(uint32_t id, const void* data, size_t size) { if (auto s = GetSession(id)) s->QueueSend(data, size); }
+    std::shared_ptr<NetworkSession> GetSession(uint32_t id)
+    {
+        auto it = sessions_.find(id);
+        return it == sessions_.end() ? nullptr : it->second;
+    }
+
+    // ---- test driver ----
+    uint32_t Connect()
+    {
+        const uint32_t id = nextId_++;
+        auto s = std::make_shared<NetworkSession>(id);
+        s->lastHeartbeat = mmo::platform::NowMs();
+        sessions_[id] = s;
+        inputs_.push_back({ Input::Kind::Connect, id, {}, {} });
+        return id;
+    }
+    template <typename T>
+    void Inject(uint32_t id, PacketType type, const T& payload)
+    {
+        Input in{ Input::Kind::Packet, id, type, {} };
+        in.payload.assign((const char*)&payload, (const char*)&payload + sizeof(T));
+        inputs_.push_back(std::move(in));
+    }
+    void InjectDisconnect(uint32_t id) { inputs_.push_back({ Input::Kind::Disconnect, id, {}, {} }); }
+
+    std::function<void(std::shared_ptr<NetworkSession>)> onConnect;
+    std::function<void(std::shared_ptr<NetworkSession>, PacketType, const char*, size_t)> onReceive;
+    std::function<void(std::shared_ptr<NetworkSession>)> onDisconnect;
+
+private:
+    struct Input {
+        enum class Kind { Connect, Packet, Disconnect } kind;
+        uint32_t session;
+        PacketType type;
+        std::vector<char> payload;
+    };
+    std::map<uint32_t, std::shared_ptr<NetworkSession>> sessions_;
+    std::vector<Input> inputs_;
+    uint32_t nextId_ = 1;
+};
+
+#include "GameServer.h"
+
+#include <deque>
+#include <filesystem>
+#include <set>
+
+using namespace mmo;
+
+static int g_fail = 0, g_pass = 0;
+#define CHECK(cond) do { if (cond) ++g_pass; else { ++g_fail; std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); std::fflush(stdout); } } while (0)
+
+struct GameServerTestPeer {
+    static GameServer& gs() { return GameServer::GetInstance(); }
+    static NetworkManager& net() { return NetworkManager::GetInstance(); }
+    static bool Start(const std::string& db)
+    {
+        GameServer::Options o;
+        o.dbPath = db;
+        o.kdfIterations = 1000;
+        o.monsters = 2;
+        o.seed = 7;
+        o.nodeId = 1;
+        o.bootId = 0x5678;
+        return gs().Initialize(o);
+    }
+    static void Pump() { gs().PumpIngress(); }
+    static void Settle(int rounds = 4)
+    {
+        for (int i = 0; i < rounds; i++) { Pump(); gs().persistence->Flush(); }
+        Pump();
+    }
+    static void Shutdown() { gs().ShutdownGracefully(); }
+    // Teleports a player (authoritative position + AOI grid), as a move would, without flushing the world sync.
+    static void Place(uint32_t sid, float x, float y)
+    {
+        auto* p = PlayerManager::GetInstance().GetPlayer(sid);
+        if (!p) return;
+        p->x = x;
+        p->y = y;
+        const auto key = mmo::core::MakeKey(mmo::core::EntityKind::Player, sid);
+        gs().aoi.Upsert(key, x, y);
+        gs().interest.MarkDirty(key);
+    }
+    static void FlushWorld() { gs().FlushWorldSync(); }
+    static bool Drop(uint64_t entityId, uint32_t itemId, float x, float y, uint32_t killer)
+    { return gs().ShowWorldItem(entityId, 1, itemId, x, y, true, killer); }
+    static void Pickup(uint32_t wire, uint32_t by) { gs().RemoveWorldItem(wire, by); }
+    static void ExpireAll() { gs().ExpireGroundItems(mmo::platform::NowMs() + 24ull * 3600 * 1000); }
+    static void MonsterDie(uint32_t wire, uint32_t killer) { gs().BroadcastMonsterDie(wire, killer, 0, 0); }
+    static void LevelUp(uint32_t sid) { gs().SendLevelUp(sid, *PlayerManager::GetInstance().GetPlayer(sid)); }
+};
+using P = GameServerTestPeer;
+
+static PlayerEntity* Player(uint32_t sid) { return PlayerManager::GetInstance().GetPlayer(sid); }
+
+static uint32_t Join(const char* user, const char* charName)
+{
+    const uint32_t sid = P::net().Connect();
+    C2S_Register reg{};
+    mmo::platform::CopyStr(reg.username, user);
+    mmo::platform::CopyStr(reg.password, "password1");
+    P::net().Inject(sid, PacketType::C2S_Register, reg);
+    P::Settle();
+    C2S_Login login{};
+    mmo::platform::CopyStr(login.username, user);
+    mmo::platform::CopyStr(login.password, "password1");
+    P::net().Inject(sid, PacketType::C2S_Login, login);
+    P::Settle();
+    C2S_CreateCharacter cc{};
+    mmo::platform::CopyStr(cc.name, charName);
+    cc.characterClass = (uint8_t)CharacterClass::Warrior;
+    P::net().Inject(sid, PacketType::C2S_CreateCharacter, cc);
+    P::Settle();
+    return sid;
+}
+
+static SkillInfo* Skill(PlayerEntity* p, uint32_t id)
+{
+    for (auto& s : p->skills) if (s.skillId == id) return &s;
+    return nullptr;
+}
+static SkillData Data(uint32_t id)
+{
+    for (auto& s : ItemDatabase::GetInstance().GetClassSkills(CharacterClass::Warrior)) if (s.id == id) return s;
+    return SkillData{};
+}
+// Injects a skill cast and dispatches it immediately (no persistence flush in between).
+static void Cast(uint32_t sid, uint32_t skillId, uint32_t target)
+{
+    C2S_UseSkill u{};
+    u.skillId = skillId;
+    u.targetId = target;
+    P::net().Inject(sid, PacketType::C2S_UseSkill, u);
+    P::Pump();
+}
+static void Attack(uint32_t sid, uint32_t target)
+{
+    C2S_Attack a{};
+    a.targetId = target;
+    P::net().Inject(sid, PacketType::C2S_Attack, a);
+    P::Pump();
+}
+
+static void Run()
+{
+    const uint32_t a = Join("alice", "Alice");
+    PlayerEntity* p = Player(a);
+    CHECK(p != nullptr && p->characterCreated);
+    if (!p) return;
+    const uint32_t kSlash = 1;
+    const SkillData slash = Data(kSlash);
+    CHECK(slash.id == kSlash && slash.mpCost > 0 && slash.cooldown > 0 && slash.range > 0);
+    SkillInfo* si = Skill(p, kSlash);
+    CHECK(si != nullptr);
+    if (!si) return;
+    MonsterEntity* m = MonsterManager::GetInstance().GetMonster(1);
+    CHECK(m != nullptr && m->isAlive);
+    if (!m) return;
+    p->mp = p->currentStats.maxMp;
+    CHECK(p->mp >= (int32_t)slash.mpCost * 2);
+
+    // 1) Out of range: nothing spent, cooldown not started, monster untouched.
+    p->x = m->x + slash.range + 20.0f;
+    p->y = m->y;
+    int32_t mp0 = p->mp, hp0 = m->hp;
+    Cast(a, kSlash, m->id);
+    CHECK(p->mp == mp0);
+    CHECK(si->lastUsedTime == 0);
+    CHECK(m->hp == hp0);
+
+    // 2) Unknown target: unchanged.
+    Cast(a, kSlash, 999999);
+    CHECK(p->mp == mp0);
+    CHECK(si->lastUsedTime == 0);
+
+    // 3) Dead target: unchanged.
+    MonsterEntity* m2 = MonsterManager::GetInstance().GetMonster(2);
+    CHECK(m2 != nullptr);
+    if (m2) {
+        p->x = m2->x;
+        p->y = m2->y;
+        m2->isAlive = false;
+        Cast(a, kSlash, m2->id);
+        CHECK(p->mp == mp0);
+        CHECK(si->lastUsedTime == 0);
+        m2->isAlive = true;
+    }
+
+    // 4) Unknown skill id: unchanged.
+    p->x = m->x;
+    p->y = m->y;
+    Cast(a, 9999, m->id);
+    CHECK(p->mp == mp0);
+    CHECK(si->lastUsedTime == 0);
+
+    // 5) Valid in-range cast right after the rejects (still usable immediately): MP spent, cooldown started, hit.
+    m->hp = m->maxHp;
+    hp0 = m->hp;
+    const uint64_t before = mmo::platform::NowMs();
+    Cast(a, kSlash, m->id);
+    CHECK(p->mp == mp0 - (int32_t)slash.mpCost);
+    CHECK(si->lastUsedTime >= before);
+    CHECK(m->hp < hp0 || !m->isAlive);
+
+    // 6) Cast again during cooldown: rejected, nothing more spent.
+    const int32_t mp1 = p->mp;
+    const uint64_t used = si->lastUsedTime;
+    if (m->isAlive) {
+        Cast(a, kSlash, m->id);
+        CHECK(p->mp == mp1);
+        CHECK(si->lastUsedTime == used);
+    }
+
+    // 7) Not enough MP (cooldown cleared): rejected, unchanged.
+    si->lastUsedTime = 0;
+    p->mp = (int32_t)slash.mpCost - 1;
+    if (m->isAlive) {
+        Cast(a, kSlash, m->id);
+        CHECK(p->mp == (int32_t)slash.mpCost - 1);
+        CHECK(si->lastUsedTime == 0);
+    }
+    p->mp = p->currentStats.maxMp;
+
+    // 8) Basic attack: out-of-range / unknown target does not start the attack cooldown; in range does.
+    MonsterEntity* t = (m->isAlive) ? m : m2;
+    CHECK(t != nullptr && t->isAlive);
+    if (t && t->isAlive) {
+        p->lastAttackTime = 0;
+        p->x = t->x + ATTACK_RANGE + 20.0f;
+        p->y = t->y;
+        const int32_t thp = t->hp;
+        Attack(a, t->id);
+        CHECK(p->lastAttackTime == 0);
+        CHECK(t->hp == thp);
+        Attack(a, 999999);
+        CHECK(p->lastAttackTime == 0);
+        p->x = t->x;
+        p->y = t->y;
+        t->hp = t->maxHp;
+        Attack(a, t->id);
+        CHECK(p->lastAttackTime != 0);
+    }
+    P::Settle();
+}
+
+// ---- AOI combat fan-out ----
+static std::vector<NetEvent> Of(const std::vector<NetEvent>& ev, uint32_t sid, PacketType t)
+{
+    std::vector<NetEvent> out;
+    for (const auto& e : ev)
+        if (e.kind == NetEvent::Kind::Packet && e.session == sid && e.type == t) out.push_back(e);
+    return out;
+}
+template <typename T> static T As(const NetEvent& e) { T v{}; std::memcpy(&v, e.payload.data(), std::min(sizeof(T), e.payload.size())); return v; }
+
+static void HitOnce(uint32_t sid, MonsterEntity* t)
+{
+    Player(sid)->lastAttackTime = 0;
+    t->hp = t->maxHp;
+    Attack(sid, t->id);
+}
+
+static void RunAoi()
+{
+    const size_t logStart = g_net.Mark();
+    const uint32_t a = Join("aoi_a", "AoiA");
+    const uint32_t b = Join("aoi_b", "AoiB");
+    const uint32_t c = Join("aoi_c", "AoiC");
+    const uint32_t d = Join("aoi_d", "AoiD");
+    PlayerEntity* pa = Player(a);
+    CHECK(pa && Player(b) && Player(c) && Player(d));
+    if (!pa || !Player(b) || !Player(c) || !Player(d)) return;
+    MonsterEntity* t = MonsterManager::GetInstance().GetMonster(1);
+    if (!t || !t->isAlive) t = MonsterManager::GetInstance().GetMonster(2);
+    CHECK(t != nullptr && t->isAlive);
+    if (!t || !t->isAlive) return;
+    const float farX = t->x < 50.0f ? 95.0f : 2.0f, farY = t->y < 50.0f ? 95.0f : 2.0f;
+    P::Place(a, t->x, t->y);
+    P::Place(b, t->x, t->y);   // near: same AOI cell as the attacker
+    P::Place(c, farX, farY);   // far: outside the attacker's 3x3 cells
+    P::Place(d, farX, farY);   // far for now; walks in later (ordering)
+    P::FlushWorld();
+
+    // 9) First hit: DamageResult to attacker + near observer only; the first PlayerUpdate (never sent to observers
+    //    yet) likewise. The far observers get nothing.
+    size_t mk = g_net.Mark();
+    HitOnce(a, t);
+    auto ev = g_net.Since(mk);
+    CHECK(Of(ev, a, PacketType::S2C_DamageResult).size() == 1);
+    CHECK(Of(ev, b, PacketType::S2C_DamageResult).size() == 1);
+    CHECK(Of(ev, c, PacketType::S2C_DamageResult).empty());
+    CHECK(Of(ev, d, PacketType::S2C_DamageResult).empty());
+    CHECK(Of(ev, c, PacketType::S2C_PlayerUpdate).empty());
+    CHECK(Of(ev, d, PacketType::S2C_PlayerUpdate).empty());
+    if (!Of(ev, b, PacketType::S2C_DamageResult).empty()) {
+        const auto dr = As<S2C_DamageResult>(Of(ev, b, PacketType::S2C_DamageResult)[0]);
+        CHECK(dr.attackerId == a && dr.targetId == t->id && !dr.isSkill);
+    }
+
+    // 10) Unchanged stats: the next hit sends no PlayerUpdate to anyone (attacker included).
+    mk = g_net.Mark();
+    HitOnce(a, t);
+    ev = g_net.Since(mk);
+    CHECK(Of(ev, a, PacketType::S2C_DamageResult).size() == 1);
+    CHECK(Of(ev, a, PacketType::S2C_PlayerUpdate).empty());
+    CHECK(Of(ev, b, PacketType::S2C_PlayerUpdate).empty());
+
+    // 11) HP changed: attacker + near observer get the PlayerUpdate, far observers do not.
+    mmo::core::vitals::ApplyHp(pa->vitals, pa->vitals.hp > 5 ? -5 : 0, 0, pa->x, pa->y);  // hp/mp authority
+    pa->hp = pa->vitals.hp;
+    mk = g_net.Mark();
+    HitOnce(a, t);
+    ev = g_net.Since(mk);
+    CHECK(Of(ev, a, PacketType::S2C_PlayerUpdate).size() == 1);
+    CHECK(Of(ev, b, PacketType::S2C_PlayerUpdate).size() == 1);
+    CHECK(Of(ev, c, PacketType::S2C_PlayerUpdate).empty());
+    if (Of(ev, b, PacketType::S2C_PlayerUpdate).size() == 1)
+        CHECK(As<S2C_PlayerUpdate>(Of(ev, b, PacketType::S2C_PlayerUpdate)[0]).hp == pa->hp);
+
+    // 12) Skill that only spends MP: DamageResult to attacker + near; PlayerUpdate to the caster only.
+    const uint32_t kSlash = 1;
+    if (SkillInfo* si = Skill(pa, kSlash)) {
+        si->lastUsedTime = 0;
+        mmo::core::vitals::ApplyMp(pa->vitals, pa->currentStats.maxMp);
+        pa->mp = pa->vitals.mp;
+        t->hp = t->maxHp;
+        mk = g_net.Mark();
+        Cast(a, kSlash, t->id);
+        ev = g_net.Since(mk);
+        CHECK(Of(ev, a, PacketType::S2C_DamageResult).size() == 1);
+        CHECK(Of(ev, b, PacketType::S2C_DamageResult).size() == 1);
+        CHECK(Of(ev, c, PacketType::S2C_DamageResult).empty());
+        CHECK(Of(ev, a, PacketType::S2C_PlayerUpdate).size() == 1);
+        CHECK(Of(ev, b, PacketType::S2C_PlayerUpdate).empty());
+        CHECK(Of(ev, c, PacketType::S2C_PlayerUpdate).empty());
+    } else CHECK(false);
+
+    // 13) Ordering: d walks next to the attacker this tick (no world sync yet) -> no combat for a player it has
+    //     not seen enter; after the flush it has a's PlayerEnter and then receives the next hit.
+    P::Place(d, t->x, t->y);
+    mk = g_net.Mark();
+    HitOnce(a, t);
+    ev = g_net.Since(mk);
+    CHECK(Of(ev, d, PacketType::S2C_DamageResult).empty());
+    P::FlushWorld();
+    HitOnce(a, t);
+    ev = g_net.Since(mk);
+    bool sawEnter = false, damageAfterEnter = false;
+    for (const auto& e : ev) {
+        if (e.kind != NetEvent::Kind::Packet || e.session != d) continue;
+        if (e.type == PacketType::S2C_PlayerEnter && As<S2C_PlayerEnter>(e).playerId == a) sawEnter = true;
+        if (e.type == PacketType::S2C_DamageResult) { CHECK(sawEnter); damageAfterEnter = sawEnter; }
+    }
+    CHECK(damageAfterEnter);
+
+    // 14) Whole log of this section: every DamageResult / PlayerUpdate a client got about ANOTHER player came
+    //     after that player's PlayerEnter to the same client.
+    std::map<uint32_t, std::map<uint32_t, bool>> seen;  // client -> player -> entered
+    int checked = 0;
+    for (const auto& e : g_net.Since(logStart)) {
+        if (e.kind != NetEvent::Kind::Packet) continue;
+        if (e.type == PacketType::S2C_PlayerEnter) seen[e.session][As<S2C_PlayerEnter>(e).playerId] = true;
+        if (e.type == PacketType::S2C_PlayerLeave) seen[e.session][As<S2C_PlayerLeave>(e).playerId] = false;
+        uint32_t subject = 0;
+        if (e.type == PacketType::S2C_DamageResult) subject = As<S2C_DamageResult>(e).attackerId;
+        else if (e.type == PacketType::S2C_PlayerUpdate) subject = As<S2C_PlayerUpdate>(e).playerId;
+        else continue;
+        if (subject == e.session) continue;
+        CHECK(seen[e.session][subject]);
+        checked++;
+    }
+    CHECK(checked >= 4);
+    P::Settle();
+}
+
+// ---- AOI scope of the former whole-server broadcasts (EquipUpdate, LevelUp, ItemDrop, ItemPickup, legacy
+//      MonsterDie): near observers get them, far observers do not, the killer always gets its drop, and a
+//      player walking in later gets the ground items by the ground-item AOI enter (drop before any removal). ----
+static void RunScope()
+{
+    const size_t logStart = g_net.Mark();
+    const uint32_t e = Join("sc_e", "ScE"), f = Join("sc_f", "ScF"), g = Join("sc_g", "ScG"), h = Join("sc_h", "ScH"),
+                   k = Join("sc_k", "ScK");
+    CHECK(Player(e) && Player(f) && Player(g) && Player(h) && Player(k));
+    if (!Player(e) || !Player(f) || !Player(g) || !Player(h) || !Player(k)) return;
+    const float NX = 20.0f, NY = 20.0f, FX = 90.0f, FY = 90.0f;  // cells (1,1) and (5,5): never within one cell
+    P::Place(e, NX, NY);
+    P::Place(f, NX + 0.5f, NY);
+    P::Place(g, FX, FY);
+    P::Place(h, FX - 0.5f, FY);
+    P::Place(k, FX, FY - 0.5f);
+    P::FlushWorld();
+
+    // EquipUpdate: e equips a weapon -> e + f.
+    uint32_t weapon = 0;
+    for (uint32_t id = 1; id < 1000 && !weapon; ++id) {
+        ItemData d;
+        if (ItemDatabase::GetInstance().GetItemData(id, d) && d.type == (uint8_t)ItemType::Weapon) weapon = id;
+    }
+    CHECK(weapon != 0);
+    {
+        Player(e)->inventory[MAX_INVENTORY_SLOTS - 1].itemId = weapon;
+        Player(e)->inventory[MAX_INVENTORY_SLOTS - 1].quantity = 1;
+        C2S_EquipItem eq{};
+        eq.itemId = weapon;
+        const size_t mk = g_net.Mark();
+        P::net().Inject(e, PacketType::C2S_EquipItem, eq);
+        P::Pump();
+        const auto ev = g_net.Since(mk);
+        CHECK(Of(ev, e, PacketType::S2C_EquipUpdate).size() == 1);
+        CHECK(Of(ev, f, PacketType::S2C_EquipUpdate).size() == 1);
+        CHECK(Of(ev, g, PacketType::S2C_EquipUpdate).empty() && Of(ev, h, PacketType::S2C_EquipUpdate).empty() &&
+              Of(ev, k, PacketType::S2C_EquipUpdate).empty());
+    }
+    // LevelUp: e + f.
+    {
+        const size_t mk = g_net.Mark();
+        P::LevelUp(e);
+        const auto ev = g_net.Since(mk);
+        CHECK(Of(ev, e, PacketType::S2C_LevelUp).size() == 1);
+        CHECK(Of(ev, f, PacketType::S2C_LevelUp).size() == 1);
+        CHECK(Of(ev, g, PacketType::S2C_LevelUp).empty() && Of(ev, h, PacketType::S2C_LevelUp).empty());
+    }
+    // Legacy MonsterDie: players near the monster + the killer.
+    MonsterEntity* m = MonsterManager::GetInstance().GetMonster(1);
+    CHECK(m != nullptr);
+    if (m) {
+        m->x = NX + 1.0f;
+        m->y = NY + 1.0f;
+        size_t mk = g_net.Mark();
+        P::MonsterDie(m->id, e);
+        auto ev = g_net.Since(mk);
+        CHECK(Of(ev, e, PacketType::S2C_MonsterDie).size() == 1);
+        CHECK(Of(ev, f, PacketType::S2C_MonsterDie).size() == 1);
+        CHECK(Of(ev, g, PacketType::S2C_MonsterDie).empty() && Of(ev, h, PacketType::S2C_MonsterDie).empty());
+        mk = g_net.Mark();
+        P::MonsterDie(m->id, g);  // far killer: still gets its reward packet
+        ev = g_net.Since(mk);
+        CHECK(Of(ev, g, PacketType::S2C_MonsterDie).size() == 1);
+        CHECK(Of(ev, f, PacketType::S2C_MonsterDie).size() == 1);
+        CHECK(Of(ev, h, PacketType::S2C_MonsterDie).empty());
+    }
+    // ItemDrop near e/f: killer g (far) gets it too; h, k do not.
+    uint32_t w1 = 0, w2 = 0;
+    {
+        size_t mk = g_net.Mark();
+        CHECK(P::Drop(900001, weapon, NX + 0.3f, NY + 0.3f, g));
+        auto ev = g_net.Since(mk);
+        CHECK(Of(ev, e, PacketType::S2C_ItemDrop).size() == 1);
+        CHECK(Of(ev, f, PacketType::S2C_ItemDrop).size() == 1);
+        CHECK(Of(ev, g, PacketType::S2C_ItemDrop).size() == 1);
+        CHECK(Of(ev, h, PacketType::S2C_ItemDrop).empty() && Of(ev, k, PacketType::S2C_ItemDrop).empty());
+        if (!Of(ev, e, PacketType::S2C_ItemDrop).empty()) w1 = As<S2C_ItemDrop>(Of(ev, e, PacketType::S2C_ItemDrop)[0]).itemEntityId;
+        mk = g_net.Mark();
+        CHECK(P::Drop(900002, weapon, NX - 0.3f, NY, e));
+        ev = g_net.Since(mk);
+        CHECK(Of(ev, e, PacketType::S2C_ItemDrop).size() == 1);
+        CHECK(Of(ev, f, PacketType::S2C_ItemDrop).size() == 1);
+        CHECK(Of(ev, g, PacketType::S2C_ItemDrop).empty() && Of(ev, h, PacketType::S2C_ItemDrop).empty());
+        if (!Of(ev, e, PacketType::S2C_ItemDrop).empty()) w2 = As<S2C_ItemDrop>(Of(ev, e, PacketType::S2C_ItemDrop)[0]).itemEntityId;
+        // A world-sync flush with nobody moving resends nothing.
+        mk = g_net.Mark();
+        P::FlushWorld();
+        ev = g_net.Since(mk);
+        for (uint32_t s : { e, f, g, h, k }) CHECK(Of(ev, s, PacketType::S2C_ItemDrop).empty());
+    }
+    CHECK(w1 != 0 && w2 != 0 && w1 != w2);
+    // Ground-item AOI enter: h walks in later and gets both items (once) at the next flush.
+    {
+        P::Place(h, NX, NY + 0.5f);
+        const size_t mk = g_net.Mark();
+        P::FlushWorld();
+        const auto ev = g_net.Since(mk);
+        const auto drops = Of(ev, h, PacketType::S2C_ItemDrop);
+        CHECK(drops.size() == 2);
+        std::set<uint32_t> got;
+        for (const auto& d : drops) got.insert(As<S2C_ItemDrop>(d).itemEntityId);
+        CHECK(got.count(w1) == 1 && got.count(w2) == 1);
+        CHECK(Of(ev, e, PacketType::S2C_ItemDrop).empty() && Of(ev, k, PacketType::S2C_ItemDrop).empty());
+    }
+    // Pickup of w1: every session that got its drop (e, f, g killer, h), not k.
+    {
+        const size_t mk = g_net.Mark();
+        P::Pickup(w1, e);
+        const auto ev = g_net.Since(mk);
+        for (uint32_t s : { e, f, g, h }) CHECK(Of(ev, s, PacketType::S2C_ItemPickup).size() == 1);
+        CHECK(Of(ev, k, PacketType::S2C_ItemPickup).empty());
+    }
+    // Expiry of w2: e, f, h (got its drop); not g, k.
+    {
+        const size_t mk = g_net.Mark();
+        P::ExpireAll();
+        const auto ev = g_net.Since(mk);
+        for (uint32_t s : { e, f, h }) CHECK(Of(ev, s, PacketType::S2C_ItemPickup).size() == 1);
+        CHECK(Of(ev, g, PacketType::S2C_ItemPickup).empty() && Of(ev, k, PacketType::S2C_ItemPickup).empty());
+    }
+    // Whole section: no ItemPickup for an item whose ItemDrop the client did not get first.
+    {
+        std::map<uint32_t, std::set<uint32_t>> known;
+        int checked = 0;
+        for (const auto& ev : g_net.Since(logStart)) {
+            if (ev.kind != NetEvent::Kind::Packet) continue;
+            if (ev.type == PacketType::S2C_ItemDrop) known[ev.session].insert(As<S2C_ItemDrop>(ev).itemEntityId);
+            if (ev.type == PacketType::S2C_ItemPickup) { CHECK(known[ev.session].count(As<S2C_ItemPickup>(ev).itemEntityId) == 1); checked++; }
+        }
+        CHECK(checked == 7);
+    }
+    P::Settle();
+}
+
+int main(int argc, char** argv)
+{
+    if (argc < 2) { std::printf("usage: gameserver_combat_tests <scratch dir>\n"); return 2; }
+    const std::string db = std::string(argv[1]) + "/gameserver_combat.db";
+    for (const char* sfx : { "", "-wal", "-shm" }) std::remove((db + sfx).c_str());
+    if (!P::Start(db)) { std::printf("FAIL: Initialize failed\n"); return 1; }
+    Run();
+    RunAoi();
+    RunScope();
+    P::Shutdown();
+    std::printf("gameserver_combat_tests: %d checks passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

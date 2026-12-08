@@ -30,6 +30,10 @@ enum class WErr {
     InventoryFull,  // rejected; nothing consumed
     LeaseHeld,      // acquire refused: another owner's lease is still valid
     Io,             // outcome unknown: retry with the same RequestId
+    // Actor (character) fence of CommitKill/CommitPickup (appended; numbering above unchanged):
+    ActorNotOwner,        // character lease missing or held by another node/boot/epoch
+    ActorLeaseExpired,    // character lease expired by the DB clock
+    ActorVersionMismatch, // characters.data_version != ActorFence::expectedDataVersion (a save/grant raced ahead)
 };
 const char* ToString(WErr e);
 
@@ -61,6 +65,14 @@ struct RequestId {
     bool operator==(const RequestId& o) const { return hi == o.hi && lo == o.lo; }
 };
 
+// Store-defined event types (appended by the store itself; Append callers use their own types >= 10).
+constexpr uint32_t kEventKill = 1, kEventPickup = 2;
+// ExpireGroundItems: payload = "expire" + for each item in canonical order (entityId asc, generation asc):
+// u64 entityId, u64 generation, u8 outcome (all little endian), outcome 0 = expired now, 1 = already taken by a
+// player (no-op), 2 = already expired (no-op). Fully determined by the request + the DB state at first commit.
+constexpr uint32_t kEventExpire = 3;
+constexpr int64_t kTakenByExpired = -1;  // world_ground_items.taken_by tombstone: despawned, never pickable/revived
+
 struct Event {
     uint64_t seq = 0;    // assigned by the store: committedSeq + 1 ...
     uint64_t epoch = 0;  // assigned by the store: writer's epoch
@@ -74,17 +86,51 @@ struct EntityState {
     uint64_t version = 0;       // monotonic within a generation
     bool alive = true;
     std::string state;          // opaque snapshot blob (hp, position, ...)
+    // Schema v8 (LoadRegion only; ignored by Append): last HP checkpointed for THIS life of an alive monster by
+    // CheckpointMonsterHp, 0 = none (a checkpoint of an older generation or of a dead monster is never reported).
+    int32_t checkpointHp = 0;
+    // Schema v11 (LoadRegion only): position checkpointed together with checkpointHp for THIS life of an alive
+    // monster. hasCheckpointPos=false: none (no checkpoint, other generation, dead, or a v10-era HP-only row).
+    bool hasCheckpointPos = false;
+    float checkpointX = 0, checkpointY = 0;
 };
 struct GroundItem {
     uint64_t entityId = 0;
     uint64_t generation = 0;
     int32_t itemId = 0;
     int32_t count = 0;
+    float x = 0, y = 0;                // where the item lies (stored since schema v6; 0,0 for older rows)
 };
+// Identity of one ground item (one life of a drop id).
+struct ItemKey {
+    uint64_t entityId = 0, generation = 0;
+};
+// One entry of CheckpointMonsterHp: the in-memory state of one monster life (hp >= 1; death is CommitKill's) and,
+// since schema v11, its position (finite, |v| <= detail::kMaxCoord). Every entry writes hp AND position.
+struct MonsterHp {
+    uint64_t entityId = 0, generation = 0;
+    int32_t hp = 0;
+    float x = 0, y = 0;
+};
+using MonsterCheckpoint = MonsterHp;
 struct RegionSnapshot {
     Lease lease;                       // current owner info (may be expired)
     std::vector<EntityState> entities; // entities of this region
     std::vector<GroundItem> items;     // items still on the ground
+};
+
+// Proof that the writer also holds the character lease of the rewarded character (killer / picker), plus the
+// character's committed data_version the grant is computed against. Checked inside the world transaction under the
+// characters row lock (lock order region -> entities/items -> characters -> character_leases) with a fresh DB
+// clock, and again immediately before COMMIT. Required: characterId == killer/picker, node/boot/epoch != 0,
+// expectedDataVersion >= 0. A store opened with AllowUnfencedActorsForTests(true) (fixtures only) also accepts an
+// all-zero fence (no actor check). Not part of the RequestId fingerprint: a REPLAY of an already committed
+// RequestId returns the original (historical) outcome WITHOUT re-checking the actor fence.
+struct ActorFence {
+    int64_t characterId = 0;
+    uint64_t node = 0, boot = 0, epoch = 0;
+    int64_t expectedDataVersion = -1;
+    bool Empty() const { return characterId == 0 && node == 0 && boot == 0 && epoch == 0 && expectedDataVersion < 0; }
 };
 
 struct KillRequest {
@@ -95,10 +141,14 @@ struct KillRequest {
     std::vector<GroundItem> drops;     // RNG already resolved by the owner; stored, never re-rolled
     std::string finalState;            // full post-death state blob (required): stored with alive=0 atomically
     std::string eventPayload;
+    ActorFence actor;                  // last member: keeps positional aggregate initializers of older callers valid
 };
 struct KillOutcome {
     bool replayed = false;             // true: this kill was already committed by the same RequestId
     uint64_t seq = 0;                  // event sequence of the kill
+    // Killer's characters.data_version right after this commit (the grant's before-version is this - 1).
+    // 0 on replay (historical outcome; the current version is unknown -> caller reloads).
+    int64_t characterDataVersion = 0;
 };
 struct PickupRequest {
     RequestId request;
@@ -106,16 +156,40 @@ struct PickupRequest {
     int64_t characterId = 0;
     int maxSlots = 0;
     std::string eventPayload;
+    ActorFence actor;                  // last member (see KillRequest)
 };
 struct PickupOutcome {
     bool replayed = false;
     uint64_t seq = 0;
     int slot = -1;                     // inventory slot that received the item
+    int64_t characterDataVersion = 0;  // as KillOutcome::characterDataVersion
 };
 
-class IWorldStore {
+// Single-row view of a region's lease head (ReadRegionHead): no locks, never part of a write transaction.
+// exists=false: no world_regions row yet (all other fields 0 except dbNowMs).
+struct RegionHead {
+    bool exists = false;
+    NodeIdentity owner;
+    uint64_t epoch = 0;
+    int64_t leaseExpiresDbMs = 0;  // DB clock
+    uint64_t committedSeq = 0;
+    int64_t dbNowMs = 0;           // DB clock at the read
+};
+
+// Read-only part of the world store. A hot standby (Core RegionStandby) only ever holds this interface, so by type
+// it cannot write, fence or acquire anything while it tails the owner.
+class IWorldReader {
 public:
-    virtual ~IWorldStore() = default;
+    virtual ~IWorldReader() = default;
+    virtual WResult<RegionSnapshot> LoadRegion(const RegionKey& r) = 0;
+    virtual WResult<std::vector<Event>> ReadEvents(const RegionKey& r, uint64_t afterSeq, uint32_t max) = 0;
+    // Lease owner/epoch/expiry + committed sequence + DB clock of one region in a single-row read (PG: autocommit
+    // READ COMMITTED; SQLite: one short read). Takes no locks; never blocks or is blocked by a writer's region lock.
+    virtual WResult<RegionHead> ReadRegionHead(const RegionKey& r) = 0;
+};
+
+class IWorldStore : public IWorldReader {
+public:
     virtual WResult<Lease> Acquire(const RegionKey& r, const NodeIdentity& who, uint32_t ttlMs) = 0;
     virtual WResult<Lease> Renew(const Fence& f, uint32_t ttlMs) = 0;
     virtual WResult<persist::Unit> Release(const Fence& f) = 0;
@@ -123,8 +197,11 @@ public:
                                      const std::vector<EntityState>& upserts) = 0;
     virtual WResult<KillOutcome> CommitKill(const Fence& f, uint64_t expectedSeq, const KillRequest& k) = 0;
     virtual WResult<PickupOutcome> CommitPickup(const Fence& f, uint64_t expectedSeq, const PickupRequest& p) = 0;
-    virtual WResult<RegionSnapshot> LoadRegion(const RegionKey& r) = 0;
-    virtual WResult<std::vector<Event>> ReadEvents(const RegionKey& r, uint64_t afterSeq, uint32_t max) = 0;
+    // Despawn of ground items that lay too long (see WorldStore.h for the full contract).
+    virtual WResult<uint64_t> ExpireGroundItems(const Fence& f, const RequestId& request, uint64_t expectedSeq,
+                                                const std::vector<ItemKey>& items) = 0;
+    // Durable monster HP + position checkpoint (schema v8/v11; see WorldStore.h). Returns the number of rows updated.
+    virtual WResult<uint32_t> CheckpointMonsterHp(const Fence& f, const std::vector<MonsterHp>& batch) = 0;
 };
 
 } // namespace mmo::store

@@ -8,6 +8,10 @@ namespace mmo::core {
 
 void SaveCoordinator::Post(Pending& p)
 {
+    if (lost_.count(p.rec.id)) {
+        p.needsPost = false;  // never written as owned again; dropped by the caller
+        return;
+    }
     if (fences_.count(p.rec.id) || holds_.count(p.rec.id)) {
         p.needsPost = true;  // held until the paid transaction is answered / the stale character is reloaded
         return;
@@ -18,6 +22,7 @@ void SaveCoordinator::Post(Pending& p)
 
 void SaveCoordinator::Save(persist::CharacterRecord rec)
 {
+    if (lost_.count(rec.id)) return;  // lease lost: in-memory state is no longer authoritative
     Pending& p = pending_[rec.id];
     p.rec = std::move(rec);
     p.version = ++version_;
@@ -31,7 +36,15 @@ void SaveCoordinator::OnSaveReply(const persist::Reply& rep, uint64_t now)
     auto it = pending_.find(rep.character.id);
     if (it == pending_.end() || it->second.version != rep.ticket) return;  // superseded by a newer snapshot
     if (rep.error == persist::Error::Ok) {
+        const int64_t id = rep.character.id;
         pending_.erase(it);
+        TryRelease(id);
+        return;
+    }
+    if (rep.error == persist::Error::NotOwner || rep.error == persist::Error::LeaseExpired) {
+        std::printf("[PERSIST] LEASE LOST character=%lld '%s' (%s): snapshot dropped, never retried\n",
+                    (long long)rep.character.id, it->second.rec.name.c_str(), persist::ToString(rep.error));
+        OnLeaseLost(rep.character.id, it->second.rec.accountId);
         return;
     }
     if (rep.error == persist::Error::StaleSnapshot) {
@@ -54,6 +67,10 @@ void SaveCoordinator::OnSaveReply(const persist::Reply& rep, uint64_t now)
 
 void SaveCoordinator::Retry(uint64_t now, bool ignoreBackoff)
 {
+    for (auto it = releasing_.begin(); it != releasing_.end();) {
+        const int64_t id = (it++)->first;  // TryRelease may erase the current element
+        TryRelease(id);
+    }
     for (auto& kv : pending_) {
         Pending& p = kv.second;
         if (!p.needsPost || (!ignoreBackoff && now < p.nextRetry) || fences_.count(kv.first) ||
@@ -70,6 +87,8 @@ bool SaveCoordinator::AccountHasUnsafeSave(int64_t accountId) const
         if (kv.second.rec.accountId == accountId && (kv.second.needsPost || kv.second.failures > 0)) return true;
     for (const auto& kv : holds_)
         if (kv.second == accountId) return true;
+    for (const auto& kv : releasing_)
+        if (kv.second == accountId) return true;
     return false;
 }
 
@@ -82,6 +101,30 @@ void SaveCoordinator::EndReload(int64_t characterDbId)
 {
     holds_.erase(characterDbId);
     pending_.erase(characterDbId);
+    TryRelease(characterDbId);
+}
+
+void SaveCoordinator::OnLeaseLost(int64_t characterDbId, int64_t accountId)
+{
+    pending_.erase(characterDbId);
+    releasing_.erase(characterDbId);
+    if (lost_.emplace(characterDbId, accountId).second) lostQueue_.push_back(characterDbId);
+}
+
+void SaveCoordinator::ReleaseWhenSaved(int64_t characterDbId, int64_t accountId)
+{
+    if (lost_.count(characterDbId)) return;
+    releasing_[characterDbId] = accountId;
+    TryRelease(characterDbId);
+}
+
+void SaveCoordinator::TryRelease(int64_t characterDbId)
+{
+    auto it = releasing_.find(characterDbId);
+    if (it == releasing_.end() || pending_.count(characterDbId) || holds_.count(characterDbId) ||
+        fences_.count(characterDbId))
+        return;
+    if (svc_.PostRelease(0, characterDbId)) releasing_.erase(it);  // budget full: Retry() posts it later
 }
 
 void SaveCoordinator::BeginFence(int64_t characterDbId)
@@ -96,11 +139,15 @@ void SaveCoordinator::EndFence(int64_t characterDbId, bool committed, int64_t co
     const uint64_t fenceVersion = f->second;
     fences_.erase(f);
     auto it = pending_.find(characterDbId);
-    if (it == pending_.end()) return;
+    if (it == pending_.end()) {
+        TryRelease(characterDbId);
+        return;
+    }
     Pending& p = it->second;
     if (p.version <= fenceVersion) {
         if (committed) {
             pending_.erase(it);  // the transaction committed a newer record of this character
+            TryRelease(characterDbId);
             return;
         }
     } else if (!committed) {
@@ -123,8 +170,11 @@ bool SaveCoordinator::WriteQuarantine(const std::string& path) const
     for (const auto& kv : holds_)
         f << "# unresolved-stale character=" << kv.first
           << " reason=snapshot refused as StaleSnapshot and not reconciled; DB row is authoritative\n";
+    for (const auto& kv : lost_)
+        f << "# lease-lost character=" << kv.first
+          << " reason=character lease lost (taken over / expired); in-memory state not authoritative, not saved\n";
     for (const auto& kv : pending_) {
-        if (holds_.count(kv.first)) continue;  // stale: never quarantined as data
+        if (holds_.count(kv.first) || lost_.count(kv.first)) continue;  // stale / lost: never quarantined as data
         const auto& r = kv.second.rec;
         f << r.id << ' ' << r.accountId << ' ' << r.name << ' ' << r.classId << ' ' << r.level << ' ' << r.exp << ' '
           << r.hp << ' ' << r.mp << ' ' << r.gold << ' ' << r.mapId << ' ' << r.x << ' ' << r.y << " |";

@@ -7,6 +7,7 @@
 #include <openssl/x509v3.h>
 #include "NodeChannel.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <functional>
@@ -23,9 +24,10 @@ constexpr unsigned int HostFlags = X509_CHECK_FLAG_NO_WILDCARDS | X509_CHECK_FLA
 
 std::string NodeDns(uint64_t id) { return "node" + std::to_string(id) + ".mmo.internal"; }
 
-std::shared_ptr<asio::ssl::context> MakeContext(const NodeTlsConfig& config)
+std::shared_ptr<asio::ssl::context> MakeContext(const NodeTlsConfig& config, bool allowlistedServer = false)
 {
-    if (!config.localNode || !config.localBoot || !config.expectedPeerNode || !config.timeoutMs ||
+    if (!config.localNode || !config.localBoot || (!config.expectedPeerNode && !allowlistedServer) ||
+        (allowlistedServer && config.expectedPeerNode) || !config.timeoutMs ||
         config.caFile.empty() || config.certificateFile.empty() || config.privateKeyFile.empty())
         throw std::invalid_argument("node channel: nonzero IDs, timeout, CA and local credentials required");
     auto context = std::make_shared<asio::ssl::context>(asio::ssl::context::tls);
@@ -114,15 +116,19 @@ std::string Describe(const OperationResult& result)
 
 struct NodeChannel::Impl
 {
-    Impl(NodeTlsConfig settings, std::shared_ptr<asio::ssl::context> tls)
-        : config(std::move(settings)), context(std::move(tls)), stream(io, *context)
+    Impl(NodeTlsConfig settings, std::shared_ptr<asio::ssl::context> tls, std::vector<uint64_t> allowedPeers = {})
+        : config(std::move(settings)), context(std::move(tls)), stream(io, *context), allowedPeerNodes(std::move(allowedPeers))
     {
-        ConfigurePeer(stream, config);
+        // A bounded server allowlist uses post-chain exact-SAN selection below;
+        // it never configures an empty hostname or trusts a frame to select it.
+        if (allowedPeerNodes.empty()) ConfigurePeer(stream, config);
     }
     NodeTlsConfig config;
     asio::io_context io;
     std::shared_ptr<asio::ssl::context> context;
     TlsStream stream;
+    std::vector<uint64_t> allowedPeerNodes;
+    uint64_t peerNode = 0;
     uint64_t peerBoot = 0;
     ChannelError error = ChannelError::None;
     std::string message;
@@ -154,9 +160,32 @@ struct NodeChannel::Impl
         // verify_peer|required_cert + exact SAN parameters do the primary checks.
         if (SSL_get_verify_result(stream.native_handle()) != X509_V_OK)
             return Fail(ChannelError::Tls, "node channel: peer certificate verification failed");
-        X509* peer = SSL_get1_peer_certificate(stream.native_handle());
+        std::unique_ptr<X509, decltype(&X509_free)> peer(SSL_get1_peer_certificate(stream.native_handle()), X509_free);
         if (!peer) return Fail(ChannelError::Tls, "node channel: peer certificate required");
-        X509_free(peer);
+        uint64_t selected = 0;
+        const auto match = [&](uint64_t node) {
+            const auto name = NodeDns(node);
+            return X509_check_host(peer.get(), name.c_str(), name.size(), HostFlags, nullptr);
+        };
+        if (allowedPeerNodes.empty())
+        {
+            if (match(config.expectedPeerNode) != 1)
+                return Fail(ChannelError::Tls, "node channel: peer certificate lacks the exact expected DNS SAN");
+            selected = config.expectedPeerNode;
+        }
+        else
+        {
+            for (const auto node : allowedPeerNodes)
+            {
+                const int matched = match(node);
+                if (matched < 0) return Fail(ChannelError::Tls, "node channel: peer SAN validation failed");
+                if (matched != 1) continue;
+                if (selected) return Fail(ChannelError::Tls, "node channel: peer certificate matches multiple allowed node IDs");
+                selected = node;
+            }
+            if (!selected) return Fail(ChannelError::Tls, "node channel: peer certificate has no allowed exact node DNS SAN");
+        }
+        peerNode = selected;
         return true;
     }
 };
@@ -263,7 +292,7 @@ bool NodeChannel::ReceiveFrame(Frame& frame)
         return false;
     }
     if (!output) return impl_->Fail(ChannelError::InvalidFrame, "node channel: incomplete service frame");
-    if (output->sourceNode != impl_->config.expectedPeerNode)
+    if (!impl_->peerNode || output->sourceNode != impl_->peerNode)
         return impl_->Fail(ChannelError::PeerIdentity, "node channel: frame source does not match authenticated peer");
     if (impl_->peerBoot && output->sourceBoot != impl_->peerBoot)
         return impl_->Fail(ChannelError::PeerIdentity, "node channel: peer boot changed within an authenticated connection");
@@ -273,6 +302,13 @@ bool NodeChannel::ReceiveFrame(Frame& frame)
 }
 
 bool NodeChannel::IsOpen() const { return impl_->stream.next_layer().is_open(); }
+bool NodeChannel::SetOperationTimeout(uint32_t timeoutMs)
+{
+    if (!IsOpen() || !timeoutMs || timeoutMs > 60000) return false;
+    impl_->config.timeoutMs = timeoutMs;
+    return true;
+}
+uint64_t NodeChannel::PeerNode() const { return impl_->peerNode; }
 uint64_t NodeChannel::PeerBoot() const { return impl_->peerBoot; }
 ChannelError NodeChannel::Error() const { return impl_->error; }
 const std::string& NodeChannel::LastError() const { return impl_->message; }
@@ -281,9 +317,13 @@ void NodeChannel::Close() { if (impl_) impl_->Abort(); }
 struct NodeListener::Impl
 {
     explicit Impl(NodeTlsConfig settings) : config(std::move(settings)), acceptor(io) {}
+    Impl(NodeTlsConfig settings, std::vector<uint64_t> allowedPeers)
+        : config(std::move(settings)), acceptor(io), allowlistedServer(true), allowedPeerNodes(std::move(allowedPeers)) {}
     NodeTlsConfig config;
     asio::io_context io;
     Tcp::acceptor acceptor;
+    bool allowlistedServer = false;
+    std::vector<uint64_t> allowedPeerNodes;
     std::shared_ptr<asio::ssl::context> context;
     ChannelError error = ChannelError::None;
     std::string message;
@@ -291,6 +331,8 @@ struct NodeListener::Impl
 };
 
 NodeListener::NodeListener(NodeTlsConfig config) : impl_(std::make_unique<Impl>(std::move(config))) {}
+NodeListener::NodeListener(NodeTlsConfig config, std::vector<uint64_t> allowedPeerNodes)
+    : impl_(std::make_unique<Impl>(std::move(config), std::move(allowedPeerNodes))) {}
 NodeListener::~NodeListener() { Close(); }
 
 bool NodeListener::Listen(const std::string& numericAddress, uint16_t port)
@@ -298,7 +340,16 @@ bool NodeListener::Listen(const std::string& numericAddress, uint16_t port)
     if (impl_->acceptor.is_open()) return impl_->Fail(ChannelError::InvalidConfig, "node listener: already open");
     try
     {
-        impl_->context = MakeContext(impl_->config);
+        if (impl_->allowlistedServer)
+        {
+            auto& peers = impl_->allowedPeerNodes;
+            if (impl_->config.expectedPeerNode || peers.empty() || peers.size() > NodeMaxAllowedPeers)
+                throw std::invalid_argument("node listener: explicit allowlist requires expectedPeerNode=0 and 1..256 node IDs");
+            std::sort(peers.begin(), peers.end());
+            if (!peers.front() || std::adjacent_find(peers.begin(), peers.end()) != peers.end())
+                throw std::invalid_argument("node listener: allowlisted node IDs must be nonzero and unique");
+        }
+        impl_->context = MakeContext(impl_->config, impl_->allowlistedServer);
         const auto address = asio::ip::make_address(numericAddress);
         impl_->acceptor.open(address.is_v4() ? Tcp::v4() : Tcp::v6());
 #ifdef _WIN32
@@ -331,7 +382,8 @@ std::unique_ptr<NodeChannel> NodeListener::Accept()
     }
     try
     {
-        auto channel = std::unique_ptr<NodeChannel>(new NodeChannel(std::make_unique<NodeChannel::Impl>(impl_->config, impl_->context)));
+        auto channel = std::unique_ptr<NodeChannel>(new NodeChannel(std::make_unique<NodeChannel::Impl>(
+            impl_->config, impl_->context, impl_->allowedPeerNodes)));
         const auto result = RunTimed(impl_->io, impl_->config.timeoutMs, [&] {
             asio::error_code ignored;
             impl_->acceptor.cancel(ignored); // preserve listening socket for a later Accept retry

@@ -11,6 +11,9 @@
 
 namespace mmo::persist::rules {
 
+// Largest count of one inventory stack. Shared by saves (ValidRecord) and WorldStore pickups/drops.
+constexpr int64_t kMaxItemStack = 1000000;
+
 // [A-Za-z0-9_] only, length in [minLen, maxLen].
 inline bool ValidIdent(const std::string& s, size_t minLen, size_t maxLen)
 {
@@ -19,6 +22,9 @@ inline bool ValidIdent(const std::string& s, size_t minLen, size_t maxLen)
         if (!(std::isalnum(c) || c == '_')) return false;
     return true;
 }
+
+// Character name rule of CreateCharacter (uniqueness is case-insensitive in every backend).
+inline bool ValidCharacterName(const std::string& s) { return ValidIdent(s, 2, 15); }
 
 // Character snapshot bounds checked before any write.
 inline bool ValidRecord(const CharacterRecord& r)
@@ -29,7 +35,7 @@ inline bool ValidRecord(const CharacterRecord& r)
     if (r.inventory.size() > 256 || r.equipment.size() > 32) return false;
     std::bitset<256> inv;
     for (const auto& s : r.inventory) {
-        if (s.slot < 0 || s.slot > 255 || inv.test(size_t(s.slot)) || s.itemId <= 0 || s.count < 1 || s.count > 1000000) return false;
+        if (s.slot < 0 || s.slot > 255 || inv.test(size_t(s.slot)) || s.itemId <= 0 || s.count < 1 || s.count > kMaxItemStack) return false;
         inv.set(size_t(s.slot));
     }
     std::bitset<32> eq;

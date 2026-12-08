@@ -1,6 +1,7 @@
 // Real PostgreSQL fault/concurrency tests. Own isolated schema only; no daemon termination.
 // MMO_PG_CONNINFO unset -> 77; configured but unavailable/injection unsuccessful -> failure.
 #include "PgWorldStore.h"
+#include "PgGameStore.h"
 #include "PgRegistryStore.h"
 
 #include <array>
@@ -53,6 +54,8 @@ std::unique_ptr<PgWorldStore> Open(const std::string& conninfo)
     auto store = PgWorldStore::Open(conninfo, error);
     // Never log raw libpq errors / conninfo: tests may be supplied credentials by a runner.
     if (!store) throw std::runtime_error("could not open isolated PostgreSQL store");
+    // Legacy region-transaction fixtures deliberately bypass actor leases only here.
+    store->AllowUnfencedActorsForTests(true);
     return store;
 }
 
@@ -106,7 +109,12 @@ struct Fixture {
         return k;
     }
     PickupRequest Pickup(int64_t actor, uint64_t requestLo) const
-    { return {{region.region,requestLo},drop,1,actor,40,"pickup"}; }
+    {
+        PickupRequest p;
+        p.request = {region.region,requestLo}; p.entityId = drop; p.generation = 1;
+        p.characterId = actor; p.maxSlots = 40; p.eventPayload = "pickup";
+        return p;
+    }
     void Killed()
     {
         auto k = store->CommitKill(fence,1,Kill());
@@ -274,6 +282,45 @@ void SlowExpiry(const std::string& conninfo)
     REQUIRE((Load(c,f.hero) == Balances{50,30,1,0}));
     REQUIRE(f.Requests() == 2);
     f.World(2,false,1);
+}
+
+// The final UPDATE's WHERE predicate passes BEFORE an AFTER trigger runs. A fresh clock must be
+// checked after that statement, even when the character's independently valid actor lease outlives the region.
+void FinalSequenceUpdateExpiry(const std::string& conninfo)
+{
+    Fixture f(conninfo,9);
+    auto& c = f.store->Connection();
+    std::string error;
+    auto game = PgGameStore::Open(conninfo,1000,error);
+    REQUIRE(game != nullptr);
+    auto actorLease = game->AcquireCharacterLease(f.hero,f.fence.owner,30000);
+    REQUIRE(actorLease.ok());
+    auto strict = PgWorldStore::Open(conninfo,error); // No unfenced-actor test override.
+    REQUIRE(strict != nullptr);
+    auto request = f.Kill();
+    request.actor = {f.hero,f.fence.owner.node,f.fence.owner.boot,actorLease.value().epoch,0};
+    REQUIRE(c.Run("CREATE SEQUENCE slow_final_sequence_updates; "
+        "CREATE FUNCTION slow_final_sequence_update() RETURNS trigger LANGUAGE plpgsql AS $$ "
+        "BEGIN PERFORM nextval('slow_final_sequence_updates'); PERFORM pg_sleep(0.35); RETURN NEW; END $$; "
+        "CREATE TRIGGER slow_final_sequence_update AFTER UPDATE OF committed_seq ON world_regions FOR EACH ROW "
+        "WHEN (NEW.world_id=100 AND NEW.map_id=1 AND NEW.region_id=9 AND NEW.committed_seq>OLD.committed_seq) "
+        "EXECUTE FUNCTION slow_final_sequence_update()"));
+    auto lease = f.store->Renew(f.fence,150);
+    REQUIRE(Ok(lease));
+    auto killed = strict->CommitKill(f.fence,1,request);
+    // A nontransactional sequence proves this reached the FINAL region update (even after rollback).
+    REQUIRE(Scalar(c,"SELECT CASE WHEN is_called THEN last_value ELSE -1 END FROM slow_final_sequence_updates") == 1);
+    REQUIRE(Scalar(c,"SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint") >= Value(lease).expiresAtMs);
+    REQUIRE(Scalar(c,"SELECT (expires_db_ms>(extract(epoch FROM clock_timestamp())*1000)::bigint)::int"
+        " FROM character_leases WHERE character_id=$1",{Param::I(f.hero)}) == 1);
+    REQUIRE(Error(killed) == WErr::ExpiredLease);
+    REQUIRE((Load(c,f.hero) == Balances{0,0,0,0}));
+    REQUIRE((Load(c,f.rival) == Balances{0,0,0,0}));
+    REQUIRE(f.Requests() == 1);
+    REQUIRE(Scalar(c,"SELECT count(*) FROM world_kills WHERE world_id=100 AND entity_id=$1",{Param::I(int64_t(f.mob))}) == 0);
+    REQUIRE(Scalar(c,"SELECT count(*) FROM world_ground_items WHERE world_id=100 AND entity_id=$1",{Param::I(int64_t(f.drop))}) == 0);
+    f.World(1,true,0); // Original live entity/state/version, sequence and sole spawn event all survive.
+    REQUIRE(c.Run("DROP TRIGGER slow_final_sequence_update ON world_regions"));
 }
 
 void OwnConnectionLoss(const std::string& conninfo)
@@ -534,6 +581,38 @@ void PolicyRevocationAfterLockWait(const std::string& conninfo)
     f.World(1,true,0);
 }
 
+void ActorFenceRequiredByDefault(const std::string& conninfo)
+{
+    Fixture f(conninfo,8);
+    std::string error;
+    auto strict = PgWorldStore::Open(conninfo,error); // Deliberately no fixture actor bypass.
+    REQUIRE(strict != nullptr);
+    REQUIRE(Error(strict->CommitKill(f.fence,1,f.Kill())) == WErr::InvalidInput);
+    REQUIRE((Load(f.store->Connection(),f.hero) == Balances{0,0,0,0}));
+    f.World(1,true,0);
+    f.Killed();
+    auto pickup = f.Pickup(f.hero,3);
+    REQUIRE(Error(strict->CommitPickup(f.fence,2,pickup)) == WErr::InvalidInput);
+    REQUIRE(f.TakenBy() == 0 && f.Requests() == 2);
+    pickup.actor = {f.hero,10,1,1,1};
+    REQUIRE(Error(strict->CommitPickup(f.fence,2,pickup)) == WErr::ActorNotOwner);
+    auto game = PgGameStore::Open(conninfo,1000,error);
+    REQUIRE(game != nullptr);
+    auto lease = game->AcquireCharacterLease(f.hero,{10,1},30000);
+    REQUIRE(lease.ok());
+    pickup.actor.epoch = lease.value().epoch;
+    auto committed = strict->CommitPickup(f.fence,2,pickup);
+    REQUIRE(Ok(committed) && !Value(committed).replayed && Value(committed).characterDataVersion == 2);
+    REQUIRE((Load(f.store->Connection(),f.hero) == Balances{50,30,2,2}));
+    f.World(3,false,0);
+    // A historical receipt does not constitute a new authorized grant.
+    pickup.actor.epoch += 100;
+    auto replay = strict->CommitPickup(f.fence,2,pickup);
+    REQUIRE(Ok(replay) && Value(replay).replayed && Value(replay).characterDataVersion == 0);
+    REQUIRE((Load(f.store->Connection(),f.hero) == Balances{50,30,2,2}));
+    REQUIRE(f.Requests() == 3);
+}
+
 std::string Configuration()
 {
 #ifdef _WIN32
@@ -574,12 +653,14 @@ int main()
         REQUIRE(admin->Run("CREATE SCHEMA "+schema)); created = true;
         const std::string conninfo = base+" connect_timeout=5 options='-csearch_path="+schema+
             " -cstatement_timeout=6000 -clock_timeout=4000'";
-        const std::array<std::pair<const char*,void(*)(const std::string&)>,7> cases{{
+        const std::array<std::pair<const char*,void(*)(const std::string&)>,9> cases{{
             {"concurrent pickup / durable replay",Race}, {"late kill / pickup rollback",LateRollback},
             {"slow transaction lease expiry",SlowExpiry}, {"own connection loss / retry",OwnConnectionLoss},
             {"row-lock wait / fresh database clock",LockWaitClock},
             {"nested transaction ownership",NestedTransactionOwnership},
-            {"policy revocation after node-lock wait",PolicyRevocationAfterLockWait}}};
+            {"policy revocation after node-lock wait",PolicyRevocationAfterLockWait},
+            {"default actor enforcement and historical receipt",ActorFenceRequiredByDefault},
+            {"final region sequence update crosses lease expiry",FinalSequenceUpdateExpiry}}};
         for (const auto& test : cases) {
             try { test.second(conninfo); std::printf("PASS: %s\n",test.first); }
             catch (const std::exception& e) { ++failures; std::printf("FAIL: %s: %s\n",test.first,e.what()); }

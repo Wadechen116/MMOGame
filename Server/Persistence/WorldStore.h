@@ -21,6 +21,9 @@ public:
     // same transaction, that the caller's boot is the ACTIVE registration of an enabled Map node in registry_nodes /
     // registry_node_policy (schema v4); otherwise NotOwner. A retired boot can therefore never (re)gain a lease.
     void SetRequireRegistration(bool on) { requireRegistration_ = on; }
+    // FIXTURES ONLY (never set by StoreFactory / the live server): CommitKill/CommitPickup accept an all-zero
+    // ActorFence (no character-lease / data_version check). Default OFF: a missing actor fence is InvalidInput.
+    void AllowUnfencedActorsForTests(bool on) { allowUnfencedActors_ = on; }
 
     // Grants the lease if the region is unowned or the previous lease expired (by DB clock): epoch + 1,
     // committed sequence carried over. Same node+boot re-acquire of a valid lease returns it unchanged.
@@ -36,17 +39,44 @@ public:
     WResult<uint64_t> Append(const Fence& f, const RequestId& request, uint64_t expectedSeq, std::vector<Event> events,
                              const std::vector<EntityState>& upserts) override;
     // Monster death: unique per (world, entity, generation); marks the entity dead, grants exp/gold to the killer,
-    // stores the drops, appends the event, all in one transaction. Same RequestId again -> replayed outcome.
+    // stores the drops (with their x,y), appends the event, all in one transaction. Same RequestId again -> replayed outcome.
     WResult<KillOutcome> CommitKill(const Fence& f, uint64_t expectedSeq, const KillRequest& k) override;
     // Pickup: CAS on the ground item + inventory grant + request log + event in one transaction.
+    // Both: the ActorFence (IWorldStore.h) is checked after the characters row is read (lease row with a fresh DB
+    // clock + data_version precondition) and the lease again right before COMMIT; ActorNotOwner / ActorLeaseExpired /
+    // ActorVersionMismatch leave the DB unchanged. Outcomes carry the character's data_version after the grant.
+    // A ground item whose count exceeds the shared stack bound (RepoRules kMaxItemStack) is never granted.
     WResult<PickupOutcome> CommitPickup(const Fence& f, uint64_t expectedSeq, const PickupRequest& p) override;
 
+    // Ground item despawn (lifetime over). items: 1..4096 distinct (entityId, generation) keys, order irrelevant
+    // (canonicalized: sorted). In ONE transaction: every item must exist (else NotFound) and lie in the fenced
+    // region (else NotOwner); an untaken item gets taken_by = kTakenByExpired (tombstone: CommitPickup answers
+    // AlreadyTaken, LoadRegion omits it, nothing ever revives it); an item already taken or already expired is a
+    // no-op recorded in the event. Exactly one kEventExpire event is appended (even if every item was a no-op) and
+    // the new committed sequence is returned. Same RequestId + same item set again -> the original sequence
+    // (expectedSeq is not part of the fingerprint, like CommitKill); same id with another set -> Conflict.
+    WResult<uint64_t> ExpireGroundItems(const Fence& f, const RequestId& request, uint64_t expectedSeq,
+                                        const std::vector<ItemKey>& items) override;
+    // Durable monster HP (schema v8), checkpointed in batches, never per hit. batch: ValidateHpBatch (1..1024 distinct
+    // entities, hp >= 1). In ONE transaction under the region lease (owner, boot, epoch, unexpired; the committed
+    // sequence is NOT required and NOT advanced, no event, no RequestId: a checkpoint is idempotent last-writer
+    // state): each row is updated only if it is an ALIVE monster (kind 2) of the fenced region whose generation
+    // equals the entry's; anything else (older/newer life, dead, other region, unknown id) is skipped silently, so a
+    // checkpoint never resurrects or alters a killed/respawned monster (CommitKill stays the authority for death).
+    // The entity's version/state are untouched. The fence is re-checked with a fresh DB clock right before COMMIT
+    // (ExpiredLease -> nothing written). Returns the number of rows updated.
+    // Schema v11: every entry also carries the monster position (x/y finite, |v| <= kMaxCoord, else the whole batch
+    // is InvalidInput), written with the HP into cx/cy under the same rules; LoadRegion reports it as
+    // checkpointX/Y (hasCheckpointPos) only together with a valid checkpointHp of the same life.
+    WResult<uint32_t> CheckpointMonsterHp(const Fence& f, const std::vector<MonsterHp>& batch) override;
     WResult<RegionSnapshot> LoadRegion(const RegionKey& r) override;
     WResult<std::vector<Event>> ReadEvents(const RegionKey& r, uint64_t afterSeq, uint32_t max) override;
+    WResult<RegionHead> ReadRegionHead(const RegionKey& r) override;
 
 private:
     persist::Database& db_;
     bool requireRegistration_ = false;
+    bool allowUnfencedActors_ = false;
 };
 
 } // namespace mmo::store

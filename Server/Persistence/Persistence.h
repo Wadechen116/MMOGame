@@ -26,6 +26,22 @@ enum class Error {
     GuildFull,
     StaleSnapshot,  // character snapshot older than a grant committed in the DB: reload, do not retry as-is
     Io,
+    // Character lease fencing (schema v5). Appended: existing values keep their numbering.
+    NotOwner,       // the character lease belongs to another node/boot/epoch (taken over): stop writing it
+    LeaseExpired,   // this owner's character lease has expired by the DB clock: stop writing it
+    LeaseHeld,      // acquire refused: another owner's character lease is still valid (online elsewhere)
+    // Registration enforcement (StoreOptions::requireRegistration). Appended: existing values keep their numbering.
+    Unregistered,   // lease acquire/renew refused: the owner boot is not the active registration of an enabled Map node
+    // Guild actor authorization (fenced SetGuildRank / TransferGuildLeader). Appended: existing values keep their numbering.
+    NotAuthorized,  // the fenced actor is not (or no longer) permitted to perform this guild change: nothing changed
+    // Durable operation ids (schema v9). Appended: existing values keep their numbering.
+    OpConflict,     // CharacterOp id already applied for this character with a DIFFERENT fingerprint: nothing changed
+    // Op id counter (PersistenceService). Appended: existing values keep their numbering.
+    OpIdsExhausted, // this process used all 2^32-1 op ids: the write was NOT attempted; the process must fail-stop
+    // Map-transfer handoff tickets (schema v12). Appended: existing values keep their numbering. Deliberately generic.
+    TicketInvalid,  // unknown / wrong / invalidated ticket, or not valid for this destination or character state
+    TicketExpired,  // the ticket's DB-clock expiry has passed
+    TicketConsumed, // the ticket was already claimed by another client attempt (or finalized)
 };
 const char* ToString(Error e);
 
@@ -53,6 +69,8 @@ class Database {
 public:
     // Opens (creates if missing) the file, enables WAL + foreign_keys, applies migrations.
     static Result<std::unique_ptr<Database>> Open(const std::string& path);
+    // Tests only: like Open but applies migrations only up to schema `version` (upgrade tests build old schemas).
+    static Result<std::unique_ptr<Database>> OpenAtVersionForTest(const std::string& path, int version);
     ~Database();
     Database(const Database&) = delete;
     Database& operator=(const Database&) = delete;
@@ -63,7 +81,8 @@ public:
 
 private:
     explicit Database(sqlite3* db) : db_(db) {}
-    Error Migrate();
+    Error Migrate(int target = -1);  // -1 = latest
+    static Result<std::unique_ptr<Database>> OpenImpl(const std::string& path, int target);
     sqlite3* db_;
 };
 

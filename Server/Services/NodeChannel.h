@@ -1,9 +1,11 @@
 #pragma once
 
 #include "ServiceFrame.h"
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace mmo::services {
 
@@ -20,12 +22,14 @@ struct NodeTlsConfig
 };
 
 enum class ChannelError { None, InvalidConfig, Transport, Tls, Timeout, InvalidFrame, PeerIdentity, Closed };
+inline constexpr std::size_t NodeMaxAllowedPeers = 256;
 
 // Synchronous control-plane prototype for a DEDICATED WORKER, never a game tick.
 // Each call runs bounded asynchronous operations on the calling thread and
 // drains their cancellations before returning. There is no background thread,
 // application callback, or unbounded queue; this is not a high-load transport.
-// Methods (including Close) require one owner thread, with no concurrent calls.
+// Methods (including Close) require one owner at a time, with no concurrent calls.
+// Ownership may transfer after a call returns with all operations drained.
 class NodeChannel
 {
 public:
@@ -40,6 +44,13 @@ public:
     // One ABSOLUTE deadline covers the complete header and body, including trickle input.
     bool ReceiveFrame(Frame& frame);
     bool IsOpen() const;
+    // Owner-only, between completed operations. Sets the next Send/Receive
+    // deadline to 1..60000 ms. Invalid value or closed channel returns false
+    // without changing error, identity pins or the previous timeout.
+    bool SetOperationTimeout(uint32_t timeoutMs);
+    // Certificate-derived and immutable after TLS, available before first frame.
+    uint64_t PeerNode() const;
+    // First-frame boot claim only; Registry admission must attest active boot.
     uint64_t PeerBoot() const;
     ChannelError Error() const;
     const std::string& LastError() const;
@@ -52,7 +63,9 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Point-to-point prototype: each listener expects ONE configured peer node.
+// Default listener expects ONE configured peer node. The explicit allowlist
+// overload accepts exactly one certificate-matched node from a trusted bounded
+// set; a certificate matching several allowed node IDs is rejected as ambiguous.
 // The TLS certificate must have exact DNS SAN node<ID>.mmo.internal; neither
 // wildcard nor common-name fallback is accepted. Boot is pinned from the first
 // authenticated frame, not attested by a registry/lease service in this layer.
@@ -60,6 +73,9 @@ class NodeListener
 {
 public:
     explicit NodeListener(NodeTlsConfig config);
+    // Server-only mode: config.expectedPeerNode must be 0. The allowlist must
+    // contain 1..NodeMaxAllowedPeers unique nonzero IDs; no implicit fallback.
+    NodeListener(NodeTlsConfig config, std::vector<uint64_t> allowedPeerNodes);
     ~NodeListener();
     NodeListener(const NodeListener&) = delete;
     NodeListener& operator=(const NodeListener&) = delete;

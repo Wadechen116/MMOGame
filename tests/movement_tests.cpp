@@ -32,6 +32,25 @@ int main()
     budget.Reset(2000); x = 50; y = 50;
     Move(budget, x, y, 99, 99, 2100);
     Check(std::abs(std::hypot(x - 50, y - 50) - 0.3f) < 1e-5f, "Diagonal speed is normalized");
+    // Exercise rounded endpoints at several positions, directions and tick
+    // durations. A legal clamped move must progress without creating credit.
+    for (float start : {1.0f, 50.0f, 80.0f}) {
+        for (float direction : {-1.0f, 1.0f}) {
+            for (uint64_t elapsed : {uint64_t(1), uint64_t(33), uint64_t(100)}) {
+                budget.Reset(1000); x = start; y = start;
+                const float target = direction < 0 ? 0.5f : 99.5f;
+                Move(budget, x, y, target, target, 1000 + elapsed);
+                const double actual = std::hypot(double(x) - start, double(y) - start);
+                const double credit = 3.0 * elapsed / 1000.0;
+                Check(actual > credit * 0.99, "Rounded diagonal move must make progress");
+                Check(actual <= credit, "Rounded endpoint must not exceed earned credit");
+                const float firstX = x, firstY = y;
+                for (int repeat = 0; repeat < 1000; ++repeat)
+                    Move(budget, x, y, target, target, 1000 + elapsed);
+                Check(x == firstX && y == firstY, "Rounded residual credit cannot be spent twice");
+            }
+        }
+    }
     budget.Reset(2000); x = 50; y = 50;
     Move(budget, x, y, 99, 50, 100000);
     Check(std::abs(x - 50.75f) < 1e-5f, "Long idle cannot bank unbounded teleport distance");

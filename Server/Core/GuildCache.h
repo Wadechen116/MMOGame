@@ -9,6 +9,7 @@
 #include <Protocol.h>
 
 #include <cstdint>
+#include <unordered_set>
 #include <vector>
 
 namespace mmo::core {
@@ -21,12 +22,15 @@ inline bool RefusedWhileReconciling(PacketType type)
     {
     case PacketType::C2S_Attack:
     case PacketType::C2S_UseSkill:
+    case PacketType::C2S_ActionV1:
     case PacketType::C2S_UseItem:
     case PacketType::C2S_EquipItem:
     case PacketType::C2S_PickupItem:
     case PacketType::C2S_GuildCreate:
     case PacketType::C2S_GuildJoin:
     case PacketType::C2S_GuildLeave:
+    case PacketType::C2S_GuildSetRank:
+    case PacketType::C2S_GuildTransferLeader:
         return true;
     default:
         return false;
@@ -81,6 +85,75 @@ inline std::vector<uint32_t> SyncGuildCache(uint32_t guildId, bool exists, const
     });
     return before;
 }
+
+// ---- Guild administration (C2S_GuildSetRank / C2S_GuildTransferLeader) ----
+// Game-thread precheck from the cache. The wire id is an ONLINE session id: it is resolved here, once, to the
+// target's durable characterDbId, which is what the persistence request carries (never re-resolved later).
+// The DAL re-authorizes in its transaction; this only refuses obviously invalid requests early.
+enum class GuildAdminCheck { Ok, NotInGuild, NotLeader, InvalidRank, Self, TargetOffline, TargetNotMember };
+
+struct GuildAdminTarget {
+    GuildAdminCheck check = GuildAdminCheck::Ok;
+    uint32_t guildId = 0;
+    int64_t targetCharacter = 0;
+};
+
+inline GuildAdminTarget PrecheckGuildAdmin(const PlayerEntity& actor, uint32_t targetSession, bool transfer, uint8_t rank)
+{
+    GuildAdminTarget r;
+    r.guildId = actor.guildId;
+    Guild* guild = actor.guildId ? GuildManager::GetInstance().GetGuild(actor.guildId) : nullptr;
+    if (!guild) { r.check = GuildAdminCheck::NotInGuild; return r; }
+    bool leader = false;
+    for (const auto& m : guild->members)
+        if (m.characterDbId == actor.characterDbId && m.rank == GuildRank::Master) leader = true;
+    if (!leader) { r.check = GuildAdminCheck::NotLeader; return r; }
+    if (!transfer && rank != 0 && rank != 1) { r.check = GuildAdminCheck::InvalidRank; return r; }
+    PlayerEntity* target = PlayerManager::GetInstance().GetPlayer(targetSession);
+    if (!target || !target->characterCreated || target->characterDbId == 0) { r.check = GuildAdminCheck::TargetOffline; return r; }
+    if (target->characterDbId == actor.characterDbId) { r.check = GuildAdminCheck::Self; return r; }
+    bool member = false;
+    for (const auto& m : guild->members)
+        if (m.characterDbId == target->characterDbId) member = true;
+    if (!member || target->guildId != actor.guildId) { r.check = GuildAdminCheck::TargetNotMember; return r; }
+    r.targetCharacter = target->characterDbId;
+    return r;
+}
+
+inline const char* GuildAdminCheckMessage(GuildAdminCheck c)
+{
+    switch (c) {
+    case GuildAdminCheck::NotInGuild: return "Not in a guild";
+    case GuildAdminCheck::NotLeader: return "Only the guild leader can do that";
+    case GuildAdminCheck::InvalidRank: return "Invalid rank";
+    case GuildAdminCheck::Self: return "Cannot target yourself";
+    case GuildAdminCheck::TargetOffline: return "Target is not online";
+    case GuildAdminCheck::TargetNotMember: return "Target is not in your guild";
+    default: return "";
+    }
+}
+
+// Definitive DAL refusals of a guild admin request (lease loss is handled separately: 410 + disconnect).
+inline const char* GuildAdminErrorMessage(persist::Error e)
+{
+    switch (e) {
+    case persist::Error::NotAuthorized: return "Only the guild leader can do that";
+    case persist::Error::NotInGuild: return "Target is not in your guild";
+    case persist::Error::NotFound: return "Guild not found";
+    case persist::Error::InvalidInput: return "Invalid rank";
+    default: return "Server error";
+    }
+}
+
+// One guild admin request in flight per actor character (no request id on the wire: serialize, refuse with Busy).
+class GuildAdminInflight {
+public:
+    bool TryBegin(int64_t character) { return set_.insert(character).second; }
+    void End(int64_t character) { set_.erase(character); }
+    bool Busy(int64_t character) const { return set_.count(character) != 0; }
+private:
+    std::unordered_set<int64_t> set_;
+};
 
 struct ReloadedGuildChange
 {

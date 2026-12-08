@@ -7,7 +7,11 @@
 //
 // Global lock order (every backend, every transaction):
 //   registry_nodes -> registry_boots / registry_boot_admissions -> world_regions -> region_ready_proof
-//   -> world_entities / world_ground_items -> characters -> inventory; several rows of one table in key order.
+//   -> world_entities / world_ground_items -> characters -> character_leases -> inventory; several rows of one
+//   table in key order. A character_leases row is locked only after its characters row (Acquire, fenced saves,
+//   the ActorFence of WorldStore CommitKill/CommitPickup: region -> entity/ground item -> characters ->
+//   character_leases) or without any characters row at all (Renew, Release, RevokeBoot); never a characters row
+//   after a lease row.
 // SQLite: every transaction is BEGIN IMMEDIATE (one writer per file), so the order is trivially respected.
 // PostgreSQL: rows are locked explicitly (FOR UPDATE / FOR SHARE) in that order; a deadlock or serialization
 // failure is a failed primitive -> RetryLater (outcome unknown, retry with the same RequestId).
@@ -88,7 +92,8 @@ public:
     // New active registration; clears all heartbeat health/ready/counter state of the node.
     virtual bool SetRegistration(uint64_t node, uint64_t boot, uint64_t epoch, int role, const std::string& endpoint,
                                  uint32_t capacity, const std::string& registerPayload) = 0;
-    // Immediate revocation of a boot: its region leases expire now (lease_expires_ms = 0), its proofs are deleted.
+    // Immediate revocation of a boot: its region leases expire now (lease_expires_ms = 0), its proofs are deleted,
+    // its character leases expire now (character_leases.expires_db_ms = 0).
     virtual bool RevokeBoot(uint64_t node, uint64_t boot) = 0;
     virtual bool UpdateHeartbeat(uint64_t node, const services::Heartbeat& hb, const std::string& payload, int64_t nowMs) = 0;
     virtual bool ReadLog(uint64_t hi, uint64_t lo, LogRow& out) = 0;

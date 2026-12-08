@@ -13,6 +13,7 @@
 #include <GameTypes.h>
 #include <Constants.h>
 #include <MovementRules.h>
+#include "VitalsCore.h"
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -88,6 +89,9 @@ struct PlayerEntity
     uint32_t guildId;
     uint64_t lastAttackTime;
     MovementRules::Budget movement;
+    // Authoritative hp/mp/dead state (VitalsCore.h). hp/mp above are mirrors that the wire/save code reads; GameServer
+    // writes them only from `vitals` (vitals::Init at login, ApplyHp/ApplyMp/SetMax/TryRespawn afterwards).
+    mmo::core::vitals::Vitals vitals;
     bool characterCreated;
     bool isInDungeon;
     uint8_t dungeonType;
@@ -410,12 +414,10 @@ public:
         {
             if (!monster.isAlive)
             {
-                if (now >= monster.respawnTime)
-                {
-                    monster.Reset(monster.id);
-                    monster.x = monster.patrolX;
-                    monster.y = monster.patrolY;
-                }
+                // World authority: a respawn is a new DB life (generation + 1). The gate posts it and returns false;
+                // the monster comes back only through Respawn() once the DB committed it.
+                if (now >= monster.respawnTime && (!respawnGate || respawnGate(monster)))
+                    Respawn(monster);
                 continue;
             }
 
@@ -435,6 +437,21 @@ public:
     }
 
     std::vector<MonsterEntity>& GetMonsters() { return monsters; }
+
+    // Optional (set by the world authority): called when a dead monster's respawn timer is due. Returning false keeps
+    // it dead (the caller respawns it later with Respawn()).
+    std::function<bool(MonsterEntity&)> respawnGate;
+    // Optional (set by GameServer): a monster hit on a player goes through the player's vitals (VitalsCore) and the
+    // per-tick HP notification tracker. Unset: the hp is lowered directly (legacy behaviour, standalone tools).
+    std::function<void(uint32_t playerId, PlayerEntity& player, int32_t damage, uint64_t now)> onPlayerDamaged;
+
+    void Respawn(MonsterEntity& monster)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        monster.Reset(monster.id);
+        monster.x = monster.patrolX;
+        monster.y = monster.patrolY;
+    }
 
     void DamageMonster(uint32_t monsterId, int32_t damage, uint32_t attackerId)
     {
@@ -546,7 +563,8 @@ private:
                     {
                         monster.lastAttackTime = now;
                         int32_t damage = std::max(1, monster.attack - player->currentStats.defense / 2);
-                        player->hp = std::max(0, player->hp - damage);
+                        if (onPlayerDamaged) onPlayerDamaged(monster.aggroTarget, *player, damage, now);
+                        else player->hp = std::max(0, player->hp - damage);
                     }
                 }
                 else if (dist < MONSTER_DEAGGRO_RANGE)
@@ -755,7 +773,8 @@ public:
 
         for (auto& item : items)
         {
-            itemDatabase[item.id] = item;
+            const uint32_t id = item.id;  // ItemData is packed: copy the key instead of binding a misaligned reference
+            itemDatabase[id] = item;
         }
 
         SkillData warriorSkills[] = {

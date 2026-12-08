@@ -13,6 +13,12 @@ using namespace mmo::store;
 static int g_fail = 0, g_pass = 0;
 #define CHECK(c) do { if (c) ++g_pass; else { ++g_fail; std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
+#include "world_expire_cases.h"
+#include "world_actor_cases.h"
+#include "world_hp_cases.h"
+#include "world_head_cases.h"
+#include "sqlite3.h"
+
 template <typename T> static bool Ok(const WResult<T>& r) { return std::holds_alternative<T>(r); }
 template <typename T> static WErr Err(const WResult<T>& r) { return Ok(r) ? WErr::Ok : std::get<WErr>(r); }
 template <typename T> static const T& V(const WResult<T>& r) { return std::get<T>(r); }
@@ -25,8 +31,11 @@ static void Run(const std::string& dir)
     auto dbB = persist::Database::Open(path);
     CHECK(dbA.ok() && dbB.ok());
     if (!dbA.ok() || !dbB.ok()) return;
-    CHECK(dbA.value()->SchemaVersion() == 4);
+    CHECK(dbA.value()->SchemaVersion() == 12);
     WorldStore A(*dbA.value()), B(*dbB.value());
+    // Fixtures below commit kills/pickups without a character lease; actor_cases turns the flag off for its cases.
+    A.AllowUnfencedActorsForTests(true);
+    B.AllowUnfencedActorsForTests(true);
 
     // A character to receive rewards/items.
     persist::AccountRepo acc(*dbA.value(), 1000);
@@ -178,6 +187,95 @@ static void Run(const std::string& dir)
     // --- entity owned by another region cannot be written from here
     CHECK(Ok(B.Append(Fence{R2, nB, 3}, {5, 1}, 0, {{0, 0, 1, "e"}}, {EntityState{7777, 2, 1, 1, true, ""}})));
     CHECK(Err(B.Append(fB, {5, 2}, seqB + 1, {{0, 0, 1, "steal"}}, {EntityState{7777, 2, 1, 2, true, ""}})) == WErr::NotOwner);
+
+    // --- ground item expiry + drop positions (same cases as pg_world_store_tests)
+    expire_cases::Run(A, B, rival, 300);
+
+    // --- durable monster HP checkpoint (schema v8; same cases as pg_world_store_tests)
+    {
+        sqlite3* h = dbA.value()->Handle();
+        hp_cases::Hooks hk;
+        hk.expireRegionsOnEntityUpdate = [h](bool on) {
+            const char* sql = on ? "CREATE TEMP TRIGGER hp_expire AFTER UPDATE ON main.world_entities BEGIN"
+                                   " UPDATE world_regions SET lease_expires_ms = 0; END"
+                                 : "DROP TRIGGER temp.hp_expire";
+            return sqlite3_exec(h, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
+        };
+        hp_cases::Run(A, B, hk, hero, 300);
+    }
+
+    // --- ReadRegionHead (hot standby tail read; same cases as pg_world_store_tests)
+    {
+        sqlite3* h = dbA.value()->Handle();
+        head_cases::Hooks hk;
+        hk.withWriterLock = [h](const RegionKey&, const std::function<void()>& fn) {
+            if (sqlite3_exec(h, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+            fn();
+            return sqlite3_exec(h, "ROLLBACK", nullptr, nullptr, nullptr) == SQLITE_OK;
+        };
+        head_cases::Run(A, B, hk, 300);
+    }
+
+    // --- actor (character lease) fence of CommitKill / CommitPickup (same cases as pg_world_store_tests)
+    {
+        sqlite3* h = dbA.value()->Handle();
+        auto exec = [h](const std::string& sql) { return sqlite3_exec(h, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK; };
+        const std::string now = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
+        actor_cases::Hooks hk;
+        hk.setLease = [&](int64_t ch, uint64_t node, uint64_t boot, uint64_t epoch, int64_t in) {
+            return exec("INSERT INTO character_leases(character_id, owner_node, owner_boot, epoch, expires_db_ms) VALUES(" +
+                        std::to_string(ch) + "," + std::to_string(node) + "," + std::to_string(boot) + "," + std::to_string(epoch) +
+                        "," + now + "+(" + std::to_string(in) + ")) ON CONFLICT(character_id) DO UPDATE SET owner_node=excluded.owner_node,"
+                        " owner_boot=excluded.owner_boot, epoch=excluded.epoch, expires_db_ms=excluded.expires_db_ms");
+        };
+        hk.readChar = [h](int64_t ch, actor_cases::CharRow& out) {
+            sqlite3_stmt* s = nullptr;
+            const std::string sql = "SELECT exp, gold, data_version, (SELECT COALESCE(SUM(count),0) FROM inventory WHERE character_id=" +
+                                    std::to_string(ch) + ") FROM characters WHERE id=" + std::to_string(ch);
+            if (sqlite3_prepare_v2(h, sql.c_str(), -1, &s, nullptr) != SQLITE_OK) return false;
+            const bool ok = sqlite3_step(s) == SQLITE_ROW;
+            if (ok) { out.exp = sqlite3_column_int64(s, 0); out.gold = sqlite3_column_int64(s, 1);
+                      out.dataVersion = sqlite3_column_int64(s, 2); out.inventoryTotal = sqlite3_column_int64(s, 3); }
+            sqlite3_finalize(s);
+            return ok;
+        };
+        hk.setInventorySlot = [&](int64_t ch, int slot, int item, int64_t count) {
+            return exec("DELETE FROM inventory WHERE character_id=" + std::to_string(ch)) &&
+                   exec("INSERT INTO inventory(character_id, slot, item_id, count) VALUES(" + std::to_string(ch) + "," +
+                        std::to_string(slot) + "," + std::to_string(item) + "," + std::to_string(count) + ")");
+        };
+        hk.expireLeasesOnEvent = [&](bool on) {
+            return on ? exec("CREATE TEMP TRIGGER actor_expire AFTER INSERT ON main.world_events BEGIN"
+                             " UPDATE character_leases SET expires_db_ms = 0; END")
+                      : exec("DROP TRIGGER temp.actor_expire");
+        };
+        hk.allowUnfenced = [&](bool on) { A.AllowUnfencedActorsForTests(on); };
+        actor_cases::Run(A, hk, hero, rival);
+    }
+}
+
+// v10 -> v11 upgrade (monster position checkpoint columns) of an existing database with world entities.
+static void RunUpgradeV10(const std::string& dir)
+{
+    const std::string up = dir + "/world_upgrade10_test.db";
+    for (const char* sfx : {"", "-wal", "-shm"}) std::remove((up + sfx).c_str());
+    {
+        auto v10 = persist::Database::OpenAtVersionForTest(up, 10);
+        CHECK(v10.ok() && v10.value()->SchemaVersion() == 10);
+        if (!v10.ok()) return;
+        sqlite3* h = v10.value()->Handle();
+        CHECK(hp_cases::SeedV10([h](const std::string& q) { return sqlite3_exec(h, q.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK; },
+                                "1", "0"));
+    }
+    {
+        auto db = persist::Database::Open(up);
+        CHECK(db.ok() && db.value()->SchemaVersion() == 12);
+        if (db.ok()) {
+            WorldStore S(*db.value());
+            hp_cases::CheckAfterV11Upgrade(S);
+        }
+    }
+    for (const char* sfx : {"", "-wal", "-shm"}) std::remove((up + sfx).c_str());
 }
 
 int main(int argc, char** argv)
@@ -185,6 +283,7 @@ int main(int argc, char** argv)
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
         Run(argc > 1 ? argv[1] : ".");
+        RunUpgradeV10(argc > 1 ? argv[1] : ".");
     } catch (const std::exception& e) {
         std::printf("FAIL exception: %s\n", e.what());
         return 1;

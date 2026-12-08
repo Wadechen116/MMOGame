@@ -2,11 +2,14 @@
 
 #include <Constants.h>
 #include <PacketValidation.h>
+#include "GatewayIngress.h"
+#include "IngressSecurity.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <vector>
 
 namespace mmo::net::detail {
 struct SessionData;
@@ -23,16 +26,22 @@ public:
 
     ~AsioNetworkSession();
     bool IsLive() const;
+    mmo::net::IngressSecurity GetIngressSecurity() const;
     void MarkAuthenticated();
     void QueueSend(const void* data, size_t size);
+    // Accepted nonempty buffers transfer their allocation and become empty.
+    // Empty, closed, over-budget and allocation-failed submissions leave the
+    // caller unchanged. Capacity/allocation failures request connection close.
+    void QueueSend(std::vector<char>&& data);
     // Immediately changes public state; only the IO thread touches the socket.
     void Disconnect();
-    size_t QueuedSendBytes() const;
+    size_t QueuedSendBytes() const; // Retained vector capacity, including in-flight writes.
 
 private:
     friend struct mmo::net::detail::TransportCore;
     friend class AsioNetworkManager;
     AsioNetworkSession(uint32_t id, std::shared_ptr<mmo::net::detail::SessionData> data);
+    void QueueSendImpl(const void* data, size_t size, std::vector<char>* owned);
     std::shared_ptr<mmo::net::detail::SessionData> data_;
 };
 
@@ -58,6 +67,7 @@ public:
         size_t sessions = 0;
         size_t pendingEvents = 0;
         size_t pendingEventBytes = 0;
+        size_t pendingGatewayHandshakes = 0;
     };
 
     static AsioNetworkManager& GetInstance();
@@ -70,6 +80,11 @@ public:
     // Owner/game-thread API. Callbacks run only inside Update, never on the IO
     // thread. Shutdown is idempotent and callback-free, including destruction.
     bool Initialize(uint16_t port);
+    // Owner/game thread. Configure before Initialize; unavailable TLS builds
+    // reject explicitly. Only admitted streams become visible to callbacks.
+    bool ConfigureGatewayIngress(const mmo::net::GatewayIngressConfig& config);
+    void PublishGatewayAuthority(const mmo::net::GatewayAuthoritySnapshot& snapshot);
+    void ClearGatewayAuthority();
     void Update();
     // Wait for activity since Update began, or for timeout; never dispatches callbacks.
     void WaitForEvents(uint32_t timeoutMs);
