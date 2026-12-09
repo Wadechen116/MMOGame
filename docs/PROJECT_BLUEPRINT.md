@@ -610,6 +610,22 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
     - 動機：bot 分析發現被拒的 ack 來自已死亡的 bot（見第 26 項）。
 25. ✅ **`FlushOutbox` 改用移動語意**（2026-12-08，uncommitted (working tree)）：封包以 `QueueSend(&&)`（右值參考，move）移入佇列。crowd 400 bots 每 tick `FlushOutbox`：WSL 1088 → 366 µs、Windows 878 → 510 µs（**實測**）；Windows 尾端延遲不變。
 26. ✅ **Bot 分析**（2026-12-08）：壓測中被拒的 ack 來自已死亡的 bot，促成第 24 項生命值工作。
+27. ✅ **地面物品離開視野（Item Leave）**（2026-12-09，uncommitted (working tree)）：
+    - S2C 1040 `ItemLeave`（4 bytes，itemEntityId），送出前經 `PacketValidation::ValidItemLeavePayload` 驗證。
+    - `GameServer::OnGroundItemsLeave` 掛鉤；只在玩家換格或物品網格版本變動時於 `SyncGroundItemViews` 計算，上限 `MAX_ITEMS_PER_MAP`，不做每 tick 全掃。
+    - 走回視野重送一次 `ItemDrop`；撿取／消失只通知仍看得見的連線。
+    - Codex 端：Qt `PacketStream` 上限修正到 1040，Qt 7/7 通過。
+    - 證據：gameserver_combat 150（Windows）／158（WSL），含 RunItemLeave。
+28. ✅ **聊天範圍（Chat Scope）**（2026-12-09，uncommitted (working tree)）：
+    - `--chat-scope legacy|aoi`，預設 legacy（全伺服器）。
+    - aoi 時只有 `ChatChannel::Normal` 限縮為發話者＋AOI（Area of Interest 興趣範圍）觀察者；公會／隊伍／私訊／系統不變。
+    - 證據：RunChatScope；server_cli_social 38。
+29. ✅ **移動輸入積壓追趕（Motion backlog catch-up）**（2026-12-09，uncommitted (working tree)）：
+    - 問題（實測，WAN 模型）：有封包遺失時 input→confirm 約 2–2.5 倍 RTT（Round-Trip Time 往返時間），因每 tick 只套用 1 個排隊輸入。
+    - 修正：tick 開始時佇列 >1 則最多套用 `MaxCatchUpPerTick = 3` 個，皆走同一 `MovementRules::Move(now, MoveGateHp, …)`；同 tick 共用 `now`，不產生額外移動額度，距離上限仍為 speed ×（經過時間＋0.25 s）。
+    - 證據：gameserver_motion 1008（Windows）、12b 節（穩態逐位元相同、突發 8 筆 ≤3 tick、重放不重套、2 倍送速 10 s 不超額）；WSL ASan 73/73。
+    - 隔離 worktree 實測：crowd 100、interval 2：p50 276 → 121 ms（100/15/0.5%）、512 → 346 ms（250/50/2%）。合併後主樹重測進行中。
+30. ✅ **WAN（Wide Area Network 廣域網路）量測 v2**（2026-12-09）：`net_bot_load --impair` 為應用層 TCP 模型（**非 netem**，非真實網路）；`metric_version wan-v2`。結果：`build-reports/net-bot-load-wan-{linux,windows}.json`。
 
 ### 14.3 服務與協定（Codex 為主）
 14. 🟡 NodeChannel（mTLS）：同步單點雛形，只在同機 loopback 驗證；需非同步、多連線、跨 PC。

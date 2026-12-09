@@ -73,6 +73,11 @@ namespace PacketValidation
         return value;
     }
 
+    inline bool ValidItemLeavePayload(const char* payload, std::size_t size)
+    {
+        return payload && size == sizeof(S2C_ItemLeave) && Read<S2C_ItemLeave>(payload).itemEntityId != 0;
+    }
+
     inline bool ValidClientPayload(PacketType type, const char* payload)
     {
         switch (type)

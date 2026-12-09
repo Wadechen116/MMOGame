@@ -79,7 +79,19 @@ void SplitsAndCoalescing()
 void InvalidAndReset()
 {
     const auto good = Frame(PacketType::S2C_HeartbeatAck,{'\1'});
-    for (uint16_t type : {uint16_t(0),uint16_t(1),uint16_t(1000),uint16_t(1040),uint16_t(65535)}) {
+    // A newly added server packet must survive transport framing before the
+    // session can validate its body and remove the visible ground item.
+    const std::vector<char> leaveBody{71,0,0,0};
+    const auto leave = Frame(PacketType::S2C_ItemLeave,leaveBody);
+    for (size_t split = 0; split < leave.size(); ++split) {
+        PacketStream accepted; ServerFrame result;
+        CHECK(accepted.Append(leave.data(),split));
+        CHECK(accepted.Next(result) == Result::Pending);
+        CHECK(accepted.Append(leave.data()+split,leave.size()-split));
+        CHECK(accepted.Next(result) == Result::Ready);
+        Equal(result,PacketType::S2C_ItemLeave,leaveBody);
+    }
+    for (uint16_t type : {uint16_t(0),uint16_t(1),uint16_t(1000),uint16_t(1041),uint16_t(65535)}) {
         const PacketHeader header{static_cast<PacketType>(type),0};
         for (size_t split = 0; split < sizeof header; ++split) {
             PacketStream stream; ServerFrame output;

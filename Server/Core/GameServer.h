@@ -9,6 +9,7 @@
 
 #include "StoreFactory.h"
 #include "../Platform/Platform.h"
+#include <PacketValidation.h>  // S2C_ItemLeave validator (Shared)
 #include <cstring>
 #include <ctime>
 #include <fstream>
@@ -112,6 +113,11 @@ public:
         // Motion v1 WorldSnapshot interval in ticks (--motion-snapshot-interval 1..4). MotionReady.tickHz stays the
         // simulation rate; SelfAck stays per tick. See mmo::motion::IsSnapshotTick for the per-observer phase.
         uint32_t motionSnapshotInterval = 1;
+        // Legacy C2S_Chat (channel Normal = say) delivery. Legacy (default): server-wide broadcast, as before.
+        // Aoi: say goes to the sender + its AOI observers on this map only. Other channels keep the legacy path
+        // (whisper/guild/world are the social lane). main.cpp: --chat-scope legacy|aoi.
+        enum class ChatScope : uint8_t { Legacy, Aoi };
+        ChatScope chatScope = ChatScope::Legacy;
         // Map portals (PortalTable.h, TransferActor.h). portalTablePath non-empty: the table is loaded and validated
         // at startup (any error -> exit 2). Triggers only when portalsEnabled AND the session's ingress is
         // FrontendTlsAttested (nothing sets that today, so a portal never fires in production yet).
@@ -141,6 +147,7 @@ public:
         verbose = opt.verbose;
         world::g_width = world::g_height = opt.mapSize;
         spawnRandom = opt.spawnRandom;
+        chatScope = opt.chatScope;
         motionSnapshotInterval = (std::min)((std::max)(opt.motionSnapshotInterval, 1u), mmo::motion::MaxSnapshotInterval);
         SetSocialBridge(opt.socialBridge, opt.socialWorld);
         mapContext.mapId = opt.mapId;
@@ -449,7 +456,7 @@ private:
         { MMO_BENCH_SCOPE(MarkMoved); MarkMovedMonsters(); }
         { MMO_BENCH_SCOPE(GroundItems); ExpireGroundItems(now); }
         motionTick.Advance();
-        { MMO_BENCH_SCOPE(ApplyMotion); ApplyMotionInputs(now); }  // Motion v1: at most one queued MoveInput per opted-in session
+        { MMO_BENCH_SCOPE(ApplyMotion); ApplyMotionInputs(now); }  // Motion v1: one queued MoveInput per session (up to 3 to drain a backlog)
         CheckPortalTriggers(now);  // committed positions of this tick (legacy moves + Motion v1 inputs)
         DrainHpNotifications();  // any other hp/mp change of this tick (handlers already sent theirs: deduped)
         FlushWorldSync();
@@ -500,10 +507,12 @@ private:
         std::vector<uint32_t> leftSinceSnapshot;
     };
     uint32_t motionSnapshotInterval = 1;  // Options::motionSnapshotInterval
+    Options::ChatScope chatScope = Options::ChatScope::Legacy;  // Options::chatScope
     // Ground items in the AOI (all sessions, legacy and v1). itemAoi: ground items on the player cell grid. A session
     // gets an item's S2C_ItemDrop when the item is in its 3x3 cells (at the drop, at login, or when it walks in later:
-    // the ground-item AOI enter), and its removal (S2C_ItemPickup) only if it got the drop. There is no item leave
-    // packet: a seen item stays known to the client until it is removed (bounded by MAX_ITEMS_PER_MAP).
+    // the ground-item AOI enter), and its removal (S2C_ItemPickup) only if it still knows it. Ground-item AOI leave
+    // (S2C_ItemLeave): when a seen item leaves the 3x3 view it is dropped from the seen set and
+    // OnGroundItemsLeave is called (default: one S2C_ItemLeave per id); walking back re-sends its S2C_ItemDrop once.
     mmo::core::AoiGrid itemAoi{ (float)MAP_WIDTH, (float)MAP_HEIGHT, AOI_CELL };
     struct ItemView { std::unordered_set<uint32_t> seen; int cell = -1; uint64_t version = 0; };
     std::unordered_map<uint32_t, ItemView> itemViews;  // session -> ground items it was sent
@@ -2287,6 +2296,7 @@ private:
     {
         if (itemViews.empty() && itemAoi.Size() == 0) return;
         const uint64_t ver = itemAoi.Version();
+        std::vector<uint32_t> nearIds, leftIds;
         PlayerManager::GetInstance().ForEachPlayer([&](uint32_t sid, PlayerEntity& p) {
             if (!p.characterCreated) return;
             ItemView& v = itemViews[sid];
@@ -2294,9 +2304,47 @@ private:
             if (v.cell == cell && v.version == ver) return;
             v.cell = cell;
             v.version = ver;
-            itemAoi.ForEachNearPoint(p.x, p.y, 1, [&](mmo::core::EntityKey k) { SendItemDropTo(sid, mmo::core::IdOf(k)); });
+            // Leave first (bounded: seen + near items, both <= MAX_ITEMS_PER_MAP; only on a cell / item-grid change).
+            nearIds.clear();
+            itemAoi.ForEachNearPoint(p.x, p.y, 1, [&](mmo::core::EntityKey k) { nearIds.push_back(mmo::core::IdOf(k)); });
+            std::sort(nearIds.begin(), nearIds.end());
+            leftIds.clear();
+            for (auto it = v.seen.begin(); it != v.seen.end();)
+            {
+                if (std::binary_search(nearIds.begin(), nearIds.end(), *it)) { ++it; continue; }
+                leftIds.push_back(*it);
+                it = v.seen.erase(it);
+            }
+            if (!leftIds.empty())
+            {
+                std::sort(leftIds.begin(), leftIds.end());
+                OnGroundItemsLeave(sid, leftIds);
+            }
+            for (const uint32_t wire : nearIds) SendItemDropTo(sid, wire);
         });
     }
+
+    // Ground-item AOI leave: itemIds (wire ids, ascending) were known by the session and are no longer in its 3x3
+    // view; they are already removed from its seen set (a later re-entry re-sends S2C_ItemDrop). Game thread.
+    // Default: one S2C_ItemLeave {itemEntityId} per id to the session (never an ItemPickup).
+    virtual void OnGroundItemsLeave(uint32_t sessionId, const std::vector<uint32_t>& itemIds)
+    {
+#ifdef MMO_GAMESERVER_TEST_SEAM
+        if (testOnGroundItemsLeave) testOnGroundItemsLeave(sessionId, itemIds);
+#endif
+        auto to = NetworkManager::GetInstance().GetSession(sessionId);
+        if (!to || !to->IsLive()) return;
+        for (const uint32_t wire : itemIds)
+        {
+            S2C_ItemLeave leave{};
+            leave.itemEntityId = wire;
+            if (!PacketValidation::ValidItemLeavePayload((const char*)&leave, sizeof(leave))) continue;  // never id 0
+            SendPacket(to, PacketType::S2C_ItemLeave, &leave, sizeof(leave));
+        }
+    }
+#ifdef MMO_GAMESERVER_TEST_SEAM
+    std::function<void(uint32_t, const std::vector<uint32_t>&)> testOnGroundItemsLeave;  // test seam (set directly)
+#endif
 
     // Removal of a ground item: S2C_ItemPickup to exactly the sessions that were sent its drop.
     void SendItemGone(uint32_t wire, uint32_t playerId)
@@ -3407,35 +3455,43 @@ private:
         SendPacket(session, PacketType::S2C_TimeSync, &r, sizeof(r));
     }
 
-    // Simulation tick: at most one queued input per opted-in session, through the same MovementRules budget as
-    // C2S_Move (server time only; clientTimeMs never earns movement). The SelfAck goes out at the flush.
+    // Simulation tick: one queued input per opted-in session, or up to MaxCatchUpPerTick when more than one is
+    // queued at tick start (backlog after a stall). Every input goes through the same MovementRules budget as C2S_Move (server
+    // time only; clientTimeMs never earns movement): extra inputs in one tick share `now`, so they earn no new credit
+    // and total distance stays <= speed * (elapsed + the 250 ms MovementRules credit cap). The SelfAck (last applied
+    // seq) goes out at the flush.
     void ApplyMotionInputs(uint64_t now)
     {
         if (motion.empty()) return;
         auto& players = PlayerManager::GetInstance();
         for (auto& kv : motion)
         {
-            auto popped = kv.second.input.PopForTick();
-            if (!popped) continue;
-            auto* player = players.GetPlayer(kv.first);
-            if (!player || !player->characterCreated) continue;
-            if (portalFrozen.count(kv.first)) continue;  // queued before the portal froze the character: dropped
-            const C2S_MoveInput in = popped->input;
-            const float rx = in.x, ry = in.y;
-            const uint8_t dir = in.direction;
-            const bool ok = MovementRules::Move(player->movement, player->x, player->y, rx, ry,
-                now, MoveGateHp(*player), PLAYER_MOVE_SPEED, 0.5f, 0.5f, world::W() - 0.5f, world::H() - 0.5f);  // dead: rejected SelfAck
-            uint8_t flags = 0;
-            if (!ok) flags |= mmo::motion::SelfAckRejected;
-            else if (player->x != rx || player->y != ry) flags |= mmo::motion::SelfAckClamped;
-            kv.second.pendingAck = true;
-            kv.second.ackSeq = popped->ackSeq;
-            kv.second.ackFlags = flags;
-            metrics.MoveReceived(false);
-            movedThisTick[kv.first] = dir;
-            const auto key = mmo::core::MakeKey(mmo::core::EntityKind::Player, kv.first);
-            aoi.Upsert(key, player->x, player->y);
-            interest.MarkDirty(key);
+            // Steady state (0-1 queued at tick start): exactly one per tick, as before. A backlog: up to the cap.
+            const size_t budget = kv.second.input.Queued() > 1 ? mmo::motion::MaxCatchUpPerTick : 1;
+            for (size_t applied = 0; applied < budget; ++applied)
+            {
+                auto popped = kv.second.input.PopForTick();
+                if (!popped) break;
+                auto* player = players.GetPlayer(kv.first);
+                if (!player || !player->characterCreated) break;
+                if (portalFrozen.count(kv.first)) break;  // queued before the portal froze the character: dropped
+                const C2S_MoveInput in = popped->input;
+                const float rx = in.x, ry = in.y;
+                const uint8_t dir = in.direction;
+                const bool ok = MovementRules::Move(player->movement, player->x, player->y, rx, ry,
+                    now, MoveGateHp(*player), PLAYER_MOVE_SPEED, 0.5f, 0.5f, world::W() - 0.5f, world::H() - 0.5f);  // dead: rejected SelfAck
+                uint8_t flags = 0;
+                if (!ok) flags |= mmo::motion::SelfAckRejected;
+                else if (player->x != rx || player->y != ry) flags |= mmo::motion::SelfAckClamped;
+                kv.second.pendingAck = true;
+                kv.second.ackSeq = popped->ackSeq;
+                kv.second.ackFlags = flags;
+                metrics.MoveReceived(false);
+                movedThisTick[kv.first] = dir;
+                const auto key = mmo::core::MakeKey(mmo::core::EntityKind::Player, kv.first);
+                aoi.Upsert(key, player->x, player->y);
+                interest.MarkDirty(key);
+            }
         }
     }
 
@@ -3669,8 +3725,17 @@ private:
         mmo::platform::CopyStr(msg.senderName, player->name);
         mmo::platform::CopyStr(msg.message, chat->message);
 
+        if (chatScope == Options::ChatScope::Aoi && chat->channel == (uint8_t)::ChatChannel::Normal)
+        {
+            // Sender (echo, as the legacy broadcast does) + its AOI observers on this map.
+            // Only ChatChannel::Normal is AOI-scoped; Guild/Party/Whisper/System keep the routing below. The S2C
+            // channel value is the client's, unchanged.
+            SendToSubjectAndObservers(session->sessionId, PacketType::S2C_ChatMessage, &msg, sizeof(msg));
+            return;
+        }
         BroadcastPacket(PacketType::S2C_ChatMessage, &msg, sizeof(msg));
     }
+
 
     void HandlePickupItem(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
     {

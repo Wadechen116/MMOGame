@@ -281,6 +281,8 @@ struct Bot
     mmo::client::SelfPrediction pred;
     struct Track { mmo::client::RemoteTrack tr; int64_t lastMs = 0, lastArrivalUs = 0; float lx = 0, ly = 0; };
     std::unordered_map<uint32_t, Track> tracks;  // subjects only
+    mmo::client::SnapshotAssembler snaps;
+    std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, int64_t>>> received;  // subject -> (tick, arrival us), measure window
     bool haveSnap = false;
     uint32_t snapTick = 0;
     int64_t snapArrivalUs = 0, nextDelayUpdUs = 0;
@@ -772,38 +774,35 @@ private:
         }
         case PacketType::S2C_WorldSnapshot:
         {
-            if (!MotionRules::Snapshot(f.payload.data(), f.payload.size())) { Kill(b, "invalid WorldSnapshot"); return; }
-            S2C_WorldSnapshot h{}; std::memcpy(&h, f.payload.data(), sizeof h);
-            if (h.partIndex == 0)
+            // As ClientQt GameSession: parts go through ClientCore SnapshotAssembler; nothing (tracks, render clock,
+            // snapshot timing) is published until every part of a tick has arrived.
+            const auto ar = b.snaps.Push(f.payload.data(), f.payload.size());
+            if (ar == mmo::client::SnapshotAssembler::Result::Invalid) { Kill(b, "invalid WorldSnapshot"); return; }
+            if (ar != mmo::client::SnapshotAssembler::Result::Complete) return;
+            const uint32_t tick = b.snaps.Tick();
+            const bool keyframe = b.snaps.Keyframe();
+            if (measuring)
             {
-                if (measuring)
-                {
-                    stats.snapshots++;
-                    if (b.lastSnapUs)
-                    {
-                        const int64_t gap = now - b.lastSnapUs;
-                        stats.snapGap.Add(gap);
-                        stats.snapJitter.Add(std::llabs(gap - (int64_t)rs_.sc.interval * kTickUs));
-                    }
-                }
+                stats.snapshots++;
                 if (b.lastSnapUs)
                 {
-                    b.gapDev.push_back(std::llabs(now - b.lastSnapUs - (int64_t)rs_.sc.interval * kTickUs));
-                    while (b.gapDev.size() > 90) b.gapDev.pop_front();
-                }
-                b.lastSnapUs = now;
-                if (!b.haveSnap || mmo::client::Newer(h.serverTick, b.snapTick)) { b.snapTick = h.serverTick; b.snapArrivalUs = now; }
-                b.haveSnap = true;
-                if (h.flags & 1)
-                {
-                    if (measuring) stats.keyframes++;
+                    const int64_t gap = now - b.lastSnapUs;
+                    stats.snapGap.Add(gap);
+                    stats.snapJitter.Add(std::llabs(gap - (int64_t)rs_.sc.interval * kTickUs));
                 }
             }
-            const bool sample = measuring && h.serverTick % 3 == 0;
-            for (size_t i = 0; i < h.count; i++)
+            if (b.lastSnapUs)
             {
-                MotionEntity e{};
-                std::memcpy(&e, f.payload.data() + sizeof h + i * sizeof e, sizeof e);
+                b.gapDev.push_back(std::llabs(now - b.lastSnapUs - (int64_t)rs_.sc.interval * kTickUs));
+                while (b.gapDev.size() > 90) b.gapDev.pop_front();
+            }
+            b.lastSnapUs = now;
+            if (!b.haveSnap || mmo::client::Newer(tick, b.snapTick)) { b.snapTick = tick; b.snapArrivalUs = now; }
+            b.haveSnap = true;
+            if (keyframe && measuring) stats.keyframes++;
+            const bool sample = measuring && tick % 3 == 0;
+            for (const MotionEntity& e : b.snaps.Batch())
+            {
                 const float ex = (float)e.qx / 64.0f, ey = (float)e.qy / 64.0f;
                 if (e.kind == 2)
                 {
@@ -811,7 +810,7 @@ private:
                     continue;
                 }
                 if (e.state == 3 && e.id != b.myId) stats.seenDeadIds.insert(e.id);
-                if (measuring && (h.flags & 1) && e.id != b.myId) stats.keyframePlayers++;
+                if (measuring && keyframe && e.id != b.myId) stats.keyframePlayers++;
                 if (e.id == b.myId) continue;
                 auto s = std::find(b.subjects.begin(), b.subjects.end(), e.id);
                 if (s == b.subjects.end())
@@ -820,12 +819,22 @@ private:
                     b.subjects.push_back(e.id);
                 }
                 Bot::Track& tk = b.tracks[e.id];
-                const int64_t ms = (int64_t)((uint64_t)h.serverTick * 1000 / kTickHz);  // as ClientQt
+                const int64_t ms = (int64_t)((uint64_t)tick * 1000 / kTickHz);  // as ClientQt
                 tk.tr.Push({ex, ey}, (uint64_t)ms);
                 tk.lastMs = std::max(tk.lastMs, ms); tk.lastArrivalUs = now; tk.lx = ex; tk.ly = ey;
+                if (measuring) b.received[e.id].push_back({tick, now});  // observer really holds subject @ tick
                 if (!sample) continue;
-                b.obs.push_back({h.serverTick, e.id, ex, ey});
+                b.obs.push_back({tick, e.id, ex, ey});
             }
+            return;
+        }
+        case PacketType::S2C_PlayerLeave:
+        {
+            // As ClientQt GameSession: the entity leaves AOI, its track is dropped and the subject slot is freed.
+            S2C_PlayerLeave l{};
+            if (!As(f, l)) return;
+            b.tracks.erase(l.playerId);
+            b.subjects.erase(std::remove(b.subjects.begin(), b.subjects.end(), l.playerId), b.subjects.end());
             return;
         }
         case PacketType::S2C_ActionResult:
@@ -1028,7 +1037,7 @@ struct Result
     // WAN / prediction / interpolation
     Dist corrMilli, staleUs, extrapDepthMs[kPolicies], adaptiveDelayMs, remoteErrMilli[kPolicies], observerDelayUs[kPolicies];
     uint64_t corr05 = 0, corr5 = 0, corrSkippedRejected = 0, ackRefused = 0, predRefused = 0, renderGone = 0;
-    uint64_t renders[kPolicies] = {}, extrap[kPolicies] = {}, errUnmatched[kPolicies] = {}, stallsUp = 0, stallsDown = 0;
+    uint64_t renders[kPolicies] = {}, extrap[kPolicies] = {}, errUnmatched[kPolicies] = {}, observerUnmatched[kPolicies] = {}, stallsUp = 0, stallsDown = 0;
 };
 
 static Result RunScenario(const Config& cfg, const Scenario& sc, const std::string& password)
@@ -1147,11 +1156,11 @@ static Result RunScenario(const Config& cfg, const Scenario& sc, const std::stri
     // linearly interpolated between tick floor(R) and floor(R)+1 (the same tick->ms mapping the client uses).
     {
         std::vector<std::map<uint32_t, std::pair<float, float>>> truth(sc.n);
-        std::vector<uint32_t> firstTick(sc.n, 0);
+        std::vector<uint32_t> firstTick(sc.n, 0), lastTick(sc.n, 0);
         for (auto& b : bt) for (auto& bp : b->bots_)
         {
             for (auto& a : bp->acks) truth[bp->idx][a.tick] = {a.x, a.y};
-            if (!truth[bp->idx].empty()) firstTick[bp->idx] = truth[bp->idx].begin()->first;
+            if (!truth[bp->idx].empty()) { firstTick[bp->idx] = truth[bp->idx].begin()->first; lastTick[bp->idx] = truth[bp->idx].rbegin()->first; }
         }
         auto at = [&](int i, uint32_t tick, std::pair<float, float>& out) {
             auto& m = truth[i];
@@ -1176,17 +1185,21 @@ static Result RunScenario(const Config& cfg, const Scenario& sc, const std::stri
                     const double ft = o.renderMs * kTickHz / 1000.0;
                     const uint32_t t0 = (uint32_t)std::floor(ft);
                     std::pair<float, float> p0, p1;
-                    if (t0 < firstTick[bi->second] || !at(bi->second, t0, p0) || !at(bi->second, t0 + 1, p1)) { res.errUnmatched[o.policy]++; continue; }
+                    if (t0 < firstTick[bi->second] || t0 + 1 > lastTick[bi->second] || !at(bi->second, t0, p0) || !at(bi->second, t0 + 1, p1)) { res.errUnmatched[o.policy]++; continue; }
                     const double w = ft - t0;
                     const double tx = p0.first + (p1.first - p0.first) * w, ty = p0.second + (p1.second - p0.second) * w;
                     res.remoteErrMilli[o.policy].Add((int64_t)std::llround(1000.0 * std::hypot(o.x - tx, o.y - ty)));
                 }
             }
         }
-        // Remote-observer delay: mover input write time -> first observer render-clock sample whose render time
-        // reaches the server tick that applied the input (monotone envelope of the observer's render clock).
+        // Remote-observer delay (real, v2): mover input write time -> the later of (a) the observer's first complete
+        // snapshot containing the subject at a tick >= the applying server tick T and (b) the first observer
+        // render-clock sample whose render time reaches T. Counted only when the subject was continuously in the
+        // observer's view across T: a received tick < T exists and the first received tick >= T is within one
+        // snapshot interval of T (otherwise the subject was out of AOI / not delivered -> observerUnmatched).
         std::vector<const Bot*> byIdx(sc.n, nullptr);
         for (auto& b : bt) for (auto& bp : b->bots_) byIdx[bp->idx] = bp.get();
+        const uint32_t maxGapTicks = (uint32_t)sc.interval;
         for (int o = 0; o < sc.n; o++)
         {
             const Bot* ob = byIdx[o];
@@ -1196,16 +1209,23 @@ static Result RunScenario(const Config& cfg, const Scenario& sc, const std::stri
                 std::vector<RenderPoint> tl = ob->timeline[p];
                 for (size_t i = 1; i < tl.size(); i++) tl[i].renderMs = std::max(tl[i].renderMs, tl[i - 1].renderMs);
                 if (tl.empty()) continue;
-                for (uint32_t sid : ob->subjects)
+                for (const auto& kv : ob->received)
                 {
-                    auto bi = idToBot.find(sid);
+                    auto bi = idToBot.find(kv.first);
                     if (bi == idToBot.end() || !byIdx[bi->second]) continue;
+                    std::vector<std::pair<uint32_t, int64_t>> rv = kv.second;  // (tick, arrival): sort by tick
+                    std::sort(rv.begin(), rv.end());
+                    if (rv.empty()) continue;
                     for (const MoverAck& ma : byIdx[bi->second]->moverAcks)
                     {
+                        auto r = std::lower_bound(rv.begin(), rv.end(), std::make_pair(ma.tick, INT64_MIN));
+                        if (r == rv.begin() || r == rv.end() || r->first - ma.tick > maxGapTicks) { res.observerUnmatched[p]++; continue; }
                         const double target = (double)((uint64_t)ma.tick * 1000 / kTickHz);
-                        auto it = std::lower_bound(tl.begin(), tl.end(), target, [](const RenderPoint& r, double v) { return r.renderMs < v; });
-                        if (it == tl.end() || it->us < ma.inputUs) continue;
-                        res.observerDelayUs[p].Add(it->us - ma.inputUs);
+                        auto it = std::lower_bound(tl.begin(), tl.end(), target, [](const RenderPoint& x, double v) { return x.renderMs < v; });
+                        if (it == tl.end()) { res.observerUnmatched[p]++; continue; }
+                        const int64_t seenUs = std::max(it->us, r->second);
+                        if (seenUs < ma.inputUs) { res.observerUnmatched[p]++; continue; }
+                        res.observerDelayUs[p].Add(seenUs - ma.inputUs);
                     }
                 }
             }
@@ -1215,7 +1235,11 @@ static Result RunScenario(const Config& cfg, const Scenario& sc, const std::stri
     res.setupFailures = rs.failedSetup.load();
     res.events = rs.events;
     for (auto& e : res.events) if (e.reason.rfind("disconnect", 0) == 0) res.disconnects++;
+    // A run is valid only with every bot ready and enough measured samples.
     res.ok = true;
+    if (res.ready < sc.n) { res.ok = false; res.error = "only " + std::to_string(res.ready) + "/" + std::to_string(sc.n) + " bots ready after setup"; }
+    else if (res.inputAck.v.size() < (size_t)sc.n * 10 || res.snapshots < (uint64_t)sc.n * 10) { res.ok = false; res.error = "too few samples (input acks " + std::to_string(res.inputAck.v.size()) + ", snapshots " + std::to_string(res.snapshots) + ")"; }
+    else if (sc.imp.On() && (res.corrMilli.v.empty() || res.remoteErrMilli[0].v.empty() || res.observerDelayUs[0].v.empty())) { res.ok = false; res.error = "WAN metrics empty"; }
     return res;
 }
 
@@ -1268,7 +1292,7 @@ static void Print(Result& r)
     for (int p = 0; p < kPolicies; p++)
     {
         printf("  [%s] %-19s %s\n", kPolicyName[p], "remote err (mtiles)", r.remoteErrMilli[p].Row().c_str());
-        printf("  [%s] %-19s %s\n", kPolicyName[p], "observer delay (us)", r.observerDelayUs[p].Row().c_str());
+        printf("  [%s] %-19s %s  (unmatched %llu)\n", kPolicyName[p], "observer delay (us)", r.observerDelayUs[p].Row().c_str(), (unsigned long long)r.observerUnmatched[p]);
         printf("  [%s] %-19s %s  extrapolating %.2f%% of %llu renders, unmatched %llu\n", kPolicyName[p], "extrap depth (ms)",
             r.extrapDepthMs[p].Row().c_str(), r.renders[p] ? 100.0 * r.extrap[p] / r.renders[p] : 0.0, (unsigned long long)r.renders[p],
             (unsigned long long)r.errUnmatched[p]);
@@ -1346,7 +1370,7 @@ static std::string ToJson(Result& r)
               << ",\"observer_delay_us\":" << r.observerDelayUs[p].Json() << ",\"extrapolation_depth_ms\":" << r.extrapDepthMs[p].Json()
               << ",\"renders\":" << r.renders[p] << ",\"extrapolated\":" << r.extrap[p]
               << ",\"extrapolation_pct\":" << (r.renders[p] ? 100.0 * r.extrap[p] / r.renders[p] : 0.0)
-              << ",\"truth_unmatched\":" << r.errUnmatched[p] << "}";
+              << ",\"truth_unmatched\":" << r.errUnmatched[p] << ",\"observer_unmatched\":" << r.observerUnmatched[p] << "}";
         o << "}}";
     }
     o << ",\"events\":[";
@@ -1455,7 +1479,7 @@ int main(int argc, char** argv)
     if (!cfg.out.empty())
     {
         std::ofstream f(cfg.out, std::ios::trunc);
-        f << "{\"tool\":\"net_bot_load\",\"platform\":\"" << JsonEscape(cfg.platform) << "\",\"note\":\"loopback on a single machine; "
+        f << "{\"tool\":\"net_bot_load\",\"metric_version\":\"wan-v2 (assembled snapshots, PlayerLeave track drop, truth bounded by last ack, observer delay = AOI-verified receipt+render, ok=false on ready<N or few samples)\",\"platform\":\"" << JsonEscape(cfg.platform) << "\",\"note\":\"loopback on a single machine; "
           << "bots and server share the CPU; excludes real WAN latency and the Gateway/TLS hop; impair profiles are an application-level "
           << "TCP model inside each bot (timed FIFO queues, rtt/2 +- jitter one-way, HOL ordering, loss = retransmit stall max(200ms,2*rtt)), "
           << "not packet-level netem; prediction/interpolation = ClientCore/Motion.h SelfPrediction + RemoteTrack\",\"server\":\"" << JsonEscape(cfg.server)

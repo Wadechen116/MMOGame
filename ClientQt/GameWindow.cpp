@@ -182,6 +182,7 @@ void GameWindow::setLoginRequest(const LoginRequest& request)
 {
     destinationLoginRequired_ = false;
     transport_ = request.transport;
+    adaptiveInterpolation_ = request.adaptiveInterpolation;
     host_->setText(request.host); port_->setValue(request.port); username_->setText(request.username);
     password_->setText(request.password); character_->setText(request.character); characterClass_->setCurrentIndex(request.characterClass);
 }
@@ -189,6 +190,7 @@ void GameWindow::startLogin(bool createAccount)
 {
     LoginRequest request; request.host = host_->text(); request.port = quint16(port_->value());
     request.transport = transport_;
+    request.adaptiveInterpolation = adaptiveInterpolation_;
     request.username = username_->text().trimmed(); request.password = password_->text(); request.character = character_->text().trimmed();
     request.characterClass = uint8_t(characterClass_->currentIndex()); request.createAccount = createAccount;
     error_->clear();

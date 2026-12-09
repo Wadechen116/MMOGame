@@ -39,6 +39,7 @@ private:
     uint32_t selectedItem() const;
     GameSession session_;
     TransportProfile transport_;
+    bool adaptiveInterpolation_ = false;
     QStackedWidget* pages_ = nullptr;
     WorldView* world_ = nullptr;
     QWidget *gameplayActions_ = nullptr,*gameplayTabs_ = nullptr;

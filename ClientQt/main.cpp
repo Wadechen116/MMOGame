@@ -33,6 +33,7 @@ int main(int argc,char** argv)
         {QStringLiteral("password-env"),QStringLiteral("Environment variable containing the password"),QStringLiteral("variable")},
         {QStringLiteral("register"),QStringLiteral("Create the account before signing in")},
         {QStringLiteral("connect"),QStringLiteral("Connect using the supplied fields")},
+        {QStringLiteral("adaptive-interpolation"),QStringLiteral("Use experimental bounded snapshot timing for remote entities")},
         {QStringLiteral("smoke"),QStringLiteral("Run an offscreen real-server connection/chat check, then exit")},
         {QStringLiteral("require-motion"),QStringLiteral("Require a real Motion v1 snapshot and movement acknowledgement during smoke")},
         {QStringLiteral("require-portal"),QStringLiteral("Require one real portal transition during the owned smoke test")},
@@ -47,6 +48,7 @@ int main(int argc,char** argv)
     bool validPort = false; const auto port = parser.value(QStringLiteral("port")).toUInt(&validPort);
     if (!validPort || !port || port > 65535) return 2;
     mmo::qtclient::LoginRequest request; request.host = parser.value(QStringLiteral("host")); request.port = quint16(port);
+    request.adaptiveInterpolation = parser.isSet(QStringLiteral("adaptive-interpolation"));
     request.transport.tls = parser.isSet(QStringLiteral("tls"));
     request.transport.caFile = parser.value(QStringLiteral("tls-ca"));
     request.transport.peerName = parser.value(QStringLiteral("tls-peer-name"));
@@ -88,7 +90,7 @@ int main(int argc,char** argv)
         auto sentAction = std::make_shared<bool>(false);
         auto portalLastMove = std::make_shared<quint64>(0);
         auto portalRequested = std::make_shared<bool>(false);
-        const auto report = [&window,&app,poll,deadline,finished,requirePortal,portalMap](bool ok) {
+        const auto report = [&window,&app,&parser,poll,deadline,finished,requirePortal,portalMap](bool ok) {
             if (*finished) return;
             *finished = true; poll->stop(); deadline->stop();
             const auto& session = window.session();
@@ -99,6 +101,9 @@ int main(int argc,char** argv)
                 {QStringLiteral("motionSnapshots"),qint64(session.motionSnapshots)},
                 {QStringLiteral("actionResults"),qint64(session.actionResults)}};
             auto summary = result;
+            summary.insert(QStringLiteral("adaptiveInterpolation"),parser.isSet(QStringLiteral("adaptive-interpolation")));
+            summary.insert(QStringLiteral("interpolationDelayMs"),int(session.interpolationDelayMs()));
+            summary.insert(QStringLiteral("interpolationCadenceKnown"),session.interpolationCadenceKnown());
             summary.insert(QStringLiteral("socialReady"),session.socialReady);
             summary.insert(QStringLiteral("socialDeliveries"),qint64(session.socialDeliveries));
             summary.insert(QStringLiteral("socialReceipts"),qint64(session.socialReceipts));
@@ -144,6 +149,10 @@ int main(int argc,char** argv)
                 }
                 if (!requirePortal && !session.actionResults) return;
             }
+            // An opt-in smoke must exercise learned timing, not merely report
+            // the unchanged 100ms fallback before enough snapshots arrive.
+            if (parser.isSet(QStringLiteral("adaptive-interpolation")) &&
+                !session.interpolationCadenceKnown()) return;
             if (!*sentChat) { *sentChat = session.chat(ChatChannel::Normal,QStringLiteral("Qt smoke check")); return; }
             bool echoed = false; for (const auto& line : session.history) if (line.contains(QStringLiteral("Qt smoke check"))) echoed = true;
             if (!echoed) return;

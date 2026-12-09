@@ -1,5 +1,39 @@
 # 驗證紀錄
 
+## 2026-12-09 後續：可選快照插值與 Windows／WSL NodeChannel
+
+- Windows Qt **8/8 PASS51.86s**，JUnit baseline27／TLS32／portal18／portalUI3均零failure/error/skip。
+  純SnapshotTiming **7,820 strictASan/UBSan checks PASS**；前後47受驗來源一致。
+- 可選 `--adaptive-interpolation` 保留default100ms。完整remote metadata才取樣，估計cadence、
+  64筆p95與250ms targetcap；不是端到端延遲保證，synthetic replay顯示delay/error取捨，未宣稱全面改善。
+- 真server＋本機RTT100/jitter15 relay的default smoke通過；最終opt-in smoke加一個真moving player，
+  31moves/31ACK、maxdistance1tile、0rejected/1clamped，Qt13snapshots、CadenceKnown=true、delay101ms，
+  action/chat/heartbeat及兩人logout後DB恰2accounts/2chars。PNG已視看。此為功能驗證，非真WAN品質/容量測量。
+- 舊Qt RSA fixture在12/09 07:34UTC過期，初跑TLS與portal兩項逾時（6/8）保存；新init有效期fast-fail，
+  `tools/run_qt_tests.py` 每次freshRSA，測後清理privatefixture。generator9Linux測試與Windows真生成通過。
+  沒有略過SSL錯誤、調時鐘或放寬TIMEOUT。原靜止monster-only smoke維持unknownfallback的失敗亦保留，
+  後續只補真remote測試fixture，沒有改弱學習oracle。
+- NodeChannel probe Windows/Linux各 **35 parser/realtransport checks PASS**。Claude020另回報真Windowsclient→
+  WSLlistener **6/6 controls符合預期**：正確node/boot、錯expectedboot、錯senderboot、錯SAN/CA/clientcert。
+  public JSON已讀取核對，scope僅cert-derived node＋首框boot，不是Registry admission/世界一致性/HA。
+- 最新正式QtZIP已更新；舊包 `MMOGameQtClient-Windows-before-adaptive.zip`保留，11runtime hashes與受驗包相同，
+  ZIP不含私鑰／testexe。AppData本批相關暫存自動清理，final audit結果記入adaptive manifest。
+
+Registry55501／隔離PG55442入站與WSL libpq仍待使用者已被提出的操作答覆；沒有擅改防火牆／systemtrust／原PG55432。
+本批不是新全server/PG suite、Linux/macQt仍未建置、MFC未編譯。詳見 `docs/design/snapshot-timing.md` 與
+`docs/design/windows-wsl-rehearsal.md`；證據前綴 `build-reports/adaptive-20261209-*`。
+
+## 2026-12-09 ItemLeave、AOI聊天與延遲中繼整合
+
+- Claude006 Core交付後統一native build：`gameserver_combat_tests` **150 checks／0fail，1/1 PASS2.90s**，含item leave/re-entry與Normal AOI sender/observer範圍。
+- Windows Qt **7/7 PASS48.26s**；新增1040正常離場／重入／重複／畸形回歸。初次30秒逾時的根因為PacketStream仍拒絕1039以上封包，已修1040正向分段接收、1041維持拒絕；Linux純PacketStream strictASan/UBSan **18,990 checks PASS**、wire10checks PASS。
+- 新server＋打包Qt經本機TCP relay **100ms RTT／15ms jitter smoke PASS**：MotionReady、snapshot2、moveack1、action1、heartbeat/chat、logout恰1帳號1角色持久化。PNG已檢查，direct SQLite endpoint，不是Gateway／真WAN。
+- Native協定／工具選定 **5/5 PASS12.26s**；報告工具17cases，relay Linux8cases、Windows7pass1項POSIX-only skip。最後299來源在Qt／整合測前後SHA256一致；後置package helper僅README文案變更另記於manifest。
+- PRE-FIX Debug bot矩陣12組皆完整就緒、零斷線；200人crowd的負載器自身有242..349ms p99排程延遲，不能宣稱server容量。舊render metrics不採用。Claude後續WAN-v2 Release20組回報為獨立證據，詳見`docs/design/wan-validation.md`。
+- 依使用者要求，通過後清理AppData確認歸屬MMOGame且未占用的93檔，100,699,186bytes，清單目標remaining空。沒有刪其他app資料或PG。證據 `build-reports/appdata-cleanup-20261209.json`。
+
+本批不是新的全server／PG驗收，MFC未編譯、真跨PC／HA未驗。正式QtZIP已更新，舊包保留。主要日誌／manifest：`build-reports/wan-20261209-*`；先前失敗輸出保留。
+
 ## 2026-12-08 Qt 自動轉圖：真雙 Map／TLS Gateway／PostgreSQL 通過
 
 收到Claude156的Core／Persistence一致來源點後，root重建原生Windows `MMOGameServer`、Registry、Gateway、mmoctl與fixture工具，再用獨立打包的Qt執行新 `pg_portal_qt_process`：**1/1 PASS10.78s**（CTest共10.79s，未skip）。真PG自有schema、Registry、TLS Gateway、map1/region1與map2/region1；不是mock authority，也沒有測試端替Qt送Claim／Finalize。

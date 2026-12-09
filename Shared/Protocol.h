@@ -79,7 +79,8 @@ enum class PacketType : uint16_t
     S2C_MapTransfer = 1036,
     S2C_WrongMapHint = 1037,
     S2C_TransferResult = 1038,
-    S2C_PlayerRespawn = 1039
+    S2C_PlayerRespawn = 1039,
+    S2C_ItemLeave = 1040
 };
 
 struct PacketHeader
@@ -422,6 +423,15 @@ struct S2C_ItemPickup
     uint32_t itemEntityId;
     uint32_t playerId;
 };
+
+// Visibility removal only: does not imply pickup, expiry or inventory credit.
+// A later ItemDrop for the same entity restores its visible metadata.
+struct S2C_ItemLeave
+{
+    uint32_t itemEntityId;
+};
+
+static_assert(sizeof(S2C_ItemLeave) == 4, "ItemLeave wire body must remain 4 bytes");
 
 struct S2C_InventoryUpdate
 {

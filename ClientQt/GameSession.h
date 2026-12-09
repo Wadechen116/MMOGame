@@ -4,6 +4,7 @@
 #include "SocialInbox.h"
 #include "GameTypes.h"
 #include "Motion.h"
+#include "SnapshotTiming.h"
 #include "Transfer.h"
 #include <QElapsedTimer>
 #include <QHash>
@@ -30,6 +31,7 @@ struct LoginRequest {
     QString host = QStringLiteral("127.0.0.1"),username,password,email,character;
     quint16 port = 9000; uint8_t characterClass = 0; bool createAccount = false;
     TransportProfile transport;
+    bool adaptiveInterpolation = false;
 };
 
 class GameSession : public QObject {
@@ -66,6 +68,8 @@ public:
     uint64_t now() const { return uint64_t(elapsed_.elapsed()); }
     QPointF movementOrigin() const;
     QPointF presentedPosition(uint8_t kind,uint32_t id,QPointF fallback) const;
+    uint32_t interpolationDelayMs() const { return request_.adaptiveInterpolation ? timing_.DelayMs() : 100; }
+    bool interpolationCadenceKnown() const { return request_.adaptiveInterpolation && timing_.CadenceKnown(); }
     std::function<void(unsigned)> changed;
     std::function<void(const QString&)> chatAdded;
     std::function<void(const QString&)> error;
@@ -121,6 +125,7 @@ private:
     QElapsedTimer elapsed_;
     mmo::client::SelfPrediction prediction_;
     mmo::client::SnapshotAssembler snapshots_;
+    mutable mmo::client::SnapshotTiming timing_;
     QHash<quint64,mmo::client::RemoteTrack> tracks_;
     uint16_t tickHz_ = 30;
     uint32_t snapshotTick_ = 0;

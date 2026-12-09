@@ -2,7 +2,7 @@
 """Run the native Qt client against an isolated, owned SQLite game server."""
 
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -10,10 +10,51 @@ import secrets
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import threading
 import time
+import queue
 
 from persistence_smoke import OwnedServer
+from adaptive_remote_fixture import moving_remote
+
+
+@contextmanager
+def delayed_endpoint(port, rtt_ms, jitter_ms):
+    """Own a byte-stream delay relay, including bounded startup and cleanup."""
+    if rtt_ms == 0 and jitter_ms == 0:
+        yield port
+        return
+    process = subprocess.Popen(
+        [sys.executable, str(Path(__file__).with_name("wan_tcp_relay.py")),
+         "--upstream-port", str(port), "--up-delay-ms", str(rtt_ms / 2),
+         "--down-delay-ms", str(rtt_ms / 2), "--jitter-ms", str(jitter_ms)],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    ready = queue.Queue(maxsize=1)
+    def read_ready():
+        ready.put(process.stdout.readline())
+    reader = threading.Thread(target=read_ready, daemon=True)
+    reader.start()
+    try:
+        try:
+            report = json.loads(ready.get(timeout=10))
+        except (queue.Empty, ValueError) as error:
+            raise RuntimeError("delay relay did not become ready") from error
+        endpoint = report.get("port")
+        if report.get("event") != "ready" or type(endpoint) is not int or not 0 < endpoint < 65536:
+            raise RuntimeError("delay relay returned an invalid endpoint")
+        yield endpoint
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        reader.join(timeout=1)
+        process.stdout.close()
 
 
 def main():
@@ -22,7 +63,14 @@ def main():
     parser.add_argument("--client", type=Path, required=True)
     parser.add_argument("--render", type=Path, required=True)
     parser.add_argument("--require-motion", action="store_true")
+    parser.add_argument("--adaptive-interpolation", action="store_true")
+    parser.add_argument("--relay-rtt-ms", type=float, default=0,
+                        help="optional ordered byte-stream delay model; excludes packet loss")
+    parser.add_argument("--relay-jitter-ms", type=float, default=0)
     args = parser.parse_args()
+    import math
+    if any(not math.isfinite(value) or value < 0 for value in (args.relay_rtt_ms, args.relay_jitter_ms)):
+        parser.error("relay delays must be finite and nonnegative")
     server_path = args.server.resolve(strict=True)
     client_path = args.client.resolve(strict=True)
     render = args.render.resolve()
@@ -63,11 +111,14 @@ def main():
                                        (b"m1 0 53 50 50",))
                     connection.commit()
                 server.start()
-            result = subprocess.run(
-                [str(client_path), "--smoke", "--register", "--host", "127.0.0.1", "--port", str(port),
-                 "--account", "qt_smoke_account", "--character", "QtHero", "--password-env", "MMO_QT_SMOKE_PASSWORD",
-                 "--timeout-ms", "20000", "--render", str(render)] + (["--require-motion"] if args.require_motion else []),
-                env=environment, cwd=directory, capture_output=True, text=True, timeout=30)
+            with (moving_remote(port, environment["MMO_QT_SMOKE_PASSWORD"]) if args.adaptive_interpolation else nullcontext(None)) as remote, \
+                    delayed_endpoint(port, args.relay_rtt_ms, args.relay_jitter_ms) as endpoint:
+                result = subprocess.run(
+                    [str(client_path), "--smoke", "--register", "--host", "127.0.0.1", "--port", str(endpoint),
+                     "--account", "qt_smoke_account", "--character", "QtHero", "--password-env", "MMO_QT_SMOKE_PASSWORD",
+                     "--timeout-ms", "20000", "--render", str(render)] + (["--require-motion"] if args.require_motion else [])
+                    + (["--adaptive-interpolation"] if args.adaptive_interpolation else []),
+                    env=environment, cwd=directory, capture_output=True, text=True, timeout=30)
             # Only the client's deliberately sanitized summary is surfaced.
             reports = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"')]
             for report in reports:
@@ -76,20 +127,30 @@ def main():
                 raise RuntimeError("Qt real-server smoke failed (client exit %s)" % result.returncode)
             if args.require_motion and not (reports[-1].get("motionReady") and reports[-1].get("motionAcks",0) and reports[-1].get("motionSnapshots",0) and reports[-1].get("actionResults",0)):
                 raise AssertionError("required authoritative motion exchange missing")
+            if args.adaptive_interpolation and (reports[-1].get("adaptiveInterpolation") is not True or
+                    reports[-1].get("interpolationCadenceKnown") is not True or
+                    type(reports[-1].get("interpolationDelayMs")) is not int or
+                    not 1 <= reports[-1]["interpolationDelayMs"] <= 250):
+                raise AssertionError("adaptive timing configuration missing or unbounded")
+            if remote is not None and (remote["ack_count"] < 3 or remote["max_distance"] <= 0.05):
+                raise AssertionError("owned remote fixture did not move authoritatively")
             if not render.is_file() or render.stat().st_size < 1000:
                 raise AssertionError("client did not produce a game rendering")
             deadline = time.monotonic() + 5
             while True:
                 with closing(sqlite3.connect(database)) as connection:
                     counts = connection.execute("SELECT (SELECT COUNT(*) FROM accounts),(SELECT COUNT(*) FROM characters)").fetchone()
-                    character = connection.execute("SELECT name,hp,map_id FROM characters").fetchone()
-                if counts == (1, 1) and character and character[0] == "QtHero" and character[1] > 0:
+                    character = connection.execute("SELECT name,hp,map_id FROM characters WHERE name='QtHero'").fetchone()
+                expected = (2, 2) if args.adaptive_interpolation else (1, 1)
+                if counts == expected and character and character[0] == "QtHero" and character[1] > 0:
                     break
                 if time.monotonic() >= deadline:
                     raise AssertionError("account/character logout persistence was not observed")
                 time.sleep(0.05)
             print(json.dumps({"status": "passed", "client": reports[-1], "accounts": counts[0],
-                              "characters": counts[1], "render": str(render)}))
+                              "characters": counts[1], "render": str(render),
+                              "remoteFixture": remote,
+                              "relay_rtt_ms": args.relay_rtt_ms, "relay_jitter_ms": args.relay_jitter_ms}))
         finally:
             server.stop()
 

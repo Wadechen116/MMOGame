@@ -248,6 +248,14 @@ struct GameServerTestPeer {
         gs().ApplyMotionInputs(mmo::platform::NowMs());
         gs().FlushWorldSync();
     }
+    // Step() at a caller-chosen server time (deterministic MovementRules budget).
+    static void StepAt(uint64_t now)
+    {
+        gs().motionTick.Advance();
+        gs().ApplyMotionInputs(now);
+        gs().FlushWorldSync();
+    }
+    static size_t Queued(uint32_t sid) { auto it = gs().motion.find(sid); return it == gs().motion.end() ? 0 : it->second.input.Queued(); }
     static uint32_t Tick() { return gs().motionTick.tick; }
     static bool IsMotion(uint32_t sid) { return gs().IsMotion(sid); }
     static bool HasObserver(uint32_t sid) { return gs().snapshots.HasObserver(sid); }
@@ -484,7 +492,7 @@ static void Run()
         CHECK(sn.size() == 1 && !sn.empty() && Has(Parse(sn[0]), 1, v));
     }
 
-    // ---- 5) Seq: one input per tick, stale/dup dropped, monotonic acks; C2S_Move from v ignored ----
+    // ---- 5) Seq: one input per tick (up to 3 when > 1 queued), stale/dup dropped, monotonic acks; C2S_Move from v ignored ----
     {
         MoveInput(v, 5, NX + 0.06f, NY);
         MoveInput(v, 3, NX + 0.07f, NY);  // stale
@@ -506,7 +514,7 @@ static void Run()
             CHECK(a.size() <= 1);
             for (const auto& e : a) acks.push_back(As<S2C_SelfAck>(e).ackSeq);
         }
-        CHECK((acks == std::vector<uint32_t>{ 5, 6, 7 }));
+        CHECK((acks == std::vector<uint32_t>{ 7 }));  // 3 queued: backlog drained in one tick, ack = last applied
         CHECK(std::fabs(Player(v)->x - (NX + 0.10f)) < 1e-4f);
         // Seq below the last applied one is dropped even with an empty queue.
         MoveInput(v, 7, NX, NY);
@@ -945,6 +953,109 @@ static void Run()
         P::net().InjectDisconnect(b);
         P::Pump();
     }
+
+    // ---- 12b) Backlog drain (up to MaxCatchUpPerTick per tick) never beats the MovementRules speed budget ----
+    for (uint32_t N : { 1u, 2u }) {
+        P::SetSnapshotInterval(N);
+        const uint32_t c = Join(N == 1 ? "mo_cu1" : "mo_cu2");
+        CHECK(Player(c) != nullptr);
+        if (!Player(c)) continue;
+        OptIn(c);
+        const float speed = PLAYER_MOVE_SPEED;
+        const double allowance = speed * 0.25;  // MovementRules credit cap
+        constexpr uint64_t Tms = 33;
+        uint64_t now = mmo::platform::NowMs() + 100000;
+        P::Place(c, 20.0f, 20.0f);
+        Player(c)->movement.Reset(now);
+        uint32_t seq = 0;
+        float cx = 20.0f;  // client-predicted x
+        auto acksOf = [&](const std::vector<NetEvent>& ev) {
+            std::vector<S2C_SelfAck> v;
+            for (const auto& e : Of(ev, c, PacketType::S2C_SelfAck)) v.push_back(As<S2C_SelfAck>(e));
+            return v;
+        };
+        // Steady 30 Hz: identical to one-Move-per-tick reference (positions bit-exact, ack per tick).
+        {
+            MovementRules::Budget ref = Player(c)->movement;
+            float rx = Player(c)->x, ry = Player(c)->y;
+            bool same = true;
+            for (int t = 0; t < 120; ++t) {
+                now += Tms;
+                cx += 0.1f;
+                MoveInput(c, ++seq, cx, 20.0f);
+                P::Pump();
+                const size_t m = g_net.Mark();
+                P::StepAt(now);
+                MovementRules::Move(ref, rx, ry, cx, 20.0f, now, 1, speed, 0.5f, 0.5f, 99.5f, 99.5f);
+                const auto a = acksOf(g_net.Since(m));
+                same = same && a.size() == 1 && a[0].ackSeq == seq && a[0].x == rx && a[0].y == ry && Player(c)->x == rx;
+            }
+            CHECK(same);
+            cx = Player(c)->x;
+        }
+        // Burst after a 300 ms stall: 8 queued inputs drain within 3 ticks; distance within speed * elapsed + allowance.
+        {
+            const float x0 = Player(c)->x;
+            const uint64_t t0 = now;
+            now += 300;
+            const uint32_t first = seq + 1;
+            for (int i = 0; i < 8; ++i) { cx += 0.1f; MoveInput(c, ++seq, cx, 20.0f); }
+            P::Pump();
+            CHECK(P::Queued(c) == 8);
+            int ticks = 0;
+            std::vector<uint32_t> acked;
+            while (P::Queued(c) > 0 && ticks < 10) {
+                if (ticks) now += Tms;
+                const size_t m = g_net.Mark();
+                P::StepAt(now);
+                ++ticks;
+                for (const auto& a : acksOf(g_net.Since(m))) acked.push_back(a.ackSeq);
+            }
+            CHECK(ticks <= 3);
+            CHECK(!acked.empty() && acked.back() == seq);  // SelfAck = last applied seq
+            for (size_t i = 1; i < acked.size(); ++i) CHECK(acked[i] > acked[i - 1]);
+            CHECK(acked.front() >= first);
+            const double dist = std::fabs(double(Player(c)->x) - x0);
+            CHECK(dist <= speed * double(now - t0) / 1000.0 + allowance + 1e-4);
+            CHECK(std::fabs(Player(c)->x - cx) < 1e-3f);  // 0.8 u is within the banked credit: fully caught up
+            // Replayed / duplicate seqs: never applied twice.
+            const float xb = Player(c)->x;
+            for (uint32_t s2 = first; s2 <= seq; ++s2) MoveInput(c, s2, xb + 5.0f, 20.0f);
+            P::Pump();
+            CHECK(P::Queued(c) == 0);
+            now += Tms;
+            const size_t m = g_net.Mark();
+            P::StepAt(now);
+            CHECK(acksOf(g_net.Since(m)).empty() && Player(c)->x == xb);
+        }
+        // Saturated: client sends 2x rate claiming 2x speed for 10 s; never beats speed over the window, acks bounded.
+        {
+            const float x0 = Player(c)->x;
+            const uint64_t t0 = now;
+            bool bounded = true, lagOk = true;
+            double maxStep = 0;
+            float prev = x0;
+            for (int t = 0; t < 300; ++t) {
+                now += Tms;
+                for (int k = 0; k < 2; ++k) { cx += 0.1f; if (cx > 95.0f) cx = 95.0f; MoveInput(c, ++seq, cx, 20.0f); }
+                P::Pump();
+                const size_t m = g_net.Mark();
+                P::StepAt(now);
+                const auto a = acksOf(g_net.Since(m));
+                lagOk = lagOk && a.size() == 1 && seq - a[0].ackSeq < mmo::motion::MaxQueuedInputs;
+                const double d = std::fabs(double(Player(c)->x) - x0);
+                bounded = bounded && d <= speed * double(now - t0) / 1000.0 + allowance + 1e-4;
+                maxStep = std::max(maxStep, std::fabs(double(Player(c)->x) - prev));
+                prev = Player(c)->x;
+            }
+            CHECK(bounded && lagOk);
+            CHECK(maxStep <= speed * Tms / 1000.0 + allowance + 1e-4);
+            CHECK(P::Queued(c) <= mmo::motion::MaxQueuedInputs);
+        }
+        P::net().InjectDisconnect(c);
+        P::Pump();
+    }
+    P::SetSnapshotInterval(1);
 
     // ---- 13) Disconnect forgets the observer ----
     {

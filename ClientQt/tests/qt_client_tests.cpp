@@ -123,6 +123,41 @@ private slots:
         QTRY_VERIFY(server.requests.contains(PacketType::C2S_Move) && server.requests.contains(PacketType::C2S_GuildTransferLeader));
         QVERIFY(!server.invalid); session.logout(); QTRY_VERIFY(server.requests.contains(PacketType::C2S_Logout));
     }
+    void itemLeaveRemovesOnlyVisibilityAndAllowsReentry()
+    {
+        StubServer server; QVERIFY(server.listening); server.scenario();
+        GameSession session; QVERIFY(session.login(credentials(server.port()))); QTRY_VERIFY(session.inGame);
+        S2C_ItemDrop drop{}; drop.itemEntityId = 71; drop.itemId = 5;
+        drop.x = 50; drop.y = 51; std::memcpy(drop.itemName,"Ground",6);
+        server.socket->write(frame(PacketType::S2C_ItemDrop,drop)); QTRY_VERIFY(session.items.contains(71));
+        const auto inventory = session.inventory;
+        int worldChanges = 0;
+        session.changed = [&](unsigned flags) { if (flags & GameSession::World) ++worldChanges; };
+        server.socket->write(frame(PacketType::S2C_ItemLeave,S2C_ItemLeave{71}));
+        QTRY_VERIFY(!session.items.contains(71)); QVERIFY(worldChanges > 0);
+        QCOMPARE(session.inventory[2].itemId,inventory[2].itemId);
+        QCOMPARE(session.inventory[2].quantity,inventory[2].quantity);
+        // Leave may race a pickup or a previous leave; unknown IDs are harmless.
+        server.socket->write(frame(PacketType::S2C_ItemLeave,S2C_ItemLeave{71}));
+        server.socket->write(frame(PacketType::S2C_ItemDrop,drop)); QTRY_VERIFY(session.items.contains(71));
+        session.logout();
+    }
+    void itemLeaveRejectsMalformedBody_data()
+    {
+        QTest::addColumn<QByteArray>("body");
+        QTest::newRow("short") << QByteArray(3,'x');
+        QTest::newRow("long") << QByteArray(5,'x');
+        QTest::newRow("zero-id") << QByteArray(4,'\0');
+    }
+    void itemLeaveRejectsMalformedBody()
+    {
+        QFETCH(QByteArray,body);
+        StubServer server; QVERIFY(server.listening); server.scenario();
+        GameSession session; int errors = 0; session.error = [&](const QString&) { ++errors; };
+        QVERIFY(session.login(credentials(server.port()))); QTRY_VERIFY(session.inGame);
+        server.socket->write(rawFrame(PacketType::S2C_ItemLeave,body));
+        QTRY_COMPARE(errors,1); QVERIFY(!session.inGame); QVERIFY(session.items.isEmpty());
+    }
     void callbackReconnectDiscardsOldBytes()
     {
         StubServer first,second; QVERIFY(first.listening && second.listening);
@@ -175,6 +210,49 @@ private slots:
         session.wire.open(QStringLiteral("127.0.0.1"),server.port()); QTRY_VERIFY(server.socket);
         server.socket->write(rawFrame(PacketType::S2C_PlayerUpdate,QByteArray(3,'x')));
         QTRY_COMPARE(errors,1); QVERIFY(!session.inGame);
+    }
+    void snapshotTimingOptIn_data()
+    {
+        QTest::addColumn<bool>("adaptive");
+        QTest::newRow("fixed-default") << false;
+        QTest::newRow("adaptive-opt-in") << true;
+    }
+    void snapshotTimingOptIn()
+    {
+        QFETCH(bool,adaptive);
+        StubServer server; QVERIFY(server.listening); server.scenario();
+        const auto scenario = server.request;
+        server.request = [&,scenario](PacketType type,const QByteArray& body) {
+            if (type == PacketType::C2S_MotionCapabilities)
+                server.socket->write(frame(PacketType::S2C_MotionReady,S2C_MotionReady{1,30,90,3000}));
+            else scenario(type,body);
+        };
+        GameWindow window; auto request = credentials(server.port()); request.adaptiveInterpolation = adaptive;
+        window.setLoginRequest(request); window.startLogin(); auto& session = window.session();
+        QTRY_VERIFY(session.motionReady && session.monsters.contains(7));
+        const auto part = [&](uint32_t tick,uint16_t index,uint16_t count,bool populated) {
+            const S2C_WorldSnapshot header{tick,uint16_t(populated ? 1 : 0),1,index,count};
+            QByteArray body(reinterpret_cast<const char*>(&header),sizeof header);
+            if (populated) {
+                const MotionEntity entity{7,2,53*64,51*64,3,0};
+                body.append(reinterpret_cast<const char*>(&entity),sizeof entity);
+            }
+            server.socket->write(rawFrame(PacketType::S2C_WorldSnapshot,body));
+        };
+        part(100,0,2,true); QTest::qWait(30);
+        QCOMPARE(session.motionSnapshots,uint64_t(0)); QVERIFY(!session.interpolationCadenceKnown());
+        QCOMPARE(session.interpolationDelayMs(),uint32_t(100));
+        part(100,1,2,false); part(102,0,1,true); part(104,0,1,true); part(106,0,1,true);
+        QTRY_COMPARE(session.motionSnapshots,uint64_t(4));
+        QCOMPARE(session.interpolationCadenceKnown(),adaptive);
+        QCOMPARE(session.interpolationDelayMs(),adaptive ? uint32_t(134) : uint32_t(100));
+        // Empty and sparse keyframes must not become a one-second jitter estimate.
+        part(200,0,1,false);
+        server.socket->write(frame(PacketType::S2C_MonsterSpawn,S2C_MonsterSpawn{7,0,53,51,1,100,100}));
+        part(260,0,1,true); QTRY_COMPARE(session.motionSnapshots,uint64_t(6));
+        QCOMPARE(session.interpolationDelayMs(),adaptive ? uint32_t(134) : uint32_t(100));
+        session.logout(); QVERIFY(!session.interpolationCadenceKnown());
+        QCOMPARE(session.interpolationDelayMs(),uint32_t(100));
     }
     void motionNegotiationAndAtomicSnapshot()
     {

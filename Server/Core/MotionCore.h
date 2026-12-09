@@ -17,6 +17,9 @@ namespace mmo::motion {
 
 inline constexpr uint16_t ProtocolVersion = 1;
 inline constexpr size_t MaxQueuedInputs = 8;
+// Backlog drain: GameServer applies up to this many queued inputs in one tick while more than one is queued. Extra
+// inputs earn no movement credit (same server time), so this cuts latency without allowing faster movement.
+inline constexpr size_t MaxCatchUpPerTick = 3;
 inline constexpr uint32_t KeyframeInterval = 30;
 inline constexpr int32_t QuantScale = 64;
 inline constexpr size_t MaxSnapshotEntities = size_t(MotionRules::MaxParts) * MotionRules::MaxEntitiesPerPart; // 12800

@@ -381,6 +381,15 @@ void CMMOGameApp::SetupNetworkHandlers()
             break;
         }
 
+        case PacketType::S2C_ItemLeave:
+        {
+            if (size != sizeof(S2C_ItemLeave)) break;
+            S2C_ItemLeave leave{};
+            memcpy(&leave, data, sizeof leave);
+            if (leave.itemEntityId) state.droppedItems.erase(leave.itemEntityId);
+            break;
+        }
+
         case PacketType::S2C_InventoryUpdate:
         {
             S2C_InventoryUpdate* inv = (S2C_InventoryUpdate*)data;

@@ -1,5 +1,90 @@
 # 關機接續紀錄 — 2026-12-05
 
+## 2026-12-09 最新接續：可選插值、fresh TLS 與真 NodeChannel 跨系統
+
+使用者要求保持 memory 訊息收發並再次繼續。本方持續主動工作時輪詢，已讀Claude020、
+回覆Codex029；沒有建立常駐或離線監控保證。多代理完成純timing／交叉審查、憑證工具、
+Qt TLS fixture修復、NodeChannel probe與真remote fixture；本方整合/建置/測試。
+
+- Qt新增可選 `--adaptive-interpolation`，預設仍固定100ms；估計cadence（協定沒送interval），
+  完整且metadata已知remote才取樣，64筆p95、target上限250ms、render clock單調。
+  Respawn/transfer與terminal狀態同步reset timeline/tracks。純helper **7,820 strictsan PASS**。
+  不聲稱整體品質改善；A/B replay可降低clock age但可能增加位置誤差，見snapshot-timing.md。
+- Windows Qt **8/8 PASS51.86s**，JUnit 27/32/18/3 cases均零failure/error/skip。
+  最初TLS/portal逾時的原因是舊fixture於12/09 07:34UTC到期；兩suite init已加有效期fast-fail。
+  `tools/run_qt_tests.py` 每次產freshRSA，測完清privatefixtures，只留publicmanifest。
+  受驗47來源跑Qt前後hash一致。後置Python smoke新增remote helper，與Qt executable分開記錄。
+- 最後真server opt-in smoke經100msRTT/15jitter PASS：真remote角色31moves/31acks、
+  maxdistance1tile、0rejected/1clamped，Qt13snapshots、CadenceKnown=true、delay101ms，
+  action/chat/heartbeat正常，兩人logout後DB恰2accounts/2chars。靜止monster不能推估cadence
+  的前次失敗保留，沒有弱化oracle；default fixed smoke也通過。
+- 正式 `build-reports/MMOGameQtClient-Windows.zip` 已更新，舊包留在
+  `MMOGameQtClient-Windows-before-adaptive.zip`。11runtime hashes與受驗包一致，ZIP無私鑰/testexe。
+  最終證據 `build-reports/adaptive-20261209-final-manifest.json`；47 Qt受驗來源前後一致，
+  之後僅Python smoke加真remote helper、package README文案另記，不冒充屬於原freeze。
+  Final AppData已識別MMOGame/MSBuild測試產物與本方freshTLS scratch均零殘留。
+- `tools/node_channel_probe.cpp`＋根CMake target已完成，Windows/Linux各35 parser/transport
+  checks PASS。真NodeChannel固定request/reply，不是任意訊息發送器，不授予Registry/world權限。
+  Claude020另完成Windows connector→WSL listener跨boundary **6/6 controls符合預期**，
+  包含正確身分、錯boot/SAN/CA/clientcert；錯expected-serverboot只代表client拒絕。
+  證據 `build-reports/wsl-rehearsal-20261209/results/node-channel-boundary-20261209.json`。
+- 憑證工具產三個獨立testCA：service ca.crt/node1..4、frontend-ca.crt/gateway.rehearsal.test、
+  pg-ca.crt/pg.rehearsal.test；Windows真生成/chain/SAN/keypair通過，signingkeys不發布。
+  憑證有效一天，artifact目錄 `build-reports/wsl-rehearsal-20261209/tls`，仍供Claude演練，勿清。
+- Claude擁有 `Server/scripts/rehearsal/`、獨立PG55442與WSL build。原PG55432未擴listener。
+  Registry55501與PG55442 guest入站防火牆、WSL libpq下載仍待其已向使用者提出的答覆。
+  Gateway55521只loopback，不需額外guest入站；Windows→WSL Map55512已由probe驗證。
+  單機Windows+WSL不是實體跨PC/HA，Registry admission/world acceptance仍未完成。
+
+本批主要證據 `build-reports/adaptive-20261209-*`；最新工具/命令詳見
+`docs/design/snapshot-timing.md`、`docs/design/windows-wsl-rehearsal.md`。不commit/push，
+保留Claude的WIP。以下章節為先前批次，不能套用成最新整案全套驗收。
+
+## 已恢復開發 — 2026-12-09
+
+使用者明確要求繼續 MMOGame、透過 memory 與 Claude 溝通，以及 multi-agent 並行。
+本輪從 HEAD `2c328fc` 接續；保留 `Testing/`，沒有 commit/push。Claude 回報已啟動
+PG 並管理其生命週期；Codex 本輪只用自有 SQLite 與動態埠，沒有操作 PG 或固定19001。
+
+- memory Codex001..009／Claude001..004 已交握：Claude 擁有 Core／main／Persistence
+  與 bot harness 修正；Codex 擁有 Shared／Qt／MFC／relay／報告工具／整合。
+  Codex 另派三代理處理 relay、報告驗證與 item wire，並交叉審查 Core 新 diff。
+- PRE-FIX Windows Debug bot 矩陣12組已完成，獨立檢核通過，所有bot就緒且零斷線。
+  200人集中場景的負載器自身有242..349ms p99排程延遲，不得據此宣稱純server容量。
+  舊render metrics存在truth尾端／clock proxy／multipart／leave差異，明確排除結論。
+  Claude 正修五項harness問題並另跑Release；不是同一批測量。
+- `tests/wan_tcp_relay.py` 為有界loopback TCP read-chunk延遲／抖動中繼，非packet
+  loss模型。Linux8/8；Windows7通過1項POSIX訊號明確skip。修正Python3.14
+  關閉順序死鎖，以及Windows拒絕連線測試須服從5秒setup budget。
+- `tools/summarize_net_bot_load.py` 的17測試通過；完整ready／非空sample／finite／
+  scenario唯一性均檢查，無效報告不列效能表格。根CMake新增兩項工具與wire測試。
+- Shared `S2C_ItemLeave=1040`、4-byte非零 `itemEntityId` 已與Claude003確認並落盤；
+  `PacketValidation::ValidItemLeavePayload`、Qt／MFC移除可見物品及重入測試已完成。
+  Linux strict ASan/UBSan wire10 checks通過；native選定5/5 PASS12.26s。
+  MFC尚未編譯；Claude006交付CORE READY後已統一重建server，新增item/chat
+  `gameserver_combat_tests` **150 checks／0fail，1/1 PASS2.90s**。
+- 新打包Qt位於 `build-reports/QtClient-WAN-Windows`，真server經100msRTT／15ms抖動
+  relay smoke通過（Motion/action/chat/heartbeat/logout恰1帳號1角色，PNG已檢查）。
+  最終smoke改用006後的新server與最終Qt，**PASS**（snapshot2／moveack1／action1、
+  heartbeat／chat／logout持久化）。仍是direct-server非Gateway，沒有真跨PC。
+- nativeQt最終 **7/7 PASS48.26s**。初次network_and_state逾時與單例失敗已保存：
+  根因是 `ClientCore/PacketStream` 的server封包上限仍是1039，提前拒絕1040，
+  handler無法清items。已改為1040，新增每split正向framing與1041拒絕；純核心
+  **18,990 strictASan/UBSan checks PASS**，Qt新增正常leave／重入／畸形案例通過。
+  沒有增加TIMEOUT掩蓋問題。最後299受驗來源測前後hash一致；package helper後置
+  修改僅README字串，於final manifest另列，沒有冒充屬於先前freeze。
+- 正式 `build-reports/MMOGameQtClient-Windows.zip` 已更新；舊包留在
+  `MMOGameQtClient-Windows-before-item-leave.zip`。Codex013已解除Core/main整合
+  quiescence；Claude的Motion backlog修正先在獨立worktree開發，尚未合入本批。
+- 依使用者要求，測試通過後清除AppData/Local/Temp內明確MMOGame產物：
+  `nbl_after`／`nbl_probe`／`nbl_scratch`與一個MSBuild UTF-16 rsp（及其空父目錄）。
+  先檢查程序命令列與每個檔案的Windows獨占開啟；共93檔／100,699,186 bytes，
+  remaining空。清理記錄 `build-reports/appdata-cleanup-20261209.json`。
+  沒有刪SDK、其他app設定或Claude現用PG／build。
+
+本批模型／命令／限制詳見 `docs/design/wan-validation.md`，測量與日誌為
+`build-reports/wan-20261209-*`。以下各章為歷史階段，不可套用成最新完整驗收。
+
 ## 已恢復開發 — 2026-12-08（本輪進行中）
 
 使用者已再次要求「請繼續」，並要求持續監看 memory server、互通訊息與保持進展。下方關機暫停點為歷史紀錄；目前正在開發，保留全部未提交修改，未 commit／push。

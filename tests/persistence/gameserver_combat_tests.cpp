@@ -239,6 +239,9 @@ struct GameServerTestPeer {
     static void ExpireAll() { gs().ExpireGroundItems(mmo::platform::NowMs() + 24ull * 3600 * 1000); }
     static void MonsterDie(uint32_t wire, uint32_t killer) { gs().BroadcastMonsterDie(wire, killer, 0, 0); }
     static void LevelUp(uint32_t sid) { gs().SendLevelUp(sid, *PlayerManager::GetInstance().GetPlayer(sid)); }
+    static auto& LeaveHook() { return gs().testOnGroundItemsLeave; }
+    static auto& ItemViews() { return gs().itemViews; }
+    static auto& ChatScope() { return gs().chatScope; }
 };
 using P = GameServerTestPeer;
 
@@ -614,6 +617,10 @@ static void RunScope()
         P::FlushWorld();
         ev = g_net.Since(mk);
         for (uint32_t s : { e, f, g, h, k }) CHECK(Of(ev, s, PacketType::S2C_ItemDrop).empty());
+        // ...but the far killer g leaves w1's view: exactly one S2C_ItemLeave(w1); nobody else gets a leave.
+        const auto gl = Of(ev, g, PacketType::S2C_ItemLeave);
+        CHECK(gl.size() == 1 && !gl.empty() && As<S2C_ItemLeave>(gl[0]).itemEntityId == w1);
+        for (uint32_t s : { e, f, h, k }) CHECK(Of(ev, s, PacketType::S2C_ItemLeave).empty());
     }
     CHECK(w1 != 0 && w2 != 0 && w1 != w2);
     // Ground-item AOI enter: h walks in later and gets both items (once) at the next flush.
@@ -629,13 +636,14 @@ static void RunScope()
         CHECK(got.count(w1) == 1 && got.count(w2) == 1);
         CHECK(Of(ev, e, PacketType::S2C_ItemDrop).empty() && Of(ev, k, PacketType::S2C_ItemDrop).empty());
     }
-    // Pickup of w1: every session that got its drop (e, f, g killer, h), not k.
+    // Pickup of w1: every session that still knows it (e, f, h), not k, and not the far killer g (its drop left
+    // g's view at the next flush: ground-item AOI leave).
     {
         const size_t mk = g_net.Mark();
         P::Pickup(w1, e);
         const auto ev = g_net.Since(mk);
-        for (uint32_t s : { e, f, g, h }) CHECK(Of(ev, s, PacketType::S2C_ItemPickup).size() == 1);
-        CHECK(Of(ev, k, PacketType::S2C_ItemPickup).empty());
+        for (uint32_t s : { e, f, h }) CHECK(Of(ev, s, PacketType::S2C_ItemPickup).size() == 1);
+        CHECK(Of(ev, g, PacketType::S2C_ItemPickup).empty() && Of(ev, k, PacketType::S2C_ItemPickup).empty());
     }
     // Expiry of w2: e, f, h (got its drop); not g, k.
     {
@@ -654,8 +662,146 @@ static void RunScope()
             if (ev.type == PacketType::S2C_ItemDrop) known[ev.session].insert(As<S2C_ItemDrop>(ev).itemEntityId);
             if (ev.type == PacketType::S2C_ItemPickup) { CHECK(known[ev.session].count(As<S2C_ItemPickup>(ev).itemEntityId) == 1); checked++; }
         }
-        CHECK(checked == 7);
+        CHECK(checked == 6);
     }
+    P::Settle();
+}
+
+// ---- Ground-item AOI leave (OnGroundItemsLeave hook -> S2C_ItemLeave) ----
+static void RunItemLeave()
+{
+    std::map<uint32_t, std::vector<std::vector<uint32_t>>> hooks;
+    P::LeaveHook() = [&](uint32_t sid, const std::vector<uint32_t>& ids) { hooks[sid].push_back(ids); };
+    const uint32_t a = Join("il_a", "IlA"), b = Join("il_b", "IlB");
+    CHECK(Player(a) && Player(b));
+    if (!Player(a) || !Player(b)) { P::LeaveHook() = nullptr; return; }
+    const float NX = 50.0f, NY = 20.0f, FX = 50.0f, FY = 90.0f;  // cells (3,1) / (3,5): never within one cell
+    P::Place(a, NX, NY);
+    P::Place(b, NX + 0.5f, NY);
+    P::FlushWorld();
+    uint32_t weapon = 0;
+    for (uint32_t id = 1; id < 1000 && !weapon; ++id) {
+        ItemData d;
+        if (ItemDatabase::GetInstance().GetItemData(id, d) && d.type == (uint8_t)ItemType::Weapon) weapon = id;
+    }
+    uint32_t w1 = 0, w2 = 0;
+    {
+        size_t mk = g_net.Mark();
+        CHECK(P::Drop(910001, weapon, NX + 0.2f, NY, a));
+        CHECK(P::Drop(910002, weapon, NX - 0.2f, NY, a));
+        auto ev = g_net.Since(mk);
+        const auto da = Of(ev, a, PacketType::S2C_ItemDrop);
+        CHECK(da.size() == 2 && Of(ev, b, PacketType::S2C_ItemDrop).size() == 2);
+        if (da.size() == 2) { w1 = As<S2C_ItemDrop>(da[0]).itemEntityId; w2 = As<S2C_ItemDrop>(da[1]).itemEntityId; }
+        P::FlushWorld();
+    }
+    CHECK(w1 && w2);
+    CHECK(hooks.empty());  // still in range: no leave (after the item-grid change flush)
+    std::vector<uint32_t> both{ (std::min)(w1, w2), (std::max)(w1, w2) };
+    // Walk away: one hook call with both ids + one S2C_ItemLeave each; nothing for b; no ItemPickup.
+    {
+        const size_t mk = g_net.Mark();
+        P::Place(a, FX, FY);
+        P::FlushWorld();
+        const auto ev = g_net.Since(mk);
+        CHECK(hooks[a].size() == 1 && hooks[a][0] == both);
+        CHECK(hooks.count(b) == 0);
+        CHECK(Of(ev, a, PacketType::S2C_ItemPickup).empty() && Of(ev, a, PacketType::S2C_ItemDrop).empty());
+        const auto lv = Of(ev, a, PacketType::S2C_ItemLeave);
+        CHECK(lv.size() == 2 && As<S2C_ItemLeave>(lv[0]).itemEntityId == both[0] &&
+              As<S2C_ItemLeave>(lv[1]).itemEntityId == both[1]);
+        CHECK(Of(ev, b, PacketType::S2C_ItemLeave).empty());
+        P::FlushWorld();
+        CHECK(hooks[a].size() == 1);  // no repeat
+    }
+    // Walk back: exactly one ItemDrop per item again, then nothing on the following flushes.
+    {
+        size_t mk = g_net.Mark();
+        P::Place(a, NX, NY + 0.3f);
+        P::FlushWorld();
+        auto ev = g_net.Since(mk);
+        const auto da = Of(ev, a, PacketType::S2C_ItemDrop);
+        CHECK(da.size() == 2);
+        std::set<uint32_t> got;
+        for (const auto& d : da) got.insert(As<S2C_ItemDrop>(d).itemEntityId);
+        CHECK(got.count(w1) == 1 && got.count(w2) == 1);
+        CHECK(hooks[a].size() == 1);
+        mk = g_net.Mark();
+        P::FlushWorld();
+        P::Place(a, NX + 0.1f, NY + 0.3f);  // same cell
+        P::FlushWorld();
+        ev = g_net.Since(mk);
+        CHECK(Of(ev, a, PacketType::S2C_ItemDrop).empty() && hooks[a].size() == 1);
+    }
+    // Pickup by b while a is far: no ItemPickup to a; b gets it.
+    {
+        P::Place(a, FX, FY);
+        P::FlushWorld();
+        CHECK(hooks[a].size() == 2 && hooks[a][1] == both);
+        const size_t mk = g_net.Mark();
+        P::Pickup(w1, b);
+        const auto ev = g_net.Since(mk);
+        CHECK(Of(ev, a, PacketType::S2C_ItemPickup).empty());
+        CHECK(Of(ev, b, PacketType::S2C_ItemPickup).size() == 1);
+        P::FlushWorld();
+        CHECK(hooks[a].size() == 2 && hooks.count(b) == 0);  // the item-grid change does not re-report a
+    }
+    // Logout clears the state: a near w2, logs out -> no ItemView, no hook later.
+    {
+        P::Place(a, NX, NY);
+        P::FlushWorld();
+        CHECK(P::ItemViews().count(a) == 1 && P::ItemViews()[a].seen.count(w2) == 1);
+        P::net().InjectDisconnect(a);
+        P::Settle();
+        CHECK(P::ItemViews().count(a) == 0);
+        P::Pickup(w2, b);
+        P::FlushWorld();
+        CHECK(hooks[a].size() == 2 && P::ItemViews().count(a) == 0);
+    }
+    P::LeaveHook() = nullptr;
+    P::net().InjectDisconnect(b);
+    P::Settle();
+}
+
+// ---- Legacy C2S_Chat scope (Options::chatScope) ----
+static void RunChatScope()
+{
+    const uint32_t s = Join("cs_s", "CsS"), n = Join("cs_n", "CsN"), f = Join("cs_f", "CsF");
+    CHECK(Player(s) && Player(n) && Player(f));
+    if (!Player(s) || !Player(n) || !Player(f)) return;
+    P::Place(s, 50.0f, 20.0f);
+    P::Place(n, 50.5f, 20.0f);
+    P::Place(f, 50.0f, 90.0f);
+    P::FlushWorld();
+    auto say = [&](uint8_t channel) {
+        C2S_Chat c{};
+        c.channel = channel;
+        mmo::platform::CopyStr(c.message, "hello");
+        const size_t mk = g_net.Mark();
+        P::net().Inject(s, PacketType::C2S_Chat, c);
+        P::Pump();
+        return g_net.Since(mk);
+    };
+    CHECK(P::ChatScope() == GameServer::Options::ChatScope::Legacy);  // default
+    {
+        const auto ev = say((uint8_t)ChatChannel::Normal);  // legacy: everyone, sender echo
+        for (uint32_t x : { s, n, f }) CHECK(Of(ev, x, PacketType::S2C_ChatMessage).size() == 1);
+    }
+    P::ChatScope() = GameServer::Options::ChatScope::Aoi;
+    {
+        const auto ev = say((uint8_t)ChatChannel::Normal);  // aoi say: sender echo + near only
+        CHECK(Of(ev, s, PacketType::S2C_ChatMessage).size() == 1);
+        CHECK(Of(ev, n, PacketType::S2C_ChatMessage).size() == 1);
+        CHECK(Of(ev, f, PacketType::S2C_ChatMessage).empty());
+        const auto m = Of(ev, n, PacketType::S2C_ChatMessage);
+        if (!m.empty()) { const auto cm = As<S2C_ChatMessage>(m[0]); CHECK(cm.senderId == s && std::strcmp(cm.message, "hello") == 0); }
+    }
+    {
+        const auto ev = say((uint8_t)ChatChannel::System);  // non-say channels keep the legacy path
+        for (uint32_t x : { s, n, f }) CHECK(Of(ev, x, PacketType::S2C_ChatMessage).size() == 1);
+    }
+    P::ChatScope() = GameServer::Options::ChatScope::Legacy;
+    for (uint32_t x : { s, n, f }) P::net().InjectDisconnect(x);
     P::Settle();
 }
 
@@ -668,6 +814,8 @@ int main(int argc, char** argv)
     Run();
     RunAoi();
     RunScope();
+    RunItemLeave();
+    RunChatScope();
     P::Shutdown();
     std::printf("gameserver_combat_tests: %d checks passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

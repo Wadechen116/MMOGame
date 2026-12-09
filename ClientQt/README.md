@@ -21,7 +21,9 @@ cmake -S ClientQt -B build-qt-client-mingw -G Ninja `
   -DCMAKE_PREFIX_PATH=C:/Qt/6.5.1/mingw_64 `
   -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build build-qt-client-mingw --parallel
-ctest --test-dir build-qt-client-mingw --output-on-failure
+python tools/run_qt_tests.py --ctest ctest.exe `
+  --openssl "C:/Program Files/Git/mingw64/bin/openssl.exe" `
+  --build-dir build-qt-client-mingw --log build-reports/qt-tests.log
 python tools/package_qt_client.py --client build-qt-client-mingw/MMOGameQtClient.exe `
   --qt C:/Qt/6.5.1/mingw_64 --output build-reports/QtClient-Windows
 ```
@@ -30,6 +32,12 @@ Run `build-reports/QtClient-Windows/MMOGameQtClient.exe`, enter the server addre
 
 The Qt SDK's local `windeployqt` classified its MinGW platform plugins as debug and failed release selection. The packaging helper explicitly copies the matching Widgets/Network DLLs, compiler runtime, Windows/offscreen platform plugins and the Schannel TLS plugin and records SHA256 hashes. It does not modify the installed SDK.
 
+The test runner generates fresh RSA TLS fixtures for each run and removes their
+keys afterward. It writes only public certificate metadata beside the test log.
+TLS and portal suites fail immediately when supplied certificates are outside
+their validity period. Use a local OpenSSL executable and the matching CTest;
+the example above uses the existing Git installation's OpenSSL.
+
 The owned real-server smoke test starts a private SQLite server, launches the bundled client offscreen with Qt removed from PATH, verifies login/chat/heartbeat/logout persistence, and saves a PNG. `--require-motion` additionally prepares one nearby monster offline and requires a real snapshot, acknowledged movement and an action result:
 
 ```powershell
@@ -37,6 +45,34 @@ python tests/qt_client_smoke.py --server build-asio-win/Debug/MMOGameServer.exe 
   --client build-reports/QtClient-Windows/MMOGameQtClient.exe --require-motion `
   --render build-reports/qt-client-windows-game.png
 ```
+
+Add `--relay-rtt-ms 100 --relay-jitter-ms 15` to run the same smoke through
+`tests/wan_tcp_relay.py`. The relay delays ordered TCP read chunks in both
+directions; it does not emulate packet loss or a real WAN. The smoke owns the
+relay, server and private database and checks logout persistence after the
+client exits. This direct-server smoke does not exercise Gateway TLS.
+
+`S2C_ItemLeave` (1040, one nonzero `uint32_t itemEntityId`) removes a ground
+item from the visible world without changing inventory. A later ItemDrop may
+make that item visible again. The Qt handler rejects incorrect lengths and
+zero IDs; repeated leaves are harmless.
+
+## Optional snapshot timing
+
+`--adaptive-interpolation` enables an experimental remote-entity presentation
+policy. The default remains fixed 100ms. The option survives the login form and
+portal re-authentication. For an owned real-server check, add the same option to
+`tests/qt_client_smoke.py --require-motion`; the opt-in smoke requires learned
+cadence before reporting success.
+
+Only complete snapshots containing accepted remote metadata provide timing
+samples. The client estimates cadence because Motion v1 supplies tick rate but
+does not send snapshot interval. Empty or long sparse gaps break the sampling
+pair. A bounded 64-sample jitter window selects the delay, capped at 250ms;
+that cap does not bound network or end-to-end latency. Increasing delay can
+briefly pause the monotonic presentation clock. Replay diagnostics show both
+latency/error tradeoffs, so the policy remains opt-in. Details are in
+`docs/design/snapshot-timing.md`.
 
 ## TLS connection profile
 

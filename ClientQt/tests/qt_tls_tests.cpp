@@ -2,6 +2,7 @@
 #include "RoutePrefaceCodec.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -218,6 +219,17 @@ private slots:
         QVERIFY2(authorities.front().digest() != unrelated.front().digest(),"The two CA fixtures must be different.");
         QVERIFY2(!chain.isEmpty() && !key.isNull() && key.algorithm() == QSsl::Rsa,"RSA server fixtures are missing or invalid.");
         QVERIFY2(chain.front().publicKey().algorithm() == QSsl::Rsa,"Server certificate must use the RSA fixture key type.");
+        const auto now = QDateTime::currentDateTimeUtc();
+        const auto validNow = [&now](const QSslCertificate& certificate) {
+            return certificate.effectiveDate().isValid() && certificate.expiryDate().isValid() &&
+                certificate.effectiveDate() <= now && now < certificate.expiryDate();
+        };
+        for (const auto& certificate : authorities)
+            QVERIFY2(validNow(certificate),"Trusted TLS test CA is expired or not yet valid; generate fresh fixtures.");
+        for (const auto& certificate : unrelated)
+            QVERIFY2(validNow(certificate),"Unrelated TLS test CA is expired or not yet valid; generate fresh fixtures.");
+        for (const auto& certificate : chain)
+            QVERIFY2(validNow(certificate),"TLS server test certificate is expired or not yet valid; generate fresh fixtures.");
         chain.append(authorities);
         serverConfiguration_ = QSslConfiguration::defaultConfiguration();
         serverConfiguration_.setProtocol(QSsl::TlsV1_2OrLater);

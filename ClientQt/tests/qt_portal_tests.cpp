@@ -2,6 +2,7 @@
 #include "RoutePrefaceCodec.h"
 #include <PortalRules.h>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -197,7 +198,17 @@ private slots:
         const auto authorities=QSslCertificate::fromData(Read(ca_),QSsl::Pem);
         auto chain=QSslCertificate::fromData(Read(fixture.filePath(QStringLiteral("node1.crt"))),QSsl::Pem);
         const QSslKey key(Read(fixture.filePath(QStringLiteral("node1.key"))),QSsl::Rsa,QSsl::Pem,QSsl::PrivateKey);
-        QVERIFY(!authorities.isEmpty()&&!chain.isEmpty()&&!key.isNull()); chain.append(authorities);
+        QVERIFY(!authorities.isEmpty()&&!chain.isEmpty()&&!key.isNull());
+        const auto now=QDateTime::currentDateTimeUtc();
+        const auto validNow=[&now](const QSslCertificate& certificate) {
+            return certificate.effectiveDate().isValid()&&certificate.expiryDate().isValid()&&
+                certificate.effectiveDate()<=now&&now<certificate.expiryDate();
+        };
+        for(const auto& certificate:authorities)
+            QVERIFY2(validNow(certificate),"Portal TLS test CA is expired or not yet valid; generate fresh fixtures.");
+        for(const auto& certificate:chain)
+            QVERIFY2(validNow(certificate),"Portal TLS server test certificate is expired or not yet valid; generate fresh fixtures.");
+        chain.append(authorities);
         configuration_=QSslConfiguration::defaultConfiguration(); configuration_.setProtocol(QSsl::TlsV1_2OrLater);
         configuration_.setPeerVerifyMode(QSslSocket::VerifyNone); configuration_.setLocalCertificateChain(chain); configuration_.setPrivateKey(key);
     }
