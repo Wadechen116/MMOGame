@@ -1,0 +1,91 @@
+#pragma once
+
+#include "Protocol.h"
+#include "ChatTextRules.h"
+#include <cstddef>
+#include <cstring>
+#include <string_view>
+
+// Syntax only. Membership, capability, target/session identity, request ordering
+// and authorization must still be checked against authoritative Core state.
+namespace PartyRules {
+inline constexpr uint16_t Version = 1;
+inline constexpr uint8_t MaxMembers = 7;
+inline constexpr uint32_t MaxInviteTtlMs = 600000;
+
+template<std::size_t N> inline bool Name(const char (&value)[N])
+{
+    const auto* end = static_cast<const char*>(std::memchr(value, '\0', N));
+    if (!end || end == value) return false;
+    const auto length = std::size_t(end - value);
+    if (!ChatTextRules::Valid(std::string_view(value, length))) return false;
+    for (std::size_t i = length + 1; i < N; ++i) if (value[i] != '\0') return false;
+    return true;
+}
+
+inline bool Valid(const C2S_PartyCapabilities& p) { return p.version == Version; }
+inline bool Valid(const C2S_PartyInvite& p) { return p.requestId && p.targetAlias; }
+inline bool Valid(const C2S_PartyRespond& p) { return p.requestId && p.inviteId && p.accept <= 1; }
+inline bool Valid(const C2S_PartyLeave& p) { return p.requestId && p.expectedPartyId; }
+inline bool Valid(const C2S_PartyKick& p) { return p.requestId && p.expectedPartyId && p.targetAlias; }
+inline bool Valid(const C2S_PartySync& p) { return p.requestId != 0; }
+inline bool Valid(const C2S_PartyCreate& p) { return p.requestId && p.expectedPartyId == 0; }
+inline bool Valid(const C2S_PartyDelegate& p) { return p.requestId && p.expectedPartyId && p.targetAlias; }
+
+inline bool Valid(const S2C_PartyReady& p)
+{
+    return p.version == Version && p.maxMembers == MaxMembers &&
+        p.inviteTtlMs && p.inviteTtlMs <= MaxInviteTtlMs;
+}
+inline bool Valid(const S2C_PartyResult& p)
+{
+    if (!p.requestId || p.operation < uint8_t(PartyOperation::Invite) ||
+        p.operation > uint8_t(PartyOperation::Delegate) ||
+        p.result > uint8_t(PartyResultCode::AlreadyInParty)) return false;
+    const auto op = static_cast<PartyOperation>(p.operation);
+    if (op == PartyOperation::Respond) return p.inviteId != 0;
+    if (op == PartyOperation::Invite && p.result == uint8_t(PartyResultCode::Ok))
+        return p.inviteId && p.partyId;
+    return p.inviteId == 0;
+}
+inline bool Valid(const S2C_PartyInvite& p)
+{
+    return p.inviteId && p.inviterAlias && p.partyId && Name(p.inviterName) &&
+        p.expiresInMs && p.expiresInMs <= MaxInviteTtlMs;
+}
+// Ready TTL is session-specific; a consumer validates an invite against that
+// advertised value as well as the protocol-wide upper bound.
+inline bool Valid(const S2C_PartyInvite& p, uint32_t advertisedTtlMs)
+{
+    return advertisedTtlMs && advertisedTtlMs <= MaxInviteTtlMs &&
+        Valid(p) && p.expiresInMs <= advertisedTtlMs;
+}
+inline bool Valid(const PartyMember& p) { return p.alias && Name(p.name); }
+inline bool Empty(const PartyMember& p)
+{
+    if (p.alias) return false;
+    for (const char byte : p.name) if (byte != '\0') return false;
+    return true;
+}
+inline bool Valid(const S2C_PartySnapshot& p)
+{
+    if (p.memberCount > MaxMembers || p.reason > uint8_t(PartySnapshotReason::Disbanded) ||
+        (p.reason == uint8_t(PartySnapshotReason::Sync) && p.subjectAlias)) return false;
+    if (p.memberCount == 0) {
+        if (p.partyId || p.leaderAlias) return false;
+    } else if (!p.partyId || !p.leaderAlias || p.leaderAlias != p.members[0].alias) return false;
+    for (std::size_t i = 0; i < MaxMembers; ++i) {
+        if (i >= p.memberCount) {
+            if (!Empty(p.members[i])) return false;
+            continue;
+        }
+        if (!Valid(p.members[i])) return false;
+        for (std::size_t j = 0; j < i; ++j) if (p.members[i].alias == p.members[j].alias) return false;
+    }
+    return true;
+}
+inline bool Valid(const S2C_PartyInviteClosed& p)
+{
+    return p.inviteId && p.reason <= uint8_t(PartyInviteCloseReason::Offline);
+}
+} // namespace PartyRules

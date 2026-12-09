@@ -40,6 +40,14 @@ enum class PacketType : uint16_t
     C2S_PortalCapabilities = 32,
     C2S_FinalizeTransfer = 33,
     C2S_Respawn = 34, // empty body, like Logout
+    C2S_PartyCapabilities = 35,
+    C2S_PartyInvite = 36,
+    C2S_PartyRespond = 37,
+    C2S_PartyLeave = 38,
+    C2S_PartyKick = 39,
+    C2S_PartySync = 40,
+    C2S_PartyCreate = 41,
+    C2S_PartyDelegate = 42,
 
     S2C_LoginResult = 1001,
     S2C_RegisterResult,
@@ -80,8 +88,67 @@ enum class PacketType : uint16_t
     S2C_WrongMapHint = 1037,
     S2C_TransferResult = 1038,
     S2C_PlayerRespawn = 1039,
-    S2C_ItemLeave = 1040
+    S2C_ItemLeave = 1040,
+    S2C_PartyReady = 1041,
+    S2C_PartyResult = 1042,
+    S2C_PartyInvite = 1043,
+    S2C_PartySnapshot = 1044,
+    S2C_PartyInviteClosed = 1045
 };
+
+// Party v1: same-Map online aliases on the wire; database character ids stay in Core.
+enum class PartyOperation : uint8_t {
+    Invite = 1, Respond = 2, Leave = 3, Kick = 4, Sync = 5, Create = 6, Delegate = 7
+};
+enum class PartyResultCode : uint8_t {
+    Ok = 0, InvalidTarget = 1, SelfTarget = 2, NotLeader = 3, NotMember = 4,
+    TargetInParty = 5, PartyFull = 6, InvitePending = 7, NoInvite = 8, Expired = 9,
+    InviteStale = 10, CapReached = 11, IdsExhausted = 12, InviteMismatch = 13,
+    PartyMismatch = 14, RateLimited = 15, RequestExpired = 16, RequestConflict = 17,
+    Unavailable = 18, AlreadyInParty = 19
+};
+enum class PartySnapshotReason : uint8_t {
+    Sync = 0, MembershipChanged = 1, Left = 2, Kicked = 3, Disbanded = 4
+};
+enum class PartyInviteCloseReason : uint8_t {
+    Accepted = 0, Declined = 1, Expired = 2, Invalidated = 3, Offline = 4
+};
+
+struct C2S_PartyCapabilities { uint16_t version; };
+struct C2S_PartyInvite { uint32_t requestId, expectedPartyId, targetAlias; };
+struct C2S_PartyRespond { uint32_t requestId, inviteId; uint8_t accept; };
+struct C2S_PartyLeave { uint32_t requestId, expectedPartyId; };
+struct C2S_PartyKick { uint32_t requestId, expectedPartyId, targetAlias; };
+struct C2S_PartySync { uint32_t requestId; };
+struct C2S_PartyCreate { uint32_t requestId, expectedPartyId; };
+struct C2S_PartyDelegate { uint32_t requestId, expectedPartyId, targetAlias; };
+struct S2C_PartyReady { uint16_t version; uint8_t maxMembers; uint32_t inviteTtlMs; };
+struct S2C_PartyResult {
+    uint32_t requestId; uint8_t operation, result; uint32_t partyId, inviteId;
+};
+struct S2C_PartyInvite {
+    uint32_t inviteId, inviterAlias; char inviterName[32]; uint32_t partyId, expiresInMs;
+};
+struct PartyMember { uint32_t alias; char name[32]; };
+struct S2C_PartySnapshot {
+    uint32_t partyId, leaderAlias; uint8_t memberCount, reason; uint32_t subjectAlias;
+    PartyMember members[7];
+};
+struct S2C_PartyInviteClosed { uint32_t inviteId; uint8_t reason; };
+static_assert(sizeof(C2S_PartyCapabilities) == 2, "party capabilities wire size");
+static_assert(sizeof(C2S_PartyInvite) == 12, "party invite wire size");
+static_assert(sizeof(C2S_PartyRespond) == 9, "party respond wire size");
+static_assert(sizeof(C2S_PartyLeave) == 8, "party leave wire size");
+static_assert(sizeof(C2S_PartyKick) == 12, "party kick wire size");
+static_assert(sizeof(C2S_PartySync) == 4, "party sync wire size");
+static_assert(sizeof(C2S_PartyCreate) == 8, "party create wire size");
+static_assert(sizeof(C2S_PartyDelegate) == 12, "party delegate wire size");
+static_assert(sizeof(S2C_PartyReady) == 7, "party ready wire size");
+static_assert(sizeof(S2C_PartyResult) == 14, "party result wire size");
+static_assert(sizeof(S2C_PartyInvite) == 48, "party invitation wire size");
+static_assert(sizeof(PartyMember) == 36, "party member wire size");
+static_assert(sizeof(S2C_PartySnapshot) == 266, "seven-member party snapshot wire size");
+static_assert(sizeof(S2C_PartyInviteClosed) == 5, "party invitation closure wire size");
 
 struct PacketHeader
 {

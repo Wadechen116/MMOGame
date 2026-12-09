@@ -202,6 +202,7 @@ static int g_fail = 0, g_pass = 0;
 // Hook observations (the secret is only checked for being nonzero, never kept).
 struct HookCall { uint32_t sid; persist::TransferId id; persist::TransferDestination dest; float x, y; bool secretNonZero; };
 static std::vector<HookCall> g_hooks;
+static std::vector<uint32_t> g_partyAtHook;  // PartyCore::PartyOf(the hooked character) when the hook runs
 
 // Portal 1 on map 1: [40.2, 42) x [39, 41) -> world 7, map 2, region 9, spawn (5, 6).
 static const char* kTable =
@@ -226,6 +227,8 @@ struct GameServerTestPeer {
         o.portalsEnabled = enabled;
         o.testOnTransferTicketReady = [](uint32_t sid, const core::transfer::TransferHandoff& h) {
             g_hooks.push_back({ sid, h.transferId, h.destination, h.x, h.y, !core::transfer::IsZero(h.secret) });
+            auto* hp = PlayerManager::GetInstance().GetPlayer(sid);
+            g_partyAtHook.push_back(hp ? GameServer::GetInstance().PartiesForTest().PartyOf(hp->characterDbId) : 0xFFFFFFFFu);
         };
         return o;
     }
@@ -402,6 +405,17 @@ static void Phase2(const std::string& db)
     const uint32_t a = Join("alice", "Alice", net::IngressSecurity::FrontendTlsAttested);
     const int64_t alice = CharOf(a);
     CHECK(alice != 0);
+    // Party (same-map): alice + uma. The portal exit removes alice before the hook; uma keeps a solo party.
+    const int64_t uma = CharOf(un);
+    CHECK(uma != 0);
+    {
+        auto& pc = P::gs().PartiesForTest();
+        const auto inv = pc.Invite(alice, uma, (int64_t)platform::NowMs());
+        CHECK(inv.result == core::party::Result::Ok);
+        CHECK(pc.Accept(uma, inv.inviteId, (int64_t)platform::NowMs()).result == core::party::Result::Ok);
+        CHECK(pc.PartyOf(alice) != 0 && pc.PartyOf(alice) == pc.PartyOf(uma));
+    }
+    g_partyAtHook.clear();
     g_hooks.clear();
     WalkIn(a);
     P::Settle(1);
@@ -419,6 +433,13 @@ static void Phase2(const std::string& db)
     }
     P::Settle();
     CHECK(g_hooks.size() == 1);
+    CHECK(g_partyAtHook.size() == 1 && g_partyAtHook[0] == 0);  // out of the party when the handoff is delivered
+    {
+        auto& pc = P::gs().PartiesForTest();
+        const auto up = pc.PartyOf(uma);
+        CHECK(pc.PartyOf(alice) == 0 && up != 0 && pc.Members(up).size() == 1 && pc.Leader(up) == uma);
+    }
+    CHECK(Player(un) != nullptr);  // uma stays online on this map, leading a solo party
     if (!g_hooks.empty()) {
         const HookCall& h = g_hooks[0];
         CHECK(h.sid == a && h.secretNonZero);

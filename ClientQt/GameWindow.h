@@ -21,21 +21,28 @@ public:
     GameSession& session() { return session_; }
     void setLoginRequest(const LoginRequest&);
     void startLogin(bool createAccount = false);
+protected:
+    bool eventFilter(QObject*,QEvent*) override;
 private:
     QWidget* makeLogin();
     QWidget* makeGame();
     QWidget* makeChat();
     QWidget* makeInventory();
     QWidget* makeGuild();
+    QWidget* makeParty();
     QWidget* makeRankings();
     void refresh(unsigned flags);
     void refreshDeath();
     void requireDestinationLogin();
     void refreshInventory();
     void refreshGuild();
+    void refreshParty();
+    void refreshPartyInvite();
+    void refreshPartyTargets();
     void refreshRankings();
     void sendChat();
     uint32_t selectedMember() const;
+    uint32_t selectedPartyMember() const;
     uint32_t selectedItem() const;
     GameSession session_;
     TransportProfile transport_;
@@ -54,6 +61,13 @@ private:
     QPlainTextEdit* chat_ = nullptr;
     QTableWidget *inventory_ = nullptr,*members_ = nullptr,*rankings_ = nullptr;
     QPushButton *promote_ = nullptr,*demote_ = nullptr,*transfer_ = nullptr;
+    QWidget* partyPage_ = nullptr;
+    QLabel *partyInfo_ = nullptr,*partyInviteInfo_ = nullptr;
+    QTableWidget* partyMembers_ = nullptr;
+    QComboBox* partyInviteTarget_ = nullptr;
+    QPushButton *partyCreate_ = nullptr,*partyInvite_ = nullptr,*partyLeave_ = nullptr,*partyKick_ = nullptr,*partyDelegate_ = nullptr;
+    QPushButton *partyAccept_ = nullptr,*partyDecline_ = nullptr,*partySync_ = nullptr;
+    uint32_t shownPartyInvite_ = 0;
     QWidget* deathPanel_ = nullptr;
     QLabel* deathStatus_ = nullptr;
     QPushButton* respawn_ = nullptr;

@@ -115,7 +115,7 @@ private:
     static bool Valid(const PacketHeader& header)
     {
         const auto type = static_cast<uint16_t>(header.type);
-        return type >= 1001 && type <= uint16_t(PacketType::S2C_ItemLeave) && header.size <= MaxBody;
+        return type >= 1001 && type <= uint16_t(PacketType::S2C_PartyInviteClosed) && header.size <= MaxBody;
     }
     bool Fail() noexcept { Clear(); failed_ = true; return false; }
     void Compact()

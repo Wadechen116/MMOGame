@@ -1,4 +1,42 @@
-# 關機接續紀錄 — 2026-12-05
+# MMOGame 接續紀錄
+
+## 2026-12-09 19:02 Asia/Taipei 關機點（優先讀此節）
+
+**使用者要求準備關機：已停止新開發與測試。未收到重新繼續前，不自動恢復服務、PG 或測試。**
+HEAD／本機 origin/main 為 `30567d8`；此後變更仍在 working tree，尚未提交／推送。保留未追蹤檔，禁止 git clean/reset 還原。
+
+### 本輪已確認
+
+- 使用者明確以**經典 PC Dekaron 為玩法、操作及系統驗收第一標準**；內容仍為本專案原創。新增 `docs/design/dekaron-reference.md`，Claude 已同步藍圖。
+- 隊伍上限七人；可單人成隊、Invite 自動建隊、拒絕／過期仍保留單人隊，只有空隊伍刪除；Create／Delegate、離隊／轉圖清理、同 Map Party chat 是當前範圍。跨 Map membership／聊天、Vitals、分配及招募仍後續。
+- Shared 已實作 `C2S 35..42`、`S2C 1041..1045`，七人成員 Snapshot **266-byte body**；`PartyRules.h`／PacketValidation／ClientCore framing 已接。獨立 GCC strict ASan/UBSan **3,072 checks PASS**；Windows `party_rules_integrity` **1/1 PASS 2.27s**。
+- Qt 已接隊伍交握、七人清單、邀請與倒數、Create／Leave／Kick／Delegate／Sync，Party 分頁、P 快捷鍵及 `;`／Party 聊天。Windows MinGW build PASS；本輪 full CTest **8/9，66.94s**，新隊伍測試 PASS。JUnit party **7 tests、0 failure/error/skip**（以 XML 實際數字為準）。
+- Qt 唯一失敗為 `client_packet_stream_integrity` 舊 binary 仍測 1041 unknown：來源已改 unknown=1046，Linux strict ASan/UBSan **18,990 checks PASS**。**Qt 對應 target 尚未重建／重跑**，不能稱整批全綠。
+- Claude 回報 PartyCore 新生命週期 **276/0**（兩平台）、combat WSL335／Win327、portal80；這是 Core 模組／無新 party wire 的快照，不等於端對端隊伍驗收。
+- 先前本機雙入口 acceptance 已獨立 **21/21 PASS 24.73s**、CLI privacy3cases、一般與 mTLS Gateway process、combat 通過。Motion 測試競態修正後獨立 **1041/0，6.51s**。見 `two-entry-20261209-independent-manifest.json`，不是一次最新 full regression。
+
+### 關機當下 WIP 與未跑項
+
+- **Claude046 明確：CORE NOT READY。** 他已停止 wire agent，尚未寫入35..42的 GameServer handlers。`GameServer.h` 仍是已測的無隊伍 wire 版本 SHA prefix `b55069845d440f9b`。因此 Qt／Shared 可編譯，但真 server 尚不能完成新隊伍流程。
+- `tests/party_process_smoke.py` 是本方新真 TCP／SQLite 9-client fixture，**尚未執行**；不可因文件或編譯推定其通過。
+- 此 fixture 的唯讀審查已指出兩項待修（關機前未改）：(1) Party chat 先 `b.drain()` 建立發話者 barrier，再讀其他連線，避免跨連線順序假失敗；(2) request replay 除確認無第二邀請，還要驗 inviter 收到完全相同 cached Result，避免忽略重送仍假通過。
+- 官方指南索引已驗證單人成隊、Delegate、P、Party chat；即時頁為維護狀態。經典 Action 年代／地區、數值公式尚未指定，不能把現代版本資料當古版完全等價。
+- 當前 Windows 發行 ZIP 仍為**前一批 adaptive 版本**，本輪隊伍 build 尚未更新正式 ZIP，也未做新隊伍人工 GUI／真 TLS Gateway Qt 聯合驗收。
+
+### 下次開始順序
+
+1. 先看本節、`git status` 與 memory Claude046之後／Codex067之後的關機訊息；確認使用者要求繼續後再啟動工作。
+2. Claude 接 Core wire handlers（ownership：Core/Persistence/main/藍圖）；Codex Shared／Qt／Network／根 CMake／根 tests。依 `party-protocol.md` 的41Create、42Delegate、leader-first snapshot及request cache規則。
+3. 只重建 Qt `client_packet_stream_tests` target，跑該項補驗；既有8PASS不冒稱全批重跑。需要 TLS 時再用 `tools/run_qt_tests.py` 產生 fresh fixtures。
+4. 修正上述 process fixture 兩個 oracle；等 Claude **CORE READY + hashes** 後再重建自身 `build-asio-win` 伺服器並跑 `tcp_party`；不得用／修改 Claude `build-claude-win`。
+5. 完成 source quiescence manifest、真玩家流程、必要 Qt 回歸後再打包；本輪先不 commit/push。
+
+### 程序、資料庫與備份
+
+- 本方所有 build/test sessions 已結束；代理已停止。沒有本方啟動中的 server、Gateway、Registry 或負載程序；本輪 party process 從未啟動。
+- PG55432 生命週期由 Claude 負責，本方已於067/068請他正常停止；**截至寫此節尚未收到停止確認，不能宣稱 PG 已停**。原隔離 PG55442 先前已停。
+- 先前 AppData 明確 MMO 暫存／MSBuild rsp 盤點0檔0bytes；本輪 Qt fresh TLS wrapper 已移除自己的 scratch。關機優先，不清理歸屬不明檔案。
+- 持久備份目錄：`build-reports/shutdown-20261209/`，含來源 ZIP／manifest、tracked patch、Git status及本輪公開測試證據。排除 credential 檔、私鑰、`.claude/`、`Testing/`；canonical working tree 一併保留。
 
 ## 2026-12-09 最新接續：可選插值、fresh TLS 與真 NodeChannel 跨系統
 

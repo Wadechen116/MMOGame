@@ -22,6 +22,7 @@ add_library(mmo_core STATIC
   MotionCore.cpp
   VitalsCore.cpp
   PortalTable.cpp
+  PartyCore.cpp
 )
 target_compile_features(mmo_core PUBLIC cxx_std_17)
 target_include_directories(mmo_core PUBLIC ${CMAKE_CURRENT_LIST_DIR} ${MMO_ROOT}/Server/Platform)
@@ -216,4 +217,17 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
     target_compile_options(vitals_core_tests PRIVATE -Wall -Wextra -Werror)
   endif()
   add_test(NAME vitals_core_tests COMMAND vitals_core_tests)
+endif()
+
+# Same-map party membership: pure module (PartyCore.cpp is in mmo_core, not wired into GameServer yet).
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  add_executable(party_core_tests ${MMO_ROOT}/tests/persistence/party_core_tests.cpp ${CMAKE_CURRENT_LIST_DIR}/PartyCore.cpp)
+  target_compile_features(party_core_tests PRIVATE cxx_std_17)
+  target_include_directories(party_core_tests PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+  if(MSVC)
+    target_compile_options(party_core_tests PRIVATE /W4 /WX /utf-8)
+  else()
+    target_compile_options(party_core_tests PRIVATE -Wall -Wextra -Werror)
+  endif()
+  add_test(NAME party_core_tests COMMAND party_core_tests)
 endif()

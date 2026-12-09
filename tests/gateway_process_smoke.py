@@ -230,7 +230,9 @@ def exercise(args, database, work):
                     "data_version=data_version+1 WHERE id=%d; " % identifier +
                     "INSERT INTO equipment(character_id,equip_slot,item_id) VALUES(%d,0,5),(%d,1,9) " % (identifier, identifier) +
                     "ON CONFLICT(character_id,equip_slot) DO UPDATE SET item_id=excluded.item_id; COMMIT;")
-            database.execute("UPDATE world_entities SET state=convert_to('m1 0 60.5 50 50','UTF8') "
+            # v11 cx/cy checkpoints override the serialized position on restore.
+            # Clear them while the Map is offline so this fixture owns its spawn.
+            database.execute("UPDATE world_entities SET state=convert_to('m1 0 60.5 50 50','UTF8'),cx=NULL,cy=NULL "
                 "WHERE world_id=1 AND map_id=701 AND region_id=1 AND entity_id=%d" % ((701 << 32) | 1))
             admit(2, "map", 201, 20, 1)
             owner = start(map_command(201), "map201_combat", map_port)

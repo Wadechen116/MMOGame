@@ -1,5 +1,13 @@
 # 驗證紀錄
 
+## 2026-12-09 關機保存：隊伍 wire／Qt 初版
+
+- Shared Party v1：C2S35..42／S2C1041..1045，Snapshot266B；GCC strict ASan/UBSan3072checks PASS，Windows party_rules_integrity1/1 PASS2.27s。
+- Qt MinGW buildPASS；fullCTest8/9、66.94s。新Qt party PASS5.32s，JUnit7tests零failure/error/skip；唯一fail為舊client_packet_stream binary的unknown1041斷言。來源已改1046且LinuxstrictSan18990checksPASS，**未重建Qt該binary補驗**。
+- logs：`build-reports/party-20261209-{shared-windows-build,shared-windows-tests,qt-build,qt-tests}.log`，Qtfixturewrapper已刪scratch。
+- Claude046：Core wireagent已停止且尚未寫handlers，CORE NOT READY；新party_process_smoke未跑。不能把上述結果稱隊伍端對端／全專案全綠。
+- 使用者要求關機，沒有為追綠續開測試；接續與未解oracle見RESUME_CHECKPOINT頂部，備份在build-reports/shutdown-20261209。
+
 ## 2026-12-09 後續：可選快照插值與 Windows／WSL NodeChannel
 
 - Windows Qt **8/8 PASS51.86s**，JUnit baseline27／TLS32／portal18／portalUI3均零failure/error/skip。

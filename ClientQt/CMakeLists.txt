@@ -41,7 +41,7 @@ if(BUILD_TESTING)
     add_test(NAME qt_client_tls_profiles COMMAND qt_tls_tests
         -o "${CMAKE_CURRENT_BINARY_DIR}/qt-tls-results.xml,junitxml" -o "-,txt")
     set_tests_properties(qt_client_tls_profiles PROPERTIES TIMEOUT 45)
-    foreach(suite IN ITEMS portal portal_ui)
+    foreach(suite IN ITEMS portal portal_ui party)
         add_executable(qt_${suite}_tests tests/qt_${suite}_tests.cpp)
         target_link_libraries(qt_${suite}_tests PRIVATE mmo_qt_client Qt6::Test)
         if(MSVC)
@@ -54,14 +54,17 @@ if(BUILD_TESTING)
         -o "${CMAKE_CURRENT_BINARY_DIR}/qt-portal-results.xml,junitxml" -o "-,txt")
     add_test(NAME qt_client_portal_ui COMMAND qt_portal_ui_tests -platform offscreen
         -o "${CMAKE_CURRENT_BINARY_DIR}/qt-portal-ui-results.xml,junitxml" -o "-,txt")
+    add_test(NAME qt_client_party COMMAND qt_party_tests -platform offscreen
+        -o "${CMAKE_CURRENT_BINARY_DIR}/qt-party-results.xml,junitxml" -o "-,txt")
     set_tests_properties(qt_client_portal_transfer PROPERTIES TIMEOUT 60)
     set_tests_properties(qt_client_portal_ui PROPERTIES TIMEOUT 30)
+    set_tests_properties(qt_client_party PROPERTIES TIMEOUT 40)
     if(WIN32)
         get_target_property(_qt_core_dll Qt6::Core IMPORTED_LOCATION_RELEASE)
         get_filename_component(_qt_bin "${_qt_core_dll}" DIRECTORY)
         set_tests_properties(qt_client_network_and_state PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin}")
         set_tests_properties(qt_client_tls_profiles PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin}")
-        set_tests_properties(qt_client_portal_transfer qt_client_portal_ui PROPERTIES
+        set_tests_properties(qt_client_portal_transfer qt_client_portal_ui qt_client_party PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin}")
     endif()
 endif()

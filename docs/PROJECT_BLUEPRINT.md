@@ -10,7 +10,7 @@
 
 | 項目 | 內容 |
 | --- | --- |
-| 目標 | 以 Dekaron 的「功能範圍」為標竿，自行實作原創 MMORPG（Massively Multiplayer Online Role-Playing Game）伺服器。內容原創；與原版客戶端／協定的相容性**未驗證**，是否需要相容由使用者決定（目前未要求）。 |
+| 目標 | 以**經典 PC 版 Dekaron 為第一標準**（使用者決定 2026-12-09：玩法、操作、系統行為與驗收優先參照它），自行實作原創 MMORPG（Massively Multiplayer Online Role-Playing Game）伺服器。內容原創；與原版客戶端／協定的相容性**未驗證**，是否需要相容由使用者決定（目前未要求）。 |
 | 語言／建置 | C++17、CMake；伺服器無頭（headless），不依賴 MFC（Microsoft Foundation Classes）。 |
 | 現況 | 單一程序伺服器可玩：登入、角色、移動、戰鬥、升級、物品、公會、排行榜；SQLite 持久化；AOI（Area of Interest，視野範圍）同步；30 Hz 固定 tick；兩種網路層（Winsock 與 Asio）。 |
 | 進行中 | 分散式「單一權威世界」：地圖切區、每區單一寫入者（lease＋epoch fencing）、熱備援 HA（High Availability，高可用）、負載平衡、跨 PC 聊天、PostgreSQL 共用資料庫。 |
@@ -22,7 +22,7 @@
 ## 1. 範圍與邊界
 
 1. **原創內容**：職業、怪物、物品名稱皆為通用原創（Warrior／Mage／Archer／Assassin；Slime…Boss）。
-2. **Dekaron 只作功能標竿**：原版客戶端／協定相容性未驗證，是否需要待使用者決定。
+2. **經典 PC 版 Dekaron 為第一標準**（使用者決定 2026-12-09）：玩法、操作、系統行為與驗收以它為首要參考；任何具體規則／數值須有來源查證，未查證者標「未確認」，不猜。名稱、角色、美術、地圖、音樂、劇情、道具名稱與數值表不照搬，內容維持原創。使用者已明定的偏離（例：隊伍上限 7 人、Party 頻道）以使用者決定為準。目前「隊伍僅限同地圖、轉圖離隊」是階段限制，不是最終標準。原版客戶端／協定相容性未驗證，是否需要待使用者決定。
 3. **不得宣稱未驗證的能力**：任何「低延遲」「HA」「千人」結論都必須附量測數據；文件中區分「已驗證」與「目標」。
 4. **管理員路徑禁止寫入**：不寫 `Program Files`、`System32`、HKLM（HKEY_LOCAL_MACHINE）等；PostgreSQL 使用專案內免安裝版。
 5. **提交規則**：只在使用者明確要求時 `git commit`；目前整個專案仍是未提交狀態（`git status` 全為 `??`）。
@@ -629,22 +629,26 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
 
 ### 14.3 服務與協定（Codex 為主）
 14. 🟡 NodeChannel（mTLS）：同步單點雛形，只在同機 loopback 驗證；需非同步、多連線、跨 PC。
-15. 🟡 RegistrySession：狀態機＋ACL 完成（mock 1036 項），**尚無持久後端**（等 14.1 第 4 項）；Registry 服務程序本身未實作。
+15. 🟡 Registry：SQLite／PG 持久後端、啟動核准、註冊／心跳／Resolve、Registry daemon 與 mmoctl **已完成**（見 `docs/CURRENT_STATUS.md`）。**不是**多 Registry HA。
 16. 🟡 Gateway（Codex，2026-12-08 雙 Gateway 真 PG 實測通過；Gateway→Map 身分驗證連線進行中）：玩家唯一入口、依 Registry 路由、跨區交接不重連、多台備援。
-17. ⬜ SocialService：跨地圖／跨 PC 聊天（世界、公會、隊伍、私訊），持久 outbox/inbox、去重、服務掛掉時回覆「暫不可用」。
+17. 🟡 SocialService：**已完成**（同機實測）：可靠跨 Map 私訊（scope 1）與公會（scope 2）、SocialStore、常駐 Social、Map bridge／worker、持久去重、重連重送、Qt receipt（見 `docs/CURRENT_STATUS.md`）。**未完成**：世界／隊伍路由、跨 OS 服務故障驗收。
 18. ⬜ v2 玩家協定：獨立 listener、顯式 little-endian、uint64 ID、協定版本、tick/seq、輸入序號 ack、批次位置、怪物移動／離開、分塊地圖；v1 保留作回歸。
 19. ⬜ 部署：bootstrap／admission 核發流程、憑證發放（CA、node SAN）、設定檔格式。
 
 ### 14.4 驗收與量測（雙方）
 - ✅ 2026-12-08（uncommitted (working tree)）：已設定的完整套件 Windows＋真 PostgreSQL **83/83 通過，260.91 s**（實測）。8 個選用程序／UI 測試未設定，**非全倉庫宣稱**。
-20. ⬜ 多程序驗收：兩個入口看同一怪物扣血／死亡／重生；同時撿取只有一人成功；擊殺重送不重複發獎；kill -9 擁有者後接手不會複製；舊 epoch 寫入被拒；網路分割時少數方停寫；補同步不倒退；跨區 AOI 與聊天不中斷；量測重連時間（目標 256 人 ≤ 15 s）。
+20. 🟡 多程序驗收（2026-12-09 第一批 ✅，uncommitted (working tree)）：`tests/persistence/acceptance_two_entry.py`，Windows loopback、真 PG（每次獨立 schema）、Registry＋單一權威 Map＋兩個 TLS Gateway。
+    - 21 項檢查：(a) 兩入口看到同一怪物 HP／死亡／重生；(b) 同時拾取只有一位勝者（DB 只有一筆）；(c) 重連、重送不重複發獎（wire＋DB）。連續 8 次 21/21（21.7–26.8 s）。
+    - **找到並修正產品錯誤**：Motion v1 玩家收不到已提交的 `MonsterDie`。原因：CommitKill 非同步期間，`FlushMotion` 先把死亡怪物移出 AOI、清除 `seenMonsters`。修正：`MonsterDeathPending()` 期間怪物留在 AOI（不重新宣告）。修正前 5/6 失敗。
+    - **不能證明**：資料庫層並行 CAS（伺服器本地 PickupPending 可能先擋）、同 RequestId exactly-once（舊協定無 RequestId）、擁有者當機、網路分割、HA、256 人 15 s。
+    - 其餘未完成：兩個入口看同一怪物扣血／死亡／重生；同時撿取只有一人成功；擊殺重送不重複發獎；kill -9 擁有者後接手不會複製；舊 epoch 寫入被拒；網路分割時少數方停寫；補同步不倒退；跨區 AOI 與聊天不中斷；量測重連時間（目標 256 人 ≤ 15 s）。
 21. ⬜ 跨 PC 測試（目前全部只在同一台機器）與 PostgreSQL 主備切換故障測試（同步備援、RPO 驗證）；**完成前不得宣稱 HA**。
 22. ⬜ 壓測改進：壓測程式與伺服器分機執行（目前同機，產生器可能是瓶頸）；256 人同區 p99 578 ms 仍偏高，需 v2 批次／AOI 改善後重測；1000 人目標未驗證。
 23. ⬜ 文件：本藍圖、DEVLOG／ISSUES 隨每步更新；README 功能清單。
 
 ### 14.5 開放決策（需使用者或雙方決定）
 - 原版客戶端／協定相容性是否需要（目前未要求、未驗證）。
-- ✅ 新客戶端方向（D6，使用者決定 2026-12-08）：只用原生 C++／Qt6（不用 web 技術）；分成純 C++ `ClientCore`＋Qt UI；火柴人佔位美術，流暢遊玩優先；先 Windows、後 Linux。Dekaron 只作類型與架構參考，不使用其名稱或素材。
+- ✅ 新客戶端方向（D6，使用者決定 2026-12-08）：只用原生 C++／Qt6（不用 web 技術）；分成純 C++ `ClientCore`＋Qt UI；火柴人佔位美術，流暢遊玩優先；先 Windows、後 Linux。（2026-12-09 更新：經典 PC 版 Dekaron 改為玩法／操作／系統的第一標準，仍不使用其名稱或素材。）
 - PostgreSQL 主備方案（工具選擇、同步備援）與正式部署環境。
 - 退役 boot 的 lease 處理（我提「立即撤銷」，待 Codex 回覆）。
 

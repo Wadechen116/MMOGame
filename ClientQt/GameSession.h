@@ -26,6 +26,9 @@ struct GroundItem { uint32_t id = 0,itemId = 0; QString name; uint8_t rarity = 0
 struct InventoryItem { uint32_t itemId = 0,quantity = 0; QString name; uint8_t type = 0,rarity = 0; };
 struct GuildMember { uint32_t id = 0; QString name; uint8_t rank = 0; };
 struct Guild { uint32_t id = 0,leader = 0,count = 0,maximum = 0; QString name,leaderName; QHash<uint32_t,GuildMember> members; };
+struct PartyMemberView { uint32_t alias = 0; QString name; };
+struct Party { uint32_t id = 0,leader = 0; QVector<PartyMemberView> members; };
+struct PartyInvitation { uint32_t id = 0,inviter = 0,party = 0; QString name; uint64_t deadline = 0; };
 struct Ranking { QString name,guild; uint16_t level = 0; uint32_t exp = 0; };
 struct LoginRequest {
     QString host = QStringLiteral("127.0.0.1"),username,password,email,character;
@@ -36,7 +39,7 @@ struct LoginRequest {
 
 class GameSession : public QObject {
 public:
-    enum Change : unsigned { World = 1,Stats = 2,Inventory = 4,GuildChanged = 8,Rankings = 16,Connection = 32,All = 63 };
+    enum Change : unsigned { World = 1,Stats = 2,Inventory = 4,GuildChanged = 8,Rankings = 16,Connection = 32,PartyChanged = 64,All = 127 };
     explicit GameSession(QObject* parent = nullptr);
     ~GameSession() override;
     bool login(const LoginRequest&);
@@ -57,6 +60,14 @@ public:
     void useItem(uint32_t item);
     void equipItem(uint32_t item);
     bool chat(ChatChannel channel,const QString& message,const QString& recipient = {});
+    bool createParty();
+    bool inviteParty(uint32_t target);
+    bool respondParty(bool accept);
+    bool leaveParty();
+    bool kickParty(uint32_t target);
+    bool delegateParty(uint32_t target);
+    bool syncParty();
+    uint32_t partyInviteRemainingMs() const;
     bool createGuild(const QString& name);
     void joinGuild(uint32_t id);
     void leaveGuild();
@@ -92,6 +103,11 @@ public:
     std::array<InventoryItem,50> inventory;
     std::array<InventoryItem,6> equipment;
     Guild guild;
+    bool partyReady = false;
+    bool partyResponding = false;
+    uint8_t partyMaximum = 0;
+    Party party;
+    PartyInvitation partyInvitation;
     QVector<Ranking> rankings;
     QStringList history;
 private:
@@ -110,6 +126,14 @@ private:
     void sendTransferStep();
     void transferResult(const S2C_TransferResult&);
     void enterCharacter();
+    void clearPartyState();
+    uint32_t nextPartyRequest(uint8_t operation);
+    bool partyTarget(uint32_t alias) const;
+    uint32_t partyRequestSequence_ = 0;
+    QHash<uint32_t,uint8_t> partyRequests_;
+    QTimer partyInviteTimeout_;
+    uint32_t partyInviteTtlMs_ = 0;
+    bool partyNegotiated_ = false;
     mmo::client::Transfer transfer_;
     QTimer transferDeadline_,transferRetry_;
     bool authenticated_ = false,characterRequested_ = false,portalNegotiated_ = false;

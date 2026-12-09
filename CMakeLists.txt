@@ -73,6 +73,7 @@ endforeach()
 option(MMO_ENABLE_TCP_TESTS "Run isolated real TCP/restart tests through Python" OFF)
 option(MMO_ENABLE_PG_TCP_TESTS "Run PostgreSQL TCP/restart/failure tests (MMO_PG_CONNINFO required)" OFF)
 option(MMO_ENABLE_GATEWAY_PROCESS_TESTS "Run isolated PostgreSQL two-Gateway gameplay process tests" OFF)
+option(MMO_ENABLE_TWO_ENTRY_ACCEPTANCE_TESTS "Run isolated PostgreSQL same-Map two-entry acceptance" OFF)
 option(MMO_ENABLE_PORTAL_PROCESS_TESTS "Run real PostgreSQL two-Map TLS Gateway Qt portal process test" OFF)
 option(MMO_ENABLE_SOCIAL_PROCESS_TESTS "Run isolated PostgreSQL Registry/Social/Map-client process tests" OFF)
 set(MMO_QT_CLIENT_TEST_EXE "" CACHE FILEPATH "Optional independently built Qt client for real cross-map UI tests")
@@ -713,7 +714,7 @@ if(BUILD_TESTING)
         add_test(NAME network_lifecycle COMMAND network_lifecycle_tests)
         set_tests_properties(network_lifecycle PROPERTIES TIMEOUT 20)
     endif()
-    foreach(suite IN ITEMS network item item_leave_wire movement social_player portal_rules)
+    foreach(suite IN ITEMS network item item_leave_wire movement social_player portal_rules party_rules)
         add_executable(${suite}_tests tests/${suite}_tests.cpp)
         target_include_directories(${suite}_tests PRIVATE Shared)
         target_compile_features(${suite}_tests PRIVATE cxx_std_17)
@@ -739,6 +740,10 @@ if(BUILD_TESTING)
             set_tests_properties(tcp_${suite} PROPERTIES
                 RESOURCE_LOCK mmogame_tcp TIMEOUT 120)
         endforeach()
+        add_test(NAME tcp_party
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/party_process_smoke.py
+                --spawn $<TARGET_FILE:MMOGameServer> --timeout 15 --work ${CMAKE_CURRENT_BINARY_DIR})
+        set_tests_properties(tcp_party PROPERTIES TIMEOUT 120)
     endif()
     if(MMO_ENABLE_PG_TCP_TESTS)
         if(NOT MMO_BUILD_SERVER OR NOT TARGET mmo_pg)
@@ -761,6 +766,28 @@ if(BUILD_TESTING)
                     "PATH=path_list_prepend:${CMAKE_CURRENT_SOURCE_DIR}/third_party/pgsql/bin")
             endif()
         endforeach()
+    endif()
+    if(MMO_ENABLE_TWO_ENTRY_ACCEPTANCE_TESTS)
+        if(NOT MMO_BUILD_SERVER OR NOT MMO_BUILD_NODE_CHANNEL OR NOT TARGET mmo_pg OR
+           NOT TARGET MMORegistry OR NOT TARGET MMOGateway OR NOT TARGET gateway_fixture_export OR
+           NOT MMO_BUILD_ASIO OR NOT MMO_NETWORK_BACKEND STREQUAL "asio")
+            message(FATAL_ERROR "Two-entry acceptance requires the Asio server, Registry, Gateway, TLS fixtures and PostgreSQL.")
+        endif()
+        add_test(NAME pg_two_entry_acceptance
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/persistence/acceptance_two_entry.py
+                --spawn $<TARGET_FILE:MMOGameServer> --registry $<TARGET_FILE:MMORegistry>
+                --gateway $<TARGET_FILE:MMOGateway> --mmoctl $<TARGET_FILE:mmoctl>
+                --fixture $<TARGET_FILE:gateway_fixture_export> --db-url postgres: --timeout 25
+                --work ${CMAKE_CURRENT_BINARY_DIR})
+        set_tests_properties(pg_two_entry_acceptance PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)
+        add_test(NAME two_entry_harness_cli_privacy
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/two_entry_harness_cli_tests.py
+                --script ${CMAKE_CURRENT_SOURCE_DIR}/tests/persistence/acceptance_two_entry.py)
+        set_tests_properties(two_entry_harness_cli_privacy PROPERTIES TIMEOUT 40)
+        if(WIN32)
+            set_tests_properties(pg_two_entry_acceptance PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:${CMAKE_CURRENT_SOURCE_DIR}/third_party/pgsql/bin")
+        endif()
     endif()
     if(MMO_ENABLE_STANDBY_PROCESS_TESTS)
         if(NOT MMO_BUILD_SERVER OR NOT MMO_BUILD_NODE_CHANNEL OR NOT TARGET mmo_pg OR

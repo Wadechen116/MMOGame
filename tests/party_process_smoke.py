@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Real same-Map Party v1 wire checks; own SQLite DB, child, and ephemeral port.
+
+This tests membership and routing, not PostgreSQL/HA, cross-Map parties or loot sharing.
+"""
+import argparse
+from contextlib import ExitStack
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import time
+import uuid
+
+from durability_smoke import free_port
+from persistence_smoke import OwnedServer, credentials, create, login, peer
+from server_smoke import REGISTER, HEARTBEAT, HEARTBEAT_ACK, check, packet
+
+RESULT = struct.Struct('<IBBII')
+INVITE = struct.Struct('<II32sII')
+SNAPSHOT = struct.Struct('<IIBBI')
+MEMBER = struct.Struct('<I32s')
+CHAT = struct.Struct('<BI32s256s')
+STAGE = 'arguments'
+
+
+class Player:
+    def __init__(self, connection):
+        self.connection = connection
+        self.alias = 0
+        self.serial = 0
+        self.last_command = 0.0
+        self.log = []
+
+    def drain(self):
+        self.connection.send(packet(HEARTBEAT, b'\x01'))
+        deadline = time.monotonic() + self.connection.timeout
+        while True:
+            opcode, body = self.connection.receive(deadline)
+            if opcode == HEARTBEAT_ACK:
+                check(body == b'\x01', 'heartbeat mismatch')
+                return
+            self.log.append((opcode, body))
+
+    def matching(self, opcode):
+        return [body for op, body in self.log if op == opcode]
+
+    def command(self, opcode, operation, payload=b'', expected=0):
+        # Stay below the production 5/s limiter; this fixture tests membership,
+        # while Core regressions exercise the limiter itself.
+        remaining = .21 - (time.monotonic() - self.last_command)
+        if remaining > 0:
+            time.sleep(remaining)
+        self.last_command = time.monotonic()
+        self.serial += 1
+        body = struct.pack('<I', self.serial) + payload
+        self.connection.send(packet(opcode, body))
+        self.drain()
+        results = [RESULT.unpack(b) for b in self.matching(1042) if len(b) == RESULT.size]
+        found = [r for r in results if r[0] == self.serial]
+        check(len(found) == 1 and found[0][1:3] == (operation, expected),
+              'unexpected correlated PartyResult')
+        return found[0], body
+
+    def snapshot(self, party, leader, aliases):
+        candidates = self.matching(1044)
+        check(candidates, 'missing party snapshot')
+        body = candidates[-1]
+        check(len(body) == 266, 'wrong seven-slot snapshot length')
+        pid, lead, count, reason, subject = SNAPSHOT.unpack_from(body)
+        check((pid, lead, count) == (party, leader, len(aliases)), 'wrong membership snapshot header')
+        members = [MEMBER.unpack_from(body, SNAPSHOT.size + i * MEMBER.size) for i in range(7)]
+        check([m[0] for m in members[:count]] == aliases, 'wrong membership join order')
+        check(all(m[0] == 0 and m[1] == bytes(32) for m in members[count:]), 'nonzero unused slot')
+        check(reason <= 4 and (count == 0 or members[0][0] == lead), 'invalid leader or reason')
+        return subject
+
+
+def exercise(server, timeout):
+    global STAGE
+    with ExitStack() as stack:
+        players = [Player(stack.enter_context(peer(server.host, server.port, timeout))) for _ in range(9)]
+        suffix = uuid.uuid4().hex[:8]
+        for index, player in enumerate(players):
+            username = 'pt%d%s' % (index, suffix)
+            password = 'fixture_' + uuid.uuid4().hex[:12]
+            check(credentials(player.connection, REGISTER, username, password)[0] == 1, 'registration failed')
+            login(player.connection, username, password)
+            player.alias = create(player.connection, 'Pc%d%s' % (index, suffix), 0)
+            player.drain()
+        STAGE = 'capabilities'
+        for player in players[:8]:
+            player.connection.send(packet(35, struct.pack('<H', 1)))
+            player.drain()
+            ready = player.matching(1041)
+            check(len(ready) == 1 and len(ready[0]) == 7, 'missing PartyReady')
+            version, capacity, ttl = struct.unpack('<HBI', ready[0])
+            check(version == 1 and capacity == 7 and 1 <= ttl <= 600000, 'invalid PartyReady')
+            player.snapshot(0, 0, [])
+
+        def barrier():
+            for p in players:
+                p.drain()
+
+        def clear():
+            barrier()
+            for p in players:
+                p.log.clear()
+
+        a, b = players[:2]
+        STAGE = 'solo-and-legacy'
+        clear()
+        reply, _ = a.command(41, 6, struct.pack('<I', 0))
+        party = reply[3]
+        check(party != 0, 'solo creation returned zero party')
+        a.snapshot(party, a.alias, [a.alias])
+        a.command(41, 6, struct.pack('<I', 0), expected=19)
+        a.command(36, 1, struct.pack('<II', party, players[8].alias), expected=1)
+        barrier()
+        check(not any(1041 <= op <= 1045 for op, _ in players[8].log), 'legacy player received party wire')
+        print('PASS solo creation and capability isolation', flush=True)
+
+        STAGE = 'invitations'
+        clear()
+        reply, original = a.command(36, 1, struct.pack('<II', party, b.alias))
+        first_invite = reply[4]
+        b.drain()
+        check(len(b.matching(1043)) == 1, 'invite missing or duplicated')
+        check(INVITE.unpack(b.matching(1043)[0])[0] == first_invite, 'invite ID mismatch')
+        a.connection.send(packet(36, original))
+        a.drain()
+        b.drain()
+        check(len(b.matching(1043)) == 1, 'request replay created another invitation')
+        b.command(37, 2, struct.pack('<IB', first_invite, 0))
+        a.drain()
+        check(any(struct.unpack('<IB', v) == (first_invite, 1) for v in a.matching(1045)),
+              'decline was not closed to inviter')
+        clear()
+        a.command(40, 5)
+        a.snapshot(party, a.alias, [a.alias])
+        reply, _ = a.command(36, 1, struct.pack('<II', party, b.alias))
+        second_invite = reply[4]
+        check(second_invite != first_invite, 'invitation ID reused')
+        b.drain()
+        b.command(37, 2, struct.pack('<IB', first_invite, 1), expected=13)
+        b.command(37, 2, struct.pack('<IB', second_invite, 1))
+        barrier()
+        for p in (a, b):
+            p.snapshot(party, a.alias, [a.alias, b.alias])
+        print('PASS declined invite keeps solo party; stale/replayed invites cannot mutate replacement', flush=True)
+
+        STAGE = 'seven-members'
+        for target in players[2:7]:
+            reply, _ = a.command(36, 1, struct.pack('<II', party, target.alias))
+            target.drain()
+            target.command(37, 2, struct.pack('<IB', reply[4], 1))
+        barrier()
+        aliases = [p.alias for p in players[:7]]
+        for p in players[:7]:
+            p.snapshot(party, a.alias, aliases)
+        a.command(36, 1, struct.pack('<II', party, players[7].alias), expected=6)
+        b.command(39, 4, struct.pack('<II', party, players[2].alias), expected=3)
+        b.command(38, 3, struct.pack('<I', party + 1), expected=14)
+        print('PASS seven members accepted; eighth, nonleader and stale-party operations refused', flush=True)
+
+        STAGE = 'delegate-kick-and-chat'
+        a.command(42, 7, struct.pack('<II', party, b.alias))
+        b.command(39, 4, struct.pack('<II', party, players[6].alias))
+        barrier()
+        current = [b.alias, a.alias] + [p.alias for p in players[2:6]]
+        for p in players[:6]:
+            p.snapshot(party, b.alias, current)
+        players[6].snapshot(0, 0, [])
+        clear()
+        marker = ('party_' + uuid.uuid4().hex).encode('ascii')
+        b.connection.send(packet(9, struct.pack('<B256sI', 2, marker, 0)))
+        barrier()
+        for index, player in enumerate(players):
+            chats = [CHAT.unpack(v) for v in player.matching(1019) if len(v) == CHAT.size]
+            delivered = [v for v in chats if v[3].split(b'\0', 1)[0] == marker]
+            check(len(delivered) == (1 if index < 6 else 0), 'party chat leaked or was duplicated/missing')
+        print('PASS delegation, kick and member-only chat echo', flush=True)
+
+        STAGE = 'remaining-solo'
+        # Everyone except the leader leaves; a sole member must retain the party.
+        for player in [a] + players[2:6]:
+            player.command(38, 3, struct.pack('<I', party))
+        b.drain()
+        b.snapshot(party, b.alias, [b.alias])
+        b.command(38, 3, struct.pack('<I', party))
+        b.snapshot(0, 0, [])
+        print('PASS solo party persists; last leave deletes it', flush=True)
+
+
+class PrivateParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, 'ERROR stage=arguments\n')
+
+
+def main():
+    global STAGE
+    parser = PrivateParser(description=__doc__)
+    parser.add_argument('--spawn', type=Path, required=True)
+    parser.add_argument('--timeout', type=float, default=15)
+    parser.add_argument('--work', type=Path)
+    args = parser.parse_args()
+    server = None
+    try:
+        check(1 <= args.timeout <= 30, 'timeout out of range')
+        executable = args.spawn.resolve(strict=True)
+        if args.work:
+            args.work.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='mmogame_party_', dir=args.work) as temporary:
+            work = Path(temporary)
+            with (work / 'server.log').open('wb') as log:
+                try:
+                    STAGE = 'server-start'
+                    port = free_port()
+                    check(port != 19001, 'reserved port selected')
+                    server = OwnedServer(executable, work / 'party.db', '127.0.0.1', port,
+                                         args.timeout, log, extra_args=('--monsters', '0', '--kdf-iterations', '1000'))
+                    server.start()
+                    exercise(server, args.timeout)
+                finally:
+                    if server:
+                        server.stop()
+        print('PASS Party v1 real TCP/SQLite process acceptance', flush=True)
+        return 0
+    except Exception as error:
+        print('FAIL stage=%s type=%s' % (STAGE, type(error).__name__), file=sys.stderr)
+        # Assertions are fixed test labels; raw exception strings may contain private paths.
+        if isinstance(error, AssertionError):
+            print('CHECK ' + str(error), file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

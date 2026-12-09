@@ -4,6 +4,7 @@
 #include "SocialPlayerRules.h"
 #include "MotionRules.h"
 #include "PortalRules.h"
+#include "PartyRules.h"
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -49,6 +50,14 @@ namespace PacketValidation
         CLIENT_PACKET(C2S_ClaimTransfer);
         CLIENT_PACKET(C2S_PortalCapabilities);
         CLIENT_PACKET(C2S_FinalizeTransfer);
+        CLIENT_PACKET(C2S_PartyCapabilities);
+        CLIENT_PACKET(C2S_PartyInvite);
+        CLIENT_PACKET(C2S_PartyRespond);
+        CLIENT_PACKET(C2S_PartyLeave);
+        CLIENT_PACKET(C2S_PartyKick);
+        CLIENT_PACKET(C2S_PartySync);
+        CLIENT_PACKET(C2S_PartyCreate);
+        CLIENT_PACKET(C2S_PartyDelegate);
 #undef CLIENT_PACKET
         case PacketType::C2S_GuildLeave:
         case PacketType::C2S_Leaderboard:
@@ -116,6 +125,14 @@ namespace PacketValidation
             return Terminated(Read<C2S_GuildCreate>(payload).guildName);
         case PacketType::C2S_SocialCapabilities:
             return SocialPlayerRules::Valid(Read<C2S_SocialCapabilities>(payload));
+        case PacketType::C2S_PartyCapabilities: return PartyRules::Valid(Read<C2S_PartyCapabilities>(payload));
+        case PacketType::C2S_PartyInvite: return PartyRules::Valid(Read<C2S_PartyInvite>(payload));
+        case PacketType::C2S_PartyRespond: return PartyRules::Valid(Read<C2S_PartyRespond>(payload));
+        case PacketType::C2S_PartyLeave: return PartyRules::Valid(Read<C2S_PartyLeave>(payload));
+        case PacketType::C2S_PartyKick: return PartyRules::Valid(Read<C2S_PartyKick>(payload));
+        case PacketType::C2S_PartySync: return PartyRules::Valid(Read<C2S_PartySync>(payload));
+        case PacketType::C2S_PartyCreate: return PartyRules::Valid(Read<C2S_PartyCreate>(payload));
+        case PacketType::C2S_PartyDelegate: return PartyRules::Valid(Read<C2S_PartyDelegate>(payload));
         case PacketType::C2S_UsePortal: return PortalRules::Valid(Read<C2S_UsePortal>(payload));
         // Inspect binary spans directly: a typed temporary would leave an
         // unnecessary stack copy of the bearer ticket after validation.

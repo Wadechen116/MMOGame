@@ -34,6 +34,7 @@
 #include "RegionStandby.h"  // StandbyBindRefusal
 #include "GuildCache.h"
 #include "MapSocialCore.h"
+#include "PartyCore.h"
 #include <random>
 #include "Aoi.h"
 #include "MotionCore.h"
@@ -118,6 +119,8 @@ public:
         // (whisper/guild/world are the social lane). main.cpp: --chat-scope legacy|aoi.
         enum class ChatScope : uint8_t { Legacy, Aoi };
         ChatScope chatScope = ChatScope::Legacy;
+        // Same-map parties (PartyCore.h): pending invite lifetime. No wire packets yet (Party chat only).
+        int64_t partyInviteTtlMs = 30000;
         // Map portals (PortalTable.h, TransferActor.h). portalTablePath non-empty: the table is loaded and validated
         // at startup (any error -> exit 2). Triggers only when portalsEnabled AND the session's ingress is
         // FrontendTlsAttested (nothing sets that today, so a portal never fires in production yet).
@@ -148,6 +151,11 @@ public:
         world::g_width = world::g_height = opt.mapSize;
         spawnRandom = opt.spawnRandom;
         chatScope = opt.chatScope;
+        {
+            mmo::core::party::Config pc;
+            pc.inviteTtlMs = opt.partyInviteTtlMs;
+            parties = mmo::core::party::PartyCore(pc);
+        }
         motionSnapshotInterval = (std::min)((std::max)(opt.motionSnapshotInterval, 1u), mmo::motion::MaxSnapshotInterval);
         SetSocialBridge(opt.socialBridge, opt.socialWorld);
         mapContext.mapId = opt.mapId;
@@ -417,6 +425,11 @@ public:
         };
     }
 
+#ifdef MMO_GAMESERVER_TEST_SEAM
+    // Test seam: parties have no wire packets yet, so tests form them with Invite/Accept directly.
+    mmo::core::party::PartyCore& PartiesForTest() { return parties; }
+#endif
+
 private:
 #ifdef MMO_GAMESERVER_TEST_SEAM
     friend struct GameServerTestPeer;  // gameserver_interleave_tests drives PumpIngress/SimulationTick directly
@@ -508,6 +521,13 @@ private:
     };
     uint32_t motionSnapshotInterval = 1;  // Options::motionSnapshotInterval
     Options::ChatScope chatScope = Options::ChatScope::Legacy;  // Options::chatScope
+    // Same-map parties keyed by characterDbId. A character leaves its party when its session leaves the game
+    // (HandleLogout / lease-lost drop) or when it leaves this map by portal (OnCharacterOffline is idempotent).
+    mmo::core::party::PartyCore parties;
+    void PartyOffline(int64_t characterDbId)
+    {
+        if (characterDbId > 0) parties.OnCharacterOffline(characterDbId, (int64_t)mmo::platform::NowMs());
+    }
     // Ground items in the AOI (all sessions, legacy and v1). itemAoi: ground items on the player cell grid. A session
     // gets an item's S2C_ItemDrop when the item is in its 3x3 cells (at the drop, at login, or when it walks in later:
     // the ground-item AOI enter), and its removal (S2C_ItemPickup) only if it still knows it. Ground-item AOI leave
@@ -1247,6 +1267,7 @@ private:
                 itemViews.erase(sid);
                 ForgetMotion(sid);
                 ForgetPortalSession(sid);
+                PartyOffline(p->characterDbId);
                 PlayerManager::GetInstance().RemovePlayer(sid);  // session already gone: just drop the player
             }
         }
@@ -2538,6 +2559,14 @@ private:
             if (m.isAlive && m.id >= 1 && monsterMoveThrottle.Moved(m.id - 1, m.x, m.y)) MarkMonsterHpDirty(m);
     }
 
+    // True while a kill of this monster's current life is posted/deferred or its outcome is unknown (no die sent yet).
+    bool MonsterDeathPending(uint32_t wire) const
+    {
+        if (!worldLedger) return false;
+        const mmo::core::world::MonsterLife* life = worldLedger->Monster(wire);
+        return life && life->killPending;
+    }
+
     // Called once when a monster's HP reached 0 in memory. Defers/posts CommitKill; grants and announces nothing yet.
     void OnMonsterKilled(uint32_t killerSession, const PlayerEntity& killer, const MonsterEntity& monster)
     {
@@ -3528,6 +3557,13 @@ private:
                 monsterAoi.Upsert(key, m.x, m.y);
                 monsterById[m.id] = &m;
             }
+            else if (m.id != 0 && MonsterDeathPending(m.id))
+            {
+                // Dead in memory, CommitKill in flight: stays in the observers' AOI (so seenMonsters keeps it and the
+                // committed MonsterDie reaches every v1 observer), but is not in monsterById, so it is never announced
+                // anew or snapshotted. It leaves the AOI on the first flush after the kill resolves (die sent first).
+                monsterAoi.Upsert(key, m.x, m.y);
+            }
             else if (monsterAoi.Contains(key)) monsterAoi.Remove(key);
         }
         }
@@ -3711,11 +3747,55 @@ private:
         SendPlayerUpdateIfChanged(session, *player);
     }
 
+    // Party chat: sender (echo) + every member of its party with a live, created session on THIS map (parties are
+    // same-map; AOI distance is ignored). Not in a party (or no character) -> one 403 to the sender, nobody else.
+    void SendPartyChat(const std::shared_ptr<NetworkSession>& session, const PlayerEntity& player, const C2S_Chat& chat)
+    {
+        const mmo::core::party::PartyId pid =
+            (player.characterCreated && player.characterDbId > 0) ? parties.PartyOf(player.characterDbId) : 0;
+        if (pid == 0)
+        {
+            SendError(session, 403, "Chat channel not available");
+            return;
+        }
+        const auto members = parties.Members(pid);
+        S2C_ChatMessage msg;
+        msg.channel = (uint8_t)::ChatChannel::Party;
+        msg.senderId = session->sessionId;
+        mmo::platform::CopyStr(msg.senderName, player.name);
+        mmo::platform::CopyStr(msg.message, chat.message);
+        std::vector<uint32_t> targets;
+        PlayerManager::GetInstance().ForEachPlayer([&](uint32_t sid, PlayerEntity& p) {
+            if (!p.characterCreated || p.characterDbId <= 0) return;
+            if (std::find(members.begin(), members.end(), p.characterDbId) != members.end()) targets.push_back(sid);
+        });
+        std::sort(targets.begin(), targets.end());
+        for (const uint32_t sid : targets)
+        {
+            auto s = NetworkManager::GetInstance().GetSession(sid);
+            if (s && s->IsLive()) SendPacket(s, PacketType::S2C_ChatMessage, &msg, sizeof(msg));
+        }
+    }
+
     void HandleChat(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
     {
         C2S_Chat* chat = (C2S_Chat*)data;
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
         if (!player) return;
+
+        // Fail-closed: the legacy C2S_Chat carries only ChatChannel::Normal. Guild has C2S_GuildChat / Social scope 2,
+        // Whisper has Social scope 1, Party has no membership source yet, and System is server-originated only. Any
+        // other channel byte is refused instead of being broadcast map-wide (a party/whisper leak or a spoofed System).
+        if (chat->channel == (uint8_t)::ChatChannel::Party)
+        {
+            SendPartyChat(session, *player, *chat);
+            return;
+        }
+        if (chat->channel != (uint8_t)::ChatChannel::Normal)
+        {
+            SendError(session, 403, "Chat channel not available");
+            return;
+        }
 
         if (verbose) printf("[CHAT] %s (session %u): %s\n", player->name, session->sessionId, chat->message);
 
@@ -5071,6 +5151,7 @@ private:
         if (a->state() != tr::State::Issued) { FinishPortal(id); return; }
         const uint32_t sid = run->second.sessionId;
         portalCommitted.insert(sid);  // lease released in the transaction: no more saves / releases / lease polls
+        PartyOffline(id);  // parties are same-map: the character left this map (before the hook sees the handoff)
         auto session = NetworkManager::GetInstance().GetSession(sid);
         {
             tr::TransferHandoff h;
@@ -5731,6 +5812,7 @@ private:
                 GuildManager::GetInstance().SetMemberSession(player->guildId, player->characterDbId, 0);
             }
 
+            PartyOffline(player->characterDbId);  // leaves the party (idempotent: a portal exit already did)
             PortalOnLogout(session->sessionId, *player);  // before the save: an in-flight issue keeps the lease
             SaveCharacter(session->sessionId, *player);  // dropped by SaveCoordinator if the lease was lost
             if (player->characterCreated && player->characterDbId != 0 &&

@@ -1,10 +1,13 @@
 #include "GameWindow.h"
 
 #include <QComboBox>
+#include <QApplication>
+#include <QAbstractSpinBox>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHeaderView>
 #include <QLabel>
+#include <QKeyEvent>
 #include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QProgressBar>
@@ -14,6 +17,7 @@
 #include <QStatusBar>
 #include <QStackedWidget>
 #include <QTableWidget>
+#include <QTextEdit>
 #include <QTabWidget>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -62,10 +66,14 @@ GameWindow::GameWindow(QWidget* parent) : QMainWindow(parent)
     session_.loginRequired = [this] { requireDestinationLogin(); };
     auto* deathTimer = new QTimer(this); deathTimer->setInterval(100);
     connect(deathTimer,&QTimer::timeout,this,[this] { refreshDeath(); }); deathTimer->start();
+    auto* partyTimer = new QTimer(this); partyTimer->setInterval(250);
+    connect(partyTimer,&QTimer::timeout,this,[this] { refreshPartyInvite(); }); partyTimer->start();
+    qApp->installEventFilter(this);
     refresh(GameSession::All);
 }
 GameWindow::~GameWindow()
 {
+    qApp->removeEventFilter(this);
     session_.changed = {}; session_.chatAdded = {}; session_.error = {}; session_.loginRequired = {};
 }
 QWidget* GameWindow::makeLogin()
@@ -116,7 +124,9 @@ QWidget* GameWindow::makeGame()
     layout->addWidget(deathPanel_);
     auto* split = new QSplitter(Qt::Horizontal,page); world_ = new WorldView(session_,split);
     auto* tabs = new QTabWidget(split); tabs->setMinimumWidth(330); gameplayTabs_ = tabs;
-    tabs->addTab(makeChat(),tr("Chat")); tabs->addTab(makeInventory(),tr("Inventory")); tabs->addTab(makeGuild(),tr("Guild")); tabs->addTab(makeRankings(),tr("Rankings"));
+    tabs->setObjectName(QStringLiteral("gameTabs"));
+    tabs->addTab(makeChat(),tr("Chat")); partyPage_ = makeParty(); tabs->addTab(partyPage_,tr("Party · P"));
+    tabs->addTab(makeInventory(),tr("Inventory")); tabs->addTab(makeGuild(),tr("Guild")); tabs->addTab(makeRankings(),tr("Rankings"));
     split->addWidget(world_); split->addWidget(tabs); split->setStretchFactor(0,3); split->setStretchFactor(1,1); split->setSizes({900,360}); layout->addWidget(split,1);
     gameplayActions_ = new QWidget(page); auto* actions = new QHBoxLayout(gameplayActions_);
     actions->setContentsMargins(0,0,0,0);
@@ -134,7 +144,8 @@ QWidget* GameWindow::makeChat()
 {
     auto* page = new QWidget(this); auto* layout = new QVBoxLayout(page);
     chat_ = new QPlainTextEdit(page); chat_->setReadOnly(true); chat_->setMaximumBlockCount(400); chat_->setObjectName(QStringLiteral("chatHistory")); layout->addWidget(chat_,1);
-    auto* channelRow = new QHBoxLayout; chatChannel_ = new QComboBox(page); chatChannel_->addItems({tr("Normal"),tr("Guild"),tr("Whisper")});
+    auto* channelRow = new QHBoxLayout; chatChannel_ = new QComboBox(page); chatChannel_->setObjectName(QStringLiteral("chatChannel"));
+    chatChannel_->addItems({tr("Normal"),tr("Guild"),tr("Whisper"),tr("Party")});
     recipient_ = new QLineEdit(page); recipient_->setPlaceholderText(tr("Recipient name")); recipient_->setMaxLength(15); recipient_->hide(); channelRow->addWidget(chatChannel_); channelRow->addWidget(recipient_,1); layout->addLayout(channelRow);
     auto* inputRow = new QHBoxLayout; chatText_ = new QLineEdit(page); chatText_->setPlaceholderText(tr("Message")); chatText_->setMaxLength(512); chatText_->setObjectName(QStringLiteral("chatInput"));
     auto* send = button(tr("Send"),page); inputRow->addWidget(chatText_,1); inputRow->addWidget(send); layout->addLayout(inputRow);
@@ -171,6 +182,47 @@ QWidget* GameWindow::makeGuild()
     auto* join = button(tr("Join"),page); auto* leave = button(tr("Leave"),page); joinRow->addWidget(guildId_); joinRow->addWidget(join); joinRow->addWidget(leave); layout->addLayout(joinRow);
     connect(join,&QPushButton::clicked,this,[this] { bool ok = false; const auto id = guildId_->text().toUInt(&ok); if (ok && id) session_.joinGuild(id); });
     connect(leave,&QPushButton::clicked,this,[this] { session_.leaveGuild(); }); return page;
+}
+QWidget* GameWindow::makeParty()
+{
+    auto* page = new QWidget(this); page->setObjectName(QStringLiteral("partyPage")); auto* layout = new QVBoxLayout(page);
+    partyInfo_ = new QLabel(page); partyInfo_->setObjectName(QStringLiteral("partyInfo")); partyInfo_->setWordWrap(true); layout->addWidget(partyInfo_);
+    partyMembers_ = table({tr("Member"),tr("Role")},page); partyMembers_->setObjectName(QStringLiteral("partyMembers")); layout->addWidget(partyMembers_,1);
+    auto* admin = new QHBoxLayout;
+    partyCreate_ = button(tr("Create"),page); partyCreate_->setObjectName(QStringLiteral("partyCreate"));
+    partyLeave_ = button(tr("Leave"),page); partyLeave_->setObjectName(QStringLiteral("partyLeave"));
+    partySync_ = button(tr("Refresh"),page); partySync_->setObjectName(QStringLiteral("partySync"));
+    admin->addWidget(partyCreate_); admin->addWidget(partyLeave_); admin->addWidget(partySync_); layout->addLayout(admin);
+    auto* leader = new QHBoxLayout;
+    partyKick_ = button(tr("Kick selected"),page); partyKick_->setObjectName(QStringLiteral("partyKick"));
+    partyDelegate_ = button(tr("Delegate leader"),page); partyDelegate_->setObjectName(QStringLiteral("partyDelegate"));
+    leader->addWidget(partyKick_); leader->addWidget(partyDelegate_); layout->addLayout(leader);
+    auto* invite = new QHBoxLayout;
+    partyInviteTarget_ = new QComboBox(page); partyInviteTarget_->setObjectName(QStringLiteral("partyInviteTarget"));
+    partyInvite_ = button(tr("Invite"),page); partyInvite_->setObjectName(QStringLiteral("partyInvite"));
+    invite->addWidget(partyInviteTarget_,1); invite->addWidget(partyInvite_); layout->addLayout(invite);
+    partyInviteInfo_ = new QLabel(page); partyInviteInfo_->setObjectName(QStringLiteral("partyInvitation")); partyInviteInfo_->setWordWrap(true); layout->addWidget(partyInviteInfo_);
+    auto* reply = new QHBoxLayout;
+    partyAccept_ = button(tr("Accept"),page); partyAccept_->setObjectName(QStringLiteral("partyAccept"));
+    partyDecline_ = button(tr("Decline"),page); partyDecline_->setObjectName(QStringLiteral("partyDecline"));
+    reply->addWidget(partyAccept_); reply->addWidget(partyDecline_); layout->addLayout(reply);
+    auto* scope = new QLabel(tr("Party chat: select Party or start a message with ;. Parties currently stay on this map."),page);
+    scope->setWordWrap(true); layout->addWidget(scope);
+    auto report = [this](bool sent) { if (!sent) statusBar()->showMessage(tr("Party action unavailable. Refresh the party and try again."),5000); };
+    connect(partyCreate_,&QPushButton::clicked,this,[this,report] { report(session_.createParty()); });
+    connect(partyLeave_,&QPushButton::clicked,this,[this,report] { report(session_.leaveParty()); });
+    connect(partySync_,&QPushButton::clicked,this,[this,report] { report(session_.syncParty()); });
+    connect(partyInvite_,&QPushButton::clicked,this,[this,report] { report(session_.inviteParty(partyInviteTarget_->currentData().toUInt())); });
+    connect(partyKick_,&QPushButton::clicked,this,[this,report] { report(session_.kickParty(selectedPartyMember())); });
+    connect(partyDelegate_,&QPushButton::clicked,this,[this,report] { report(session_.delegateParty(selectedPartyMember())); });
+    connect(partyAccept_,&QPushButton::clicked,this,[this,report] { report(session_.respondParty(true)); });
+    connect(partyDecline_,&QPushButton::clicked,this,[this,report] { report(session_.respondParty(false)); });
+    connect(partyMembers_,&QTableWidget::itemSelectionChanged,this,[this] {
+        const bool enabled = session_.inGame && session_.partyReady && session_.party.leader == session_.sessionId &&
+            selectedPartyMember() && selectedPartyMember() != session_.sessionId;
+        partyKick_->setEnabled(enabled); partyDelegate_->setEnabled(enabled);
+    });
+    return page;
 }
 QWidget* GameWindow::makeRankings()
 {
@@ -209,8 +261,11 @@ void GameWindow::requireDestinationLogin()
 }
 void GameWindow::sendChat()
 {
-    const auto channel = chatChannel_->currentIndex() == 1 ? ChatChannel::Guild : chatChannel_->currentIndex() == 2 ? ChatChannel::Whisper : ChatChannel::Normal;
-    if (session_.chat(channel,chatText_->text(),recipient_->text().trimmed())) chatText_->clear();
+    auto channel = chatChannel_->currentIndex() == 1 ? ChatChannel::Guild : chatChannel_->currentIndex() == 2 ? ChatChannel::Whisper :
+        chatChannel_->currentIndex() == 3 ? ChatChannel::Party : ChatChannel::Normal;
+    auto message = chatText_->text();
+    if (message.startsWith(QLatin1Char(';'))) { channel = ChatChannel::Party; message.remove(0,1); }
+    if (session_.chat(channel,message,recipient_->text().trimmed())) chatText_->clear();
     else statusBar()->showMessage(tr("Message not sent. Check its length, recipient and channel."),6000);
 }
 uint32_t GameWindow::selectedItem() const
@@ -221,6 +276,24 @@ uint32_t GameWindow::selectedItem() const
 }
 uint32_t GameWindow::selectedMember() const
 { const auto* item = members_->currentRow() >= 0 ? members_->item(members_->currentRow(),0) : nullptr; return item ? item->data(Qt::UserRole).toUInt() : 0; }
+uint32_t GameWindow::selectedPartyMember() const
+{ const auto* item = partyMembers_->currentRow() >= 0 ? partyMembers_->item(partyMembers_->currentRow(),0) : nullptr; return item ? item->data(Qt::UserRole).toUInt() : 0; }
+bool GameWindow::eventFilter(QObject* watched,QEvent* event)
+{
+    if (event->type() == QEvent::KeyPress && session_.inGame && !session_.portalTransitionActive()) {
+        auto* key = static_cast<QKeyEvent*>(event); auto* focus = QApplication::focusWidget();
+        const bool editing = qobject_cast<QLineEdit*>(focus) || qobject_cast<QTextEdit*>(focus) ||
+            qobject_cast<QPlainTextEdit*>(focus) || qobject_cast<QAbstractSpinBox*>(focus);
+        if (key->key() == Qt::Key_P && key->modifiers() == Qt::NoModifier && !editing &&
+            focus && (focus == this || isAncestorOf(focus))) {
+            if (!key->isAutoRepeat()) {
+                world_->stopActions(); static_cast<QTabWidget*>(gameplayTabs_)->setCurrentWidget(partyPage_); partyMembers_->setFocus();
+            }
+            return true;
+        }
+    }
+    return QMainWindow::eventFilter(watched,event);
+}
 void GameWindow::refresh(unsigned flags)
 {
     refreshDeath();
@@ -242,8 +315,9 @@ void GameWindow::refresh(unsigned flags)
     }
     if (flags & GameSession::Inventory) refreshInventory();
     if (flags & GameSession::GuildChanged) refreshGuild();
+    if (flags & (GameSession::PartyChanged|GameSession::Connection)) refreshParty();
     if (flags & GameSession::Rankings) refreshRankings();
-    if (flags & GameSession::World) world_->update();
+    if (flags & GameSession::World) { world_->update(); refreshPartyTargets(); }
 }
 void GameWindow::refreshDeath()
 {
@@ -281,6 +355,54 @@ void GameWindow::refreshGuild()
     }
     const bool allowed = session_.guild.leader == session_.sessionId && selectedMember() && selectedMember() != session_.sessionId;
     promote_->setEnabled(allowed); demote_->setEnabled(allowed); transfer_->setEnabled(allowed);
+}
+void GameWindow::refreshPartyTargets()
+{
+    const auto selected = partyInviteTarget_->currentData().toUInt();
+    partyInviteTarget_->clear();
+    auto players = session_.players.values();
+    std::sort(players.begin(),players.end(),[](const Player& a,const Player& b) { return a.name < b.name; });
+    for (const auto& player : players) {
+        if (!player.id || player.id == session_.sessionId) continue;
+        const bool member = std::any_of(session_.party.members.cbegin(),session_.party.members.cend(),
+            [&player](const PartyMemberView& entry) { return entry.alias == player.id; });
+        if (!member) partyInviteTarget_->addItem(player.name,player.id);
+    }
+    const int index = partyInviteTarget_->findData(selected); if (index >= 0) partyInviteTarget_->setCurrentIndex(index);
+    const bool allowed = session_.inGame && session_.partyReady &&
+        (!session_.party.id || (session_.party.leader == session_.sessionId && session_.party.members.size() < session_.partyMaximum));
+    partyInviteTarget_->setEnabled(allowed); partyInvite_->setEnabled(allowed && partyInviteTarget_->count() > 0);
+}
+void GameWindow::refreshPartyInvite()
+{
+    const auto remaining = session_.partyInviteRemainingMs();
+    const bool enabled = session_.inGame && session_.partyReady && remaining && !session_.partyResponding;
+    partyAccept_->setEnabled(enabled); partyDecline_->setEnabled(enabled);
+    partyInviteInfo_->setText(remaining ? tr("%1 invited you to a party · %2 s%3").arg(session_.partyInvitation.name)
+        .arg((remaining+999)/1000).arg(session_.partyResponding ? tr(" · Waiting for response…") : QString{}) : tr("No pending invitation"));
+    auto* tabs = static_cast<QTabWidget*>(gameplayTabs_);
+    tabs->setTabText(tabs->indexOf(partyPage_),remaining ? tr("Party · P (1)") : tr("Party · P"));
+    if (remaining && shownPartyInvite_ != session_.partyInvitation.id) {
+        shownPartyInvite_ = session_.partyInvitation.id;
+        statusBar()->showMessage(tr("%1 invited you to a party. Open Party (P) to accept or decline.").arg(session_.partyInvitation.name),10000);
+    } else if (!remaining) shownPartyInvite_ = 0;
+}
+void GameWindow::refreshParty()
+{
+    const auto selected = selectedPartyMember(); partyMembers_->setRowCount(0);
+    partyInfo_->setText(!session_.partyReady ? tr("Party is unavailable on this connection.") : session_.party.id ?
+        tr("Party · %1/%2 members").arg(session_.party.members.size()).arg(session_.partyMaximum) : tr("Not in a party · Up to %1 members").arg(session_.partyMaximum));
+    for (const auto& member : session_.party.members) {
+        const int row = partyMembers_->rowCount(); partyMembers_->insertRow(row);
+        auto* name = new QTableWidgetItem(member.name); name->setData(Qt::UserRole,member.alias); partyMembers_->setItem(row,0,name);
+        partyMembers_->setItem(row,1,new QTableWidgetItem(member.alias == session_.party.leader ? tr("Leader") : tr("Member")));
+        if (member.alias == selected) partyMembers_->setCurrentCell(row,0);
+    }
+    const bool enabled = session_.inGame && session_.partyReady && !session_.portalTransitionActive();
+    partyCreate_->setEnabled(enabled && !session_.party.id); partyLeave_->setEnabled(enabled && session_.party.id); partySync_->setEnabled(enabled);
+    const bool leader = enabled && session_.party.leader == session_.sessionId && selectedPartyMember() && selectedPartyMember() != session_.sessionId;
+    partyKick_->setEnabled(leader); partyDelegate_->setEnabled(leader);
+    refreshPartyTargets(); refreshPartyInvite();
 }
 void GameWindow::refreshRankings()
 {

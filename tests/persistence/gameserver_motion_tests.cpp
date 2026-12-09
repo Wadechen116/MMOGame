@@ -204,6 +204,58 @@ static int g_fail = 0, g_pass = 0;
 struct Pin { float x, y; };
 static std::map<uint32_t, Pin> g_pins;  // monster id -> pinned position (monster AI is not run by these tests)
 
+// World store wrapper (pattern of gameserver_interleave_tests' FaultyWorldStore): counts CommitKill calls and can
+// answer a definitive refusal (InvalidInput, nothing written). The reply is held simply by not pumping ingress.
+static std::atomic<int> g_killRefuse{0}, g_kills{0};
+// Test-only CommitKill gate: while closed, the WorldService worker blocks inside CommitKill, so the kill reply cannot
+// reach OnKillReply (not even within the same Pump that posted it). KillGateHold opens it on scope exit, so an early
+// CHECK return can never leave the worker blocked.
+static std::mutex g_killGateMu;
+static std::condition_variable g_killGateCv;
+static bool g_killGateClosed = false;
+static std::atomic<int> g_killsBlocked{0}, g_killGateTimeouts{0};
+struct KillGateHold {
+    KillGateHold() { std::lock_guard<std::mutex> l(g_killGateMu); g_killGateClosed = true; }
+    void Open() { { std::lock_guard<std::mutex> l(g_killGateMu); g_killGateClosed = false; } g_killGateCv.notify_all(); }
+    ~KillGateHold() { Open(); }
+};
+class KillFaultWorldStore final : public mmo::store::IWorldStore {
+public:
+    explicit KillFaultWorldStore(std::unique_ptr<mmo::store::IWorldStore> in) : in_(std::move(in)) {}
+    template <typename T> using R = mmo::store::WResult<T>;
+    R<mmo::store::Lease> Acquire(const mmo::store::RegionKey& r, const mmo::store::NodeIdentity& w, uint32_t t) override { return in_->Acquire(r, w, t); }
+    R<mmo::store::Lease> Renew(const mmo::store::Fence& f, uint32_t t) override { return in_->Renew(f, t); }
+    R<mmo::persist::Unit> Release(const mmo::store::Fence& f) override { return in_->Release(f); }
+    R<uint64_t> Append(const mmo::store::Fence& f, const mmo::store::RequestId& q, uint64_t s, std::vector<mmo::store::Event> e,
+                       const std::vector<mmo::store::EntityState>& u) override { return in_->Append(f, q, s, std::move(e), u); }
+    R<mmo::store::KillOutcome> CommitKill(const mmo::store::Fence& f, uint64_t s, const mmo::store::KillRequest& k) override
+    {
+        g_kills++;
+        {
+            std::unique_lock<std::mutex> l(g_killGateMu);
+            if (g_killGateClosed)
+            {
+                g_killsBlocked++;
+                // Bounded: a forgotten Open() fails the test (g_killGateTimeouts) instead of hanging Flush/Shutdown.
+                if (!g_killGateCv.wait_for(l, std::chrono::seconds(30), [] { return !g_killGateClosed; })) g_killGateTimeouts++;
+                g_killsBlocked--;
+            }
+        }
+        int v = g_killRefuse.load();
+        if (v > 0 && g_killRefuse.compare_exchange_strong(v, v - 1)) return mmo::store::WErr::InvalidInput;
+        return in_->CommitKill(f, s, k);
+    }
+    R<mmo::store::PickupOutcome> CommitPickup(const mmo::store::Fence& f, uint64_t s, const mmo::store::PickupRequest& p) override { return in_->CommitPickup(f, s, p); }
+    R<uint64_t> ExpireGroundItems(const mmo::store::Fence& f, const mmo::store::RequestId& q, uint64_t s, const std::vector<mmo::store::ItemKey>& i) override
+    { return in_->ExpireGroundItems(f, q, s, i); }
+    R<uint32_t> CheckpointMonsterHp(const mmo::store::Fence& f, const std::vector<mmo::store::MonsterHp>& b) override { return in_->CheckpointMonsterHp(f, b); }
+    R<mmo::store::RegionSnapshot> LoadRegion(const mmo::store::RegionKey& r) override { return in_->LoadRegion(r); }
+    R<std::vector<mmo::store::Event>> ReadEvents(const mmo::store::RegionKey& r, uint64_t a, uint32_t m) override { return in_->ReadEvents(r, a, m); }
+    R<mmo::store::RegionHead> ReadRegionHead(const mmo::store::RegionKey& r) override { return in_->ReadRegionHead(r); }
+private:
+    std::unique_ptr<mmo::store::IWorldStore> in_;
+};
+
 struct GameServerTestPeer {
     static GameServer& gs() { return GameServer::GetInstance(); }
     static NetworkManager& net() { return NetworkManager::GetInstance(); }
@@ -216,6 +268,9 @@ struct GameServerTestPeer {
         o.seed = 7;
         o.nodeId = 1;
         o.bootId = 0x5678;
+        o.testWrapWorldStore = [](std::unique_ptr<mmo::store::IWorldStore> st) -> std::unique_ptr<mmo::store::IWorldStore> {
+            return std::make_unique<KillFaultWorldStore>(std::move(st));
+        };
         return gs().Initialize(o);
     }
     static void Pump() { gs().PumpIngress(); }
@@ -261,6 +316,23 @@ struct GameServerTestPeer {
     static bool HasObserver(uint32_t sid) { return gs().snapshots.HasObserver(sid); }
     static void MonsterDie(uint32_t wire) { gs().BroadcastMonsterDie(wire, 0, 0, 0); }
     static void SetSnapshotInterval(uint32_t n) { gs().motionSnapshotInterval = n; }
+    static bool HasWorld() { return gs().worldSvc != nullptr; }
+    static bool DeathPending(uint32_t wire) { return gs().MonsterDeathPending(wire); }
+    static bool Seen(uint32_t sid, uint32_t wire)
+    {
+        auto it = gs().motion.find(sid);
+        return it != gs().motion.end() && it->second.seenMonsters.count(wire) != 0;
+    }
+    // Every persistence + world worker request answered and every reply applied (the CommitKill reply included).
+    static void SettleWorld(int rounds = 4)
+    {
+        for (int i = 0; i < rounds; i++) {
+            Pump();
+            gs().persistence->Flush();
+            if (gs().worldSvc) gs().worldSvc->Flush();
+        }
+        Pump();
+    }
 };
 using P = GameServerTestPeer;
 
@@ -1073,6 +1145,113 @@ static void Run()
     P::Settle();
 }
 
+// ---- 14) Committed MonsterDie reaches v1 observers while CommitKill is in flight (regression) ----
+// DamageMonster sets isAlive=false at once, CommitKill (WorldService) answers later; BroadcastMonsterDie only reaches
+// v1 sessions whose seenMonsters still holds the monster. A death-pending monster must stay in the motion AOI (not
+// snapshotted, not re-announced) until the reply, else the v1 observer and the v1 killer never get S2C_MonsterDie.
+// The reply is held by not pumping ingress (Step = motion tick + FlushWorldSync only).
+static void PendingDeathScenario()
+{
+    CHECK(P::HasWorld());
+    if (!P::HasWorld()) return;
+    P::SetSnapshotInterval(1);
+    const uint32_t k = Join("mo_pk"), o = Join("mo_po");
+    CHECK(Player(k) && Player(o));
+    if (!Player(k) || !Player(o)) return;
+    OptIn(k);
+    OptIn(o);
+    MonsterEntity* m = MonsterManager::GetInstance().GetMonster(1);
+    CHECK(m && m->isAlive && !P::DeathPending(1));
+    if (!m || !m->isAlive) return;
+    const float mx = 20.0f, my = 20.0f;  // cell (1,1): nobody else from Run() is near
+    g_pins[1] = { mx, my };
+    P::Place(k, mx, my);
+    P::Place(o, mx + 0.5f, my);
+    P::SettleWorld();
+    P::Step();
+    P::Step();
+    CHECK(P::Seen(k, 1) && P::Seen(o, 1));
+    uint32_t seq = 500;
+
+    auto dieTo = [](const std::vector<NetEvent>& ev, uint32_t sid, uint32_t wire) {
+        int n = 0;
+        for (const auto& e : Of(ev, sid, PacketType::S2C_MonsterDie)) if (As<S2C_MonsterDie>(e).monsterId == wire) n++;
+        return n;
+    };
+    auto mentions = [](const std::vector<NetEvent>& ev, uint32_t sid, uint32_t wire) {
+        int n = 0;
+        for (const auto& e : Of(ev, sid, PacketType::S2C_WorldSnapshot)) if (Has(Parse(e), 2, wire)) n++;
+        for (const auto& e : Of(ev, sid, PacketType::S2C_MonsterSpawn)) if (As<S2C_MonsterSpawn>(e).monsterId == wire) n++;
+        return n;
+    };
+
+    // (a) Committed kill, reply held across 4 FlushMotion ticks.
+    {
+        const int kills0 = g_kills.load();
+        Player(k)->lastAttackTime = 0;
+        m->hp = 1;
+        const size_t mk = g_net.Mark();
+        KillGateHold gate;                                 // CommitKill blocks in the worker: the reply is truly held
+        CHECK(Action(k, ++seq, 1, 0, 1).result == 0);
+        CHECK(!m->isAlive && P::DeathPending(1));
+        for (int i = 0; i < 4; i++) P::Step();
+        auto ev = g_net.Since(mk);
+        CHECK(P::DeathPending(1));                         // reply still held
+        CHECK(P::Seen(k, 1) && P::Seen(o, 1));            // kept in the v1 seen sets while pending
+        CHECK(mentions(ev, k, 1) == 0 && mentions(ev, o, 1) == 0);  // never snapshotted / re-announced while pending
+        CHECK(dieTo(ev, k, 1) == 0 && dieTo(ev, o, 1) == 0);
+        const size_t mk2 = g_net.Mark();
+        gate.Open();
+        P::SettleWorld();                                  // CommitKill reply applied -> committed MonsterDie
+        CHECK(g_kills.load() == kills0 + 1);
+        CHECK(!P::DeathPending(1) && !m->isAlive);
+        ev = g_net.Since(mk2);
+        CHECK(dieTo(ev, o, 1) == 1);                       // the bug: 0 here without the FlushMotion pending branch
+        CHECK(dieTo(ev, k, 1) == 1);
+        // Next flush: the dead monster leaves the seen sets, still never snapshotted.
+        const size_t mk3 = g_net.Mark();
+        P::Step();
+        ev = g_net.Since(mk3);
+        CHECK(!P::Seen(k, 1) && !P::Seen(o, 1));
+        CHECK(mentions(ev, k, 1) == 0 && mentions(ev, o, 1) == 0);
+        CHECK(dieTo(ev, k, 1) == 0 && dieTo(ev, o, 1) == 0);  // exactly one in total
+    }
+
+    // (b) Refused kill: the monster stays alive, no MonsterDie to anyone. Monster 2 is moved next to the pair.
+    {
+        MonsterEntity* m2 = MonsterManager::GetInstance().GetMonster(2);
+        CHECK(m2 && m2->isAlive && !P::DeathPending(2));
+        if (!m2 || !m2->isAlive) return;
+        g_pins[2] = { mx + 0.2f, my + 0.2f };
+        P::Step();
+        P::Step();
+        CHECK(P::Seen(k, 2) && P::Seen(o, 2));
+        g_killRefuse = 1;
+        const int kills0 = g_kills.load();
+        Player(k)->lastAttackTime = 0;
+        m2->hp = 1;
+        const size_t mk = g_net.Mark();
+        KillGateHold gate;                                 // the refusal is computed only after the gate opens
+        CHECK(Action(k, ++seq, 1, 0, 2).result == 0);
+        CHECK(!m2->isAlive && P::DeathPending(2));
+        for (int i = 0; i < 3; i++) P::Step();
+        CHECK(P::Seen(o, 2));
+        gate.Open();
+        P::SettleWorld();
+        CHECK(g_kills.load() == kills0 + 1 && g_killRefuse.load() == 0);
+        CHECK(!P::DeathPending(2) && m2->isAlive && m2->hp >= 1);
+        P::Step();
+        P::Step();
+        const auto ev = g_net.Since(mk);
+        int dies = 0;
+        for (const auto& e : ev) if (e.kind == NetEvent::Kind::Packet && e.type == PacketType::S2C_MonsterDie) dies++;
+        CHECK(dies == 0);
+        CHECK(P::Seen(o, 2) && P::Seen(k, 2));            // alive again: still in the AOI
+    }
+    CHECK(g_killGateTimeouts.load() == 0 && g_killsBlocked.load() == 0);
+    P::Settle();
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 2) { std::printf("usage: gameserver_motion_tests <scratch dir>\n"); return 2; }
@@ -1080,6 +1259,7 @@ int main(int argc, char** argv)
     for (const char* sfx : { "", "-wal", "-shm" }) std::remove((db + sfx).c_str());
     if (!P::Start(db)) { std::printf("FAIL: Initialize failed\n"); return 1; }
     Run();
+    PendingDeathScenario();
     P::Shutdown();
     std::printf("gameserver_motion_tests: %d checks passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

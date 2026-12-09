@@ -242,6 +242,7 @@ struct GameServerTestPeer {
     static auto& LeaveHook() { return gs().testOnGroundItemsLeave; }
     static auto& ItemViews() { return gs().itemViews; }
     static auto& ChatScope() { return gs().chatScope; }
+    static mmo::core::party::PartyCore& Parties() { return gs().PartiesForTest(); }
 };
 using P = GameServerTestPeer;
 
@@ -796,13 +797,181 @@ static void RunChatScope()
         const auto m = Of(ev, n, PacketType::S2C_ChatMessage);
         if (!m.empty()) { const auto cm = As<S2C_ChatMessage>(m[0]); CHECK(cm.senderId == s && std::strcmp(cm.message, "hello") == 0); }
     }
+    P::ChatScope() = GameServer::Options::ChatScope::Legacy;
+    // Fail-closed in both scopes: legacy C2S_Chat carries only Normal. Party/Guild/Whisper/System (and unknown bytes)
+    // are refused with one S2C_Error to the sender and reach nobody (no map-wide leak, no spoofed System).
+    for (auto scope : { GameServer::Options::ChatScope::Legacy, GameServer::Options::ChatScope::Aoi })
     {
-        const auto ev = say((uint8_t)ChatChannel::System);  // non-say channels keep the legacy path
-        for (uint32_t x : { s, n, f }) CHECK(Of(ev, x, PacketType::S2C_ChatMessage).size() == 1);
+        P::ChatScope() = scope;
+        for (uint8_t ch : { (uint8_t)ChatChannel::Guild, (uint8_t)ChatChannel::Party, (uint8_t)ChatChannel::Whisper,
+                            (uint8_t)ChatChannel::System, (uint8_t)200 })
+        {
+            const auto ev = say(ch);
+            for (uint32_t x : { s, n, f }) CHECK(Of(ev, x, PacketType::S2C_ChatMessage).empty());
+            CHECK(Of(ev, s, PacketType::S2C_Error).size() == 1);
+            CHECK(Of(ev, n, PacketType::S2C_Error).empty() && Of(ev, f, PacketType::S2C_Error).empty());
+        }
     }
     P::ChatScope() = GameServer::Options::ChatScope::Legacy;
     for (uint32_t x : { s, n, f }) P::net().InjectDisconnect(x);
     P::Settle();
+}
+
+// ---- Party chat (ChatChannel::Party via PartyCore; parties formed through the test seam, no wire yet) ----
+static int64_t CharOf(uint32_t sid) { return Player(sid) ? Player(sid)->characterDbId : 0; }
+static bool FormParty(uint32_t leader, uint32_t who)
+{
+    auto& pc = P::Parties();
+    const int64_t now = (int64_t)mmo::platform::NowMs();
+    const auto inv = pc.Invite(CharOf(leader), CharOf(who), now);
+    if (inv.result != mmo::core::party::Result::Ok) return false;
+    return pc.Accept(CharOf(who), inv.inviteId, now).result == mmo::core::party::Result::Ok;
+}
+static std::vector<NetEvent> SayParty(uint32_t from, const char* text)
+{
+    C2S_Chat c{};
+    c.channel = (uint8_t)ChatChannel::Party;
+    mmo::platform::CopyStr(c.message, text);
+    const size_t mk = g_net.Mark();
+    P::net().Inject(from, PacketType::C2S_Chat, c);
+    P::Pump();
+    return g_net.Since(mk);
+}
+static void RunPartyChat()
+{
+    const uint32_t a = Join("pc_a", "PcA"), b = Join("pc_b", "PcB"), c = Join("pc_c", "PcC");
+    CHECK(Player(a) && Player(b) && Player(c));
+    if (!Player(a) || !Player(b) || !Player(c)) return;
+    CHECK(CharOf(a) > 0 && CharOf(b) > 0 && CharOf(c) > 0);
+    P::Place(a, 50.0f, 20.0f);
+    P::Place(b, 50.5f, 20.0f);
+    P::Place(c, 51.0f, 20.0f);
+    P::FlushWorld();
+    auto refused = [&](const std::vector<NetEvent>& ev, uint32_t from, std::initializer_list<uint32_t> all) {
+        for (uint32_t x : all) CHECK(Of(ev, x, PacketType::S2C_ChatMessage).empty());
+        CHECK(Of(ev, from, PacketType::S2C_Error).size() == 1);
+        for (uint32_t x : all) if (x != from) CHECK(Of(ev, x, PacketType::S2C_Error).empty());
+    };
+    auto got = [&](const std::vector<NetEvent>& ev, uint32_t to, uint32_t from, const char* text) {
+        const auto m = Of(ev, to, PacketType::S2C_ChatMessage);
+        CHECK(m.size() == 1);
+        if (m.size() != 1) return;
+        const auto cm = As<S2C_ChatMessage>(m[0]);
+        CHECK(cm.channel == (uint8_t)ChatChannel::Party && cm.senderId == from && std::strcmp(cm.message, text) == 0);
+    };
+    for (auto scope : { GameServer::Options::ChatScope::Legacy, GameServer::Options::ChatScope::Aoi })
+    {
+        P::ChatScope() = scope;
+        // No party: refused, nobody gets a ChatMessage.
+        CHECK(P::Parties().PartyOf(CharOf(a)) == 0);
+        refused(SayParty(a, "solo"), a, { a, b, c });
+        // A + B party, C outside. B is moved far away (same map): AOI distance is ignored.
+        CHECK(FormParty(a, b));
+        P::Place(b, 50.0f, 95.0f);
+        P::FlushWorld();
+        {
+            const auto ev = SayParty(a, "hi party");
+            got(ev, a, a, "hi party");
+            got(ev, b, a, "hi party");
+            CHECK(Of(ev, c, PacketType::S2C_ChatMessage).empty());
+            for (uint32_t x : { a, b, c }) CHECK(Of(ev, x, PacketType::S2C_Error).empty());
+        }
+        {
+            const auto ev = SayParty(b, "back");
+            got(ev, a, b, "back");
+            got(ev, b, b, "back");
+            CHECK(Of(ev, c, PacketType::S2C_ChatMessage).empty());
+        }
+        refused(SayParty(c, "intruder"), c, { a, b, c });  // C is not in a party
+        P::Place(b, 50.5f, 20.0f);
+        P::FlushWorld();
+        CHECK(P::Parties().Leave(CharOf(a)).result == mmo::core::party::Result::Ok);  // B keeps a solo party
+        CHECK(P::Parties().PartyOf(CharOf(a)) == 0 && P::Parties().PartyOf(CharOf(b)) != 0);
+        CHECK(P::Parties().Leave(CharOf(b)).result == mmo::core::party::Result::Ok);  // last leaver deletes it
+        CHECK(P::Parties().PartyCount() == 0);
+    }
+    P::ChatScope() = GameServer::Options::ChatScope::Legacy;
+
+    auto soloEcho = [&](const std::vector<NetEvent>& ev, uint32_t from, std::initializer_list<uint32_t> others, const char* text) {
+        got(ev, from, from, text);
+        for (uint32_t x : others) CHECK(Of(ev, x, PacketType::S2C_ChatMessage).empty());
+        CHECK(Of(ev, from, PacketType::S2C_Error).empty());
+        for (uint32_t x : others) CHECK(Of(ev, x, PacketType::S2C_Error).empty());
+    };
+    // Solo party (Create): Party chat echoes to the creator only.
+    CHECK(P::Parties().Create(CharOf(c)).result == mmo::core::party::Result::Ok);
+    soloEcho(SayParty(c, "just me"), c, { a, b }, "just me");
+    CHECK(P::Parties().Leave(CharOf(c)).result == mmo::core::party::Result::Ok && P::Parties().PartyCount() == 0);
+
+    // B disconnects: A keeps a solo party; A's Party chat now echoes to A only.
+    CHECK(FormParty(a, b));
+    const int64_t bId = CharOf(b);
+    const mmo::core::party::PartyId abParty = P::Parties().PartyOf(CharOf(a));
+    P::net().InjectDisconnect(b);
+    P::Settle();
+    CHECK(!Player(b));
+    CHECK(P::Parties().PartyOf(bId) == 0 && P::Parties().PartyOf(CharOf(a)) == abParty && P::Parties().PartyCount() == 1);
+    CHECK(P::Parties().Members(abParty).size() == 1 && P::Parties().Leader(abParty) == CharOf(a));
+    soloEcho(SayParty(a, "anyone?"), a, { c }, "anyone?");
+    // Idempotent: a second offline for the same character is harmless.
+    CHECK(P::Parties().OnCharacterOffline(bId, (int64_t)mmo::platform::NowMs()).result == mmo::core::party::Result::Ok);
+
+    // 3-member party (A, C, D); D disconnects; A and C still reach each other, D's old session gets nothing.
+    const uint32_t d = Join("pc_d", "PcD");
+    CHECK(Player(d) && CharOf(d) > 0);
+    if (!Player(d)) return;
+    CHECK(FormParty(a, c) && FormParty(a, d));
+    CHECK(P::Parties().Members(P::Parties().PartyOf(CharOf(a))).size() == 3);
+    {
+        const auto ev = SayParty(c, "three");
+        for (uint32_t x : { a, c, d }) got(ev, x, c, "three");
+    }
+    const int64_t dId = CharOf(d);
+    P::net().InjectDisconnect(d);
+    P::Settle();
+    CHECK(!Player(d) && P::Parties().PartyOf(dId) == 0);
+    CHECK(P::Parties().PartyOf(CharOf(a)) != 0 && P::Parties().PartyOf(CharOf(a)) == P::Parties().PartyOf(CharOf(c)));
+    {
+        const auto ev = SayParty(a, "two left");
+        got(ev, a, a, "two left");
+        got(ev, c, a, "two left");
+        CHECK(Of(ev, d, PacketType::S2C_ChatMessage).empty());
+    }
+    {
+        const auto ev = SayParty(c, "still here");
+        got(ev, a, c, "still here");
+        got(ev, c, c, "still here");
+    }
+    for (uint32_t x : { a, c }) P::net().InjectDisconnect(x);
+    P::Settle();
+    CHECK(P::Parties().PartyCount() == 0 && P::Parties().InviteCount() == 0);
+
+    // Cap 7 (user decision 2026-12-09): a full 7-party, spread over the map, gets each Party message exactly once
+    // per member; an 8th character cannot join and receives nothing.
+    {
+        std::vector<uint32_t> m;
+        for (int i = 0; i < 8; i++)
+        {
+            const std::string acc = "p7_" + std::to_string(i), nm = "P7n" + std::to_string(i);
+            m.push_back(Join(acc.c_str(), nm.c_str()));
+        }
+        bool all = true;
+        for (uint32_t x : m) all = all && Player(x) && CharOf(x) > 0;
+        CHECK(all);
+        if (!all) return;
+        for (int i = 0; i < 8; i++) P::Place(m[i], 10.0f + 11.0f * i, 10.0f + 10.0f * i);  // far apart, same map
+        P::FlushWorld();
+        for (int i = 1; i < 7; i++) CHECK(FormParty(m[0], m[i]));
+        CHECK(P::Parties().Members(P::Parties().PartyOf(CharOf(m[0]))).size() == 7);
+        CHECK(!FormParty(m[0], m[7]));  // 8th refused (PartyFull)
+        CHECK(P::Parties().PartyOf(CharOf(m[7])) == 0);
+        const auto ev = SayParty(m[3], "seven");
+        for (int i = 0; i < 7; i++) got(ev, m[i], m[3], "seven");
+        CHECK(Of(ev, m[7], PacketType::S2C_ChatMessage).empty());
+        for (uint32_t x : m) P::net().InjectDisconnect(x);
+        P::Settle();
+        CHECK(P::Parties().PartyCount() == 0 && P::Parties().InviteCount() == 0);
+    }
 }
 
 int main(int argc, char** argv)
@@ -816,6 +985,7 @@ int main(int argc, char** argv)
     RunScope();
     RunItemLeave();
     RunChatScope();
+    RunPartyChat();
     P::Shutdown();
     std::printf("gameserver_combat_tests: %d checks passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

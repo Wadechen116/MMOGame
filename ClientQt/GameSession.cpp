@@ -1,5 +1,6 @@
 #include "GameSession.h"
 #include <PortalRules.h>
+#include <PartyRules.h>
 
 #include <QRegularExpression>
 #include <QTime>
@@ -33,6 +34,10 @@ constexpr qsizetype MaxEntities = 16384;
 GameSession::GameSession(QObject* parent) : QObject(parent)
 {
     elapsed_.start();
+    partyInviteTimeout_.setSingleShot(true);
+    connect(&partyInviteTimeout_,&QTimer::timeout,this,[this] {
+        partyInvitation = {}; partyResponding = false; notify(PartyChanged);
+    });
     respawnCooldown_.setSingleShot(true); respawnCooldown_.setInterval(3000);
     respawnCooldown_.setTimerType(Qt::PreciseTimer);
     respawnTimeout_.setSingleShot(true); respawnTimeout_.setInterval(5000);
@@ -69,6 +74,7 @@ GameSession::GameSession(QObject* parent) : QObject(parent)
         } else sendLogin();
     };
     wire.disconnected = [this] {
+        clearPartyState();
         if (transfer_.Active()) { transferDisconnected(); return; }
         clearRespawnState();
         timing_.Reset(tickHz_);
@@ -79,6 +85,7 @@ GameSession::GameSession(QObject* parent) : QObject(parent)
         setStatus(tr("Disconnected"));
     };
     wire.error = [this](const QString& message) {
+        clearPartyState();
         if (transfer_.Active()) { transferDisconnected(); return; }
         timing_.Reset(tickHz_);
         motionReady = haveSnapshot_ = false; tracks_.clear();
@@ -112,6 +119,7 @@ bool GameSession::login(const LoginRequest& request)
     }
     if (busy || inGame || transfer_.Active()) return false;
     clearTransfer(); authenticated_ = characterRequested_ = portalNegotiated_ = false;
+    clearPartyState();
     portalTransfers = 0; portalSourceMap = portalMap = 0;
     request_ = request; request_.host = request.host.trimmed(); busy = true; socialReady = false; socialWorld = socialCharacter = 0;
     tickHz_ = 30; timing_.Reset(tickHz_);
@@ -131,6 +139,7 @@ void GameSession::sendLogin()
 }
 void GameSession::logout()
 {
+    clearPartyState();
     timing_.Reset(tickHz_);
     motionReady = haveSnapshot_ = false; tracks_.clear();
     clearTransfer(); request_.password.clear(); authenticated_ = characterRequested_ = portalNegotiated_ = false;
@@ -140,6 +149,7 @@ void GameSession::logout()
 }
 void GameSession::protocolError()
 {
+    clearPartyState();
     timing_.Reset(tickHz_);
     motionReady = haveSnapshot_ = false; tracks_.clear();
     if (transfer_.Active()) { failTransfer(); return; }
@@ -160,6 +170,7 @@ void GameSession::clearTransfer()
 }
 void GameSession::failTransfer()
 {
+    clearPartyState();
     clearTransfer(); clearRespawnState(); authTimeout_.stop();
     request_.password.clear(); request_.createAccount = false;
     authenticated_ = characterRequested_ = portalNegotiated_ = false;
@@ -192,6 +203,7 @@ void GameSession::beginTransfer(S2C_MapTransfer& value)
     const bool started = transfer_.Start(value,attempt,now());
     mmo::client::WipeTransferBytes(attempt.data(),attempt.size()); mmo::client::WipeTransferBytes(&value,sizeof value);
     if (!started) { protocolError(); return; }
+    clearPartyState();
     portalSourceMap = mapId; portalMap = transfer_.map;
     request_.transport.world = transfer_.world; request_.transport.map = transfer_.map; request_.transport.region = transfer_.region;
     request_.password.clear(); request_.createAccount = false;
@@ -256,6 +268,7 @@ void GameSession::enterCharacter()
         portalNegotiated_ = wire.send(PacketType::C2S_PortalCapabilities,C2S_PortalCapabilities{PortalRules::Version});
     }
     wire.send(PacketType::C2S_SocialCapabilities,C2S_SocialCapabilities{1});
+    partyNegotiated_ = wire.send(PacketType::C2S_PartyCapabilities,C2S_PartyCapabilities{PartyRules::Version});
     wire.send(PacketType::C2S_MotionCapabilities,C2S_MotionCapabilities{1}); heartbeat(); notify(All);
 }
 void GameSession::clearRespawnState()
@@ -343,6 +356,74 @@ bool GameSession::createGuild(const QString& name)
 }
 void GameSession::requestRankings() { if (inGame && !expectedRankings_) wire.send(PacketType::C2S_Leaderboard); }
 void GameSession::heartbeat() { wire.send(PacketType::C2S_Heartbeat,QByteArray(1,'\1')); }
+void GameSession::clearPartyState()
+{
+    partyInviteTimeout_.stop(); partyReady = partyResponding = partyNegotiated_ = false;
+    partyMaximum = 0; partyInviteTtlMs_ = partyRequestSequence_ = 0;
+    party = {}; partyInvitation = {}; partyRequests_.clear(); notify(PartyChanged);
+}
+uint32_t GameSession::partyInviteRemainingMs() const
+{
+    const auto current = now();
+    return partyInvitation.id && partyInvitation.deadline > current ? uint32_t(partyInvitation.deadline-current) : 0;
+}
+uint32_t GameSession::nextPartyRequest(uint8_t operation)
+{
+    if (!inGame || !partyReady || transfer_.Active() || partyRequestSequence_ == UINT32_MAX) return 0;
+    if (partyRequests_.size() >= 64) {
+        const auto keys = partyRequests_.keys();
+        partyRequests_.remove(*std::min_element(keys.cbegin(),keys.cend()));
+    }
+    const uint32_t id = ++partyRequestSequence_;
+    partyRequests_.insert(id,operation); return id;
+}
+bool GameSession::partyTarget(uint32_t alias) const
+{
+    if (!alias || alias == sessionId || !party.id || party.leader != sessionId) return false;
+    return std::any_of(party.members.cbegin(),party.members.cend(),[alias](const PartyMemberView& member) { return member.alias == alias; });
+}
+bool GameSession::createParty()
+{
+    if (party.id) return false;
+    const auto request = nextPartyRequest(6);
+    return request && wire.send(PacketType::C2S_PartyCreate,C2S_PartyCreate{request,0});
+}
+bool GameSession::inviteParty(uint32_t target)
+{
+    if (!target || target == sessionId || (party.id && (party.leader != sessionId || party.members.size() >= partyMaximum))) return false;
+    const auto request = nextPartyRequest(1);
+    return request && wire.send(PacketType::C2S_PartyInvite,C2S_PartyInvite{request,party.id,target});
+}
+bool GameSession::respondParty(bool accept)
+{
+    if (!partyInvitation.id || !partyInviteRemainingMs() || partyResponding) return false;
+    const auto request = nextPartyRequest(2);
+    if (!request || !wire.send(PacketType::C2S_PartyRespond,C2S_PartyRespond{request,partyInvitation.id,uint8_t(accept)})) return false;
+    partyResponding = true; notify(PartyChanged); return true;
+}
+bool GameSession::leaveParty()
+{
+    if (!party.id) return false;
+    const auto request = nextPartyRequest(3);
+    return request && wire.send(PacketType::C2S_PartyLeave,C2S_PartyLeave{request,party.id});
+}
+bool GameSession::kickParty(uint32_t target)
+{
+    if (!partyTarget(target)) return false;
+    const auto request = nextPartyRequest(4);
+    return request && wire.send(PacketType::C2S_PartyKick,C2S_PartyKick{request,party.id,target});
+}
+bool GameSession::delegateParty(uint32_t target)
+{
+    if (!partyTarget(target)) return false;
+    const auto request = nextPartyRequest(7);
+    return request && wire.send(PacketType::C2S_PartyDelegate,C2S_PartyDelegate{request,party.id,target});
+}
+bool GameSession::syncParty()
+{
+    const auto request = nextPartyRequest(5);
+    return request && wire.send(PacketType::C2S_PartySync,C2S_PartySync{request});
+}
 bool GameSession::chat(ChatChannel channel,const QString& message,const QString& recipient)
 {
     if (!inGame || message.isEmpty()) return false;
@@ -356,7 +437,11 @@ bool GameSession::chat(ChatChannel channel,const QString& message,const QString&
         if (publish.scope == 1) appendChat(tr("To %1: %2").arg(recipient,message));
         return true;
     }
-    if (channel == ChatChannel::Whisper || channel == ChatChannel::Party) {
+    if (channel == ChatChannel::Party && (!partyReady || !party.id)) {
+        if (error) error(tr("Join or create a party before using party chat."));
+        return false;
+    }
+    if (channel == ChatChannel::Whisper) {
         if (error) error(tr("This server has not enabled that chat channel."));
         return false;
     }
@@ -387,6 +472,62 @@ void GameSession::receive(PacketType type,const QByteArray& bytes)
         failTransfer(); return;
     }
     switch (type) {
+    case PacketType::S2C_PartyReady: {
+        READ_PACKET(S2C_PartyReady)
+        if (!inGame || !partyNegotiated_ || !PartyRules::Valid(value)) { protocolError(); return; }
+        partyReady = true; partyMaximum = value.maxMembers; partyInviteTtlMs_ = value.inviteTtlMs;
+        notify(PartyChanged); break;
+    }
+    case PacketType::S2C_PartySnapshot: {
+        READ_PACKET(S2C_PartySnapshot)
+        if (!inGame || !partyReady || !PartyRules::Valid(value)) { protocolError(); return; }
+        Party update; update.id = value.partyId; update.leader = value.leaderAlias;
+        bool includesSelf = false;
+        for (uint8_t index = 0; index < value.memberCount; ++index) {
+            PartyMemberView member; member.alias = value.members[index].alias;
+            if (!text(value.members[index].name,member.name)) { protocolError(); return; }
+            includesSelf = includesSelf || member.alias == sessionId;
+            update.members.push_back(member);
+        }
+        if (update.id && !includesSelf) { protocolError(); return; }
+        party = update; notify(PartyChanged); break;
+    }
+    case PacketType::S2C_PartyInvite: {
+        READ_PACKET(S2C_PartyInvite)
+        if (!inGame || !partyReady || !PartyRules::Valid(value) || value.expiresInMs > partyInviteTtlMs_ ||
+            value.inviterAlias == sessionId || party.id) { protocolError(); return; }
+        PartyInvitation invitation; invitation.id = value.inviteId; invitation.inviter = value.inviterAlias;
+        invitation.party = value.partyId; invitation.deadline = now()+value.expiresInMs;
+        if (!text(value.inviterName,invitation.name)) { protocolError(); return; }
+        partyInvitation = invitation; partyResponding = false; partyInviteTimeout_.start(int(value.expiresInMs));
+        notify(PartyChanged); break;
+    }
+    case PacketType::S2C_PartyInviteClosed: {
+        READ_PACKET(S2C_PartyInviteClosed)
+        if (!inGame || !partyReady || !PartyRules::Valid(value)) { protocolError(); return; }
+        if (partyInvitation.id == value.inviteId) {
+            partyInviteTimeout_.stop(); partyInvitation = {}; partyResponding = false; notify(PartyChanged);
+        }
+        break;
+    }
+    case PacketType::S2C_PartyResult: {
+        READ_PACKET(S2C_PartyResult)
+        if (!inGame || !partyReady || !PartyRules::Valid(value) || value.requestId > partyRequestSequence_) { protocolError(); return; }
+        const auto found = partyRequests_.constFind(value.requestId);
+        if (found == partyRequests_.cend()) break; // A cached/late result cannot change current membership.
+        if (*found != value.operation) { protocolError(); return; }
+        partyRequests_.remove(value.requestId);
+        if (value.operation == 2) partyResponding = false;
+        if (value.result) {
+            static const char* reasons[] = {"","Choose an online player on this map.","Choose another player.","Only the party leader can do that.",
+                "That player is not in your party.","That player already has a party.","The party is full.","That player already has an invitation.",
+                "There is no pending invitation.","The invitation expired.","The invitation is no longer valid.","The server's party limit was reached.",
+                "Party identifiers are unavailable.","That invitation has been replaced.","Your party changed. Try again.","Please wait before trying again.",
+                "That request is too old.","That request identifier was already used.","Party operations are temporarily unavailable.","You already have a party."};
+            if (error) error(tr(reasons[value.result]));
+        }
+        notify(PartyChanged); break;
+    }
     case PacketType::S2C_MapTransfer: {
         READ_PACKET(S2C_MapTransfer)
         beginTransfer(value); break;
@@ -576,7 +717,7 @@ void GameSession::receive(PacketType type,const QByteArray& bytes)
         READ_PACKET(S2C_ChatMessage)
         QString name,message;
         if (value.channel > 4 || !text(value.senderName,name) || !text(value.message,message)) { protocolError(); return; }
-        appendChat(tr("%1: %2").arg(name,message)); break;
+        appendChat(value.channel == uint8_t(ChatChannel::Party) ? tr("[Party] %1: %2").arg(name,message) : tr("%1: %2").arg(name,message)); break;
     }
     case PacketType::S2C_GuildChat: {
         READ_PACKET(S2C_GuildChat)
