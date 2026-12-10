@@ -244,12 +244,21 @@ public:
                          {I(actor), U(session), U(requestId)});
         return r.Ok() && r.Affected() == 1;
     }
+    // Deletes the obsolete sessions' request and session rows of actor: each DELETE must remove exactly the rows
+    // counted before it (a silently skipped row is a failure), and afterwards no row of actor may remain outside
+    // {keepA, keepB}. Any failure rolls the whole transaction back.
     bool RetainSessions(CharId actor, uint64_t keepA, uint64_t keepB) override
     {
-        return c_.Exec("DELETE FROM party_auth_requests WHERE actor_id = $1 AND session_gen NOT IN ($2, $3)",
-                       {I(actor), U(keepA), U(keepB)}).Ok() &&
-               c_.Exec("DELETE FROM party_auth_sessions WHERE actor_id = $1 AND session_gen NOT IN ($2, $3)",
-                       {I(actor), U(keepA), U(keepB)}).Ok();
+        static const char* const kTables[] = { "party_auth_requests", "party_auth_sessions" };
+        const std::vector<Param> args{ I(actor), U(keepA), U(keepB) };
+        for (const char* t : kTables) {
+            const std::string where = std::string(" FROM ") + t + " WHERE actor_id = $1 AND session_gen NOT IN ($2, $3)";
+            uint64_t n = 0, left = 1;
+            if (!Count("SELECT COUNT(*)" + where, n, args)) return false;
+            if (!Exact(c_.Exec("DELETE" + where, args), int64_t(n))) return false;
+            if (!Count("SELECT COUNT(*)" + where, left, args) || left != 0) return false;
+        }
+        return true;
     }
     bool DedupeCounts(CharId actor, DedupeStats& out) override
     {

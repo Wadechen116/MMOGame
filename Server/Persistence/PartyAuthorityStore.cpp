@@ -291,14 +291,31 @@ public:
         q.B(1, actor).B(2, S64(session)).B(3, S64(requestId));
         return q.Done() && sqlite3_changes(db_) == 1;
     }
+    // Deletes the obsolete sessions' request and session rows of actor: each DELETE must remove exactly the rows
+    // counted before it (a silently skipped row is a failure), and afterwards no row of actor may remain outside
+    // {keepA, keepB}. Any failure rolls the whole transaction back.
     bool RetainSessions(CharId actor, uint64_t keepA, uint64_t keepB) override
     {
-        Q r(db_, "DELETE FROM party_auth_requests WHERE actor_id = ?1 AND session_gen NOT IN (?2, ?3)");
-        r.B(1, actor).B(2, S64(keepA)).B(3, S64(keepB));
-        if (!r.Done()) return false;
-        Q s(db_, "DELETE FROM party_auth_sessions WHERE actor_id = ?1 AND session_gen NOT IN (?2, ?3)");
-        s.B(1, actor).B(2, S64(keepA)).B(3, S64(keepB));
-        return s.Done();
+        static const char* const kTables[] = { "party_auth_requests", "party_auth_sessions" };
+        for (const char* t : kTables) {
+            const std::string where = std::string(" FROM ") + t + " WHERE actor_id = ?1 AND session_gen NOT IN (?2, ?3)";
+            uint64_t n = 0;
+            if (!CountObsolete(("SELECT COUNT(*)" + where).c_str(), actor, keepA, keepB, n)) return false;
+            Q d(db_, ("DELETE" + where).c_str());
+            d.B(1, actor).B(2, S64(keepA)).B(3, S64(keepB));
+            if (!d.Done() || uint64_t(sqlite3_changes(db_)) != n) return false;
+            uint64_t left = 1;
+            if (!CountObsolete(("SELECT COUNT(*)" + where).c_str(), actor, keepA, keepB, left) || left != 0) return false;
+        }
+        return true;
+    }
+    bool CountObsolete(const char* sql, CharId actor, uint64_t keepA, uint64_t keepB, uint64_t& out)
+    {
+        Q q(db_, sql);
+        q.B(1, actor).B(2, S64(keepA)).B(3, S64(keepB));
+        if (q.Step() != SQLITE_ROW) return false;
+        out = U64(q.I(0));
+        return true;
     }
     bool DedupeCounts(CharId actor, DedupeStats& out) override
     {

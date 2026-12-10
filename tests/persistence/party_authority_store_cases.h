@@ -704,6 +704,51 @@ inline void SkipPresence(Hooks& hk, const std::string& ev)
     CHECK(ok);
 }
 
+// FinalizePresence whose retention DELETE (obsolete session's requests or session row) is silently skipped: Io with
+// the snapshot and dedupe stats unchanged (never Ok with the retention bound broken), then the same call (fault
+// removed) succeeds and only the kept sessions (<= 2) remain; the dropped session's request is refused.
+inline void SkipRetention(Hooks& hk, const std::string& table)
+{
+    Twin w(hk);
+    w.Login(1);                                     // session 1
+    const RequestIdentity old = w.Rq(1);
+    CHECK(w.Create(old, 0).result == Result::Ok);   // a receipt in session 1
+    w.Login(1);                                     // session 2 (1 kept as previous)
+    CHECK(w.Kick(1, 3).result == Result::NotMember);  // a receipt in session 2
+    CHECK(w.Same());
+    const auto before = w.s->Snapshot();
+    const auto d0 = w.s->Dedupe(1);
+    CHECK(d0.ok() && d0.value.sessions == 2 && d0.value.entries == 2);
+    const uint64_t sg = w.sess[1] + 1;              // session 3: session 1 becomes obsolete
+    CHECK(hk.silentSkip(table, "DELETE", true));
+    const auto r = w.s->FinalizePresence(1, 1, 1, sg);
+    CHECK(hk.silentSkip(table, "DELETE", false));
+    const bool io = r.status == StoreStatus::Io;
+    if (!io) std::printf("  silent skip %s DELETE (retention): not Io\n", table.c_str());
+    CHECK(io);
+    const auto after = w.s->Snapshot();
+    CHECK(before.ok() && after.ok() && before.value == after.value);
+    const auto d1 = w.s->Dedupe(1);
+    const bool same = d1.ok() && d1.value.entries == d0.value.entries && d1.value.sessions == d0.value.sessions;
+    if (!same && d1.ok())
+        std::printf("  silent skip %s DELETE (retention): dedupe %zu/%zu -> %zu/%zu\n", table.c_str(),
+                    d0.value.entries, d0.value.sessions, d1.value.entries, d1.value.sessions);
+    CHECK(same);
+    // fault removed: the same FinalizePresence succeeds (twin-checked), only session 2's receipt and row remain
+    CHECK(w.Finalize(1, 1, 1, sg) == Result::Ok);
+    w.sess[1] = sg;
+    w.req[1] = 0;
+    const auto d2 = w.s->Dedupe(1);
+    CHECK(d2.ok() && d2.value.sessions <= 2 && d2.value.sessions == 1 && d2.value.entries == 1);
+    CHECK(w.Kick(1, 3).result == Result::NotMember);  // session 3 gets its own row: 2 sessions, 2 entries
+    const auto d3 = w.s->Dedupe(1);
+    CHECK(d3.ok() && d3.value.sessions == 2 && d3.value.entries == 2);
+    CHECK(w.Create(old, 0).result == Result::StaleSession);  // dropped session: refused, never re-executed
+    const bool ok = w.Same() && w.mismatches == 0;
+    if (!ok) std::printf("  silent skip %s DELETE (retention): diverged\n", table.c_str());
+    CHECK(ok);
+}
+
 inline void SilentSkips(Hooks& hk)
 {
     auto none = [](Twin&) {};
@@ -743,6 +788,9 @@ inline void SilentSkips(Hooks& hk)
     // presence upsert: insert path (new character) and update path (existing character, newer session)
     SkipPresence(hk, "INSERT");
     SkipPresence(hk, "UPDATE");
+    // retention deletes of FinalizePresence: obsolete session's receipts and session row
+    SkipRetention(hk, "party_auth_requests");
+    SkipRetention(hk, "party_auth_sessions");
 }
 
 // ---------------------------------------------------------------- two-connection races

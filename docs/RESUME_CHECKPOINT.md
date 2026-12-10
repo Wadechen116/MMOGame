@@ -1,5 +1,15 @@
 # MMOGame 接續紀錄
 
+## 2026-12-10 RPC／CLI 基礎已完成驗收；retention 修正已接受
+
+本輪 base 為 `e9fa0d8bdb52fe7e0c6a3200a09ac9e650f754b1`（Claude 依使用者指示提交前批 Follow／schema14）。Codex 在獨立 `MMOGame-partyrpc` 工作樹實作內部 PartyAuthority codec／session／connection 與 CLI privacy oracle 修正；無 production DAL adapter、listener、GameServer 接線或新玩家協定。九個編譯來源已凍結，Windows 全 build 加最小 fixture race 修正後 affected rebuild 成功；定向 12/12 PASS 41.59s。Linux fresh ASan／UBSan 新四項 4/4 PASS 3.43s，之後唯一完整 serial 95/95 PASS 214.91s、0skip。12個程式／文件檔案已在base guard後回寫main，9個編譯來源與受驗快照相同，另保留Claude retention3檔；Codex未commit／push。詳見 [RPC 設計](design/party-authority-rpc.md) 及 `build-reports/partyrpc-20261210-*`。
+
+- CLI 原 oracle 把 Usage 的 argv0 中 `-3`／marker 誤當參數外洩；只排除第一行精確程式 token，其餘內容仍檢查，六個正反控制讓 native38→44項。兩平台同 server 的 owned marker 路徑反證為舊19PASS／19FAIL，新44／0；暫存自清。
+- Claude retention `54934850469f23b011b4ec403e0e99a747e99801` 已獨立接受：Windows SQLite／PGWorld 2/2 PASS 53.85s（9484／9984 checks），Linux SQLite ASan／UBSan9484／0；另寫獨立 silent-session-DELETE fault，SQLite53、PG41 checks，確認 Io、所有 authority rows 回滾、舊 receipt 保留、解除 fault 同 Finalize 重試與過期 request 拒絕。只涵蓋 count／delete／recount 三檔，不宣稱與 RPC 同次全回歸。Claude 已回寫 main，root 核3/3 hash。PG55432已停，owner075與root tasklist確認零postgres。`retention-20261210-acceptance-status.json`保存證據。
+- 使用者新決策：當機／斷線保留普通成員最多五分鐘；登出／主動離隊立即離隊；隊長斷線失去隊長資格，隨機由在線合格隊員接任。尚屬後續設計，未更改現有同Map行為或v2 wire。Claude R3 已退修遷移不得默認解散全部隊伍、選舉鎖集、持久 grace 起點與 transfer hard deadline。Claude078 已交 R4 canonical（design only），待下一階段完整審查；schema15程式尚未批准實作。
+- Memory monitor仍有專責工作，持續輪詢並交握Claude；完成的實作／驗收agent停止執行。工作階段中斷後不保證常駐。AppData本批owned CLI候選0，無任意清除其他程式或SDK。Codex未commit／push，既有正式Qt ZIP未更動。
+
+
 ## 2026-12-10 PartyAuthority STORE 修正版已通過獨立驗收（最新）
 
 Follow已完成交付，見下節。Claude054交schema14 STORE immutable30fe0a2，root退修silent-zero-row後，Claude059交`d65477f1079d177b58be7da4416fa7541169e0d7`（parent30fe0a2）。受驗detached`/mnt/c/Users/user/swork/MMOGame-authstore-accept`最終23檔hash全符，精確6變／其餘17同；root074已接受並解除freeze／main merge hold，Claude已回寫main工作樹，root再核23個STORE來源與45個Follow runtime/test來源全符各自受驗快照。HEAD核對時仍d761a62，保留Follow WIP，Codex未commit／push。

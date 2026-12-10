@@ -1,6 +1,6 @@
 # 跨 Map 隊伍設計草案
 
-2026-12-10，Codex／Claude memory021、028、024交握。這是後續設計，尚未有持久membership、scope3聊天或新玩家協定實作；目前已交付的同Map隊伍仍維持轉圖離隊。
+2026-12-10，Codex／Claude memory021、028、024起草。schema14 的獨立 PartyAuthority Core／DAL 已完成驗收；內部 RPC 基礎見 [party-authority-rpc.md](party-authority-rpc.md)。正式 peer 授權 DAL、GameServer 接線、scope3 聊天與新玩家協定仍未完成；目前已交付的同Map隊伍仍維持轉圖離隊。
 
 ## 權威與識別
 
@@ -35,6 +35,8 @@
 持久outbox／inbox的去重鍵要帶membershipEpoch與適當的訊息識別；離隊再加入不能使舊授權訊息重新合法。無法投遞的訊息需有TTL與容量上限，不因長期分割無限累積。
 
 ## 狀態與範圍
+
+使用者於2026-12-10確認後續離線語意：當機／斷線保留普通成員資格最多約五分鐘；登出與主動離隊立即離隊；隊長斷線時失去隊長資格，隨機由合格在線隊員接任。全員離線時需明確的待選舉狀態，不授予離線者隊長權限。計時使用持久 DB 時間，不由延遲 sweep 發現時間重新起算；重連、遷移、轉圖票據與選舉需在 DAL 設計中共同保證。這是後續設計要求，尚未改變目前同Map程式或既有 v2 封包。
 
 第一階段跨Map只同步membership／presence／隊伍聊天。HP狀態先維持同Map，外地成員顯示位置與未提供狀態；不得用0顯示為死亡。跨Map HP一致性、隊伍經濟分配與EXP公式另行設計。
 

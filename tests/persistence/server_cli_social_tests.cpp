@@ -64,12 +64,53 @@ static std::vector<std::string> With(std::vector<std::string> v, const std::stri
 
 static bool g_featureBuilt = true;
 
+// Usage intentionally names argv[0]. Exclude only that exact program token
+// from the privacy oracle; a marker elsewhere (including another line) must
+// still fail. This lets build directories contain the tested bad value.
+static std::string WithoutUsageProgram(std::string output, const std::string& program)
+{
+    const std::string prefix = "Usage: ";
+    size_t from = 0;
+    while ((from = output.find(prefix, from)) != std::string::npos)
+    {
+        const size_t begin = from + prefix.size(), end = begin + program.size();
+        if ((from == 0 || output[from - 1] == '\n') && output.compare(begin, program.size(), program) == 0 &&
+            end < output.size() && output[end] == ' ')
+        {
+            output.erase(begin, program.size());
+            break;
+        }
+        from += prefix.size();
+    }
+    return output;
+}
+
+static void PrivacyOracleControls()
+{
+    const std::string program = "/owned/build-3/SOCKEY_MARK_key.pem/MMOGameServer";
+    const std::string usage = "Usage: " + program + " [--motion-snapshot-interval 1-4]\n";
+    const bool controls[] = {
+        WithoutUsageProgram(usage, program).find("-3") == std::string::npos,
+        WithoutUsageProgram(usage, program).find("SOCKEY_MARK_key.pem") == std::string::npos,
+        WithoutUsageProgram(usage + "rejected -3\n", program).find("-3") != std::string::npos,
+        WithoutUsageProgram("leaked SOCKEY_MARK_key.pem\n" + usage, program).find("SOCKEY_MARK_key.pem") != std::string::npos,
+        WithoutUsageProgram("prefix " + usage, program).find("-3") != std::string::npos,
+        WithoutUsageProgram("Usage: " + program + "-extra [options]\n", program).find("-3") != std::string::npos
+    };
+    for (const bool ok : controls)
+    {
+        if (ok) ++g_pass;
+        else { ++g_fail; std::puts("FAIL privacy oracle control"); }
+    }
+}
+
 static void Expect(const char* name, const std::vector<std::string>& args, const char* mustContain)
 {
     std::string out;
     const int code = RunChild(args, out);
     bool ok = code == 2;
-    for (const char* s : kSecrets) if (out.find(s) != std::string::npos) { ok = false; printf("  leaked marker %s\n", s); }
+    const auto diagnostics = WithoutUsageProgram(out, g_exe);
+    for (const char* s : kSecrets) if (diagnostics.find(s) != std::string::npos) { ok = false; printf("  leaked marker %s\n", s); }
     if (mustContain && out.find(mustContain) == std::string::npos) ok = false;
     printf("[%s] %s (exit %d)\n", ok ? "PASS" : "FAIL", name, code);
     if (!ok) { printf("  output: %s\n", out.c_str()); g_fail++; } else g_pass++;
@@ -79,6 +120,7 @@ int main(int argc, char** argv)
 {
     if (argc < 2) { printf("usage: server_cli_social_tests <MMOGameServer>\n"); return 2; }
     g_exe = argv[1];
+    PrivacyOracleControls();
     {
         std::string out;
         RunChild(SocialAll(), out);
@@ -121,7 +163,7 @@ int main(int argc, char** argv)
         std::string out;
         const int code = RunChild({ "--db", "server_cli_iv_never_opened.db", "--motion-snapshot-interval", v }, out);
         bool ok = code == 2 && out.find("Usage:") != std::string::npos && out.find("--motion-snapshot-interval 1-4") != std::string::npos;
-        if (std::string(v).size() >= 2 && out.find(v) != std::string::npos) ok = false;  // value not echoed
+        if (std::string(v).size() >= 2 && WithoutUsageProgram(out, g_exe).find(v) != std::string::npos) ok = false;
         printf("[%s] bad --motion-snapshot-interval '%s' (exit %d)\n", ok ? "PASS" : "FAIL", v, code);
         if (!ok) { printf("  output: %s\n", out.c_str()); g_fail++; } else g_pass++;
     }
