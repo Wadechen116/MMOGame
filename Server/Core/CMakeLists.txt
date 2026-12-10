@@ -303,3 +303,17 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   endif()
   add_test(NAME party_authority_core_tests COMMAND party_authority_core_tests)
 endif()
+
+# PartyAuthority v15 (R5.1) pure in-memory reference model: the oracle for the future v15 DAL differential tests.
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  add_executable(party_authority_v15_model_tests ${MMO_ROOT}/tests/persistence/party_authority_v15_model_tests.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/PartyAuthorityV15Model.cpp ${CMAKE_CURRENT_LIST_DIR}/PartyAuthorityCore.cpp)
+  target_compile_features(party_authority_v15_model_tests PRIVATE cxx_std_17)
+  target_include_directories(party_authority_v15_model_tests PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+  if(MSVC)
+    target_compile_options(party_authority_v15_model_tests PRIVATE /W4 /WX /utf-8)
+  else()
+    target_compile_options(party_authority_v15_model_tests PRIVATE -Wall -Wextra -Werror)
+  endif()
+  add_test(NAME party_authority_v15_model_tests COMMAND party_authority_v15_model_tests)
+endif()
