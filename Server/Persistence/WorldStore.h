@@ -10,6 +10,8 @@
 // semantics, next step). Callers must treat RetryLater/Io as "outcome unknown" and retry with the same RequestId.
 #include "IWorldStore.h"
 
+#include <functional>
+
 namespace mmo::store {
 
 class WorldStore final : public IWorldStore {
@@ -24,6 +26,10 @@ public:
     // FIXTURES ONLY (never set by StoreFactory / the live server): CommitKill/CommitPickup accept an all-zero
     // ActorFence (no character-lease / data_version check). Default OFF: a missing actor fence is InvalidInput.
     void AllowUnfencedActorsForTests(bool on) { allowUnfencedActors_ = on; }
+    // FIXTURES ONLY (never set by StoreFactory / the live server): replaces the DB clock for the loot windows (the
+    // `created` stamp of CommitKill and the `now` of the CommitPickup loot decision) so tests can hit exact
+    // millisecond boundaries. Lease fences keep using the DB clock. Empty function = DB clock (default).
+    void SetLootClockForTests(std::function<int64_t()> clock) { lootClock_ = std::move(clock); }
 
     // Grants the lease if the region is unowned or the previous lease expired (by DB clock): epoch + 1,
     // committed sequence carried over. Same node+boot re-acquire of a valid lease returns it unchanged.
@@ -41,7 +47,11 @@ public:
     // Monster death: unique per (world, entity, generation); marks the entity dead, grants exp/gold to the killer,
     // stores the drops (with their x,y), appends the event, all in one transaction. Same RequestId again -> replayed outcome.
     WResult<KillOutcome> CommitKill(const Fence& f, uint64_t expectedSeq, const KillRequest& k) override;
-    // Pickup: CAS on the ground item + inventory grant + request log + event in one transaction.
+    // Loot windows (schema v13, KillRequest::lootEligible): each drop gets loot_owner = killer, the eligible set and
+    // the absolute deadlines created + lootOwnerMs / + lootPublicMs, created = the DB clock read by this transaction.
+    // Pickup: CAS on the ground item + inventory grant + request log + event in one transaction. The loot window
+    // (LootAllows, IWorldStore.h) is decided against the DB clock of the same transaction before any write and
+    // repeated in the CAS predicate: refused -> NotLootEligible, nothing written, the item stays.
     // Both: the ActorFence (IWorldStore.h) is checked after the characters row is read (lease row with a fresh DB
     // clock + data_version precondition) and the lease again right before COMMIT; ActorNotOwner / ActorLeaseExpired /
     // ActorVersionMismatch leave the DB unchanged. Outcomes carry the character's data_version after the grant.
@@ -77,6 +87,8 @@ private:
     persist::Database& db_;
     bool requireRegistration_ = false;
     bool allowUnfencedActors_ = false;
+    std::function<int64_t()> lootClock_;
+    int64_t LootNow(int64_t dbNowMs) const { return lootClock_ ? lootClock_() : dbNowMs; }
 };
 
 } // namespace mmo::store

@@ -82,7 +82,7 @@ static void TestDatabase(const std::string& dir)
         CHECK(dbr.ok());
         if (!dbr) return;
         Database& db = *dbr.value();
-        CHECK(db.SchemaVersion() == 12);
+        CHECK(db.SchemaVersion() == 13);
 
         AccountRepo accounts(db, 1000);
         auto a = accounts.Create("Alice_01", "secret123");
@@ -197,7 +197,7 @@ static void TestDatabase(const std::string& dir)
         CHECK(dbr.ok());
         if (!dbr) return;
         Database& db = *dbr.value();
-        CHECK(db.SchemaVersion() == 12);
+        CHECK(db.SchemaVersion() == 13);
         CHECK(AccountRepo(db, 1000).VerifyLogin("alice_01", "secret123").ok());
         {
             auto stored = [&]() {
@@ -325,7 +325,7 @@ static void TestService(const std::string& dir)
         CHECK(sr.ok());
         if (!sr) return;
         auto& s = *sr.value();
-        CHECK(s.SchemaVersion() == 12);
+        CHECK(s.SchemaVersion() == 13);
         CHECK(s.PostRegister(1, "svcuser", "password1"));
         CHECK(s.PostRegister(2, "SVCUSER", "password1"));
         CHECK(s.PostLogin(3, "svcuser", "password1"));

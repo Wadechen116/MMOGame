@@ -78,7 +78,7 @@ inline void RunClaimedReacquire(IGameStore& s);
 
 inline void Run(IGameStore& s, const Hooks& h)
 {
-    GS_CHECK(s.SchemaVersion() == 12);
+    GS_CHECK(s.SchemaVersion() == 13);
 
     // ---- accounts ----
     auto acc = s.CreateAccount("Alice_1", "secret1");

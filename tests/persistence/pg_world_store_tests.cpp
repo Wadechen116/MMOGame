@@ -29,6 +29,7 @@ static int g_fail = 0, g_pass = 0;
 #include "world_actor_cases.h"
 #include "world_hp_cases.h"
 #include "world_head_cases.h"
+#include "world_loot_cases.h"
 
 template <typename T> static bool Ok(const WResult<T>& r) { return std::holds_alternative<T>(r); }
 template <typename T> static WErr Err(const WResult<T>& r) { return Ok(r) ? WErr::Ok : std::get<WErr>(r); }
@@ -235,8 +236,34 @@ static void Run(PgWorldStore& A, PgWorldStore& B)
         hk.allowUnfenced = [&](bool on) { A.AllowUnfencedActorsForTests(on); };
         actor_cases::Run(A, hk, hero, rival);
     }
+    // loot windows (schema v13; same cases as world_loot_tests)
+    {
+        loot_cases::Hooks hk;
+        hk.newChar = [&](const std::string& name) { return NewCharacter(c, name); };
+        hk.exec = [&](const std::string& sql) { return c.Run(sql); };
+        hk.scalar = [&](const std::string& sql) -> int64_t {
+            auto r = c.Exec(sql);
+            return r.Ok() && r.Rows() == 1 && !r.IsNull(0, 0) ? r.I(0, 0) : INT64_MIN;
+        };
+        hk.dbNow = "(extract(epoch from clock_timestamp()) * 1000)::bigint";
+        hk.allowUnfenced = [&](bool on) { A.AllowUnfencedActorsForTests(on); B.AllowUnfencedActorsForTests(on); };
+        hk.failEventInsert = [&](bool on) {
+            return on ? c.Run("CREATE OR REPLACE FUNCTION loot_fail_fn() RETURNS trigger LANGUAGE plpgsql AS"
+                              " $$BEGIN RAISE EXCEPTION 'loot fixture'; END$$") &&
+                        c.Run("CREATE TRIGGER loot_fail BEFORE INSERT ON world_events FOR EACH ROW EXECUTE FUNCTION loot_fail_fn()")
+                      : c.Run("DROP TRIGGER loot_fail ON world_events");
+        };
+        hk.failCasUpdate = [&](bool on) {
+            return on ? c.Run("CREATE OR REPLACE FUNCTION loot_fail_cas_fn() RETURNS trigger LANGUAGE plpgsql AS"
+                              " $$BEGIN RAISE EXCEPTION 'loot fixture'; END$$") &&
+                        c.Run("CREATE TRIGGER loot_fail_cas BEFORE UPDATE OF taken_by ON world_ground_items FOR EACH ROW EXECUTE FUNCTION loot_fail_cas_fn()")
+                      : c.Run("DROP TRIGGER loot_fail_cas ON world_ground_items");
+        };
+        loot_cases::Run(A, B, hk);
+        hk.allowUnfenced(true);
+    }
     auto ver = c.Exec("SELECT version FROM mmo_schema_version");
-    CHECK(ver.Ok() && ver.Rows() == 1 && ver.I(0, 0) == 12);
+    CHECK(ver.Ok() && ver.Rows() == 1 && ver.I(0, 0) == 13);
 }
 
 int main()
@@ -284,12 +311,39 @@ int main()
             CHECK(S != nullptr);
             if (S) {
                 auto v = rc.Exec("SELECT version FROM mmo_schema_version");
-                CHECK(v.Ok() && v.Rows() == 1 && v.I(0, 0) == 12);
+                CHECK(v.Ok() && v.Rows() == 1 && v.I(0, 0) == 13);
                 hp_cases::CheckAfterV11Upgrade(*S);
             }
         }
     }
     admin->Run("DROP SCHEMA " + upSchema + " CASCADE");
+
+    // v12 -> v13 upgrade: an existing ground item (no loot columns) is public afterwards.
+    const std::string up12 = schema + "_up12";
+    if (!admin->Run("CREATE SCHEMA " + up12)) {
+        std::printf("FAIL: create v12 upgrade schema: %s\n", admin->LastError().c_str());
+        g_fail++;
+    } else {
+        const std::string upInfo = std::string(base) + " options='-csearch_path=" + up12 + "'";
+        auto raw = pg::Conn::Open(upInfo, err);
+        if (!raw || !ApplyPgSchemaUpTo(*raw, 12, err)) {
+            std::printf("FAIL: build v12 schema: %s\n", err.c_str());
+            g_fail++;
+        } else {
+            pg::Conn& rc = *raw;
+            CHECK(loot_cases::SeedV12([&rc](const std::string& q) { return rc.Run(q); }));
+            auto S = PgWorldStore::Open(upInfo, err);
+            CHECK(S != nullptr);
+            if (S) {
+                auto v = rc.Exec("SELECT version FROM mmo_schema_version");
+                CHECK(v.Ok() && v.Rows() == 1 && v.I(0, 0) == 13);
+                const int64_t who = NewCharacter(rc, "Anyone12");
+                CHECK(who > 0);
+                if (who > 0) loot_cases::CheckV12Public(*S, who);
+            }
+        }
+    }
+    admin->Run("DROP SCHEMA " + up12 + " CASCADE");
     std::printf("pg_world_store_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

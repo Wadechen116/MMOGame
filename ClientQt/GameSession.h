@@ -26,7 +26,11 @@ struct GroundItem { uint32_t id = 0,itemId = 0; QString name; uint8_t rarity = 0
 struct InventoryItem { uint32_t itemId = 0,quantity = 0; QString name; uint8_t type = 0,rarity = 0; };
 struct GuildMember { uint32_t id = 0; QString name; uint8_t rank = 0; };
 struct Guild { uint32_t id = 0,leader = 0,count = 0,maximum = 0; QString name,leaderName; QHash<uint32_t,GuildMember> members; };
-struct PartyMemberView { uint32_t alias = 0; QString name; };
+struct PartyMemberView {
+    uint32_t alias = 0; QString name;
+    bool vitalsKnown = false,shieldAvailable = false;
+    int32_t hp = 0,hpMax = 0,shield = 0,shieldMax = 0;
+};
 struct Party { uint32_t id = 0,leader = 0; QVector<PartyMemberView> members; };
 struct PartyInvitation { uint32_t id = 0,inviter = 0,party = 0; QString name; uint64_t deadline = 0; };
 struct Ranking { QString name,guild; uint16_t level = 0; uint32_t exp = 0; };
@@ -35,6 +39,7 @@ struct LoginRequest {
     quint16 port = 9000; uint8_t characterClass = 0; bool createAccount = false;
     TransportProfile transport;
     bool adaptiveInterpolation = false;
+    uint16_t partyVersion = 2;
 };
 
 class GameSession : public QObject {
@@ -104,6 +109,8 @@ public:
     std::array<InventoryItem,6> equipment;
     Guild guild;
     bool partyReady = false;
+    bool partyVitalsReady = false;
+    uint16_t partyVersion = 0;
     bool partyResponding = false;
     uint8_t partyMaximum = 0;
     Party party;
@@ -134,6 +141,7 @@ private:
     QTimer partyInviteTimeout_;
     uint32_t partyInviteTtlMs_ = 0;
     bool partyNegotiated_ = false;
+    bool partySnapshotSeen_ = false;
     mmo::client::Transfer transfer_;
     QTimer transferDeadline_,transferRetry_;
     bool authenticated_ = false,characterRequested_ = false,portalNegotiated_ = false;

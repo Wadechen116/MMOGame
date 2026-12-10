@@ -115,7 +115,7 @@ private:
     static bool Valid(const PacketHeader& header)
     {
         const auto type = static_cast<uint16_t>(header.type);
-        return type >= 1001 && type <= uint16_t(PacketType::S2C_PartyInviteClosed) && header.size <= MaxBody;
+        return type >= 1001 && type <= uint16_t(PacketType::S2C_PartyMemberVitals) && header.size <= MaxBody;
     }
     bool Fail() noexcept { Clear(); failed_ = true; return false; }
     void Compact()
@@ -137,6 +137,10 @@ inline std::optional<std::vector<char>> EncodeClientFrame(PacketType type,const 
     size_t expected = 0;
     if (!PacketValidation::ExpectedClientPayloadSize(type,expected) || size != expected ||
         (size && !payload) || !PacketValidation::ValidClientPayload(type,payload)) return std::nullopt;
+    // The server accepts unknown negotiation versions to return an application
+    // error; this client only emits the version it actually implements.
+    if (type == PacketType::C2S_PartyCapabilities &&
+        !PartyRules::Valid(PacketValidation::Read<C2S_PartyCapabilities>(payload))) return std::nullopt;
     const PacketHeader header{type,uint32_t(size)};
     std::vector<char> output(sizeof header+size);
     std::memcpy(output.data(),&header,sizeof header);

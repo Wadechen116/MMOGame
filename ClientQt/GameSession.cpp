@@ -35,7 +35,13 @@ GameSession::GameSession(QObject* parent) : QObject(parent)
 {
     elapsed_.start();
     partyInviteTimeout_.setSingleShot(true);
+    partyInviteTimeout_.setTimerType(Qt::PreciseTimer);
     connect(&partyInviteTimeout_,&QTimer::timeout,this,[this] {
+        const auto remaining = partyInviteRemainingMs();
+        if (remaining) {
+            partyInviteTimeout_.start(int(remaining));
+            return;
+        }
         partyInvitation = {}; partyResponding = false; notify(PartyChanged);
     });
     respawnCooldown_.setSingleShot(true); respawnCooldown_.setInterval(3000);
@@ -113,7 +119,8 @@ bool GameSession::login(const LoginRequest& request)
     const auto password = request.password.toUtf8();
     if (!account.match(request.username).hasMatch() || !character.match(request.character).hasMatch() ||
         password.size() < 6 || password.size() > 31 || password.contains('\0') || request.host.trimmed().isEmpty() ||
-        request.port == 0 || request.characterClass > 3 || request.email.toUtf8().size() > 63) {
+        request.port == 0 || request.characterClass > 3 || request.email.toUtf8().size() > 63 ||
+        !PartyRules::Valid(C2S_PartyCapabilities{request.partyVersion})) {
         if (error) error(tr("Check the account, password and character name. Passwords need 6–31 bytes."));
         return false;
     }
@@ -268,7 +275,7 @@ void GameSession::enterCharacter()
         portalNegotiated_ = wire.send(PacketType::C2S_PortalCapabilities,C2S_PortalCapabilities{PortalRules::Version});
     }
     wire.send(PacketType::C2S_SocialCapabilities,C2S_SocialCapabilities{1});
-    partyNegotiated_ = wire.send(PacketType::C2S_PartyCapabilities,C2S_PartyCapabilities{PartyRules::Version});
+    partyNegotiated_ = wire.send(PacketType::C2S_PartyCapabilities,C2S_PartyCapabilities{request_.partyVersion});
     wire.send(PacketType::C2S_MotionCapabilities,C2S_MotionCapabilities{1}); heartbeat(); notify(All);
 }
 void GameSession::clearRespawnState()
@@ -359,6 +366,7 @@ void GameSession::heartbeat() { wire.send(PacketType::C2S_Heartbeat,QByteArray(1
 void GameSession::clearPartyState()
 {
     partyInviteTimeout_.stop(); partyReady = partyResponding = partyNegotiated_ = false;
+    partyVitalsReady = partySnapshotSeen_ = false; partyVersion = 0;
     partyMaximum = 0; partyInviteTtlMs_ = partyRequestSequence_ = 0;
     party = {}; partyInvitation = {}; partyRequests_.clear(); notify(PartyChanged);
 }
@@ -474,8 +482,9 @@ void GameSession::receive(PacketType type,const QByteArray& bytes)
     switch (type) {
     case PacketType::S2C_PartyReady: {
         READ_PACKET(S2C_PartyReady)
-        if (!inGame || !partyNegotiated_ || !PartyRules::Valid(value)) { protocolError(); return; }
-        partyReady = true; partyMaximum = value.maxMembers; partyInviteTtlMs_ = value.inviteTtlMs;
+        if (!inGame || !partyNegotiated_ || !PartyRules::Valid(value) ||
+            value.version != request_.partyVersion) { protocolError(); return; }
+        partyReady = true; partyVersion = value.version; partyMaximum = value.maxMembers; partyInviteTtlMs_ = value.inviteTtlMs;
         notify(PartyChanged); break;
     }
     case PacketType::S2C_PartySnapshot: {
@@ -490,7 +499,37 @@ void GameSession::receive(PacketType type,const QByteArray& bytes)
             update.members.push_back(member);
         }
         if (update.id && !includesSelf) { protocolError(); return; }
-        party = update; notify(PartyChanged); break;
+        party = update; partySnapshotSeen_ = true; partyVitalsReady = false;
+        notify(PartyChanged); break;
+    }
+    case PacketType::S2C_PartyMemberVitals: {
+        READ_PACKET(S2C_PartyMemberVitals)
+        if (!inGame || !partyReady || partyVersion != PartyRules::Version || !partySnapshotSeen_ ||
+            !PartyRules::Valid(value) || value.partyId != party.id) { protocolError(); return; }
+        const bool full = (value.flags & PartyRules::VitalsFull) != 0;
+        if ((full && value.count != party.members.size()) || (!full && !partyVitalsReady)) {
+            protocolError(); return;
+        }
+        // Validate all identities before mutating any member. Full must match
+        // the Snapshot exactly; a delta only updates existing members.
+        QVector<qsizetype> indexes;
+        for (uint8_t i = 0; i < value.count; ++i) {
+            const auto found = std::find_if(party.members.cbegin(),party.members.cend(),
+                [&value,i](const PartyMemberView& member) { return member.alias == value.members[i].alias; });
+            if (found == party.members.cend() || (full && found-party.members.cbegin() != i)) {
+                protocolError(); return;
+            }
+            indexes.push_back(found-party.members.cbegin());
+        }
+        for (uint8_t i = 0; i < value.count; ++i) {
+            auto& member = party.members[indexes[i]];
+            const auto& vitals = value.members[i];
+            member.vitalsKnown = true; member.hp = vitals.hp; member.hpMax = vitals.hpMax;
+            member.shieldAvailable = (vitals.fields & PartyRules::ShieldAvailable) != 0;
+            member.shield = vitals.shield; member.shieldMax = vitals.shieldMax;
+        }
+        if (full) partyVitalsReady = true;
+        notify(PartyChanged); break;
     }
     case PacketType::S2C_PartyInvite: {
         READ_PACKET(S2C_PartyInvite)

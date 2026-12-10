@@ -25,7 +25,7 @@ int main(int argc, char** argv)
         auto dbS = persist::Database::Open(path);
         CHECK(dbA.ok() && dbB.ok() && dbS.ok());
         if (!dbA.ok() || !dbB.ok() || !dbS.ok()) return 1;
-        CHECK(dbA.value()->SchemaVersion() == 12);
+        CHECK(dbA.value()->SchemaVersion() == 13);
         registry::RegistryOptions opt;
         opt.heartbeatFreshMs = 400;
         RegistryStore RA(*dbA.value(), opt), RB(*dbB.value(), opt);

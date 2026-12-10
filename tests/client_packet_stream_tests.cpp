@@ -91,7 +91,7 @@ void InvalidAndReset()
         CHECK(accepted.Next(result) == Result::Ready);
         Equal(result,PacketType::S2C_ItemLeave,leaveBody);
     }
-    for (uint16_t type : {uint16_t(0),uint16_t(1),uint16_t(1000),uint16_t(1046),uint16_t(65535)}) {
+    for (uint16_t type : {uint16_t(0),uint16_t(1),uint16_t(1000),uint16_t(1047),uint16_t(65535)}) {
         const PacketHeader header{static_cast<PacketType>(type),0};
         for (size_t split = 0; split < sizeof header; ++split) {
             PacketStream stream; ServerFrame output;

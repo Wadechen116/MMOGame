@@ -187,7 +187,9 @@ QWidget* GameWindow::makeParty()
 {
     auto* page = new QWidget(this); page->setObjectName(QStringLiteral("partyPage")); auto* layout = new QVBoxLayout(page);
     partyInfo_ = new QLabel(page); partyInfo_->setObjectName(QStringLiteral("partyInfo")); partyInfo_->setWordWrap(true); layout->addWidget(partyInfo_);
-    partyMembers_ = table({tr("Member"),tr("Role")},page); partyMembers_->setObjectName(QStringLiteral("partyMembers")); layout->addWidget(partyMembers_,1);
+    partyMembers_ = table({tr("Member"),tr("Role"),tr("HP"),tr("Shield")},page); partyMembers_->setObjectName(QStringLiteral("partyMembers")); layout->addWidget(partyMembers_,1);
+    partyMembers_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    partyMembers_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
     auto* admin = new QHBoxLayout;
     partyCreate_ = button(tr("Create"),page); partyCreate_->setObjectName(QStringLiteral("partyCreate"));
     partyLeave_ = button(tr("Leave"),page); partyLeave_->setObjectName(QStringLiteral("partyLeave"));
@@ -235,6 +237,7 @@ void GameWindow::setLoginRequest(const LoginRequest& request)
     destinationLoginRequired_ = false;
     transport_ = request.transport;
     adaptiveInterpolation_ = request.adaptiveInterpolation;
+    partyVersion_ = request.partyVersion;
     host_->setText(request.host); port_->setValue(request.port); username_->setText(request.username);
     password_->setText(request.password); character_->setText(request.character); characterClass_->setCurrentIndex(request.characterClass);
 }
@@ -243,6 +246,7 @@ void GameWindow::startLogin(bool createAccount)
     LoginRequest request; request.host = host_->text(); request.port = quint16(port_->value());
     request.transport = transport_;
     request.adaptiveInterpolation = adaptiveInterpolation_;
+    request.partyVersion = partyVersion_;
     request.username = username_->text().trimmed(); request.password = password_->text(); request.character = character_->text().trimmed();
     request.characterClass = uint8_t(characterClass_->currentIndex()); request.createAccount = createAccount;
     error_->clear();
@@ -396,6 +400,11 @@ void GameWindow::refreshParty()
         const int row = partyMembers_->rowCount(); partyMembers_->insertRow(row);
         auto* name = new QTableWidgetItem(member.name); name->setData(Qt::UserRole,member.alias); partyMembers_->setItem(row,0,name);
         partyMembers_->setItem(row,1,new QTableWidgetItem(member.alias == session_.party.leader ? tr("Leader") : tr("Member")));
+        const auto unavailable = session_.partyVersion == 2 ? tr("Waiting…") : tr("Not provided");
+        partyMembers_->setItem(row,2,new QTableWidgetItem(member.vitalsKnown ?
+            tr("%1 / %2").arg(member.hp).arg(member.hpMax) : unavailable));
+        partyMembers_->setItem(row,3,new QTableWidgetItem(!member.vitalsKnown ? unavailable : member.shieldAvailable ?
+            tr("%1 / %2").arg(member.shield).arg(member.shieldMax) : tr("Not provided")));
         if (member.alias == selected) partyMembers_->setCurrentCell(row,0);
     }
     const bool enabled = session_.inGame && session_.partyReady && !session_.portalTransitionActive();

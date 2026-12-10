@@ -74,6 +74,42 @@ briefly pause the monotonic presentation clock. Replay diagnostics show both
 latency/error tradeoffs, so the policy remains opt-in. Details are in
 `docs/design/snapshot-timing.md`.
 
+## Same-map parties
+
+The Party tab (shortcut P) supports creating a solo party, inviting an online
+player, accepting or declining an invitation, leaving, kicking a member and
+delegating leadership. A party holds up to seven members. Select the Party
+chat channel or prefix a message with `;`. Membership comes from server
+snapshots; an operation result cannot replace the current member list.
+This stage keeps parties on one map and leaves the party on transfer.
+
+Party v2 adds authoritative member HP/MaxHP (including yourself). Every roster
+snapshot clears old values and waits for a complete state before applying
+partial updates. Shield is shown as Not provided while the server has no
+authoritative Shield resource. Use `--party-version 1` explicitly for a v1
+server; that version has no party HP display. The default is version 2, and
+there is no implicit fallback on error 400. A version 1 connection must never
+receive the new Vitals event.
+
+`qt_client_party` exercises the panel and session state with a test server.
+For two real `GameSession` instances against an isolated, matching game server,
+configure the Qt build with:
+
+```powershell
+cmake -S ClientQt -B build-qt-client-mingw `
+  -DMMO_ENABLE_QT_PARTY_PROCESS_TESTS=ON `
+  -DMMO_QT_PARTY_SERVER_EXE=C:/Users/user/swork/MMOGame/build-asio-win/Debug/MMOGameServer.exe
+cmake --build build-qt-client-mingw --parallel 3
+ctest --test-dir build-qt-client-mingw -R '^qt_client_party_process$' --output-on-failure
+```
+
+Use the CMake executable and generator from the existing Qt build. The Python
+fixture owns its SQLite database, child process and dynamic loopback port.
+It checks invitation, membership, delegation, party chat and leaving, then
+requires exactly two accounts and characters in its database. Without a
+configured server executable it reports an explicit skip (exit 77). This test
+does not establish cross-map parties or manual GUI play.
+
 ## TLS connection profile
 
 TLS is optional for endpoints that actually terminate player TLS. Launch with:

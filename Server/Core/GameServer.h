@@ -35,6 +35,7 @@
 #include "GuildCache.h"
 #include "MapSocialCore.h"
 #include "PartyCore.h"
+#include "PartyVitalsCore.h"
 #include <random>
 #include "Aoi.h"
 #include "MotionCore.h"
@@ -46,6 +47,10 @@
 #include "../Network/IngressSecurity.h"
 #include <type_traits>
 #include <array>
+#include <deque>
+#include <map>
+#include <set>
+#include <PartyRules.h>
 #include <tuple>
 #include "TickMetrics.h"
 #include "BenchProfile.h"
@@ -119,8 +124,20 @@ public:
         // (whisper/guild/world are the social lane). main.cpp: --chat-scope legacy|aoi.
         enum class ChatScope : uint8_t { Legacy, Aoi };
         ChatScope chatScope = ChatScope::Legacy;
-        // Same-map parties (PartyCore.h): pending invite lifetime. No wire packets yet (Party chat only).
+        // Same-map parties (PartyCore.h, Party v1 wire 35..42 / 1041..1045): pending invite lifetime (clamped 1..600000).
         int64_t partyInviteTtlMs = 30000;
+        // Basic party loot windows of monster drops, measured from the drop's creation (the kill commit, DB clock):
+        // before lootOwnerMs only the killer may pick up, then until lootPublicMs the killer or a member of the
+        // killer's party AT KILL TIME, afterwards anyone. Enforced by the world store (CommitPickup), persisted as
+        // absolute deadlines. DESIGN CHOICE: 30 s / 60 s are placeholders, NOT verified Dekaron values.
+        // Clamped to 0 <= lootOwnerMs <= lootPublicMs <= mmo::store::kMaxLootWindowMs.
+        int64_t lootOwnerMs = 30000;
+        int64_t lootPublicMs = 60000;
+        // Party HP push decisions (PartyVitalsCore.h, S2C 1046 to Party v2 sessions): min/max push interval
+        // and HP change threshold in permille of MaxHP (the core sanitizes: min >= 1, max >= min, permille 1..1000).
+        int64_t partyVitalsMinMs = 250;
+        int64_t partyVitalsMaxMs = 2000;
+        uint32_t partyVitalsHpPermille = 10;
         // Map portals (PortalTable.h, TransferActor.h). portalTablePath non-empty: the table is loaded and validated
         // at startup (any error -> exit 2). Triggers only when portalsEnabled AND the session's ingress is
         // FrontendTlsAttested (nothing sets that today, so a portal never fires in production yet).
@@ -151,10 +168,21 @@ public:
         world::g_width = world::g_height = opt.mapSize;
         spawnRandom = opt.spawnRandom;
         chatScope = opt.chatScope;
+        lootPublicMs = (std::min)((std::max)(opt.lootPublicMs, (int64_t)0), mmo::store::kMaxLootWindowMs);
+        lootOwnerMs = (std::min)((std::max)(opt.lootOwnerMs, (int64_t)0), lootPublicMs);
         {
             mmo::core::party::Config pc;
             pc.inviteTtlMs = opt.partyInviteTtlMs;
+            pc.inviteTtlMs = partyInviteTtlMs = (std::min)((std::max)(opt.partyInviteTtlMs, (int64_t)1), (int64_t)PartyRules::MaxInviteTtlMs);
             parties = mmo::core::party::PartyCore(pc);
+            mmo::core::partyvitals::Config vc;
+            vc.minIntervalMs = opt.partyVitalsMinMs;
+            vc.maxIntervalMs = opt.partyVitalsMaxMs;
+            vc.hpDeltaPermille = opt.partyVitalsHpPermille;
+            partyVitals = mmo::core::partyvitals::PartyVitalsCore(vc);
+            partyVitalsReleased.clear();
+            partyVitalsRecipients.clear();
+            partyVitalsStats = PartyVitalsStats{};
         }
         motionSnapshotInterval = (std::min)((std::max)(opt.motionSnapshotInterval, 1u), mmo::motion::MaxSnapshotInterval);
         SetSocialBridge(opt.socialBridge, opt.socialWorld);
@@ -426,8 +454,10 @@ public:
     }
 
 #ifdef MMO_GAMESERVER_TEST_SEAM
-    // Test seam: parties have no wire packets yet, so tests form them with Invite/Accept directly.
+    // Test seam: tests may form parties with PartyCore Invite/Accept directly (bypassing the Party v1 wire).
     mmo::core::party::PartyCore& PartiesForTest() { return parties; }
+    // Test seam: Party vitals tracking (partyVitalsReleased holds this tick's sent 1046 bodies).
+    const mmo::core::partyvitals::PartyVitalsCore& PartyVitalsForTest() const { return partyVitals; }
 #endif
 
 private:
@@ -466,12 +496,14 @@ private:
         { MMO_BENCH_SCOPE(Monsters); MonsterManager::GetInstance().Update(); }
         DrainHpNotifications();  // monster hits of this tick: self (and observers for public fields), hp == 0 = death
         AutoRespawnDue(now);
+        PartyExpireTick((int64_t)now);  // Party v1: expired invites -> InviteClosed Expired
         { MMO_BENCH_SCOPE(MarkMoved); MarkMovedMonsters(); }
         { MMO_BENCH_SCOPE(GroundItems); ExpireGroundItems(now); }
         motionTick.Advance();
         { MMO_BENCH_SCOPE(ApplyMotion); ApplyMotionInputs(now); }  // Motion v1: one queued MoveInput per session (up to 3 to drain a backlog)
         CheckPortalTriggers(now);  // committed positions of this tick (legacy moves + Motion v1 inputs)
         DrainHpNotifications();  // any other hp/mp change of this tick (handlers already sent theirs: deduped)
+        PartyVitalsTick((int64_t)now);  // after every hp change of this tick: Party v2 vitals (1046)
         FlushWorldSync();
 
         if (now - lastAutosave >= AUTOSAVE_INTERVAL_MS)
@@ -524,9 +556,646 @@ private:
     // Same-map parties keyed by characterDbId. A character leaves its party when its session leaves the game
     // (HandleLogout / lease-lost drop) or when it leaves this map by portal (OnCharacterOffline is idempotent).
     mmo::core::party::PartyCore parties;
+    int64_t lootOwnerMs = 30000, lootPublicMs = 60000;  // Options::lootOwnerMs / lootPublicMs (clamped)
+    int64_t partyInviteTtlMs = 30000;  // Options::partyInviteTtlMs clamped to 1..PartyRules::MaxInviteTtlMs
+
+    // ---- Party v1 wire (docs/design/party-protocol.md) ----
+    // Per-connection state, keyed by session id; created by a v1 handshake, erased at logout / session drop.
+    // A session without an entry (or capable == false) is never a target and never receives 1041..1045.
+    static constexpr size_t kPartyCache = 64;
+    static constexpr uint32_t kPartyRate = 5, kPartyBurst = 10;
+    struct PartyPeer
+    {
+        bool capable = false;
+        uint16_t version = 0;    // negotiated Party version (1 or 2); never downgraded from 2
+        uint32_t highWater = 0;  // strictly increasing requestId high-water mark
+        struct Cached { PacketType type; uint8_t size; std::array<char, 12> body; S2C_PartyResult result; };
+        std::unordered_map<uint32_t, Cached> cache;  // last kPartyCache completed requests (full body + Result)
+        std::deque<uint32_t> order;                  // cache eviction order (oldest first)
+        uint32_t milliTokens = kPartyBurst * 1000;   // token bucket: kPartyRate/s, burst kPartyBurst
+        uint64_t refillMs = 0;
+    };
+    std::unordered_map<uint32_t, PartyPeer> partyPeers;
+
+    // The effects of one PartyCore call, fanned out after the requester's PartyResult.
+    struct PartyEffects
+    {
+        mmo::core::party::Outcome out;
+        PartySnapshotReason reason = PartySnapshotReason::MembershipChanged;
+        uint32_t subjectAlias = 0;
+        int64_t exclude = 0;          // character that gets nothing (offline / leaving the map)
+        bool offline = false;
+        std::map<mmo::core::party::PartyId, std::vector<int64_t>> pre;   // parties' members before the op
+        std::map<uint32_t, mmo::core::party::PendingInvite> preInvites;  // all invites before the op, by id
+        uint32_t actedInvite = 0;     // Respond: the invite acted on
+        PartyInviteCloseReason actedReason = PartyInviteCloseReason::Invalidated;
+        uint32_t syncTo = 0;          // Sync: session that gets a Sync snapshot
+    };
+
+    static uint8_t PartyWireResult(mmo::core::party::Result r)
+    {
+        using R = mmo::core::party::Result;
+        switch (r)
+        {
+        case R::Ok: return (uint8_t)PartyResultCode::Ok;
+        case R::InvalidId: return (uint8_t)PartyResultCode::InvalidTarget;
+        case R::SelfTarget: return (uint8_t)PartyResultCode::SelfTarget;
+        case R::NotLeader: return (uint8_t)PartyResultCode::NotLeader;
+        case R::NotMember: return (uint8_t)PartyResultCode::NotMember;
+        case R::TargetInParty: return (uint8_t)PartyResultCode::TargetInParty;
+        case R::PartyFull: return (uint8_t)PartyResultCode::PartyFull;
+        case R::InvitePending: return (uint8_t)PartyResultCode::InvitePending;
+        case R::NoInvite: return (uint8_t)PartyResultCode::NoInvite;
+        case R::Expired: return (uint8_t)PartyResultCode::Expired;
+        case R::InviteStale: return (uint8_t)PartyResultCode::InviteStale;
+        case R::CapReached: return (uint8_t)PartyResultCode::CapReached;
+        case R::IdsExhausted: return (uint8_t)PartyResultCode::IdsExhausted;
+        case R::InviteMismatch: return (uint8_t)PartyResultCode::InviteMismatch;
+        case R::AlreadyInParty: return (uint8_t)PartyResultCode::AlreadyInParty;
+        }
+        return (uint8_t)PartyResultCode::Unavailable;
+    }
+
+    // Session of an online character on this map (any capability), 0 if none. Portal-committed sessions left the map.
+    uint32_t PartyAliasOf(int64_t characterDbId)
+    {
+        uint32_t sid = 0;
+        if (characterDbId <= 0 || !FindOnlineCharacter(characterDbId, sid)) return 0;
+        return portalCommitted.count(sid) ? 0 : sid;
+    }
+    // Live, created, Party-v1-capable session still bound to `characterDbId` (re-checked before every send).
+    std::shared_ptr<NetworkSession> PartyRecipient(uint32_t sid, int64_t characterDbId)
+    {
+        if (sid == 0 || characterDbId <= 0 || portalCommitted.count(sid)) return nullptr;
+        auto peer = partyPeers.find(sid);
+        if (peer == partyPeers.end() || !peer->second.capable) return nullptr;
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid);
+        if (!p || !p->characterCreated || p->characterDbId != characterDbId) return nullptr;
+        auto s = NetworkManager::GetInstance().GetSession(sid);
+        return (s && s->IsLive()) ? s : nullptr;
+    }
+    void SendPartyTo(int64_t characterDbId, PacketType type, const void* body, size_t size)
+    {
+        if (auto s = PartyRecipient(PartyAliasOf(characterDbId), characterDbId)) SendPacket(s, type, body, size);
+    }
+    // alias -> characterDbId of a live, created, capable session on this map; 0 = InvalidTarget.
+    int64_t ResolvePartyAlias(uint32_t alias)
+    {
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(alias);
+        if (!p || !p->characterCreated || p->characterDbId <= 0) return 0;
+        return PartyRecipient(alias, p->characterDbId) ? p->characterDbId : 0;
+    }
+
+    S2C_PartySnapshot BuildPartySnapshot(mmo::core::party::PartyId pid, PartySnapshotReason reason, uint32_t subject)
+    {
+        S2C_PartySnapshot s{};
+        s.reason = (uint8_t)reason;
+        s.subjectAlias = reason == PartySnapshotReason::Sync ? 0 : subject;
+        if (pid == 0) return s;
+        uint8_t n = 0;
+        for (const int64_t c : parties.Members(pid))  // [0] = leader, then join order
+        {
+            const uint32_t sid = PartyAliasOf(c);
+            const PlayerEntity* p = sid ? PlayerManager::GetInstance().GetPlayer(sid) : nullptr;
+            if (!p || n >= PartyRules::MaxMembers) continue;
+            s.members[n].alias = sid;
+            mmo::platform::CopyStr(s.members[n].name, p->name);
+            n++;
+        }
+        if (n == 0) return S2C_PartySnapshot{ 0, 0, 0, (uint8_t)reason, s.subjectAlias, {} };
+        s.partyId = pid;
+        s.leaderAlias = s.members[0].alias;
+        s.memberCount = n;
+        return s;
+    }
+
+    void SendPartyInviteTo(const mmo::core::party::PendingInvite& v, int64_t nowMs)
+    {
+        if (nowMs >= v.expiresAtMs) return;
+        const uint32_t inviterSid = PartyAliasOf(v.inviter);
+        const PlayerEntity* inviter = inviterSid ? PlayerManager::GetInstance().GetPlayer(inviterSid) : nullptr;
+        if (!inviter) return;
+        S2C_PartyInvite pkt{};
+        pkt.inviteId = v.inviteId;
+        pkt.inviterAlias = inviterSid;
+        mmo::platform::CopyStr(pkt.inviterName, inviter->name);
+        pkt.partyId = v.party;
+        pkt.expiresInMs = (uint32_t)(std::min)(v.expiresAtMs - nowMs, partyInviteTtlMs);
+        if (PartyRules::Valid(pkt, (uint32_t)partyInviteTtlMs)) SendPartyTo(v.target, PacketType::S2C_PartyInvite, &pkt, sizeof(pkt));
+    }
+
+    void SendPartyInviteClosed(const mmo::core::party::PendingInvite& v, PartyInviteCloseReason reason, int64_t exclude)
+    {
+        const S2C_PartyInviteClosed pkt{ v.inviteId, (uint8_t)reason };
+        if (v.inviter != exclude) SendPartyTo(v.inviter, PacketType::S2C_PartyInviteClosed, &pkt, sizeof(pkt));
+        if (v.target != exclude) SendPartyTo(v.target, PacketType::S2C_PartyInviteClosed, &pkt, sizeof(pkt));
+    }
+
+    void CapturePartyPre(PartyEffects& fx, mmo::core::party::PartyId pid)
+    {
+        if (pid != 0 && !fx.pre.count(pid)) fx.pre[pid] = parties.Members(pid);
+    }
+    void CapturePartyInvites(PartyEffects& fx)
+    {
+        for (const auto& kv : parties.Invites()) fx.preInvites[kv.second.inviteId] = kv.second;
+    }
+
+    // ---- Party vitals (PartyVitalsCore.h, docs/design/party-vitals-proposal.md R1..R5; S2C 1046, Party v2) ----
+    // Membership mirrors PartyCore through PartyVitalsMembership (every op outcome, PartyOffline included): OnJoined /
+    // OnLeft exactly once per real change. HP/MaxHP are observed by a once-per-tick scan of the tracked members.
+    // Collect output goes to a per-RECIPIENT dirty map (subject -> latest vitals, <= MaxMembers, newest wins) kept
+    // across ticks; a recipient's dirty subjects are released together as ONE delta only when now - lastDeltaMs >=
+    // minIntervalMs (the core's limit is per subject: 7 staggered subjects could reach ~28 deltas/s per recipient).
+    // Every PartySnapshot to a v2 recipient (empty one included) makes a Full due: released once per tick after the
+    // final Snapshot, built from current values (never from the core's FullSync, so a retry never touches the core),
+    // exempt from the budget, clearing the dirty map and restarting the delta timer. Only v2 sessions get 1046; every
+    // packet passes PartyRules::Valid or is dropped and counted. Shield: always unavailable (0/0, bit 0 clear).
+    mmo::core::partyvitals::PartyVitalsCore partyVitals;
+    struct PendingPartyVitals
+    {
+        mmo::core::party::PartyId party = 0;
+        bool full = false;  // true: `slots` is every current member in Snapshot order (empty: partyId 0 Full)
+        std::vector<std::pair<int64_t, mmo::core::partyvitals::Vitals>> slots;  // (subject, vitals), <= MaxMembers
+        S2C_PartyMemberVitals pkt{};  // the body that was sent
+    };
+    std::map<int64_t, PendingPartyVitals> partyVitalsReleased;  // recipient -> this tick's single 1046 (cleared per tick)
+    struct PartyVitalsRecipient
+    {
+        mmo::core::party::PartyId party = 0;  // 0: only an empty Full is due
+        std::map<int64_t, mmo::core::partyvitals::Vitals> dirty;  // subject -> latest unsent value, <= MaxMembers
+        bool fullDue = false;     // a PartySnapshot was sent: a Full (current values) must precede any delta
+        bool everDelta = false;
+        int64_t lastDeltaMs = 0;  // last delta or Full released to this recipient
+    };
+    // v2 recipients only: tracked members, plus partyless ones awaiting their empty Full (erased once it is sent).
+    std::map<int64_t, PartyVitalsRecipient> partyVitalsRecipients;
+    struct PartyVitalsStats { uint64_t fullSkippedInvalid = 0, deltaSkippedInvalid = 0, staleDropped = 0, encodeRejected = 0, sent = 0; } partyVitalsStats;
+
+    // Current authoritative HP/MaxHP of an online character on this map; hpMax 0 = unavailable / invalid.
+    mmo::core::partyvitals::Vitals PartyVitalsOf(int64_t characterDbId)
+    {
+        mmo::core::partyvitals::Vitals v;
+        const uint32_t sid = PartyAliasOf(characterDbId);
+        const PlayerEntity* p = sid ? PlayerManager::GetInstance().GetPlayer(sid) : nullptr;
+        if (!p || p->vitals.maxHp <= 0) return v;
+        v.hpMax = (uint32_t)p->vitals.maxHp;
+        v.hp = (uint32_t)(std::min)((std::max)(p->vitals.hp, 0), p->vitals.maxHp);
+        return v;
+    }
+    // Live, created session of `c` on this map that negotiated Party v2; null otherwise (re-checked before a send).
+    std::shared_ptr<NetworkSession> PartyVitalsV2(int64_t c)
+    {
+        const uint32_t sid = PartyAliasOf(c);
+        auto s = PartyRecipient(sid, c);
+        if (!s) return nullptr;
+        auto it = partyPeers.find(sid);
+        return (it != partyPeers.end() && it->second.version == PartyRules::Version) ? s : nullptr;
+    }
+
+    // Mirrors one PartyCore outcome into PartyVitalsCore (events in order; Disbanded frees every former member).
+    void PartyVitalsMembership(const PartyEffects& fx, int64_t nowMs)
+    {
+        using EK = mmo::core::party::EventKind;
+        for (const auto& e : fx.out.events)
+        {
+            switch (e.kind)
+            {
+            case EK::Joined: partyVitals.OnJoined(e.who, e.party, PartyVitalsOf(e.who), nowMs); break;
+            case EK::Left:
+            case EK::Kicked: partyVitals.OnLeft(e.who); break;
+            case EK::Disbanded:
+                if (auto it = fx.pre.find(e.party); it != fx.pre.end())
+                    for (const int64_t c : it->second)
+                        if (const auto* m = partyVitals.Find(c); m && m->party == e.party) partyVitals.OnLeft(c);
+                break;
+            case EK::LeaderChanged: break;  // Delegate: membership unchanged, tracking kept
+            }
+        }
+        if (!fx.out.events.empty()) PartyVitalsPruneRecipients();
+    }
+    // Every PartySnapshot sent to `c` (snapParty = its partyId; 0 = empty): a v2 recipient gets a Full due (empty
+    // Full for an empty Snapshot), released once after the tick's final Snapshot. Non-v2: no vitals state.
+    void PartyVitalsSnapshotSent(int64_t c, mmo::core::party::PartyId snapParty)
+    {
+        if (c <= 0) return;
+        if (!PartyVitalsV2(c) || (snapParty != 0 && !partyVitals.Find(c))) { partyVitalsRecipients.erase(c); return; }
+        auto& st = partyVitalsRecipients[c];
+        if (st.party != snapParty) { st = PartyVitalsRecipient{}; st.party = snapParty; }
+        st.fullDue = true;
+        st.dirty.clear();  // the Full carries current values
+    }
+    // Recipient state follows membership: a recipient out of its party loses everything (an empty Full follows its
+    // empty Snapshot); dirty values about subjects that are no longer co-members are dropped.
+    void PartyVitalsPruneRecipients()
+    {
+        for (auto it = partyVitalsRecipients.begin(); it != partyVitalsRecipients.end();)
+        {
+            auto& st = it->second;
+            if (st.party == 0)
+            {
+                if (parties.PartyOf(it->first) != 0) it = partyVitalsRecipients.erase(it);
+                else ++it;
+                continue;
+            }
+            const auto* m = partyVitals.Find(it->first);
+            if (!m || m->party != st.party || parties.PartyOf(it->first) != st.party) { it = partyVitalsRecipients.erase(it); continue; }
+            for (auto d = st.dirty.begin(); d != st.dirty.end();)
+                d = parties.IsMember(st.party, d->first) ? std::next(d) : st.dirty.erase(d);
+            ++it;
+        }
+    }
+    // Encodes `rel` (subjects -> current aliases), checks PartyRules::Valid, sends. False = nothing sent.
+    bool SendPartyVitals(const std::shared_ptr<NetworkSession>& s, int64_t r, PendingPartyVitals& rel)
+    {
+        S2C_PartyMemberVitals pkt{};
+        pkt.partyId = rel.party;
+        pkt.flags = rel.full ? PartyRules::VitalsFull : 0;
+        uint8_t n = 0;
+        for (const auto& sl : rel.slots)
+        {
+            if (n >= PartyRules::MaxMembers) return false;
+            auto& m = pkt.members[n++];
+            m.alias = PartyAliasOf(sl.first);
+            m.hp = (int32_t)(std::min)(sl.second.hp, (uint32_t)INT32_MAX);
+            m.hpMax = (int32_t)(std::min)(sl.second.hpMax, (uint32_t)INT32_MAX);
+            m.shield = m.shieldMax = 0;  // no authoritative Shield yet: ShieldAvailable clear
+            m.fields = 0;
+        }
+        pkt.count = n;
+        if (!PartyRules::Valid(pkt)) { partyVitalsStats.encodeRejected++; return false; }
+        SendPacket(s, PacketType::S2C_PartyMemberVitals, &pkt, sizeof(pkt));
+        partyVitalsStats.sent++;
+        rel.pkt = pkt;
+        partyVitalsReleased[r] = rel;
+        return true;
+    }
+
+    // Once per SimulationTick (after every hp change of the tick): Observe, Collect, due Fulls, budgeted deltas.
+    void PartyVitalsTick(int64_t nowMs)
+    {
+        namespace pv = mmo::core::partyvitals;
+        partyVitalsReleased.clear();  // only this tick's releases are held (the dirty maps persist)
+        if (partyVitals.TrackedCount() == 0 && partyVitalsRecipients.empty()) return;
+        for (const auto& kv : parties.Parties())
+            for (const int64_t c : kv.second)
+                if (partyVitals.Find(c)) partyVitals.Observe(c, PartyVitalsOf(c), nowMs);
+        // Collect drives the subject timers; its FullSync items are not used (Fulls follow every Snapshot).
+        const std::vector<pv::Update> ups = partyVitals.Collect(nowMs);
+        // Pass 1: due Fulls (exempt from the budget). A member without an alias or a valid hpMax -> nothing this
+        // tick, fullDue kept, counted (never a partial Full, R2).
+        for (auto it = partyVitalsRecipients.begin(); it != partyVitalsRecipients.end();)
+        {
+            const int64_t r = it->first;
+            auto& st = it->second;
+            if (!st.fullDue) { ++it; continue; }
+            auto s = PartyVitalsV2(r);
+            if (!s || parties.PartyOf(r) != st.party) { partyVitalsStats.staleDropped++; it = partyVitalsRecipients.erase(it); continue; }
+            PendingPartyVitals full;
+            full.party = st.party;
+            full.full = true;
+            bool ok = true;
+            if (st.party != 0)
+                for (const int64_t c : parties.Members(st.party))  // [0] = leader: Snapshot order
+                {
+                    const pv::Vitals v = PartyVitalsOf(c);
+                    if (v.hpMax == 0 || !PartyAliasOf(c) || full.slots.size() >= PartyRules::MaxMembers) { ok = false; break; }
+                    full.slots.emplace_back(c, v);
+                }
+            if (!ok) { partyVitalsStats.fullSkippedInvalid++; ++it; continue; }
+            if (!SendPartyVitals(s, r, full)) { ++it; continue; }  // counted; retried next tick
+            if (st.party == 0) { it = partyVitalsRecipients.erase(it); continue; }  // empty Full: no state left
+            st.fullDue = false;
+            st.dirty.clear();
+            st.everDelta = true;
+            st.lastDeltaMs = nowMs;  // no delta right after a Full
+            ++it;
+        }
+        // Pass 2: broadcasts -> every current v2 co-member's dirty map (newest value wins).
+        for (const auto& u : ups)
+        {
+            if (u.kind != pv::Kind::Broadcast) continue;
+            if (!parties.IsMember(u.party, u.subject)) { partyVitalsStats.staleDropped++; continue; }
+            if (u.vitals.hpMax == 0) { partyVitalsStats.deltaSkippedInvalid++; continue; }
+            for (const int64_t r : parties.Members(u.party))
+            {
+                if (!partyVitals.Find(r) || !PartyVitalsV2(r)) continue;
+                if (auto rel = partyVitalsReleased.find(r); rel != partyVitalsReleased.end() && rel->second.full) continue;
+                auto& st = partyVitalsRecipients[r];
+                if (st.party != u.party) { st = PartyVitalsRecipient{}; st.party = u.party; }
+                if (st.fullDue) continue;  // the Full will carry current values
+                if (st.dirty.count(u.subject) || st.dirty.size() < PartyRules::MaxMembers) st.dirty[u.subject] = u.vitals;
+            }
+        }
+        // Pass 3: release (R3 re-check at encode time) at most one delta per recipient per minIntervalMs.
+        const int64_t minMs = partyVitals.Cfg().minIntervalMs;
+        for (auto it = partyVitalsRecipients.begin(); it != partyVitalsRecipients.end();)
+        {
+            const int64_t r = it->first;
+            auto& st = it->second;
+            if (st.party == 0) { ++it; continue; }
+            if (!partyVitals.Find(r) || parties.PartyOf(r) != st.party) { it = partyVitalsRecipients.erase(it); continue; }
+            ++it;
+            if (st.fullDue || st.dirty.empty()) continue;  // no delta before the Full
+            if (st.everDelta && nowMs - st.lastDeltaMs < minMs) continue;
+            auto s = PartyVitalsV2(r);
+            if (!s) continue;
+            // The dirty map is a set of subject ids here: encode the CURRENT values (a sample from Collect may be
+            // stale). A subject without a valid hpMax stays dirty (retried under the same budget) and is counted.
+            PendingPartyVitals delta;
+            delta.party = st.party;
+            std::map<int64_t, pv::Vitals> keep;
+            for (const auto& d : st.dirty)
+            {
+                if (!parties.IsMember(st.party, d.first) || !PartyAliasOf(d.first)) { partyVitalsStats.staleDropped++; continue; }
+                const pv::Vitals cur = PartyVitalsOf(d.first);
+                if (cur.hpMax == 0) { partyVitalsStats.deltaSkippedInvalid++; keep.emplace(d.first, d.second); continue; }
+                delta.slots.emplace_back(d.first, cur);
+            }
+            st.dirty = std::move(keep);
+            if (delta.slots.empty() || !SendPartyVitals(s, r, delta)) continue;
+            st.everDelta = true;
+            st.lastDeltaMs = nowMs;
+        }
+    }
+
+    // Snapshots (one final per affected recipient), then InviteClosed for every invite the op removed.
+    void ApplyPartyEffects(const PartyEffects& fx, uint32_t newInvite, int64_t nowMs)
+    {
+        PartyVitalsMembership(fx, nowMs);
+        if (fx.syncTo)
+        {
+            const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(fx.syncTo);
+            const int64_t c = p ? p->characterDbId : 0;
+            if (auto s = PartyRecipient(fx.syncTo, c))
+            {
+                const auto snap = BuildPartySnapshot(parties.PartyOf(c), PartySnapshotReason::Sync, 0);
+                SendPacket(s, PacketType::S2C_PartySnapshot, &snap, sizeof(snap));
+                PartyVitalsSnapshotSent(c, snap.partyId);
+            }
+        }
+        if (!fx.out.events.empty())
+        {
+            std::set<int64_t> recipients;
+            std::set<mmo::core::party::PartyId> disbanded;
+            for (const auto& kv : fx.pre) recipients.insert(kv.second.begin(), kv.second.end());
+            for (const auto& e : fx.out.events)
+            {
+                if (e.who > 0) recipients.insert(e.who);
+                if (e.kind == mmo::core::party::EventKind::Disbanded) disbanded.insert(e.party);
+                for (const int64_t c : parties.Members(e.party)) recipients.insert(c);
+            }
+            for (const int64_t c : recipients)
+            {
+                if (c == fx.exclude) continue;
+                const auto pid = parties.PartyOf(c);
+                PartySnapshotReason reason = fx.reason;
+                if (pid == 0)
+                    for (const auto& kv : fx.pre)
+                        if (disbanded.count(kv.first) &&
+                            std::find(kv.second.begin(), kv.second.end(), c) != kv.second.end())
+                            reason = PartySnapshotReason::Disbanded;
+                const auto snap = BuildPartySnapshot(pid, reason, fx.subjectAlias);
+                if (auto s = PartyRecipient(PartyAliasOf(c), c))
+                {
+                    SendPacket(s, PacketType::S2C_PartySnapshot, &snap, sizeof(snap));
+                    PartyVitalsSnapshotSent(c, snap.partyId);
+                }
+            }
+        }
+        if (newInvite)
+            for (const auto& kv : parties.Invites())
+                if (kv.second.inviteId == newInvite) SendPartyInviteTo(kv.second, nowMs);
+        std::unordered_set<uint32_t> live;
+        for (const auto& kv : parties.Invites()) live.insert(kv.second.inviteId);
+        for (const auto& kv : fx.preInvites)
+        {
+            if (live.count(kv.first)) continue;
+            const auto& v = kv.second;
+            PartyInviteCloseReason r = PartyInviteCloseReason::Invalidated;
+            if (kv.first == fx.actedInvite) r = fx.actedReason;
+            else if (nowMs >= v.expiresAtMs) r = PartyInviteCloseReason::Expired;  // dropped after it had expired
+            else if (fx.offline && (v.inviter == fx.exclude || v.target == fx.exclude)) r = PartyInviteCloseReason::Offline;
+            SendPartyInviteClosed(v, r, fx.exclude);
+        }
+    }
+
+    // OnCharacterOffline at every leave-the-map hook; remaining members get a Snapshot (Left), invites are closed.
     void PartyOffline(int64_t characterDbId)
     {
-        if (characterDbId > 0) parties.OnCharacterOffline(characterDbId, (int64_t)mmo::platform::NowMs());
+        if (characterDbId <= 0) return;
+        const int64_t now = (int64_t)mmo::platform::NowMs();
+        PartyEffects fx;
+        fx.offline = true;
+        fx.exclude = characterDbId;
+        fx.reason = PartySnapshotReason::Left;
+        uint32_t sid = 0;
+        if (FindOnlineCharacter(characterDbId, sid)) fx.subjectAlias = sid;  // may already be portal-committed
+        CapturePartyPre(fx, parties.PartyOf(characterDbId));
+        CapturePartyInvites(fx);
+        fx.out = parties.OnCharacterOffline(characterDbId, now);
+        ApplyPartyEffects(fx, 0, now);
+    }
+
+    // Periodic (SimulationTick): server-side invite expiry -> InviteClosed Expired to inviter and invitee.
+    void PartyExpireTick(int64_t nowMs)
+    {
+        if (parties.InviteCount() == 0) return;
+        std::vector<mmo::core::party::PendingInvite> due;
+        for (const auto& kv : parties.Invites())
+            if (nowMs >= kv.second.expiresAtMs) due.push_back(kv.second);
+        if (due.empty()) return;
+        parties.PurgeExpired(nowMs);
+        for (const auto& v : due) SendPartyInviteClosed(v, PartyInviteCloseReason::Expired, 0);
+    }
+
+    void HandlePartyCapabilities(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        if (size != sizeof(C2S_PartyCapabilities)) return;
+        C2S_PartyCapabilities caps;
+        memcpy(&caps, data, sizeof(caps));
+        const PlayerEntity* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
+        if (!PartyRules::Valid(caps))
+        {
+            // Unknown version: one 400, nothing else; an already-negotiated session keeps all its state.
+            SendError(session, 400, "Unsupported party protocol version");
+            return;
+        }
+        if (!player || !player->characterCreated || player->characterDbId <= 0 || portalCommitted.count(session->sessionId)) return;
+        if (auto pe = partyPeers.find(session->sessionId);
+            pe != partyPeers.end() && pe->second.capable && pe->second.version == PartyRules::Version && caps.version != PartyRules::Version)
+        {
+            // No downgrade: a v2 session asking for v1 gets one 400 and keeps all its state (still v2).
+            SendError(session, 400, "Party protocol downgrade refused");
+            return;
+        }
+        auto ins = partyPeers.try_emplace(session->sessionId);
+        if (ins.second) ins.first->second.refillMs = mmo::platform::NowMs();
+        ins.first->second.capable = true;  // a repeated handshake resends the state and resets nothing
+        ins.first->second.version = caps.version;  // 1 -> 2 upgrade allowed
+        const int64_t c = player->characterDbId;
+        const S2C_PartyReady ready{ caps.version, PartyRules::MaxMembers, (uint32_t)partyInviteTtlMs };
+        SendPacket(session, PacketType::S2C_PartyReady, &ready, sizeof(ready));
+        const auto snap = BuildPartySnapshot(parties.PartyOf(c), PartySnapshotReason::Sync, 0);
+        SendPacket(session, PacketType::S2C_PartySnapshot, &snap, sizeof(snap));
+        PartyVitalsSnapshotSent(c, snap.partyId);  // repeated handshake / Sync: a fresh Full follows
+        if (const auto* inv = parties.InviteFor(c)) SendPartyInviteTo(*inv, (int64_t)mmo::platform::NowMs());
+    }
+
+    static uint32_t PartyRespondId(const C2S_PartyRespond& r) { return r.inviteId; }
+    template <typename T> static uint32_t PartyRespondId(const T&) { return 0; }
+
+    bool TakePartyToken(PartyPeer& peer, uint64_t now)
+    {
+        if (now > peer.refillMs)
+        {
+            const uint64_t add = (now - peer.refillMs) * kPartyRate;  // milli-tokens
+            peer.milliTokens = (uint32_t)(std::min)((uint64_t)kPartyBurst * 1000, peer.milliTokens + add);
+            peer.refillMs = now;
+        }
+        if (peer.milliTokens < 1000) return false;
+        peer.milliTokens -= 1000;
+        return true;
+    }
+
+    template <typename T>
+    void HandlePartyRequest(std::shared_ptr<NetworkSession> session, PacketType type, PartyOperation op, const char* data, size_t size)
+    {
+        static_assert(sizeof(T) <= 12, "party request body fits the cache");
+        if (size != sizeof(T)) return;
+        T req;
+        memcpy(&req, data, sizeof(req));
+        auto it = partyPeers.find(session->sessionId);
+        if (it == partyPeers.end() || !it->second.capable) return;  // not negotiated: no party packets at all
+        if (!PartyRules::Valid(req)) return;                         // malformed: no requestId to answer
+        PlayerEntity* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
+        if (!player || !player->characterCreated || player->characterDbId <= 0) return;
+        PartyPeer& peer = it->second;
+        const int64_t actor = player->characterDbId;
+        const uint32_t rid = req.requestId;
+        S2C_PartyResult res{ rid, (uint8_t)op, (uint8_t)PartyResultCode::Ok, 0, PartyRespondId(req) };
+        auto cached = peer.cache.find(rid);
+        if (cached != peer.cache.end())
+        {
+            if (cached->second.type == type && cached->second.size == sizeof(T) &&
+                memcmp(cached->second.body.data(), &req, sizeof(T)) == 0)
+                res = cached->second.result;  // exact resend: the original Result only
+            else
+            {
+                res.result = (uint8_t)PartyResultCode::RequestConflict;
+                res.partyId = parties.PartyOf(actor);
+            }
+            SendPacket(session, PacketType::S2C_PartyResult, &res, sizeof(res));
+            return;
+        }
+        if (rid <= peer.highWater)
+        {
+            res.result = (uint8_t)PartyResultCode::RequestExpired;
+            res.partyId = parties.PartyOf(actor);
+            SendPacket(session, PacketType::S2C_PartyResult, &res, sizeof(res));
+            return;
+        }
+        peer.highWater = rid;  // recorded before the op runs, refusals included
+        const uint64_t nowU = mmo::platform::NowMs();
+        const int64_t now = (int64_t)nowU;
+        PartyEffects fx;
+        uint32_t newInvite = 0;
+        if (!TakePartyToken(peer, nowU)) res.result = (uint8_t)PartyResultCode::RateLimited;
+        else RunPartyOp(session->sessionId, actor, req, res, fx, newInvite, now);
+        if (res.operation != (uint8_t)PartyOperation::Invite || res.result != (uint8_t)PartyResultCode::Ok)
+            res.inviteId = PartyRespondId(req);
+        else res.inviteId = newInvite;
+        res.partyId = parties.PartyOf(actor);
+        PartyPeer::Cached entry{ type, (uint8_t)sizeof(T), {}, res };
+        memcpy(entry.body.data(), &req, sizeof(T));
+        peer.cache[rid] = entry;
+        peer.order.push_back(rid);
+        while (peer.order.size() > kPartyCache) { peer.cache.erase(peer.order.front()); peer.order.pop_front(); }
+        SendPacket(session, PacketType::S2C_PartyResult, &res, sizeof(res));
+        ApplyPartyEffects(fx, newInvite, now);
+    }
+
+    // expectedPartyId mismatch -> PartyMismatch; alias that does not resolve -> InvalidTarget.
+    bool PartyExpectOk(int64_t actor, uint32_t expected, S2C_PartyResult& res)
+    {
+        if (expected == parties.PartyOf(actor)) return true;
+        res.result = (uint8_t)PartyResultCode::PartyMismatch;
+        return false;
+    }
+    bool PartyTargetOk(uint32_t alias, int64_t& target, S2C_PartyResult& res)
+    {
+        target = ResolvePartyAlias(alias);
+        if (target > 0) return true;
+        res.result = (uint8_t)PartyResultCode::InvalidTarget;
+        return false;
+    }
+
+    void RunPartyOp(uint32_t sid, int64_t actor, const C2S_PartyInvite& r, S2C_PartyResult& res, PartyEffects& fx, uint32_t& newInvite, int64_t now)
+    {
+        int64_t target = 0;
+        if (!PartyExpectOk(actor, r.expectedPartyId, res) || !PartyTargetOk(r.targetAlias, target, res)) return;
+        fx.subjectAlias = sid;
+        CapturePartyPre(fx, parties.PartyOf(actor));
+        CapturePartyPre(fx, parties.PartyOf(target));
+        CapturePartyInvites(fx);
+        fx.out = parties.Invite(actor, target, now);
+        res.result = PartyWireResult(fx.out.result);
+        if (fx.out.result == mmo::core::party::Result::Ok) newInvite = fx.out.inviteId;
+    }
+    void RunPartyOp(uint32_t sid, int64_t actor, const C2S_PartyRespond& r, S2C_PartyResult& res, PartyEffects& fx, uint32_t&, int64_t now)
+    {
+        fx.subjectAlias = sid;
+        CapturePartyPre(fx, parties.PartyOf(actor));
+        if (const auto* inv = parties.InviteFor(actor)) CapturePartyPre(fx, inv->party);
+        CapturePartyInvites(fx);
+        fx.out = r.accept ? parties.Accept(actor, r.inviteId, now) : parties.Decline(actor, r.inviteId, now);
+        fx.actedInvite = r.inviteId;
+        using R = mmo::core::party::Result;
+        fx.actedReason = fx.out.result == R::Ok ? (r.accept ? PartyInviteCloseReason::Accepted : PartyInviteCloseReason::Declined)
+            : fx.out.result == R::Expired ? PartyInviteCloseReason::Expired : PartyInviteCloseReason::Invalidated;
+        res.result = PartyWireResult(fx.out.result);
+    }
+    void RunPartyOp(uint32_t sid, int64_t actor, const C2S_PartyLeave& r, S2C_PartyResult& res, PartyEffects& fx, uint32_t&, int64_t)
+    {
+        if (!PartyExpectOk(actor, r.expectedPartyId, res)) return;
+        fx.reason = PartySnapshotReason::Left;
+        fx.subjectAlias = sid;
+        CapturePartyPre(fx, parties.PartyOf(actor));
+        CapturePartyInvites(fx);
+        fx.out = parties.Leave(actor);
+        res.result = PartyWireResult(fx.out.result);
+    }
+    void RunPartyOp(uint32_t, int64_t actor, const C2S_PartyKick& r, S2C_PartyResult& res, PartyEffects& fx, uint32_t&, int64_t)
+    {
+        int64_t target = 0;
+        if (!PartyExpectOk(actor, r.expectedPartyId, res) || !PartyTargetOk(r.targetAlias, target, res)) return;
+        fx.reason = PartySnapshotReason::Kicked;
+        fx.subjectAlias = r.targetAlias;
+        CapturePartyPre(fx, parties.PartyOf(actor));
+        CapturePartyInvites(fx);
+        fx.out = parties.Kick(actor, target);
+        res.result = PartyWireResult(fx.out.result);
+    }
+    void RunPartyOp(uint32_t sid, int64_t, const C2S_PartySync&, S2C_PartyResult& res, PartyEffects& fx, uint32_t&, int64_t)
+    {
+        res.result = (uint8_t)PartyResultCode::Ok;
+        fx.syncTo = sid;
+    }
+    void RunPartyOp(uint32_t sid, int64_t actor, const C2S_PartyCreate&, S2C_PartyResult& res, PartyEffects& fx, uint32_t&, int64_t)
+    {
+        fx.subjectAlias = sid;
+        CapturePartyInvites(fx);
+        fx.out = parties.Create(actor);
+        res.result = PartyWireResult(fx.out.result);
+    }
+    void RunPartyOp(uint32_t sid, int64_t actor, const C2S_PartyDelegate& r, S2C_PartyResult& res, PartyEffects& fx, uint32_t&, int64_t)
+    {
+        int64_t target = 0;
+        if (!PartyExpectOk(actor, r.expectedPartyId, res) || !PartyTargetOk(r.targetAlias, target, res)) return;
+        fx.subjectAlias = sid;
+        CapturePartyPre(fx, parties.PartyOf(actor));
+        CapturePartyInvites(fx);
+        fx.out = parties.Delegate(actor, target);
+        res.result = PartyWireResult(fx.out.result);
     }
     // Ground items in the AOI (all sessions, legacy and v1). itemAoi: ground items on the player cell grid. A session
     // gets an item's S2C_ItemDrop when the item is in its 3x3 cells (at the drop, at login, or when it walks in later:
@@ -708,6 +1377,30 @@ private:
             break;
         case PacketType::C2S_MotionCapabilities:
             HandleMotionCapabilities(session, payload, size);
+            break;
+        case PacketType::C2S_PartyCapabilities:
+            HandlePartyCapabilities(session, payload, size);
+            break;
+        case PacketType::C2S_PartyInvite:
+            HandlePartyRequest<C2S_PartyInvite>(session, type, PartyOperation::Invite, payload, size);
+            break;
+        case PacketType::C2S_PartyRespond:
+            HandlePartyRequest<C2S_PartyRespond>(session, type, PartyOperation::Respond, payload, size);
+            break;
+        case PacketType::C2S_PartyLeave:
+            HandlePartyRequest<C2S_PartyLeave>(session, type, PartyOperation::Leave, payload, size);
+            break;
+        case PacketType::C2S_PartyKick:
+            HandlePartyRequest<C2S_PartyKick>(session, type, PartyOperation::Kick, payload, size);
+            break;
+        case PacketType::C2S_PartySync:
+            HandlePartyRequest<C2S_PartySync>(session, type, PartyOperation::Sync, payload, size);
+            break;
+        case PacketType::C2S_PartyCreate:
+            HandlePartyRequest<C2S_PartyCreate>(session, type, PartyOperation::Create, payload, size);
+            break;
+        case PacketType::C2S_PartyDelegate:
+            HandlePartyRequest<C2S_PartyDelegate>(session, type, PartyOperation::Delegate, payload, size);
             break;
         case PacketType::C2S_MoveInput:
             HandleMoveInput(session, payload, size);
@@ -1267,6 +1960,7 @@ private:
                 itemViews.erase(sid);
                 ForgetMotion(sid);
                 ForgetPortalSession(sid);
+                partyPeers.erase(sid);
                 PartyOffline(p->characterDbId);
                 PlayerManager::GetInstance().RemovePlayer(sid);  // session already gone: just drop the player
             }
@@ -2614,6 +3308,27 @@ private:
         req.expReward = k.exp;
         req.goldReward = k.gold;
         for (const auto& d : k.drops) req.drops.push_back({ d.entityId, 1, d.itemId, d.count, d.x, d.y });  // position stored
+        // Loot windows: owner = the killer's permanent CharacterId; eligible = its party members right now
+        // (Members order, leader first; the killer alone if partyless). Captured once here, stored with the drops,
+        // immutable afterwards: a later joiner is never eligible. The Map-local PartyId is NOT stored (reused after
+        // a restart). The store stamps the deadlines with its own clock.
+        if (!k.drops.empty())
+        {
+            const auto pid = parties.PartyOf(k.killerCharacterId);
+            if (pid != 0) req.lootEligible = parties.Members(pid);
+            if (std::find(req.lootEligible.begin(), req.lootEligible.end(), k.killerCharacterId) == req.lootEligible.end())
+                req.lootEligible.push_back(k.killerCharacterId);
+            if (req.lootEligible.size() > mmo::store::kMaxLootEligible)
+            {
+                // Never expected (party cap 7): keep the killer and the first members, the killer first.
+                std::vector<int64_t> cut{ k.killerCharacterId };
+                for (const int64_t c : req.lootEligible)
+                    if (c != k.killerCharacterId && cut.size() < mmo::store::kMaxLootEligible) cut.push_back(c);
+                req.lootEligible.swap(cut);
+            }
+            req.lootOwnerMs = lootOwnerMs;
+            req.lootPublicMs = lootPublicMs;
+        }
         req.finalState = w::EncodeMonsterState({ (uint32_t)monster.type, monster.x, monster.y, 0 });
         req.eventPayload = "kill monster=" + std::to_string(k.entityId) + " gen=" + std::to_string(k.generation) +
             " by=" + std::to_string(k.killerCharacterId);
@@ -5802,6 +6517,7 @@ private:
     {
         EndSocialSession(session->sessionId);  // ForgetRecipient with this session's token
         ForgetMotion(session->sessionId);
+        partyPeers.erase(session->sessionId);  // Party v1 capability, request cache and limiter end with the session
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
         if (player)
         {

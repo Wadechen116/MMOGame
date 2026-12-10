@@ -102,7 +102,7 @@ int main()
                 auto r = c.Exec(q);
                 return (r.Ok() && r.Rows() > 0 && !r.IsNull(0, 0)) ? r.I(0, 0) : -1;
             };
-            CHECK(sql.scalar("SELECT version FROM mmo_schema_version") == 12);
+            CHECK(sql.scalar("SELECT version FROM mmo_schema_version") == 13);
             regtest::RunCases(*RA, *RB, *WA, *WB, sql);
             LockInterleavings(*RA, *WA, c);
         }

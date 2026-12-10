@@ -1,5 +1,34 @@
 # 驗證紀錄
 
+## 2026-12-10 GroundOwner schema13與Authority純模組獨立驗收
+
+- Claude040交23檔freeze後，獨立審查／Windows／Linux驗收啟動。初始Windows全build成功，SQLite／Core16/16 PASS88.06s。
+- SQLite trigger故障注入發現沿用CAS分支將SQL錯誤回AlreadyTaken，Core當Gone隱藏仍ground物品。Claude044四檔修正Step失敗回Io、changes0才AlreadyTaken，新增SQLite／PG regression。最終23檔freeze測後全符；原故障獨立複驗確認Io保留物品／序號／背包，解除trigger後同request重試及重播只取得一件。
+- P2後Windows增量全build成功，受影響SQLite／Core5/5 PASS40.76s；獨立PG12/12 PASS82.96s、0skip（pg_world503checks）。Linux fresh GCC15.2 C/CXX ASan／UBSan89/89 PASS195.34s、0skip，明確不含PG。初始與最終階段分開記錄，不相加為同次最新全專案回歸。
+- 新`tests/loot_process_smoke.py`用自有SQLite／動態port、既有deterministic item1 fixture，真TCP12checks PASS2.359s。驗合法移動／擊殺、三observer同一death/drop、永久CharacterId owner、不可變kill-time eligible、正式30／60秒DB窗口、late join不變、兩次NotLootEligible409、owner唯一consume與重播不多發。初跑fixture錯把HP checkpoint清零而恢復滿血；修為generation-matched 1HP checkpoint及觀測spawn ID，無產品修改／預插kill/drop／縮窗口。初失敗log保留。
+- 彙整`build-reports/ground-owner-20261210-acceptance-status.json`，狀態accepted_ground_owner；細節為同前綴windows／linux／fixed-review／tcp報告。root060已交Claude接受並解除freeze及Authority merge hold；後續整合另立快照。Claude046確認PG55432停止且0postgres.exe，55442與firewall未動；本批server-only，Vitals客戶端包維持。
+- 純PartyAuthority原5976400另找出空session cache保留過久及Invite極值時間溢位，退修後immutable c9b76d9獨立Linux strict ASan／UBSan1,560,050 checks、overflow11與review76 checks全通過；Windows隔離MSVC /W4 /WX suite1/1 PASS16.32s。`authority-20261210-acceptance-status.json`標accepted_pure_module，未驗DB／RPC／lease／跨Map整合，不等同跨Map功能交付。
+
+## 2026-12-10 Party v2 HP同步與面板交付
+
+- Shared1046固定153B／每member21B，版本1／2顯式協商，無400回退、禁止2→1降級；v1不得收1046。GCC strict ASan／UBSan rules **21,141 checks**、stream **18,990 checks**通過；Windows三項pure **3/3 PASS1.97s**。
+- Claude030交CORE READY後，本方重建最新Windows Debug並獨立跑 **7/7 PASS22.91s**：vitals接線7,980／wire911／combat327／motion1,041／portal80／vitals pure55／loot pure120，零失敗。Claude另回報WSL ASan／UBSan81/81，並非本方重跑Linux全套。
+- 真TCP v1八階段 **PASS7.76s**，包括重送／七人／權限／交接且零1046。真雙Qt v2驗CurrentSnapshot→Full、自己與對方HP／MaxHP、ShieldUnavailable、離隊清理與多Snapshot合併；完整freshTLS Qt **10/10 PASS74.08s，0skip**。JUnit baseline27／TLS32／portal18／portalUI3／party29／realprocess3均零failure/error/skip。
+- 87個受驗runtime／test來源在上述完整驗收前後相同。隨後僅`GameWindow.cpp`兩行Party表格欄寬修正，避免Not provided裁切；另建主程式／party target，targetedparty **1/1 PASS12.06s**，最終新包v2／顯式v1主程式cleanPATH smoke皆通過。v2實建單人隊／Full，HP100/100=local、ShieldUnavailable，motion／action／chat／heartbeat與logout後各DB1帳號1角色通過。最終PNG已看；此布局修正與先前全套快照差異明記manifest。
+- Full由每次Snapshot標FullDue（含空Full），retry不重做OnJoined；recipient dirty最多7人並跨tick保留到250ms可發時讀最新權威值，Full優先。相關rate／invalid／death／retry案例為in-process server harness；真Qt流程不冒稱實測所有damage delta故障。
+- 正式ZIP已更新v2，舊v1 `MMOGameQtClient-Windows-before-vitals-20261210.zip`保留；11runtime hashes、14file ZIP integrity通過，無私鑰。證據 `build-reports/vitals-20261210-final-manifest.json` 與同前綴logs／source snapshots。freshTLS owned scratch正常移除。
+- 跨Map草案已共識但未實作；LootCore純模組不代表拾取或金錢分配已接。沒有新PG／cross-PC／HA或人工遊玩驗收，PG保持stopped。AppData最終盤點候選0、刪除0files／0bytes，見`appdata-cleanup-vitals-20261210.json`。
+
+## 2026-12-10 同 Map 七人隊伍整合交付
+
+- 補建昨日舊 Qt framing binary，Windows `client_packet_stream_integrity` **1/1 PASS 3.16s**。
+- Party unknown-version ingress／client Encode 分離後，GCC strict ASan／UBSan rules **3,075 checks PASS**、packet stream **18,990 checks PASS**；Windows network／rules／framing **3/3 PASS 7.67s**。
+- Qt 邀請 timer 改 PreciseTimer＋deadline 重排，early-wakeup 回歸已加入；獨立 party **1/1 PASS 7.06s**。隨後 fresh TLS 全套 **9 PASS、1 SKIP、0 FAIL，58.40s**；唯一 skip 是尚未設定 server 的 `qt_client_party_process`。Qt JUnit baseline27／TLS32／portal18／portalUI3／party8 均零 failure／error／skip。
+- Claude013 CORE READY 後，本方重建 `build-asio-win`；native Core六項 **6/6 PASS12.60s**，wire911／combat327／motion1041／portal80／party276／vitals55均零失敗。真 TCP 八階段 **PASS6.27s**，包含能力隔離、版本拒絕後保留連線、精確重送、七人／第八拒絕、權限／stale party、Delegate／Kick／聊天隔離、單人隊與登出／斷線交接。
+- 真 Qt 雙 session fixture 修正測試角色名16字元超限後，獨立 **1/1 PASS2.20s**；保留登入／流程斷言，新增持久JUnit與防止skip假綠。最後 freshTLS 完整 **10/10 PASS53.88s，零skip**；六份JUnit含realprocess3cases全部零failure/error/skip。80來源在最終測試前後雜湊相同，八檔Core freeze亦未變。
+- 新版正式包以乾淨PATH跑主程式smoke，motion／action／chat／heartbeat與logout後SQLite恰1帳號1角色通過，PNG已檢查。不是人工GUI遊玩、跨Map party、PG／HA或效能驗收；PartyVitalsCore仍未wire，Shield權威狀態／隊伍分配尚未實作。
+- 首次Qt fixture角色名失敗與最後全套第一次exit143中斷的紀錄均保留，不算通過；完整成功log為 `build-reports/party-20261210-final-ten-complete-ctest.log`，最終證據 `party-20261210-final-manifest.json`。正式 `MMOGameQtClient-Windows.zip` 已更新，舊包 `MMOGameQtClient-Windows-before-party-20261210.zip` 保留；11runtime hashes／ZIP14files integrity通過，沒有私鑰。freshTLS scratch已清。
+
 ## 2026-12-09 關機保存：隊伍 wire／Qt 初版
 
 - Shared Party v1：C2S35..42／S2C1041..1045，Snapshot266B；GCC strict ASan/UBSan3072checks PASS，Windows party_rules_integrity1/1 PASS2.27s。

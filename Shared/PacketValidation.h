@@ -125,7 +125,9 @@ namespace PacketValidation
             return Terminated(Read<C2S_GuildCreate>(payload).guildName);
         case PacketType::C2S_SocialCapabilities:
             return SocialPlayerRules::Valid(Read<C2S_SocialCapabilities>(payload));
-        case PacketType::C2S_PartyCapabilities: return PartyRules::Valid(Read<C2S_PartyCapabilities>(payload));
+        // Unsupported versions are well-framed negotiation requests. The
+        // session handler returns Error 400 without closing the connection.
+        case PacketType::C2S_PartyCapabilities: return true;
         case PacketType::C2S_PartyInvite: return PartyRules::Valid(Read<C2S_PartyInvite>(payload));
         case PacketType::C2S_PartyRespond: return PartyRules::Valid(Read<C2S_PartyRespond>(payload));
         case PacketType::C2S_PartyLeave: return PartyRules::Valid(Read<C2S_PartyLeave>(payload));

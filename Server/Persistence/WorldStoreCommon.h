@@ -103,8 +103,38 @@ inline WErr KillFp(const Fence& f, const KillRequest& k, std::string& out)
             fp.U64(bx).U64(by);
         }
     }
+    // Loot set (schema v13): part of the fingerprint only when present, so every pre-v13 request (no loot set)
+    // keeps its exact fingerprint. Validation: see KillRequest::lootEligible.
+    if (!k.lootEligible.empty()) {
+        if (k.lootEligible.size() > kMaxLootEligible || k.lootOwnerMs < 0 || k.lootOwnerMs > k.lootPublicMs ||
+            k.lootPublicMs > kMaxLootWindowMs)
+            return WErr::InvalidInput;
+        bool hasKiller = false;
+        for (size_t i = 0; i < k.lootEligible.size(); i++) {
+            const int64_t c = k.lootEligible[i];
+            if (c <= 0) return WErr::InvalidInput;
+            for (size_t j = 0; j < i; j++)
+                if (k.lootEligible[j] == c) return WErr::InvalidInput;
+            hasKiller = hasKiller || c == k.killerCharacterId;
+        }
+        if (!hasKiller) return WErr::InvalidInput;
+        fp.U64(0x544f4f4cull);  // "LOOT"
+        fp.I64(k.lootOwnerMs).I64(k.lootPublicMs).U64(k.lootEligible.size());
+        for (const int64_t c : k.lootEligible) fp.I64(c);
+    } else if (k.lootOwnerMs != 0 || k.lootPublicMs != 0) {
+        return WErr::InvalidInput;  // windows without a loot set
+    }
     out = std::move(fp.b);
     return WErr::Ok;
+}
+
+// Loot window decision of CommitPickup (schema v13). owner 0 = public item (pre-v13 row or a kill without a loot
+// set). Windows only ever open as time passes, so a decision taken at an earlier clock reading of the same
+// transaction is conservative. `eligible`: picker is in the item's captured eligible set.
+inline bool LootAllows(int64_t owner, int64_t ownerUntilMs, int64_t publicAtMs, bool eligible, int64_t picker, int64_t nowMs)
+{
+    if (owner == 0 || picker == owner || nowMs >= publicAtMs) return true;
+    return nowMs >= ownerUntilMs && eligible;
 }
 
 inline WErr PickupFp(const Fence& f, const PickupRequest& p, std::string& out)

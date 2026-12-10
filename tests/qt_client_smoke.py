@@ -63,11 +63,15 @@ def main():
     parser.add_argument("--client", type=Path, required=True)
     parser.add_argument("--render", type=Path, required=True)
     parser.add_argument("--require-motion", action="store_true")
+    parser.add_argument("--require-party-vitals", action="store_true")
+    parser.add_argument("--party-version", type=int, choices=(1, 2), default=2)
     parser.add_argument("--adaptive-interpolation", action="store_true")
     parser.add_argument("--relay-rtt-ms", type=float, default=0,
                         help="optional ordered byte-stream delay model; excludes packet loss")
     parser.add_argument("--relay-jitter-ms", type=float, default=0)
     args = parser.parse_args()
+    if args.require_party_vitals and args.party_version != 2:
+        parser.error("party vitals requires version 2")
     import math
     if any(not math.isfinite(value) or value < 0 for value in (args.relay_rtt_ms, args.relay_jitter_ms)):
         parser.error("relay delays must be finite and nonnegative")
@@ -116,7 +120,8 @@ def main():
                 result = subprocess.run(
                     [str(client_path), "--smoke", "--register", "--host", "127.0.0.1", "--port", str(endpoint),
                      "--account", "qt_smoke_account", "--character", "QtHero", "--password-env", "MMO_QT_SMOKE_PASSWORD",
-                     "--timeout-ms", "20000", "--render", str(render)] + (["--require-motion"] if args.require_motion else [])
+                     "--timeout-ms", "20000", "--render", str(render), "--party-version", str(args.party_version)] + (["--require-motion"] if args.require_motion else [])
+                    + (["--require-party-vitals"] if args.require_party_vitals else [])
                     + (["--adaptive-interpolation"] if args.adaptive_interpolation else []),
                     env=environment, cwd=directory, capture_output=True, text=True, timeout=30)
             # Only the client's deliberately sanitized summary is surfaced.
@@ -127,6 +132,15 @@ def main():
                 raise RuntimeError("Qt real-server smoke failed (client exit %s)" % result.returncode)
             if args.require_motion and not (reports[-1].get("motionReady") and reports[-1].get("motionAcks",0) and reports[-1].get("motionSnapshots",0) and reports[-1].get("actionResults",0)):
                 raise AssertionError("required authoritative motion exchange missing")
+            if args.require_party_vitals:
+                report = reports[-1]
+                if not (report.get("partyVersion") == 2 and report.get("partyVitalsReady") is True and
+                        report.get("partyMembers") == 1 and type(report.get("partySelfHp")) is int and
+                        type(report.get("partySelfHpMax")) is int and
+                        0 < report["partySelfHp"] <= report["partySelfHpMax"] and
+                        report["partySelfHp"] == report.get("localHp") and
+                        report.get("partySelfShieldAvailable") is False):
+                    raise AssertionError("required authoritative party HP exchange missing")
             if args.adaptive_interpolation and (reports[-1].get("adaptiveInterpolation") is not True or
                     reports[-1].get("interpolationCadenceKnown") is not True or
                     type(reports[-1].get("interpolationDelayMs")) is not int or

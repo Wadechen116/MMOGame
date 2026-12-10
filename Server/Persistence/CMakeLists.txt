@@ -44,6 +44,10 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   add_executable(world_store_tests ${MMO_ROOT}/tests/persistence/world_store_tests.cpp)
   target_link_libraries(world_store_tests PRIVATE mmo_persistence mmo_sqlite)
   add_test(NAME world_store_tests COMMAND world_store_tests ${CMAKE_CURRENT_BINARY_DIR})
+  # Loot windows (schema v13) of CommitKill/CommitPickup; the same cases run against PG in pg_world_store_tests.
+  add_executable(world_loot_tests ${MMO_ROOT}/tests/persistence/world_loot_tests.cpp)
+  target_link_libraries(world_loot_tests PRIVATE mmo_persistence mmo_sqlite)
+  add_test(NAME world_loot_tests COMMAND world_loot_tests ${CMAKE_CURRENT_BINARY_DIR})
 endif()
 
 # PostgreSQL backend: built when libpq is available (Windows: portable bundle in third_party/pgsql).

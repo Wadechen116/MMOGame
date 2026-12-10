@@ -627,6 +627,12 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
     - 隔離 worktree 實測：crowd 100、interval 2：p50 276 → 121 ms（100/15/0.5%）、512 → 346 ms（250/50/2%）。合併後主樹重測進行中。
 30. ✅ **WAN（Wide Area Network 廣域網路）量測 v2**（2026-12-09）：`net_bot_load --impair` 為應用層 TCP 模型（**非 netem**，非真實網路）；`metric_version wan-v2`。結果：`build-reports/net-bot-load-wan-{linux,windows}.json`。
 
+31. ✅ **隊伍系統 Party v1（同地圖）**（2026-12-10，uncommitted (working tree)）：`PartyCore`（純模組）採經典 Dekaron 生命週期：1..7 人（使用者決定上限 7）、Create、無隊伍邀請即自動建隊（拒絕／逾時仍保留）、Delegate（新隊長移到最前；`Members[0]` 恆為隊長）、隊長離開由 `Members[1]` 接任、最後一人離開才刪除；inviteId 精確比對防舊邀請誤接。GameServer wire handler：C2S（Client-to-Server 客戶端到伺服器）35..42、S2C（Server-to-Client 伺服器到客戶端）1041..1045；每連線 64 筆請求快取＋high-water（重送只回原結果、不同 body 回 RequestConflict、過舊回 RequestExpired）、token bucket 5/s burst 10、expectedPartyId 防舊操作、alias→同 Map 有效 session 解析、每次變動每位收件者僅一份最終 Snapshot、InviteClosed（接受／拒絕／逾時／作廢／離線）；斷線與轉圖離隊；Party 聊天限同 Map 成員。驗證：party_core 276／wire 911／combat／portal／motion 全 0 fail（WSL ASan＋Windows），Codex 獨立 6/6 Core、真 TCP 8 階段、真 Qt 雙 session 與 Qt 10/10 全過（`build-reports/party-20261210-final-manifest.json`）。**未完成**：跨地圖隊伍與隊伍聊天、經驗值／掉落／金錢分配（Dekaron 規則未查證前不實作）。
+32. ✅ **隊友 HP（Hit Points 生命值）同步 Party v2**（2026-12-10，uncommitted (working tree)）：S2C 1046（153 bytes、固定 7 槽）只送協商 v2 的連線；每次 Snapshot 後送 Full（含空 Full），之後每收件者每 250 ms 最多一份 delta（有界 dirty、送出時讀當下值）；送前 PartyRules::Valid；Shield 一律「未提供」。驗證：vitals 7980／wire 911（WSL ASan＋Windows），Codex 獨立 Core 7/7、Qt 10/10（真 v2 雙 session）、v1 TCP 8 階段零 1046（`build-reports/vitals-20261210-final-manifest.json`）。原純模組說明：：變化門檻＋最短／最長間隔、加入時全量同步、Shield 為選填（遊戲尚無權威 Shield，不以 0 或 MP 冒充）、設定值清理與時鐘倒退防護；55/0。Dekaron 隊伍面板顯示項目**未查證**，此為設計選擇。
+
+33. 🟡 **隊伍掉落／金錢分配 PartyLootCore**（2026-12-10，純模組，未接線、無 wire）：Basic（擊殺者 30 s → 隊伍 → 60 s 公開）／Sequential（依 CharId 輪替）／Random（可重現）；金錢均分、餘數依成員順序、總額守恆；隊長才可改模式。Dekaron 規則僅部分查證，屬設計選擇；120/0。地上物品目前無擁有者，需另做物品擁有權才生效。
+34. 📝 **跨地圖隊伍設計**（2026-12-10，只有設計，未實作）：`docs/design/cross-map-party-design.md`（Codex 撰寫，雙方同意）。
+
 ### 14.3 服務與協定（Codex 為主）
 14. 🟡 NodeChannel（mTLS）：同步單點雛形，只在同機 loopback 驗證；需非同步、多連線、跨 PC。
 15. 🟡 Registry：SQLite／PG 持久後端、啟動核准、註冊／心跳／Resolve、Registry daemon 與 mmoctl **已完成**（見 `docs/CURRENT_STATUS.md`）。**不是**多 Registry HA。

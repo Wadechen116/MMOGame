@@ -1,6 +1,6 @@
 # 目前能力與剩餘工作
 
-更新：2026-12-09；核對 `HEAD` 與本機 `origin/main` 均為 `30567d8`。
+更新：2026-12-10；實際 `HEAD` 為 `6c7dad0`，本批隊伍整合仍在工作樹，未由 Codex 提交／推送。
 本頁整理目前狀態，不修改 `PROJECT_BLUEPRINT.md` 的歷史階段紀錄。
 各測試數字只對應其受驗快照；不能相加成目前提交的完整 server／PG／Qt 聯合驗收。
 
@@ -8,6 +8,10 @@
 
 | 能力 | 目前可確認內容 | 證據與範圍 |
 | --- | --- | --- |
+| 持久掉落物歸屬 | schema13永久角色owner、不可變kill-time eligible、DB絕對30／60秒窗口、pickup授權與唯一consume／fencing同交易；舊ownerless公開 | 獨立Linux ASan／UBSan89/89、Windows PG12/12、P2後SQLite5/5及真TCP12checks通過；分階段快照見`build-reports/ground-owner-20261210-acceptance-status.json`。修正並複驗SQLite CAS SQL錯誤映射；不含金錢分配或跨Map隊伍。 |
+| PartyAuthority純模組 | generation／membership與session epoch、grant與去重；修正空session cache保留及極值時間溢位 | immutable c9b76d9；Linux strict ASan／UBSan1,560,050 checks與獨立87checks、Windows strict suite1/1通過。僅純模組；DB／RPC／lease／跨Map仍待整合。 |
+| 同Map隊員HP | Party v2／1046完整與部分狀態、自己與其他成員HP／MaxHP、Snapshot清理、每收件者250ms delta限頻、有界合併、v1隔離；Shield明示未提供 | Qt完整10/10 PASS74.08s、Windows Core7/7 PASS22.91s（Vitals接線7,980 checks）、v1 TCP八階段PASS7.76s；後續僅欄寬修正，另以party29cases與最終打包v1／v2 smoke通過。`build-reports/vitals-20261210-final-manifest.json`。真雙Qt測Full／membership流程；delta／故障／rate採in-process server harness。 |
+| 同 Map 七人隊伍 | 可單人成隊、邀請／接受／拒絕、七人上限、踢人、手動轉讓、登出／斷線交接、最後離隊刪除、成員聊天、快取重送與能力協商 | 本方真 TCP 八階段 PASS6.27s；native Core6/6 PASS12.60s；Qt完整10/10 PASS53.88s（含真雙 GameSession，零skip）。`build-reports/party-20261210-final-manifest.json`。同 Map、SQLite／offscreen範圍；不含跨Map、分配或人工遊玩。 |
 | Registry 持久後端與服務程序 | SQLite／PG provider、啟動核准、註冊／心跳／Resolve、Registry daemon 與 mmoctl 已存在 | `Server/Services/RegistryBackendFactory.cpp`、`RegistryDaemon.cpp`、`tools/registry_main.cpp`；`VERIFICATION.md` 的 Registry／bootstrap 紀錄。不是多 Registry HA。 |
 | 可靠跨 Map 私訊／公會訊息 | SocialStore、常駐 Social、Map bridge／worker／main 注入、持久去重、重連重送及玩家 UI receipt 已接通 | `MapSocialWorker.cpp`、`StoreSocialBackend.cpp`、`Server/main.cpp`；`pg_social_map_process`、`pg_social_qt_process`，見 `VERIFICATION.md` 的 Map Social 節與 `build-reports/map-social-qt-windows-manifest.json`。同機實測。 |
 | Gateway 玩家 TLS／多 Map 選路／Qt 自動傳送門 | 玩家 TLS、mTLS 上游、RouteOpen、目的地 allowlist、一次性票據 Claim／Finalize、Qt 自動重連轉圖 | `build-reports/portal-integration-manifest.json`：真 Registry＋PG＋雙 Map＋TLS Gateway＋Qt 指定流程通過；不是任意斷流透明續接或 HA。 |
@@ -23,7 +27,7 @@
 | 2 | Windows＋WSL 完整 Registry／PG／Map 演練 | 腳本、分離的測試 CA、隔離 PG 55442、跨 OS NodeChannel 已準備；真服務註冊、同權威資料、程序重啟及 epoch 恢復尚待驗收。 |
 | 3 | 社交功能擴充與故障驗收 | 目前可靠玩家 wire 支援 scope 1 私訊、scope 2 公會；世界／隊伍路由及跨 OS 服務故障流程仍未完成。依據 `Shared/SocialPlayerRules.h` 與 `Shared/Protocol.h`，不可把全部 SocialService 列為未開始。 |
 | 4 | 規模化、故障恢復與完整發版回歸 | 角色／區域 lease、fencing、待機與當機接手已有單項證據；網路分割、跨區 replicas／ghost、完整 HA 與統一最新來源的完整回歸不能由這些結果推定。 |
-| 5 | 遊戲與客戶端完整度 | 隊伍、副本、公會邀請／踢人、碰撞／大地圖分塊仍有缺口；完整 session／transport 分離、GPU／RHI、人工遊玩驗收尚待完成。已有私訊與 Qt 技能鍵，不沿用舊清單的「全未實作」描述。 |
+| 5 | 遊戲與客戶端完整度 | 跨Map隊伍／HP、權威Shield、EXP／拾取分配、副本、公會邀請／踢人、碰撞／大地圖分塊仍有缺口；完整session／transport分離、GPU／RHI、人工遊玩尚待完成。同Map七人隊伍與HP已接通；掉落物owner／eligible與拾取授權已接持久層並驗收；輪流／隨機等分配模式、金錢分配及跨Map仍待接線。 |
 
 ## 尚未完整實作的後續階段
 

@@ -7,6 +7,7 @@
 #include "IWorldStore.h"
 #include "PgConn.h"
 
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -38,12 +39,16 @@ public:
     void SetRequireRegistration(bool on) { requireRegistration_ = on; }
     // FIXTURES ONLY (never set by StoreFactory / the live server): see WorldStore::AllowUnfencedActorsForTests.
     void AllowUnfencedActorsForTests(bool on) { allowUnfencedActors_ = on; }
+    // FIXTURES ONLY: see WorldStore::SetLootClockForTests (loot-window clock; leases keep the DB clock).
+    void SetLootClockForTests(std::function<int64_t()> clock) { lootClock_ = std::move(clock); }
 
 private:
     explicit PgWorldStore(std::unique_ptr<pg::Conn> c) : conn_(std::move(c)) {}
     std::unique_ptr<pg::Conn> conn_;
     bool requireRegistration_ = false;
     bool allowUnfencedActors_ = false;
+    std::function<int64_t()> lootClock_;
+    int64_t LootNow(int64_t dbNowMs) const { return lootClock_ ? lootClock_() : dbNowMs; }
 };
 
 // Creates/upgrades the PG schema (mirror of SQLite v1-v3). Idempotent; serialized by an advisory lock.

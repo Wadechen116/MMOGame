@@ -9,7 +9,10 @@
 // Syntax only. Membership, capability, target/session identity, request ordering
 // and authorization must still be checked against authoritative Core state.
 namespace PartyRules {
-inline constexpr uint16_t Version = 1;
+inline constexpr uint16_t LegacyVersion = 1;
+inline constexpr uint16_t Version = 2;
+inline constexpr uint8_t VitalsFull = 1;
+inline constexpr uint8_t ShieldAvailable = 1;
 inline constexpr uint8_t MaxMembers = 7;
 inline constexpr uint32_t MaxInviteTtlMs = 600000;
 
@@ -23,7 +26,8 @@ template<std::size_t N> inline bool Name(const char (&value)[N])
     return true;
 }
 
-inline bool Valid(const C2S_PartyCapabilities& p) { return p.version == Version; }
+inline bool SupportedVersion(uint16_t version) { return version == LegacyVersion || version == Version; }
+inline bool Valid(const C2S_PartyCapabilities& p) { return SupportedVersion(p.version); }
 inline bool Valid(const C2S_PartyInvite& p) { return p.requestId && p.targetAlias; }
 inline bool Valid(const C2S_PartyRespond& p) { return p.requestId && p.inviteId && p.accept <= 1; }
 inline bool Valid(const C2S_PartyLeave& p) { return p.requestId && p.expectedPartyId; }
@@ -34,7 +38,7 @@ inline bool Valid(const C2S_PartyDelegate& p) { return p.requestId && p.expected
 
 inline bool Valid(const S2C_PartyReady& p)
 {
-    return p.version == Version && p.maxMembers == MaxMembers &&
+    return SupportedVersion(p.version) && p.maxMembers == MaxMembers &&
         p.inviteTtlMs && p.inviteTtlMs <= MaxInviteTtlMs;
 }
 inline bool Valid(const S2C_PartyResult& p)
@@ -87,5 +91,31 @@ inline bool Valid(const S2C_PartySnapshot& p)
 inline bool Valid(const S2C_PartyInviteClosed& p)
 {
     return p.inviteId && p.reason <= uint8_t(PartyInviteCloseReason::Offline);
+}
+inline bool Valid(const PartyMemberVitals& p)
+{
+    if (!p.alias || p.hpMax <= 0 || p.hp < 0 || p.hp > p.hpMax || (p.fields & ~ShieldAvailable)) return false;
+    if (!(p.fields & ShieldAvailable)) return p.shield == 0 && p.shieldMax == 0;
+    return p.shieldMax > 0 && p.shield >= 0 && p.shield <= p.shieldMax;
+}
+inline bool Empty(const PartyMemberVitals& p)
+{
+    return !p.alias && !p.hp && !p.hpMax && !p.shield && !p.shieldMax && !p.fields;
+}
+inline bool Valid(const S2C_PartyMemberVitals& p)
+{
+    if ((p.flags & ~VitalsFull) || p.count > MaxMembers) return false;
+    if (!p.count) {
+        if (p.partyId || p.flags != VitalsFull) return false;
+    } else if (!p.partyId) return false;
+    for (std::size_t i = 0; i < MaxMembers; ++i) {
+        if (i >= p.count) {
+            if (!Empty(p.members[i])) return false;
+        } else {
+            if (!Valid(p.members[i])) return false;
+            for (std::size_t j = 0; j < i; ++j) if (p.members[i].alias == p.members[j].alias) return false;
+        }
+    }
+    return true;
 }
 } // namespace PartyRules

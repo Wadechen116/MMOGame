@@ -29,6 +29,7 @@ const char* ToString(WErr e)
     case WErr::ActorNotOwner: return "ActorNotOwner";
     case WErr::ActorLeaseExpired: return "ActorLeaseExpired";
     case WErr::ActorVersionMismatch: return "ActorVersionMismatch";
+    case WErr::NotLootEligible: return "NotLootEligible";
     }
     return "Unknown";
 }
@@ -446,16 +447,28 @@ WResult<KillOutcome> WorldStore::CommitKill(const Fence& f, uint64_t expectedSeq
         if (reward.Step() != SQLITE_DONE) return WErr::Io;
     }
 
+    // Loot windows (v13): created = the DB clock read by this transaction's fence (or the fixture clock); the
+    // absolute deadlines are stored once and never recomputed.
+    const bool owned = !k.lootEligible.empty();
+    const int64_t created = owned ? LootNow(row.now) : 0;
     for (const auto& d : k.drops) {
         bool used = false;
         if (WErr e = IdInUse(db, f.region.world, d.entityId, used); e != WErr::Ok) return e;
         if (used) return WErr::Conflict;
-        Q q(db, "INSERT INTO world_ground_items(world_id, entity_id, generation, map_id, region_id, item_id, count, x, y)"
-                " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)");
+        Q q(db, "INSERT INTO world_ground_items(world_id, entity_id, generation, map_id, region_id, item_id, count, x, y,"
+                " loot_owner, loot_created_db_ms, loot_owner_until_db_ms, loot_public_at_db_ms)"
+                " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)");
         if (!q.ok()) return WErr::Io;
         q.B(1, S(f.region.world)).B(2, S(d.entityId)).B(3, S(d.generation)).B(4, S(f.region.map)).B(5, S(f.region.region))
-            .B(6, d.itemId).B(7, d.count).D(8, d.x).D(9, d.y);
+            .B(6, d.itemId).B(7, d.count).D(8, d.x).D(9, d.y).B(10, owned ? k.killerCharacterId : 0).B(11, created)
+            .B(12, owned ? created + k.lootOwnerMs : 0).B(13, owned ? created + k.lootPublicMs : 0);
         if (q.Step() != SQLITE_DONE) return WriteFail(db);
+        for (const int64_t c : k.lootEligible) {
+            Q el(db, "INSERT INTO world_ground_item_loot(world_id, entity_id, generation, character_id) VALUES(?1,?2,?3,?4)");
+            if (!el.ok()) return WErr::Io;
+            el.B(1, S(f.region.world)).B(2, S(d.entityId)).B(3, S(d.generation)).B(4, c);
+            if (el.Step() != SQLITE_DONE) return WriteFail(db);
+        }
     }
     if (!InsertEvent(db, f.region, seq, f.epoch, kEventKill, k.eventPayload)) return WErr::Io;
     if (!RecordRequest(db, k.request, kReqKill, k.entityId, fpb, seq, -1)) return WErr::Io;
@@ -481,14 +494,19 @@ WResult<PickupOutcome> WorldStore::CommitPickup(const Fence& f, uint64_t expecte
     RegionRow row;
     if (WErr e = CheckFence(db, f, expectedSeq, row); e != WErr::Ok) return e;
 
-    Q item(db, "SELECT item_id, count, taken_by, map_id, region_id FROM world_ground_items"
-               " WHERE world_id=?1 AND entity_id=?2 AND generation=?3");
+    Q item(db, "SELECT item_id, count, taken_by, map_id, region_id, loot_owner, loot_owner_until_db_ms, loot_public_at_db_ms,"
+               " EXISTS (SELECT 1 FROM world_ground_item_loot l WHERE l.world_id=?1 AND l.entity_id=?2 AND l.generation=?3"
+               " AND l.character_id=?4) FROM world_ground_items WHERE world_id=?1 AND entity_id=?2 AND generation=?3");
     if (!item.ok()) return WErr::Io;
-    item.B(1, S(f.region.world)).B(2, S(p.entityId)).B(3, S(p.generation));
+    item.B(1, S(f.region.world)).B(2, S(p.entityId)).B(3, S(p.generation)).B(4, p.characterId);
     if (WErr e = RowOr(item.Step()); e != WErr::Ok) return e;
     if (U(item.I(3)) != f.region.map || U(item.I(4)) != f.region.region) return WErr::NotOwner;
     if (item.I(2) != 0) return WErr::AlreadyTaken;
     const int64_t itemId = item.I(0), count = item.I(1);
+    // Loot windows (v13), decided in this BEGIN IMMEDIATE transaction before any write; the CAS below repeats the
+    // predicate in SQL. Refused -> nothing written (the transaction rolls back).
+    const int64_t lootNow = LootNow(row.now);
+    if (!LootAllows(item.I(5), item.I(6), item.I(7), item.I(8) != 0, p.characterId, lootNow)) return WErr::NotLootEligible;
 
     // Picker: characters row, then its lease (actor fence) before any write.
     int64_t dataVersion = 0;
@@ -544,11 +562,18 @@ WResult<PickupOutcome> WorldStore::CommitPickup(const Fence& f, uint64_t expecte
         bump.B(1, p.characterId);
         if (bump.Step() != SQLITE_DONE) return WErr::Io;
     }
-    // CAS: only an untaken item flips to taken (the tombstone row stays for replay safety).
-    Q take(db, "UPDATE world_ground_items SET taken_by=?4 WHERE world_id=?1 AND entity_id=?2 AND generation=?3 AND taken_by=0");
+    // CAS: only an untaken item the picker may take (loot window predicate, v13) flips to taken (the tombstone row
+    // stays for replay safety).
+    Q take(db, "UPDATE world_ground_items SET taken_by=?4 WHERE world_id=?1 AND entity_id=?2 AND generation=?3 AND taken_by=0"
+               " AND (loot_owner=0 OR loot_owner=?4 OR ?5 >= loot_public_at_db_ms OR (?5 >= loot_owner_until_db_ms AND EXISTS"
+               " (SELECT 1 FROM world_ground_item_loot l WHERE l.world_id=?1 AND l.entity_id=?2 AND l.generation=?3"
+               " AND l.character_id=?4)))");
     if (!take.ok()) return WErr::Io;
-    take.B(1, S(f.region.world)).B(2, S(p.entityId)).B(3, S(p.generation)).B(4, p.characterId);
-    if (take.Step() != SQLITE_DONE || sqlite3_changes(db) != 1) return WErr::AlreadyTaken;
+    take.B(1, S(f.region.world)).B(2, S(p.entityId)).B(3, S(p.generation)).B(4, p.characterId).B(5, lootNow);
+    // A statement error (e.g. a trigger ABORT or I/O) is Io, never AlreadyTaken: the item is still on the ground and the
+    // caller must resync, not hide it (PG parity). Only a clean "0 rows changed" means taken / not allowed.
+    if (take.Step() != SQLITE_DONE) return WErr::Io;
+    if (sqlite3_changes(db) != 1) return WErr::AlreadyTaken;
 
     const uint64_t seq = expectedSeq + 1;
     if (!InsertEvent(db, f.region, seq, f.epoch, kEventPickup, p.eventPayload)) return WErr::Io;
@@ -659,12 +684,13 @@ WResult<RegionSnapshot> WorldStore::LoadRegion(const RegionKey& r)
     }
     if (rc != SQLITE_DONE) return WErr::Io;
     // taken_by = 0 only: picked-up (> 0) and expired (kTakenByExpired) items are tombstones.
-    Q g(db, "SELECT entity_id, generation, item_id, count, x, y FROM world_ground_items"
-            " WHERE world_id=?1 AND map_id=?2 AND region_id=?3 AND taken_by=0 ORDER BY entity_id");
+    Q g(db, "SELECT entity_id, generation, item_id, count, x, y, loot_owner, loot_owner_until_db_ms, loot_public_at_db_ms"
+            " FROM world_ground_items WHERE world_id=?1 AND map_id=?2 AND region_id=?3 AND taken_by=0 ORDER BY entity_id");
     if (!g.ok()) return WErr::Io;
     g.B(1, S(r.world)).B(2, S(r.map)).B(3, S(r.region));
     while ((rc = g.Step()) == SQLITE_ROW)
-        snap.items.push_back({U(g.I(0)), U(g.I(1)), int32_t(g.I(2)), int32_t(g.I(3)), float(g.F(4)), float(g.F(5))});
+        snap.items.push_back({U(g.I(0)), U(g.I(1)), int32_t(g.I(2)), int32_t(g.I(3)), float(g.F(4)), float(g.F(5)), g.I(6),
+                              g.I(7), g.I(8)});
     if (rc != SQLITE_DONE) return WErr::Io;
     return snap;
 }

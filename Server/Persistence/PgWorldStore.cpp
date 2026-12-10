@@ -199,6 +199,15 @@ const char* const kPgMigrations[] = {
     "CREATE UNIQUE INDEX ux_transfer_tickets_hash ON transfer_tickets(ticket_hash);"
     "CREATE INDEX ix_transfer_tickets_expires ON transfer_tickets(expires_db_ms);"
     "CREATE INDEX ix_transfer_tickets_character ON transfer_tickets(character_id, state);",
+    // v13: loot windows of ground items, same meaning as SQLite v13 (loot_owner 0 = public, every pre-v13 row;
+    // absolute DB-clock deadlines; eligible set captured at kill time, immutable).
+    "ALTER TABLE world_ground_items ADD COLUMN loot_owner BIGINT NOT NULL DEFAULT 0 CHECK (loot_owner >= 0),"
+    "  ADD COLUMN loot_created_db_ms BIGINT NOT NULL DEFAULT 0,"
+    "  ADD COLUMN loot_owner_until_db_ms BIGINT NOT NULL DEFAULT 0,"
+    "  ADD COLUMN loot_public_at_db_ms BIGINT NOT NULL DEFAULT 0;"
+    "CREATE TABLE world_ground_item_loot (world_id BIGINT NOT NULL, entity_id BIGINT NOT NULL, generation BIGINT NOT NULL,"
+    "  character_id BIGINT NOT NULL CHECK (character_id > 0),"
+    "  PRIMARY KEY (world_id, entity_id, generation, character_id));",
 };
 constexpr int kPgLatest = int(sizeof(kPgMigrations) / sizeof(kPgMigrations[0]));
 
@@ -592,16 +601,27 @@ WResult<KillOutcome> PgWorldStore::CommitKill(const Fence& f, uint64_t expectedS
                 {Param::I(k.killerCharacterId), Param::I(exp), Param::I(gold)}).Ok())
         return WErr::Io;
 
+    // Loot windows (v13): created = the DB clock read by this transaction's fence after the region lock (or the
+    // fixture clock); the absolute deadlines are stored once and never recomputed.
+    const bool owned = !k.lootEligible.empty();
+    const int64_t created = owned ? LootNow(row.now) : 0;
     for (const auto& d : k.drops) {
         bool used = false;
         if (WErr e = IdInUse(c, f.region.world, d.entityId, used); e != WErr::Ok) return e;
         if (used) return WErr::Conflict;
-        auto ins = c.Exec("INSERT INTO world_ground_items(world_id, entity_id, generation, map_id, region_id, item_id, count, x, y)"
-                          " VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+        auto ins = c.Exec("INSERT INTO world_ground_items(world_id, entity_id, generation, map_id, region_id, item_id, count, x, y,"
+                          " loot_owner, loot_created_db_ms, loot_owner_until_db_ms, loot_public_at_db_ms)"
+                          " VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
                           {Param::I(S(f.region.world)), Param::I(S(d.entityId)), Param::I(S(d.generation)),
                            Param::I(S(f.region.map)), Param::I(S(f.region.region)), Param::I(d.itemId), Param::I(d.count),
-                           D(double(d.x)), D(double(d.y))});
+                           D(double(d.x)), D(double(d.y)), Param::I(owned ? k.killerCharacterId : 0), Param::I(created),
+                           Param::I(owned ? created + k.lootOwnerMs : 0), Param::I(owned ? created + k.lootPublicMs : 0)});
         if (!ins.Ok()) return Fail(ins);
+        for (const int64_t ch : k.lootEligible) {
+            auto el = c.Exec("INSERT INTO world_ground_item_loot(world_id, entity_id, generation, character_id) VALUES($1,$2,$3,$4)",
+                             {Param::I(S(f.region.world)), Param::I(S(d.entityId)), Param::I(S(d.generation)), Param::I(ch)});
+            if (!el.Ok()) return Fail(el);
+        }
     }
     if (!InsertEvent(c, f.region, seq, f.epoch, kEventKill, k.eventPayload)) return WErr::Io;
     if (!RecordRequest(c, k.request, kReqKill, k.entityId, fpb, seq, -1)) return WErr::Io;
@@ -628,7 +648,8 @@ WResult<PickupOutcome> PgWorldStore::CommitPickup(const Fence& f, uint64_t expec
     if (r != WErr::NotFound) return r;
     if (WErr e = CheckFence(c, f, expectedSeq, row); e != WErr::Ok) return e;
 
-    auto item = c.Exec("SELECT item_id, count, taken_by, map_id, region_id FROM world_ground_items"
+    auto item = c.Exec("SELECT item_id, count, taken_by, map_id, region_id, loot_owner, loot_owner_until_db_ms,"
+                       " loot_public_at_db_ms FROM world_ground_items"
                        " WHERE world_id=$1 AND entity_id=$2 AND generation=$3 FOR UPDATE",
                        {Param::I(S(f.region.world)), Param::I(S(p.entityId)), Param::I(S(p.generation))});
     if (!item.Ok()) return WErr::Io;
@@ -636,6 +657,16 @@ WResult<PickupOutcome> PgWorldStore::CommitPickup(const Fence& f, uint64_t expec
     if (U(item.I(0, 3)) != f.region.map || U(item.I(0, 4)) != f.region.region) return WErr::NotOwner;
     if (item.I(0, 2) != 0) return WErr::AlreadyTaken;
     const int64_t itemId = item.I(0, 0), count = item.I(0, 1);
+    // Loot windows (v13), decided under the item row lock with the DB clock read after the region lock, before any
+    // write; the CAS below repeats the predicate in SQL. Refused -> nothing written (the transaction rolls back).
+    const int64_t lootNow = LootNow(row.now);
+    {
+        auto el = c.Exec("SELECT 1 FROM world_ground_item_loot WHERE world_id=$1 AND entity_id=$2 AND generation=$3 AND character_id=$4",
+                         {Param::I(S(f.region.world)), Param::I(S(p.entityId)), Param::I(S(p.generation)), Param::I(p.characterId)});
+        if (!el.Ok()) return WErr::Io;
+        if (!LootAllows(item.I(0, 5), item.I(0, 6), item.I(0, 7), el.Rows() > 0, p.characterId, lootNow))
+            return WErr::NotLootEligible;
+    }
 
     // Lock the character row: serializes inventory changes for this character across all writers.
     auto ch = c.Exec("SELECT data_version FROM characters WHERE id=$1 FOR UPDATE", {Param::I(p.characterId)});
@@ -671,8 +702,13 @@ WResult<PickupOutcome> PgWorldStore::CommitPickup(const Fence& f, uint64_t expec
     }
     if (!c.Exec("UPDATE characters SET data_version = data_version + 1 WHERE id=$1", {Param::I(p.characterId)}).Ok())
         return WErr::Io;
-    auto take = c.Exec("UPDATE world_ground_items SET taken_by=$4 WHERE world_id=$1 AND entity_id=$2 AND generation=$3 AND taken_by=0",
-                       {Param::I(S(f.region.world)), Param::I(S(p.entityId)), Param::I(S(p.generation)), Param::I(p.characterId)});
+    // CAS with the loot window predicate (v13) in the same statement.
+    auto take = c.Exec("UPDATE world_ground_items SET taken_by=$4 WHERE world_id=$1 AND entity_id=$2 AND generation=$3 AND taken_by=0"
+                       " AND (loot_owner=0 OR loot_owner=$4 OR $5 >= loot_public_at_db_ms OR ($5 >= loot_owner_until_db_ms AND EXISTS"
+                       " (SELECT 1 FROM world_ground_item_loot l WHERE l.world_id=$1 AND l.entity_id=$2 AND l.generation=$3"
+                       " AND l.character_id=$4)))",
+                       {Param::I(S(f.region.world)), Param::I(S(p.entityId)), Param::I(S(p.generation)), Param::I(p.characterId),
+                        Param::I(lootNow)});
     if (!take.Ok()) return WErr::Io;
     if (take.Affected() != 1) return WErr::AlreadyTaken;
 
@@ -808,12 +844,13 @@ WResult<RegionSnapshot> PgWorldStore::LoadRegion(const RegionKey& r)
         snap.entities.push_back(std::move(st));
     }
     // taken_by = 0 only: picked-up (> 0) and expired (kTakenByExpired) items are tombstones.
-    auto g = c.Exec("SELECT entity_id, generation, item_id, count, x, y FROM world_ground_items"
-                    " WHERE world_id=$1 AND map_id=$2 AND region_id=$3 AND taken_by=0 ORDER BY entity_id",
+    auto g = c.Exec("SELECT entity_id, generation, item_id, count, x, y, loot_owner, loot_owner_until_db_ms, loot_public_at_db_ms"
+                    " FROM world_ground_items WHERE world_id=$1 AND map_id=$2 AND region_id=$3 AND taken_by=0 ORDER BY entity_id",
                     RegionParams(r));
     if (!g.Ok()) return WErr::Io;
     for (int i = 0; i < g.Rows(); i++)
-        snap.items.push_back({U(g.I(i, 0)), U(g.I(i, 1)), int32_t(g.I(i, 2)), int32_t(g.I(i, 3)), F(g, i, 4), F(g, i, 5)});
+        snap.items.push_back({U(g.I(i, 0)), U(g.I(i, 1)), int32_t(g.I(i, 2)), int32_t(g.I(i, 3)), F(g, i, 4), F(g, i, 5),
+                              g.I(i, 6), g.I(i, 7), g.I(i, 8)});
     return snap;
 }
 

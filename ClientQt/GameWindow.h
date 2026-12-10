@@ -47,6 +47,7 @@ private:
     GameSession session_;
     TransportProfile transport_;
     bool adaptiveInterpolation_ = false;
+    uint16_t partyVersion_ = 2;
     QStackedWidget* pages_ = nullptr;
     WorldView* world_ = nullptr;
     QWidget *gameplayActions_ = nullptr,*gameplayTabs_ = nullptr;

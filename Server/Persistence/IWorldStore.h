@@ -34,6 +34,9 @@ enum class WErr {
     ActorNotOwner,        // character lease missing or held by another node/boot/epoch
     ActorLeaseExpired,    // character lease expired by the DB clock
     ActorVersionMismatch, // characters.data_version != ActorFence::expectedDataVersion (a save/grant raced ahead)
+    // Loot windows of CommitPickup (schema v13; appended): the picker may not take this ground item YET (owner
+    // window or party window still running). Definitive refusal: nothing changed, the item stays on the ground.
+    NotLootEligible,
 };
 const char* ToString(WErr e);
 
@@ -100,6 +103,11 @@ struct GroundItem {
     int32_t itemId = 0;
     int32_t count = 0;
     float x = 0, y = 0;                // where the item lies (stored since schema v6; 0,0 for older rows)
+    // Loot windows (schema v13). LoadRegion only; ignored inside KillRequest::drops (the store derives them from
+    // KillRequest::lootEligible / lootOwnerMs / lootPublicMs). lootOwner 0 = public item (no owner: rows written
+    // before v13 and drops of a kill without a loot set). Deadlines are absolute DB-clock milliseconds.
+    int64_t lootOwner = 0;
+    int64_t lootOwnerUntilDbMs = 0, lootPublicAtDbMs = 0;
 };
 // Identity of one ground item (one life of a drop id).
 struct ItemKey {
@@ -142,7 +150,24 @@ struct KillRequest {
     std::string finalState;            // full post-death state blob (required): stored with alive=0 atomically
     std::string eventPayload;
     ActorFence actor;                  // last member: keeps positional aggregate initializers of older callers valid
+    // Loot windows of the drops (schema v13), appended after `actor` for the same reason.
+    // lootEligible: permanent CharacterIds of the killer's party AT KILL TIME (killer alone if partyless), at most
+    //   kMaxLootEligible, distinct, > 0, and it must contain killerCharacterId. It is stored with every drop of this
+    //   kill and never changes afterwards (a member who joins the party later is not eligible). Never a session id,
+    //   never a party id (Map-local party ids are reused after a restart).
+    // lootOwnerMs / lootPublicMs: window lengths, 0 <= lootOwnerMs <= lootPublicMs <= kMaxLootWindowMs. The store
+    //   stamps created = DB clock of the kill transaction and persists the ABSOLUTE deadlines
+    //   ownerUntil = created + lootOwnerMs and publicAt = created + lootPublicMs with each drop, so a restart or a
+    //   region takeover never resets or extends them. CommitPickup then allows:
+    //     now <  ownerUntil             : the owner (killerCharacterId) only
+    //     ownerUntil <= now < publicAt  : the owner or a member of lootEligible
+    //     publicAt <= now               : anyone
+    // Empty lootEligible (and both lengths 0): the drops are public at once (pre-v13 behaviour; fixtures).
+    std::vector<int64_t> lootEligible;
+    int64_t lootOwnerMs = 0, lootPublicMs = 0;
 };
+constexpr size_t kMaxLootEligible = 7;             // party cap (PartyRules)
+constexpr int64_t kMaxLootWindowMs = 3600000;      // sanity bound of a loot window length
 struct KillOutcome {
     bool replayed = false;             // true: this kill was already committed by the same RequestId
     uint64_t seq = 0;                  // event sequence of the kill

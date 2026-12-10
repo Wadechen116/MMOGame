@@ -93,7 +93,8 @@ enum class PacketType : uint16_t
     S2C_PartyResult = 1042,
     S2C_PartyInvite = 1043,
     S2C_PartySnapshot = 1044,
-    S2C_PartyInviteClosed = 1045
+    S2C_PartyInviteClosed = 1045,
+    S2C_PartyMemberVitals = 1046
 };
 
 // Party v1: same-Map online aliases on the wire; database character ids stay in Core.
@@ -135,6 +136,18 @@ struct S2C_PartySnapshot {
     PartyMember members[7];
 };
 struct S2C_PartyInviteClosed { uint32_t inviteId; uint8_t reason; };
+struct PartyMemberVitals {
+    uint32_t alias;
+    int32_t hp, hpMax, shield, shieldMax;
+    uint8_t fields;
+};
+struct S2C_PartyMemberVitals {
+    uint32_t partyId;
+    uint8_t flags, count;
+    PartyMemberVitals members[7];
+};
+static_assert(sizeof(PartyMemberVitals) == 21, "party member vitals wire size");
+static_assert(sizeof(S2C_PartyMemberVitals) == 153, "seven-member party vitals wire size");
 static_assert(sizeof(C2S_PartyCapabilities) == 2, "party capabilities wire size");
 static_assert(sizeof(C2S_PartyInvite) == 12, "party invite wire size");
 static_assert(sizeof(C2S_PartyRespond) == 9, "party respond wire size");

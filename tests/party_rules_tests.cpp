@@ -72,7 +72,7 @@ template<class T> void Reply(PacketType type,const T& body)
 void Layout()
 {
     CHECK(sizeof(PacketHeader) == 6);
-    CHECK(PartyRules::Version == 1 && PartyRules::MaxMembers == 7);
+    CHECK(PartyRules::LegacyVersion == 1 && PartyRules::Version == 2 && PartyRules::MaxMembers == 7);
     CHECK(PartyRules::MaxInviteTtlMs == 600000);
     CHECK(uint16_t(PacketType::C2S_PartyCapabilities) == 35);
     CHECK(uint16_t(PacketType::C2S_PartyInvite) == 36);
@@ -103,8 +103,17 @@ void Layout()
 void Requests()
 {
     Request(PacketType::C2S_PartyCapabilities,C2S_PartyCapabilities{1});
-    for (uint16_t version : {uint16_t(0),uint16_t(2),uint16_t(65535)})
-        RejectedRequest(PacketType::C2S_PartyCapabilities,C2S_PartyCapabilities{version});
+    Request(PacketType::C2S_PartyCapabilities,C2S_PartyCapabilities{2});
+    for (uint16_t version : {uint16_t(0),uint16_t(3),uint16_t(65535)}) {
+        const C2S_PartyCapabilities unsupported{version};
+        CHECK(!PartyRules::Valid(unsupported));
+        CHECK(!mmo::client::EncodeClientFrame(PacketType::C2S_PartyCapabilities,
+            reinterpret_cast<const char*>(&unsupported),sizeof unsupported));
+        const auto bytes = Frame(PacketType::C2S_PartyCapabilities,unsupported);
+        PacketHeader header{};
+        CHECK(PacketValidation::InspectClientPacket(bytes.data(),bytes.size(),header) == PacketValidation::FrameStatus::Ready);
+        CHECK(header.type == PacketType::C2S_PartyCapabilities && header.size == sizeof unsupported);
+    }
     C2S_PartyInvite invite{1,0,2};
     Request(PacketType::C2S_PartyInvite,invite);
     invite.expectedPartyId = UINT32_MAX; Request(PacketType::C2S_PartyInvite,invite);
@@ -182,7 +191,8 @@ void Replies()
     for (uint32_t ttl : {uint32_t(1),uint32_t(600000)}) { ready.inviteTtlMs = ttl; CHECK(PartyRules::Valid(ready)); }
     for (uint32_t ttl : {uint32_t(0),uint32_t(600001),UINT32_MAX}) { ready.inviteTtlMs = ttl; CHECK(!PartyRules::Valid(ready)); }
     ready = {1,6,30000}; CHECK(!PartyRules::Valid(ready));
-    ready = {2,7,30000}; CHECK(!PartyRules::Valid(ready));
+    ready = {2,7,30000}; CHECK(PartyRules::Valid(ready));
+    ready = {3,7,30000}; CHECK(!PartyRules::Valid(ready));
     S2C_PartyInvite invite{}; invite.inviteId = 3; invite.inviterAlias = 10; invite.partyId = 5; invite.expiresInMs = 30000;
     std::memcpy(invite.inviterName,"Leader",7); Reply(PacketType::S2C_PartyInvite,invite);
     CHECK(PartyRules::Valid(invite,30000));
@@ -217,7 +227,7 @@ void Replies()
     closed = {3,5}; CHECK(!PartyRules::Valid(closed));
     // Adjacent unknown IDs must remain invalid even though the accepted range grew.
     mmo::client::PacketStream stream;
-    const PacketHeader unknown{static_cast<PacketType>(1046),0};
+    const PacketHeader unknown{static_cast<PacketType>(1047),0};
     CHECK(!stream.Append(reinterpret_cast<const char*>(&unknown),sizeof unknown));
     mmo::client::ServerFrame output;
     CHECK(stream.Next(output) == mmo::client::PacketStream::Result::Invalid);
@@ -230,9 +240,53 @@ void Replies()
     CHECK(stream.Next(output) == mmo::client::PacketStream::Result::Ready && output.type == PacketType::S2C_PartySnapshot);
     CHECK(stream.Next(output) == mmo::client::PacketStream::Result::Pending);
 }
+void Vitals()
+{
+    CHECK(sizeof(PartyMemberVitals) == 21 && sizeof(S2C_PartyMemberVitals) == 153);
+    CHECK(offsetof(PartyMemberVitals,fields) == 20);
+    CHECK(offsetof(S2C_PartyMemberVitals,members) == 6);
+    CHECK(uint16_t(PacketType::S2C_PartyMemberVitals) == 1046);
+    S2C_PartyMemberVitals full{};
+    full.flags = PartyRules::VitalsFull;
+    Reply(PacketType::S2C_PartyMemberVitals,full);
+    for (uint8_t count = 1; count <= 7; ++count) {
+        full.partyId = 10; full.count = count;
+        full.members[count-1] = {uint32_t(count),50,100,0,0,0};
+        Reply(PacketType::S2C_PartyMemberVitals,full);
+        auto delta = full; delta.flags = 0; Reply(PacketType::S2C_PartyMemberVitals,delta);
+    }
+    auto bad = full; bad.flags = 2; CHECK(!PartyRules::Valid(bad));
+    bad = full; bad.count = 8; CHECK(!PartyRules::Valid(bad));
+    bad = full; bad.partyId = 0; CHECK(!PartyRules::Valid(bad));
+    bad = full; bad.members[6].alias = 1; CHECK(!PartyRules::Valid(bad));
+    bad = full; bad.members[0].alias = 0; CHECK(!PartyRules::Valid(bad));
+    for (int32_t hp : {INT32_MIN,int32_t(-1),int32_t(101),INT32_MAX}) {
+        bad = full; bad.members[0].hp = hp; CHECK(!PartyRules::Valid(bad));
+    }
+    for (int32_t max : {INT32_MIN,int32_t(-1),int32_t(0),int32_t(49)}) {
+        bad = full; bad.members[0].hpMax = max; CHECK(!PartyRules::Valid(bad));
+    }
+    bad = full; bad.members[0].fields = 2; CHECK(!PartyRules::Valid(bad));
+    bad = full; bad.members[0].shield = 1; CHECK(!PartyRules::Valid(bad));
+    bad = full; bad.members[0].shieldMax = 1; CHECK(!PartyRules::Valid(bad));
+    auto shield = full; shield.members[0].fields = PartyRules::ShieldAvailable;
+    CHECK(!PartyRules::Valid(shield));
+    shield.members[0].shieldMax = 100; shield.members[0].shield = 100;
+    Reply(PacketType::S2C_PartyMemberVitals,shield);
+    shield.members[0].shield = 101; CHECK(!PartyRules::Valid(shield));
+    shield.members[0].shield = -1; CHECK(!PartyRules::Valid(shield));
+    full.count = 1;
+    CHECK(!PartyRules::Valid(full)); // Tail slots must be entirely empty.
+    for (auto& member : full.members) member = {};
+    full.count = 0; CHECK(!PartyRules::Valid(full)); // Empty Full cannot retain a party id.
+    full.partyId = 0; CHECK(PartyRules::Valid(full));
+    full.flags = 0; CHECK(!PartyRules::Valid(full)); // Empty deltas are not meaningful.
+    S2C_PartyReady ready{2,7,30000}; Reply(PacketType::S2C_PartyReady,ready);
+    ready.version = 3; CHECK(!PartyRules::Valid(ready));
+}
 } // namespace
 int main()
 {
-    Layout(); Requests(); Snapshots(); Replies();
+    Layout(); Requests(); Snapshots(); Replies(); Vitals();
     std::printf("party_rules_tests: %u checks passed\n",checks);
 }

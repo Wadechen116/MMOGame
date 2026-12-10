@@ -381,6 +381,20 @@ const char* const kMigrations[] = {
     ");"
     "CREATE INDEX ix_transfer_tickets_expires ON transfer_tickets(expires_db_ms);"
     "CREATE INDEX ix_transfer_tickets_character ON transfer_tickets(character_id, state);",
+    // v13: loot windows of ground items (WorldStore CommitKill/CommitPickup; IWorldStore.h KillRequest::lootEligible).
+    // loot_owner = killer's characters.id, 0 = public (every pre-v13 row: forward compatible). The deadlines are
+    // ABSOLUTE DB-clock milliseconds (the same clock as lease_expires_ms) stamped once by the kill transaction, so a
+    // restart or region takeover never resets them. world_ground_item_loot = the eligible set captured at kill time
+    // (killer's party members, killer included), immutable after the kill. Same meaning as PG v13.
+    "ALTER TABLE world_ground_items ADD COLUMN loot_owner INTEGER NOT NULL DEFAULT 0 CHECK (loot_owner >= 0);"
+    "ALTER TABLE world_ground_items ADD COLUMN loot_created_db_ms INTEGER NOT NULL DEFAULT 0;"
+    "ALTER TABLE world_ground_items ADD COLUMN loot_owner_until_db_ms INTEGER NOT NULL DEFAULT 0;"
+    "ALTER TABLE world_ground_items ADD COLUMN loot_public_at_db_ms INTEGER NOT NULL DEFAULT 0;"
+    "CREATE TABLE world_ground_item_loot ("
+    "  world_id INTEGER NOT NULL, entity_id INTEGER NOT NULL, generation INTEGER NOT NULL,"
+    "  character_id INTEGER NOT NULL CHECK (character_id > 0),"
+    "  PRIMARY KEY (world_id, entity_id, generation, character_id)"
+    ");",
 };
 constexpr int kLatestVersion = int(sizeof(kMigrations) / sizeof(kMigrations[0]));
 

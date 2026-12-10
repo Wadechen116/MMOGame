@@ -13,7 +13,7 @@ import time
 import uuid
 
 from durability_smoke import free_port
-from persistence_smoke import OwnedServer, credentials, create, login, peer
+from persistence_smoke import OwnedServer, credentials, create, login, logout, peer
 from server_smoke import REGISTER, HEARTBEAT, HEARTBEAT_ACK, check, packet
 
 RESULT = struct.Struct('<IBBII')
@@ -37,6 +37,7 @@ class Player:
         deadline = time.monotonic() + self.connection.timeout
         while True:
             opcode, body = self.connection.receive(deadline)
+            check(opcode != 1046, 'Party v1 connection received v2 member vitals')
             if opcode == HEARTBEAT_ACK:
                 check(body == b'\x01', 'heartbeat mismatch')
                 return
@@ -75,11 +76,23 @@ class Player:
         check(reason <= 4 and (count == 0 or members[0][0] == lead), 'invalid leader or reason')
         return subject
 
+    def wait_snapshot(self, party, leader, aliases):
+        # A close on another socket has no ordering relationship with a local
+        # heartbeat. Wait for the actual membership notification instead.
+        deadline = time.monotonic() + self.connection.timeout
+        while True:
+            opcode, body = self.connection.receive(deadline)
+            check(opcode != 1046, 'Party v1 connection received v2 member vitals')
+            self.log.append((opcode, body))
+            if opcode == 1044:
+                return self.snapshot(party, leader, aliases)
+
 
 def exercise(server, timeout):
     global STAGE
     with ExitStack() as stack:
         players = [Player(stack.enter_context(peer(server.host, server.port, timeout))) for _ in range(9)]
+        online = list(players)
         suffix = uuid.uuid4().hex[:8]
         for index, player in enumerate(players):
             username = 'pt%d%s' % (index, suffix)
@@ -89,6 +102,18 @@ def exercise(server, timeout):
             player.alias = create(player.connection, 'Pc%d%s' % (index, suffix), 0)
             player.drain()
         STAGE = 'capabilities'
+        # Unsupported negotiation versions must reach the application handler:
+        # return Error 400, keep the stream usable, and do not enable Party v1.
+        legacy = players[8]
+        legacy.log.clear()
+        legacy.connection.send(packet(35, struct.pack('<H', 3)))
+        legacy.drain()
+        errors = legacy.matching(1026)
+        check(len(errors) == 1 and len(errors[0]) == 132 and
+              struct.unpack_from('<I', errors[0])[0] == 400,
+              'unsupported version did not return one Error 400')
+        check(not any(1041 <= op <= 1046 for op, _ in legacy.log),
+              'unsupported version enabled party capability')
         for player in players[:8]:
             player.connection.send(packet(35, struct.pack('<H', 1)))
             player.drain()
@@ -99,7 +124,7 @@ def exercise(server, timeout):
             player.snapshot(0, 0, [])
 
         def barrier():
-            for p in players:
+            for p in online:
                 p.drain()
 
         def clear():
@@ -117,7 +142,7 @@ def exercise(server, timeout):
         a.command(41, 6, struct.pack('<I', 0), expected=19)
         a.command(36, 1, struct.pack('<II', party, players[8].alias), expected=1)
         barrier()
-        check(not any(1041 <= op <= 1045 for op, _ in players[8].log), 'legacy player received party wire')
+        check(not any(1041 <= op <= 1046 for op, _ in players[8].log), 'legacy player received party wire')
         print('PASS solo creation and capability isolation', flush=True)
 
         STAGE = 'invitations'
@@ -127,8 +152,23 @@ def exercise(server, timeout):
         b.drain()
         check(len(b.matching(1043)) == 1, 'invite missing or duplicated')
         check(INVITE.unpack(b.matching(1043)[0])[0] == first_invite, 'invite ID mismatch')
+        # Neither a rejected version nor another successful handshake may
+        # erase the cache or high-water mark of a live capable session.
+        a.connection.send(packet(35, struct.pack('<H', 3)))
+        a.drain()
+        errors = a.matching(1026)
+        check(len(errors) == 1 and len(errors[0]) == 132 and
+              struct.unpack_from('<I', errors[0])[0] == 400,
+              'capable session did not reject unsupported version')
+        a.connection.send(packet(35, struct.pack('<H', 1)))
+        a.drain()
+        a.snapshot(party, a.alias, [a.alias])
         a.connection.send(packet(36, original))
         a.drain()
+        replay_results = a.matching(1042)
+        check(len(replay_results) == 2 and
+              replay_results == [RESULT.pack(*reply), RESULT.pack(*reply)],
+              'request replay did not return the exact cached result')
         b.drain()
         check(len(b.matching(1043)) == 1, 'request replay created another invitation')
         b.command(37, 2, struct.pack('<IB', first_invite, 0))
@@ -174,6 +214,9 @@ def exercise(server, timeout):
         clear()
         marker = ('party_' + uuid.uuid4().hex).encode('ascii')
         b.connection.send(packet(9, struct.pack('<B256sI', 2, marker, 0)))
+        # Establish that the sender's chat was processed before placing
+        # heartbeat barriers on any other connection.
+        b.drain()
         barrier()
         for index, player in enumerate(players):
             chats = [CHAT.unpack(v) for v in player.matching(1019) if len(v) == CHAT.size]
@@ -190,6 +233,66 @@ def exercise(server, timeout):
         b.command(38, 3, struct.pack('<I', party))
         b.snapshot(0, 0, [])
         print('PASS solo party persists; last leave deletes it', flush=True)
+
+        STAGE = 'auto-create-and-delegate-invalidation'
+        clear()
+        reply, _ = a.command(36, 1, struct.pack('<II', 0, b.alias))
+        auto_party, join_invite = reply[3:5]
+        check(auto_party != 0 and auto_party != party and join_invite != 0,
+              'partyless invitation did not create a fresh party')
+        a.snapshot(auto_party, a.alias, [a.alias])
+        b.drain()
+        check(len(b.matching(1043)) == 1 and
+              INVITE.unpack(b.matching(1043)[0])[0] == join_invite,
+              'auto-created party invitation was not delivered once')
+        b.command(37, 2, struct.pack('<IB', join_invite, 1))
+        c, d = players[2:4]
+        reply, _ = a.command(36, 1, struct.pack('<II', auto_party, c.alias))
+        c.drain()
+        c.command(37, 2, struct.pack('<IB', reply[4], 1))
+        clear()
+        reply, _ = a.command(36, 1, struct.pack('<II', auto_party, d.alias))
+        pending_invite = reply[4]
+        d.drain()
+        check(len(d.matching(1043)) == 1 and
+              INVITE.unpack(d.matching(1043)[0])[0] == pending_invite,
+              'pre-delegation invitation was not delivered once')
+        a.command(42, 7, struct.pack('<II', auto_party, b.alias))
+        barrier()
+        for member in (a, b, c):
+            member.snapshot(auto_party, b.alias, [b.alias, a.alias, c.alias])
+        for endpoint in (a, d):
+            closed = [struct.unpack('<IB', body) for body in endpoint.matching(1045)]
+            check(closed.count((pending_invite, 3)) == 1,
+                  'delegation did not close the old leader invitation once')
+        d.command(37, 2, struct.pack('<IB', pending_invite, 1), expected=8)
+        d.command(40, 5)
+        d.snapshot(0, 0, [])
+        print('PASS partyless invite auto-creates; delegation invalidates pending invitation', flush=True)
+
+        STAGE = 'leader-logout-handover'
+        clear()
+        logout(b.connection)
+        online.remove(b)
+        for member in (a, c):
+            check(member.wait_snapshot(auto_party, a.alias, [a.alias, c.alias]) == b.alias,
+                  'leader logout snapshot has wrong subject')
+        print('PASS leader logout hands leadership to the next member', flush=True)
+
+        STAGE = 'leader-disconnect-handover'
+        clear()
+        a.connection.close()
+        online.remove(a)
+        check(c.wait_snapshot(auto_party, c.alias, [c.alias]) == a.alias,
+              'leader disconnect snapshot has wrong subject')
+        # A new Sync proves that the remaining singleton is still usable;
+        # the final leave must then delete this party too.
+        c.command(40, 5)
+        c.snapshot(auto_party, c.alias, [c.alias])
+        c.command(38, 3, struct.pack('<I', auto_party))
+        c.snapshot(0, 0, [])
+        barrier()
+        print('PASS leader disconnect preserves singleton; final leave deletes the party', flush=True)
 
 
 class PrivateParser(argparse.ArgumentParser):
@@ -224,7 +327,7 @@ def main():
                 finally:
                     if server:
                         server.stop()
-        print('PASS Party v1 real TCP/SQLite process acceptance', flush=True)
+        print('PASS Party v1 real TCP/SQLite process acceptance; no v2 member vitals', flush=True)
         return 0
     except Exception as error:
         print('FAIL stage=%s type=%s' % (STAGE, type(error).__name__), file=sys.stderr)

@@ -1,6 +1,54 @@
 # MMOGame 接續紀錄
 
-## 2026-12-09 19:02 Asia/Taipei 關機點（優先讀此節）
+## 2026-12-10 掉落物歸屬已通過獨立驗收
+
+使用者指示「待claud通知完成後，你接下去驗收」。Claude040交GroundOwner CORE／DAL READY（schema13），root核對23檔freeze後啟動獨立多代理驗收。沒有搶寫Core／Persistence、提交或推送。
+
+- Ground-owner：永久CharacterId owner、kill intent最多七人的不可變eligible快照、隨drop持久化absolute ownerUntil／publicAt；pickup授權與唯一consume／fencing同交易。預設30／60秒可配置；舊ownerless列公開，money未接。
+- 初始040快照Windows全build與SQLite／Core **16/16 PASS88.06s**。唯讀審查及獨立SQLite trigger故障注入發現沿用分支P2：UPDATE SQL失敗回AlreadyTaken，Core誤作Gone隱藏仍在ground的物品。Claude044套用四檔修正；最終23檔見`ground-owner-20261210-p2-source-freeze.json`，其餘19檔未變。
+- 修正後Windows增量全build通過，受影響SQLite／Core **5/5 PASS40.76s**；獨立PG **12/12 PASS82.96s、0skip**，含pg_world503 checks。Linux fresh GCC15.2 ASan／UBSan（C及CXX）完整 **89/89 PASS195.34s、0skip**，此lane明確不含PG。不同階段不得相加冒稱同次全專案回歸。
+- P2原始故障獨立複驗已關閉：失敗回Io、物品保留／背包未變／序號不變，解除trigger後同RequestId重試及重播恰取得一件。見`ground-owner-20261210-fixed-review-manifest.json`；原失敗證據保留。
+- 新增`tests/loot_process_smoke.py`真TCP **12 checks PASS2.359s**：三observer觀察同一真擊殺／drop、永久owner／immutable eligible、late join不改名單、兩個非owner各store-path NotLootEligible409、owner唯一consume及重播不重複。初跑失敗為fixture清HP checkpoint而恢復滿血，已改generation-matched 1HP checkpoint並從真MonsterSpawn取wire ID；保留原失敗log，無產品修改／預插kill/drop／縮窗口。
+- PG55432窗口已用完；Claude046確認fast stop及0個postgres.exe。固定19001已釋放；隔離55442與firewall未動。真TCP用自有SQLite及動態port，結束會停止自有server。
+- 純PartyAuthority原5976400的空session快取保留過久與Invite極值時間溢位已退修，Claude039交`c9b76d9c8936ab692dc7fbe1b0c69f2abe98f909`。本方Linux strict ASan／UBSan **1,560,050／0**、獨立overflow11及review76 checks全過；Windows immutable隔離MSVC strict suite **1/1 PASS16.32s**。純模組已接受；root060已隨Ground驗收完成解除main merge hold；不含DB／RPC／lease/crossMap整合。
+- 證據彙整`build-reports/ground-owner-20261210-acceptance-status.json`，狀態accepted_ground_owner，測後23/23 hash相符。root060已通知Claude接受並解除freeze；之後整合須另交新快照，不冒用本次結果。正式客戶端仍為下節已驗收Vitals包，本批server-only不用重包。每人獨立Follow目標已記為另批後續，非本次驗收。
+- 最後精準盤點：Windows／Linux專案程序0；AppData Temp深度≤3共973目錄、owned候選0、刪除0bytes，測試scratch自行清除。見`ground-owner-20261210-final-audit.json`。活動期間輪詢memory交握；不承諾離線常駐監聽。AppData只清本專案已通過且未使用的測試程式／暫存，保留SDK與其他app資料。
+
+## 2026-12-10 Party v2 隊員HP已交付（目前優先）
+
+使用者於v1交付後再次要求「持續進行專案工作」。本批由root Shared／CLI／整合、三代理Qt state/UI／真fixture／唯讀review，與Claude Core透過memory持續交握。正式ZIP已更新v2，v1舊包保留；HEAD仍6c7dad0，工作樹尚未由Codex提交／推送。
+
+- Shared已接S2C1046固定153B／member21B，PartyCapabilities／Ready接受1或2；v1不收Vitals。Protocol sha前綴4a7e28a7、PartyRules642be29b、PacketStream5836e2f7。GCC strict ASan／UBSan rules21,141 checks與stream18,990、Windows pure三項3/3 PASS1.97s。
+- Qt已接LoginRequest.partyVersion（預設2，可pin1）、Ready2／Snapshot／Full／delta驗證、HP／ShieldUnavailable面板及登入表單版本保留。Main有`--party-version 1|2`，無隱式400回退；`--require-party-vitals`為owned smoke入口，真的建solo並驗HP而非僅印狀態。
+- Claude030交CoreREADY，本方核hash重建並獨立 **Core7/7 PASS22.91s**（vitals7980／wire911／combat327／motion1041／portal80／vitals pure55／loot pure120）。每Snapshot標FullDue（含emptyFull）；recipient dirty有界且250ms限頻、發送時取currentHP；retry不重做OnJoined。Claude另回報Linux ASan／UBSan81/81。
+- 本方真v1 TCP八階段 **PASS7.76s**且零1046；真Qt v2兩session的Full／member HP與生命週期通過，完整freshTLS **Qt10/10 PASS74.08s、0skip**。JUnit party29cases，其他baseline27／TLS32／portal18／portalUI3／realprocess3均零failure/error/skip；87來源前後相同。
+- 上述全套後僅GameWindow.cpp兩行欄寬修正，補targetedparty **1/1 PASS12.06s**及最終打包v2／顯式v1 main cleanPATHsmoke皆過；v2HP100/100且ShieldNotprovided完整可見，motion/action/chat/heartbeat/logoutDB各1/1。此布局差異另記post-layout-source與manifest，不冒充原87freeze快照。
+- 正式`MMOGameQtClient-Windows.zip` SHA256 `ffe4e9d38b928487580362b5d8711425680a26be86ebd225587873f4529f2c31`；舊v1 `MMOGameQtClient-Windows-before-vitals-20261210.zip`保留。11runtimehash／ZIP14files integrity通過；主要證據`build-reports/vitals-20261210-final-manifest.json`。root037已解除Corefreeze供Claude後續工作，新source需另立快照。
+- 跨Map草案已交Claude031並獲027 ACK，見`docs/design/cross-map-party-design.md`：PG單一authority、generation／membershipEpoch／sessionGeneration、fresh delivery auth、partition failclosed；傳送Finalize與presence同交易。跨Map仍未實作。
+- Claude新增PartyLootCore純模組為另一快照（回報兩平台120/0、WSL80/80），未接拾取／金錢，不屬下節v1發行驗收。PG保持stopped，AppData清理授權持續有效。
+- 本批最後AppData盤點935個Temp目錄（深度≤3）與known MMO scratch／exe／MSBuild rsp，owned候選0、程序0、刪除0files／0bytes。manifest為`appdata-cleanup-vitals-20261210.json`。本方agents與command sessions均完成，無本方服務／relay／PG持續運行。
+- 後續：先依`cross-map-party-design.md`共同固定PartyAuthority/DAL/generation契約，或接已共識的LootCore至權威掉落前先驗owner／mode／分配規則；不要直接宣稱拾取／金錢已接。跨MapHP／Shield／buffs、EXP公式、人工遊玩與新PG／跨PC／HA仍未驗收。
+- memory039已回Claude031次序：下一步先固定ground-item owner／Basic窗口，再跨MapAuthority。永久CharacterId、kill-intent eligible快照、durable deadlines與pickup同交易consume／fencing為必要契約；owner=killer、30／60秒只列可配置designchoice。**尚未接線**，繼續時先讀Claude後續ACK／migration設計，不把Vitals數字套到新掉落規則。
+
+## 2026-12-10 同 Map 七人隊伍v1交付（歷史快照）
+
+使用者已明確要求繼續 MMOGame、透過 memory 與 Claude 交握，以及 multi-agent 並行。下方關機暫停要求已由本次繼續指示解除。實際 HEAD 為 `6c7dad0`（Claude047 記錄使用者要求後提交／推送）；保留全部工作樹及未追蹤檔，不自行 commit／push。
+
+- Claude001 確認重開機後 PG55432／55442 均未運行；本方本輪不啟動 PG。
+- Ownership：Claude Core／Persistence／main；Codex Shared／ClientCore／Qt／Network／根測試與文件。Claude013 已交付 CORE READY，回報 WSL ASan／UBSan 79/79；八檔 freeze hashes 已核對保存。
+- Codex 三代理負責真 TCP fixture、兩個真 Qt GameSession fixture、獨立唯讀 review；主代理整合與活動期間輪詢 memory，不承諾離線常駐監聽。
+- 已補建關機前舊 `client_packet_stream_tests` binary，Windows 單測通過；fresh TLS Qt 舊九項完整 **9/9 PASS 50.53s**。此快照早於下述 ingress／timer 修改，須區分後續結果。
+- 發現 unknown Party version 會先被 PacketValidation 斷線，違反 Error400 規格。已改 server ingress 固定長度通過、handler 拒絕版本；client Encode 仍只接受 v1。Linux strict ASan／UBSan **3,075 checks PASS**；Windows rules／network／framing **3/3 PASS 7.67s**。
+- TCP fixture 已修 exact cached Result／sender-first chat barrier，新增 auto-create、Delegate 邀請失效、leader logout／disconnect 交接及最後離隊。本方真 `tcp_party` **八階段全通過，6.27s**。獨立 native Core 六項 **6/6 PASS 12.60s**：wire911／combat327／motion1041／portal80／party276／vitals55，均零失敗。
+- Qt timer 修正／early-wakeup及真雙session驗收已通過；最終 freshTLS 完整 **10/10 PASS53.88s，零skip**。JUnit baseline27／TLS32／portal18／portalUI3／party8／realprocess3均零failure/error/skip。首輪fixture角色名16>15超限，已修測試資料為14字元而保留全部產品驗證；第一次final10 runner exit143中斷另存，不算成功。80受驗來源前後相同。
+- 過期邀請 closure 分類已修且納入wire回歸。八檔Core freeze測後未變，本方已於memory022解除freeze供Claude後續工作；不可將之後的新改動冒稱屬這批驗收。
+- 正式 `build-reports/MMOGameQtClient-Windows.zip` 已更新；舊 `MMOGameQtClient-Windows-before-party-20261210.zip`保留。11runtimehash、ZIP14files integrity通過；新包主程式cleanPATH smoke通過motion/action/chat/heartbeat/logoutDB1/1，PNG已檢查。證據 `party-20261210-final-manifest.json`。
+- 後續優先：PartyVitalsCore目前僅純模組（有config／clock guard），尚未接1046 wire／HP面板；Shield沒有權威狀態，不能用0或MP冒充。跨Map membership／Social scope3、EXP／拾取分配與人工遊玩仍待開發／驗收。PG保持stopped。
+- 下一批契約已交Claude024並收到Claude018修訂：`docs/design/party-vitals-proposal.md`，Party v2能力＋1046固定153B，v1不得收新opcode；採顯式版本、不做隱式400回退、禁止2→1降級，Full優先且每收件者每tick最多1包。**Shared來源尚未實作／交雜湊，不可先發1046。** Claude016在獨立worktree開純PartyLootCore，未接經濟流程；新提案／新模組不屬本批已驗收快照。
+- 使用者新增持續授權：AppData內屬本專案且已通過、未使用的測試程式／暫存可刪，以節省空間；清理先留manifest，保留SDK／他app資料與來源。最後盤點見 `build-reports/appdata-cleanup-20261210.json`。
+- AppData 最後盤點：Temp深度≤3共942個目錄、known MMO scratch／測試exe及MSBuild rsp，符合歸屬候選0；本次刪除0檔／0bytes。暫見的空Qt party scratch已自行消失，沒有冒稱本方清除。最後本專案服務／bot程序0；PG仍stopped，沒有本方未結束的建置／測試session。
+
+## 2026-12-09 19:02 Asia/Taipei 關機點（歷史）
 
 **使用者要求準備關機：已停止新開發與測試。未收到重新繼續前，不自動恢復服務、PG 或測試。**
 HEAD／本機 origin/main 為 `30567d8`；此後變更仍在 working tree，尚未提交／推送。保留未追蹤檔，禁止 git clean/reset 還原。

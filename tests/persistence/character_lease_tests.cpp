@@ -259,7 +259,7 @@ static void TestTwoServers(const std::string& dir)
     if (!sa || !sb) return;
     PersistenceService& A = *sa.value();
     PersistenceService& B = *sb.value();
-    CHECK(A.SchemaVersion() == 12);
+    CHECK(A.SchemaVersion() == 13);
 
     CHECK(A.PostRegister(1, "LeaseUser", "secret1"));
     const Reply reg = Next(A, Reply::Kind::Register);

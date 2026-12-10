@@ -8,6 +8,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
+#include <QTabWidget>
 #include <cstdio>
 #include <memory>
 
@@ -34,8 +35,10 @@ int main(int argc,char** argv)
         {QStringLiteral("register"),QStringLiteral("Create the account before signing in")},
         {QStringLiteral("connect"),QStringLiteral("Connect using the supplied fields")},
         {QStringLiteral("adaptive-interpolation"),QStringLiteral("Use experimental bounded snapshot timing for remote entities")},
+        {QStringLiteral("party-version"),QStringLiteral("Party protocol version (1 or 2)"),QStringLiteral("version"),QStringLiteral("2")},
         {QStringLiteral("smoke"),QStringLiteral("Run an offscreen real-server connection/chat check, then exit")},
         {QStringLiteral("require-motion"),QStringLiteral("Require a real Motion v1 snapshot and movement acknowledgement during smoke")},
+        {QStringLiteral("require-party-vitals"),QStringLiteral("Require a solo party and authoritative HP state during smoke")},
         {QStringLiteral("require-portal"),QStringLiteral("Require one real portal transition during the owned smoke test")},
         {QStringLiteral("portal-target-map"),QStringLiteral("Expected destination map during portal smoke"),QStringLiteral("id")},
         {QStringLiteral("portal-id"),QStringLiteral("Owned fixture portal identifier during smoke"),QStringLiteral("id")},
@@ -49,6 +52,11 @@ int main(int argc,char** argv)
     if (!validPort || !port || port > 65535) return 2;
     mmo::qtclient::LoginRequest request; request.host = parser.value(QStringLiteral("host")); request.port = quint16(port);
     request.adaptiveInterpolation = parser.isSet(QStringLiteral("adaptive-interpolation"));
+    bool partyVersionOk = false;
+    const auto partyVersion = parser.value(QStringLiteral("party-version")).toUInt(&partyVersionOk);
+    if (!partyVersionOk || (partyVersion != 1 && partyVersion != 2)) return 2;
+    request.partyVersion = uint16_t(partyVersion);
+    if (parser.isSet(QStringLiteral("require-party-vitals")) && partyVersion != 2) return 2;
     request.transport.tls = parser.isSet(QStringLiteral("tls"));
     request.transport.caFile = parser.value(QStringLiteral("tls-ca"));
     request.transport.peerName = parser.value(QStringLiteral("tls-peer-name"));
@@ -90,6 +98,7 @@ int main(int argc,char** argv)
         auto sentAction = std::make_shared<bool>(false);
         auto portalLastMove = std::make_shared<quint64>(0);
         auto portalRequested = std::make_shared<bool>(false);
+        auto partyRequested = std::make_shared<bool>(false);
         const auto report = [&window,&app,&parser,poll,deadline,finished,requirePortal,portalMap](bool ok) {
             if (*finished) return;
             *finished = true; poll->stop(); deadline->stop();
@@ -105,6 +114,15 @@ int main(int argc,char** argv)
             summary.insert(QStringLiteral("interpolationDelayMs"),int(session.interpolationDelayMs()));
             summary.insert(QStringLiteral("interpolationCadenceKnown"),session.interpolationCadenceKnown());
             summary.insert(QStringLiteral("socialReady"),session.socialReady);
+            summary.insert(QStringLiteral("partyVersion"),int(session.partyVersion));
+            summary.insert(QStringLiteral("partyVitalsReady"),session.partyVitalsReady);
+            summary.insert(QStringLiteral("partyMembers"),int(session.party.members.size()));
+            summary.insert(QStringLiteral("localHp"),session.local.hp);
+            for (const auto& member : session.party.members) if (member.alias == session.sessionId) {
+                summary.insert(QStringLiteral("partySelfHp"),member.hp);
+                summary.insert(QStringLiteral("partySelfHpMax"),member.hpMax);
+                summary.insert(QStringLiteral("partySelfShieldAvailable"),member.shieldAvailable);
+            }
             summary.insert(QStringLiteral("socialDeliveries"),qint64(session.socialDeliveries));
             summary.insert(QStringLiteral("socialReceipts"),qint64(session.socialReceipts));
             summary.insert(QStringLiteral("portalTransfers"),qint64(session.portalTransfers));
@@ -117,9 +135,24 @@ int main(int argc,char** argv)
         };
         QObject::connect(deadline,&QTimer::timeout,&app,[report] { report(false); });
         QObject::connect(poll,&QTimer::timeout,&app,[&window,&parser,sentChat,sentMove,moveStart,sentAction,report,
-            requirePortal,portalMap,portalId,portalLastMove,portalRequested] {
+            requirePortal,portalMap,portalId,portalLastMove,portalRequested,partyRequested] {
             auto& session = window.session();
             if (!session.inGame || !session.mapId || session.local.hp <= 0 || !session.heartbeatAcks) return;
+            if (parser.isSet(QStringLiteral("require-party-vitals"))) {
+                if (session.partyVersion != 2 || !session.partyVitalsReady) return;
+                if (!session.party.id) {
+                    if (!*partyRequested) { *partyRequested = true; if (!session.createParty()) { report(false); return; } }
+                    return;
+                }
+                if (session.party.members.size() != 1) { report(false); return; }
+                const auto& member = session.party.members[0];
+                if (!member.vitalsKnown || member.alias != session.sessionId || member.hp != session.local.hp ||
+                    member.hpMax != session.local.maxHp || member.shieldAvailable) return;
+                auto* tabs = window.findChild<QTabWidget*>(QStringLiteral("gameTabs"));
+                auto* page = window.findChild<QWidget*>(QStringLiteral("partyPage"));
+                if (!tabs || !page) { report(false); return; }
+                tabs->setCurrentWidget(page);
+            }
             if (requirePortal && session.portalTransfers == 0) {
                 if (!session.motionReady || !session.motionSnapshots) return;
                 // The owned two-map fixture starts at (899.95,504), immediately
