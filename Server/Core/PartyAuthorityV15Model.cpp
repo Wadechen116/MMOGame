@@ -9,6 +9,14 @@ namespace {
 constexpr uint64_t kU64Max = std::numeric_limits<uint64_t>::max();
 constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
 
+// Checked fixture deadline: now + d without signed overflow (d >= 1 at every call site). False = would overflow.
+bool AddDeadline(int64_t now, int64_t d, int64_t& out)
+{
+    if (d < 0 || now > kI64Max - d) return false;
+    out = now + d;
+    return true;
+}
+
 Outcome R(Result r)
 {
     Outcome o;
@@ -495,9 +503,11 @@ EnvResult PartyAuthorityV15Model::AcquireLease(CharId c, PeerIdentity o, uint64_
     if (c <= 0 || o.node == 0 || o.boot == 0) return EnvResult::InvalidInput;
     if (!st_.characters.count(c)) return EnvResult::NotFound;
     const int64_t now = Now();
+    int64_t until = 0;
+    if (!AddDeadline(now, cfg_.leaseTtlMs, until)) return EnvResult::Overflow;  // before any mutation
     auto it = st_.leases.find(c);
     if (it == st_.leases.end()) {
-        st_.leases[c] = LeaseRow{ o.node, o.boot, 1, now + cfg_.leaseTtlMs, 0, 0 };
+        st_.leases[c] = LeaseRow{ o.node, o.boot, 1, until, 0, 0 };
     } else {
         LeaseRow& l = it->second;
         const bool live = l.expiresDbMs > now;
@@ -508,11 +518,12 @@ EnvResult PartyAuthorityV15Model::AcquireLease(CharId c, PeerIdentity o, uint64_
             if (t.character != c || t.state != TicketState::Claimed || t.claimEpoch != l.epoch ||
                 t.claimNode != l.ownerNode || t.claimBoot != l.ownerBoot)
                 continue;
-            if (t.claimedDbMs + kTransferFinalizeWindowMs <= now) staleClaim = true; else liveClaim = true;
+            int64_t fb = 0;  // checked: an injected claimedDbMs near INT64_MAX counts as a live claim
+            if (AddDeadline(t.claimedDbMs, kTransferFinalizeWindowMs, fb) && fb <= now) staleClaim = true; else liveClaim = true;
         }
         if (live && same && liveClaim) return EnvResult::Held;
         if (live && same) {
-            l.expiresDbMs = now + cfg_.leaseTtlMs;  // Keep
+            l.expiresDbMs = until;  // Keep
         } else {
             if (live && !staleClaim) return EnvResult::Held;
             if (l.epoch >= kMaxLeaseEpoch) return EnvResult::Overflow;
@@ -520,7 +531,7 @@ EnvResult PartyAuthorityV15Model::AcquireLease(CharId c, PeerIdentity o, uint64_
             l.ownerNode = o.node;
             l.ownerBoot = o.boot;
             ++l.epoch;
-            l.expiresDbMs = now + cfg_.leaseTtlMs;
+            l.expiresDbMs = until;
         }
     }
     for (auto& kv : st_.tickets) {  // InvalidateTicketsIn: ended = DB now, even past the ticket's own boundary
@@ -540,7 +551,9 @@ EnvResult PartyAuthorityV15Model::RenewLease(CharId c, PeerIdentity o, uint64_t 
     const Result r = CheckFence(st_, c, o, epoch, now);
     if (r == kLeaseNotOwner) return EnvResult::NotOwner;
     if (r == kLeaseExpired) return EnvResult::Expired;
-    st_.leases[c].expiresDbMs = now + cfg_.leaseTtlMs;
+    int64_t until = 0;
+    if (!AddDeadline(now, cfg_.leaseTtlMs, until)) return EnvResult::Overflow;
+    st_.leases[c].expiresDbMs = until;
     return EnvResult::Ok;
 }
 
@@ -561,13 +574,17 @@ EnvResult PartyAuthorityV15Model::TransferIn(CharId c, PeerIdentity o, uint64_t 
     const Result r = CheckFence(st_, c, o, epoch, now);
     if (r == kLeaseNotOwner) return EnvResult::NotOwner;
     if (r == kLeaseExpired) return EnvResult::Expired;
+    // PgGameStore.cpp:512 refuses f.epoch >= kMaxEpoch: the release cannot bump the epoch. Refuse before any write.
+    if (st_.leases[c].epoch >= kMaxLeaseEpoch) return EnvResult::Overflow;
+    int64_t ticketUntil = 0;
+    if (!AddDeadline(now, ttlMs, ticketUntil)) return EnvResult::Overflow;
     TicketRow t;
     t.character = c;
     t.sourceNode = o.node;
     t.sourceBoot = o.boot;
     t.sourceEpoch = epoch;
     t.issuedDbMs = now;
-    t.expiresDbMs = now + ttlMs;
+    t.expiresDbMs = ticketUntil;
     const uint64_t id = st_.nextTicketId++;
     st_.tickets[id] = t;
     LeaseRow& l = st_.leases[c];
@@ -601,19 +618,22 @@ EnvResult PartyAuthorityV15Model::ClaimTicket(uint64_t id, uint64_t attempt, Pee
     if (now >= t.expiresDbMs) return EnvResult::TicketExpired;
     if (li != st_.leases.end() && li->second.expiresDbMs > now) return EnvResult::Held;
     if (li != st_.leases.end() && li->second.epoch >= kMaxLeaseEpoch) return EnvResult::Overflow;
+    int64_t until = 0, finalizeBy = 0;
+    if (!AddDeadline(now, cfg_.leaseTtlMs, until) || !AddDeadline(now, kTransferFinalizeWindowMs, finalizeBy))
+        return EnvResult::Overflow;  // before any mutation
     LeaseRow& l = st_.leases[t.character];
     W1(l, now);
     l.ownerNode = o.node;
     l.ownerBoot = o.boot;
     ++l.epoch;
-    l.expiresDbMs = now + cfg_.leaseTtlMs;
+    l.expiresDbMs = until;
     t.state = TicketState::Claimed;
     t.claimAttempt = attempt;
     t.claimNode = o.node;
     t.claimBoot = o.boot;
     t.claimEpoch = l.epoch;
     t.claimedDbMs = now;
-    t.finalizeByDbMs = now + kTransferFinalizeWindowMs;  // set once, never rewritten
+    t.finalizeByDbMs = finalizeBy;  // set once, never rewritten
     if (epochOut) *epochOut = l.epoch;
     return EnvResult::Ok;
 }
@@ -641,7 +661,7 @@ void PartyAuthorityV15Model::MigrateFromV14ForTest()
     for (auto& kv : st_.leases) kv.second.partyEpoch = 0, kv.second.partyEndDbMs = 0;
     for (auto& kv : st_.tickets) {
         TicketRow& t = kv.second;
-        t.finalizeByDbMs = (t.state == TicketState::Claimed || t.claimedDbMs != 0) ? t.claimedDbMs + kTransferFinalizeWindowMs : 0;
+        t.finalizeByDbMs = (t.state == TicketState::Claimed || t.claimedDbMs != 0) ? (t.claimedDbMs > kI64Max - kTransferFinalizeWindowMs ? kI64Max : t.claimedDbMs + kTransferFinalizeWindowMs) : 0;
     }
 }
 
@@ -1388,6 +1408,7 @@ bool PartyAuthorityV15Model::CheckInvariants(std::string* why) const
     }
     for (auto& kv : s.leases) {
         const LeaseRow& l = kv.second;
+        if (l.epoch == 0 || l.epoch > kMaxLeaseEpoch) return fail("lease epoch bounds");
         if (l.partyEndDbMs < 0 || (l.partyEndDbMs != 0 && l.partyEpoch == 0)) return fail("marker CHECK");
         if (l.partyEpoch != 0 && l.epoch == l.partyEpoch && l.expiresDbMs == 0 && l.partyEndDbMs == 0) return fail("I-END4");
     }

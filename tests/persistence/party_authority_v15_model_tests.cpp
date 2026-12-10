@@ -1323,6 +1323,141 @@ static void TestFuzz()
     }
 }
 
+// Fixture boundaries (fixture-boundary review, 2026-12-10): lease epoch MAX and checked deadline arithmetic.
+static void SetEpoch(World& w, CharId c, uint64_t e)
+{
+    State& st = w.m.MutableStateForTest();
+    st.leases.at(c).epoch = e;
+    st.leases.at(c).partyEpoch = e;
+    st.presence.at(c).leaseEpoch = e;
+    w.s[c].epoch = e;
+}
+
+static void TestFixtureEpochBounds()
+{
+    constexpr uint64_t M = kMaxLeaseEpoch;
+    {  // TransferIn at MAX: refused before any ticket or lease write (PgGameStore.cpp:512)
+        World w;
+        CHECK(w.Login(1));
+        SetEpoch(w, 1, M);
+        CHECK(w.m.CheckInvariants());
+        const State b = w.m.GetState();
+        uint64_t t = 0;
+        CHECK(w.m.TransferIn(1, A, M, 60000, &t) == EnvResult::Overflow);
+        CHECK(t == 0);
+        CHECK(w.m.GetState() == b);
+        CHECK(w.m.LeaseOf(1)->epoch == M);
+    }
+    {  // TransferIn at MAX-1: Ok, lands exactly on MAX; the claim of that ticket then refuses
+        World w;
+        CHECK(w.Login(1));
+        SetEpoch(w, 1, M - 1);
+        uint64_t t = 0, ce = 0;
+        CHECK(w.m.TransferIn(1, A, M - 1, 60000, &t) == EnvResult::Ok);
+        CHECK(t != 0 && w.m.LeaseOf(1)->epoch == M);
+        CHECK(w.m.CheckInvariants());
+        const State b = w.m.GetState();
+        CHECK(w.m.ClaimTicket(t, 1, B, &ce) == EnvResult::Overflow);
+        CHECK(ce == 0 && w.m.GetState() == b);
+    }
+    {  // TransferIn MAX-2 -> MAX-1, then Claim -> MAX Ok
+        World w;
+        CHECK(w.Login(1));
+        SetEpoch(w, 1, M - 2);
+        uint64_t t = 0, ce = 0;
+        CHECK(w.m.TransferIn(1, A, M - 2, 60000, &t) == EnvResult::Ok);
+        CHECK(w.m.ClaimTicket(t, 1, B, &ce) == EnvResult::Ok && ce == M);
+        CHECK(w.m.CheckInvariants());
+    }
+    for (int k = 0; k < 2; ++k) {  // Takeover: MAX refused unchanged, MAX-1 -> MAX
+        World w;
+        CHECK(w.Login(1));
+        SetEpoch(w, 1, k == 0 ? M : M - 1);
+        w.clk.now += 100000;  // A's lease expired
+        const State b = w.m.GetState();
+        uint64_t e = 0;
+        const EnvResult r = w.m.AcquireLease(1, B, &e);
+        if (k == 0) {
+            CHECK(r == EnvResult::Overflow);
+            CHECK(e == 0 && w.m.GetState() == b);
+        } else {
+            CHECK(r == EnvResult::Ok && e == M);
+        }
+    }
+    {  // CheckInvariants: lease epoch must be in [1, MAX]
+        World w;
+        CHECK(w.Login(1));
+        SetEpoch(w, 1, M);
+        CHECK(w.m.CheckInvariants());
+        SetEpoch(w, 1, M + 1);
+        CHECK(!w.m.CheckInvariants());
+        w.m.MutableStateForTest().leases.at(1).epoch = 0;
+        CHECK(!w.m.CheckInvariants());
+    }
+}
+
+static void TestFixtureDeadlineOverflow()
+{
+    constexpr int64_t I = std::numeric_limits<int64_t>::max();
+    {  // Acquire: ttl INT64_MAX at now 1000 -> Overflow, nothing written
+        ModelConfig c;
+        c.leaseTtlMs = I;
+        World w(c);
+        w.m.AddCharacter(1);
+        const State b = w.m.GetState();
+        uint64_t e = 0;
+        CHECK(w.m.AcquireLease(1, A, &e) == EnvResult::Overflow);
+        CHECK(e == 0 && w.m.GetState() == b && w.m.LeaseOf(1) == nullptr);
+    }
+    {  // Acquire near max: I-1000 lands exactly on INT64_MAX, I-999 overflows
+        ModelConfig c;
+        c.leaseTtlMs = I - 1000;
+        World w(c);
+        w.m.AddCharacter(1);
+        CHECK(w.m.AcquireLease(1, A) == EnvResult::Ok && w.m.LeaseOf(1)->expiresDbMs == I);
+        w.clk.now = 1001;  // Renew/Keep now overflows; state unchanged
+        const State b = w.m.GetState();
+        CHECK(w.m.RenewLease(1, A, 1) == EnvResult::Overflow);
+        CHECK(w.m.AcquireLease(1, A) == EnvResult::Overflow);
+        CHECK(w.m.GetState() == b);
+        w.clk.now = 1000;
+        CHECK(w.m.RenewLease(1, A, 1) == EnvResult::Ok);
+    }
+    {  // Claim lease deadline: ttl I-2000; claim at 2000 Ok, at 2001 Overflow
+        for (int k = 0; k < 2; ++k) {
+            ModelConfig c;
+            c.leaseTtlMs = I - 2000;
+            World w(c);
+            w.m.AddCharacter(1);
+            uint64_t e = 0, t = 0, ce = 0;
+            CHECK(w.m.AcquireLease(1, A, &e) == EnvResult::Ok);
+            CHECK(w.m.TransferIn(1, A, e, 60000, &t) == EnvResult::Ok);
+            w.clk.now = k == 0 ? 2000 : 2001;
+            const State b = w.m.GetState();
+            const EnvResult r = w.m.ClaimTicket(t, 1, B, &ce);
+            if (k == 0) CHECK(r == EnvResult::Ok && w.m.LeaseOf(1)->expiresDbMs == I);
+            else CHECK(r == EnvResult::Overflow && ce == 0 && w.m.GetState() == b);
+        }
+    }
+    {  // TransferIn ticket deadline and Claim finalize window near INT64_MAX (lease ttl 1)
+        ModelConfig c;
+        c.leaseTtlMs = 1;
+        World w(c);
+        w.m.AddCharacter(1);
+        w.clk.now = I - 100;
+        uint64_t e = 0, t = 0, ce = 0;
+        CHECK(w.m.AcquireLease(1, A, &e) == EnvResult::Ok);
+        const State b = w.m.GetState();
+        CHECK(w.m.TransferIn(1, A, e, 101, &t) == EnvResult::Overflow);
+        CHECK(t == 0 && w.m.GetState() == b);
+        CHECK(w.m.TransferIn(1, A, e, 100, &t) == EnvResult::Ok && w.m.Ticket(t)->expiresDbMs == I);
+        const State b2 = w.m.GetState();
+        CHECK(w.m.ClaimTicket(t, 1, B, &ce) == EnvResult::Overflow);  // now + 30000 finalize window overflows
+        CHECK(ce == 0 && w.m.GetState() == b2);
+        CHECK(w.m.CheckInvariants());
+    }
+}
+
 int main()
 {
     TestBasics();
@@ -1348,6 +1483,8 @@ int main()
     TestPlanRestart();
     TestReceiptInvariant();
     TestFuzz();
+    TestFixtureEpochBounds();
+    TestFixtureDeadlineOverflow();
     std::printf("party_authority_v15_model_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
