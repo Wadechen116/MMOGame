@@ -554,7 +554,9 @@ inline void Delivery(Hooks& hk)
     // NoPresence: a member without presence (presence rows are removed only by fixtures)
     CHECK(hk.exec("DELETE FROM party_auth_presence WHERE character_id = 2"));
     CHECK(w.s->AuthorizeDelivery(g).ok() && w.s->AuthorizeDelivery(g).value == Result::NoPresence);
-    CHECK(hk.exec("INSERT INTO party_auth_presence(character_id, node, boot, session_gen) VALUES (2, 1, 1, 1)"));
+    // schema v15 row shape (state, lease_epoch, presence_seq): the v14 fixture form of FinalizePresence
+    CHECK(hk.exec("INSERT INTO party_auth_presence(character_id, state, node, boot, lease_epoch, session_gen, presence_seq)"
+                  " VALUES (2, 1, 1, 1, 1, 1, 1)"));
     CHECK(w.Authorize(g) == Result::Ok);
     // a transfer of the recipient invalidates the old grant, the new session's grant works
     w.Login(2, 5);

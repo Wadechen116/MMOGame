@@ -277,7 +277,7 @@ Result<CharacterLease> SqliteGameStore::AcquireCharacterLease(CharacterId id, co
     l.characterId = id;
     l.owner = owner;
     l.dbNowMs = now;
-    l.expiresAtMs = now + int64_t(ttlMs);
+    if (!lease::AddMs(now, int64_t(ttlMs), l.expiresAtMs)) return Error::Io;  // checked: no signed overflow
     lease::Acquire d = lease::DecideAcquire(row, owner, now);
     if (d == lease::Acquire::Held) {
         // A claimed transfer that was never finalized within the window does not block a normal login.
@@ -308,7 +308,11 @@ Result<CharacterLease> SqliteGameStore::AcquireCharacterLease(CharacterId id, co
     case lease::Acquire::Keep:
     case lease::Acquire::Takeover: {
         l.epoch = d == lease::Acquire::Keep ? row.epoch : row.epoch + 1;
-        Q q(h, "UPDATE character_leases SET owner_node=?2, owner_boot=?3, epoch=?4, expires_db_ms=?5 WHERE character_id=?1");
+        // v15 W1 (party end marker, R5.1 s7.1): a Takeover ends the previous binding; Keep never writes the marker.
+        Q q(h, d == lease::Acquire::Keep
+                   ? "UPDATE character_leases SET owner_node=?2, owner_boot=?3, epoch=?4, expires_db_ms=?5 WHERE character_id=?1"
+                   : "UPDATE character_leases SET owner_node=?2, owner_boot=?3, epoch=?4, expires_db_ms=?5, party_end_db_ms=CASE WHEN party_epoch<>0 AND epoch=party_epoch AND party_end_db_ms=0 AND expires_db_ms>0 THEN MIN(expires_db_ms, ?6) ELSE party_end_db_ms END WHERE character_id=?1");
+        if (d != lease::Acquire::Keep) q.B(6, now);
         if (!q.ok() || !q.B(1, id).B(2, S(owner.node)).B(3, S(owner.boot)).B(4, S(l.epoch)).B(5, l.expiresAtMs).Done() ||
             sqlite3_changes(h) != 1)
             return Error::Io;
@@ -345,7 +349,7 @@ Result<CharacterLease> SqliteGameStore::RenewCharacterLease(const CharacterFence
     l.owner = f.owner;
     l.epoch = f.epoch;
     l.dbNowMs = now;
-    l.expiresAtMs = now + int64_t(ttlMs);
+    if (!lease::AddMs(now, int64_t(ttlMs), l.expiresAtMs)) return Error::Io;  // checked: no signed overflow
     Q q(h, "UPDATE character_leases SET expires_db_ms=?2 WHERE character_id=?1");
     if (!q.ok() || !q.B(1, f.characterId).B(2, l.expiresAtMs).Done() || sqlite3_changes(h) != 1) return Error::Io;
     int64_t fresh = 0;  // final check: the renewed lease must still be unexpired now (never revive)
@@ -365,7 +369,8 @@ Result<Unit> SqliteGameStore::ReleaseCharacterLease(const CharacterFence& f)
     lease::Row row;
     if (!ReadLease(h, f.characterId, row)) return Error::Io;
     if (Error e = lease::CheckRelease(row, f); e != Error::Ok) return e;
-    Q q(h, "UPDATE character_leases SET expires_db_ms=0 WHERE character_id=?1");
+    // v15 W1: the release ends the binding (marker set once, DB clock after the write lock).
+    Q q(h, "UPDATE character_leases SET party_end_db_ms=CASE WHEN party_epoch<>0 AND epoch=party_epoch AND party_end_db_ms=0 AND expires_db_ms>0 THEN MIN(expires_db_ms, CAST(unixepoch('subsec') * 1000 AS INTEGER)) ELSE party_end_db_ms END, expires_db_ms=0 WHERE character_id=?1");
     if (!q.ok() || !q.B(1, f.characterId).Done() || sqlite3_changes(h) != 1) return Error::Io;
     if (!t.Commit()) return Error::Io;
     return Unit{};
@@ -448,6 +453,8 @@ Result<Unit> SqliteGameStore::TransferIn(const CharacterRecord& rec, const Chara
         // Ticket row in the same transaction: resulting data_version, DB-clock expiry, hash only (never the secret).
         int64_t now = 0;
         if (!DbNow(h, now)) return Error::Io;
+        int64_t tixExp = 0;  // checked: no signed overflow, refused before the insert
+        if (!lease::AddMs(now, int64_t(ticket->ttlMs), tixExp)) return Error::Io;
         Q ins(h, "INSERT INTO transfer_tickets(transfer_id, character_id, account_id, op_id, fingerprint, source_node,"
                  " source_boot, source_epoch, dest_world, dest_map, dest_region, result_data_version, ticket_hash,"
                  " issued_db_ms, expires_db_ms, state) SELECT ?1, id, account_id, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,"
@@ -456,14 +463,14 @@ Result<Unit> SqliteGameStore::TransferIn(const CharacterRecord& rec, const Chara
         ins.Bl(1, ticket->transferId.data(), kTransferIdBytes).B(2, f.characterId).B(3, S(curOp_.opId))
             .B(4, S(curOp_.fingerprint)).B(5, S(f.owner.node)).B(6, S(f.owner.boot)).B(7, S(f.epoch))
             .B(8, S(ticket->destination.world)).B(9, int64_t(ticket->destination.map)).B(10, S(ticket->destination.region))
-            .Bl(11, ticket->ticketHash.data(), kTransferHashBytes).B(12, now).B(13, now + int64_t(ticket->ttlMs));
+            .Bl(11, ticket->ticketHash.data(), kTransferHashBytes).B(12, now).B(13, tixExp);
         if (!ins.Done() || sqlite3_changes(h) != 1) return Error::Io;
     }
     // Final fresh-clock recheck BEFORE the release (the release clears the owner, so the fence cannot match after
     // it); the write lock is held throughout, so nothing changes between this check and the release.
     if (Error e = RecheckFenceIn(h, f); e != Error::Ok) return e;
-    Q rel(h, "UPDATE character_leases SET owner_node=0, owner_boot=0, epoch=epoch+1, expires_db_ms=0"
-             " WHERE character_id=?1 AND epoch=?2");
+    Q rel(h, "UPDATE character_leases SET party_end_db_ms=CASE WHEN party_epoch<>0 AND epoch=party_epoch AND party_end_db_ms=0 AND expires_db_ms>0 THEN MIN(expires_db_ms, CAST(unixepoch('subsec') * 1000 AS INTEGER)) ELSE party_end_db_ms END, owner_node=0, owner_boot=0, epoch=epoch+1,"
+             " expires_db_ms=0 WHERE character_id=?1 AND epoch=?2");  // v15 W1
     if (!rel.ok() || !rel.B(1, f.characterId).B(2, S(f.epoch)).Done() || sqlite3_changes(h) != 1) return Error::Io;
     if (!t.Commit()) return Error::Io;
     lastOp_ = op;
@@ -759,20 +766,22 @@ Result<TransferClaimResult> SqliteGameStore::ClaimTransferTicket(const TransferC
     out.lease.characterId = out.characterId;
     out.lease.owner = owner;
     out.lease.epoch = row.exists ? row.epoch + 1 : 1;
-    out.lease.expiresAtMs = now + int64_t(leaseTtlMs);
+    if (!lease::AddMs(now, int64_t(leaseTtlMs), out.lease.expiresAtMs)) return Error::Io;  // checked: no signed overflow
+    int64_t finalizeBy = 0;
+    if (!lease::AddMs(now, int64_t(kTransferFinalizeWindowMs), finalizeBy)) return Error::Io;
     {
-        Q w(h, row.exists ? "UPDATE character_leases SET owner_node=?2, owner_boot=?3, epoch=?4, expires_db_ms=?5 WHERE character_id=?1"
+        Q w(h, row.exists ? "UPDATE character_leases SET owner_node=?2, owner_boot=?3, epoch=?4, expires_db_ms=?5, party_end_db_ms=CASE WHEN party_epoch<>0 AND epoch=party_epoch AND party_end_db_ms=0 AND expires_db_ms>0 THEN MIN(expires_db_ms, ?6) ELSE party_end_db_ms END WHERE character_id=?1"
                           : "INSERT INTO character_leases(character_id, owner_node, owner_boot, epoch, expires_db_ms) VALUES(?1,?2,?3,?4,?5)");
         if (!w.ok() || !w.B(1, out.characterId).B(2, S(owner.node)).B(3, S(owner.boot)).B(4, S(out.lease.epoch))
-                           .B(5, out.lease.expiresAtMs).Done() || sqlite3_changes(h) != 1)
+                           .B(5, out.lease.expiresAtMs).B(6, now).Done() || sqlite3_changes(h) != 1)
             return Error::Io;
     }
     {
         Q u(h, "UPDATE transfer_tickets SET state=1, claim_attempt=?2, claim_node=?3, claim_boot=?4, claim_epoch=?5,"
-               " claimed_db_ms=?6 WHERE transfer_id=?1 AND state=0");
+               " claimed_db_ms=?6, finalize_by_db_ms=?7 WHERE transfer_id=?1 AND state=0");  // v15: hard finalize deadline
         if (!u.ok()) return Error::Io;
         u.Bl(1, out.transferId.data(), kTransferIdBytes).Bl(2, c.clientAttempt.data(), kTransferAttemptBytes)
-            .B(3, S(owner.node)).B(4, S(owner.boot)).B(5, S(out.lease.epoch)).B(6, now);
+            .B(3, S(owner.node)).B(4, S(owner.boot)).B(5, S(out.lease.epoch)).B(6, now).B(7, finalizeBy);
         if (!u.Done() || sqlite3_changes(h) != 1) return Error::Io;
     }
     int64_t fresh = 0;  // final check: the granted lease must still be unexpired

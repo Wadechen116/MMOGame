@@ -588,7 +588,7 @@ static void TestUpgradeV11(const std::string& dir)
     GS_CHECK(up.ok());
     if (!up) return;
     SqliteGameStore& s = *up.value();
-    GS_CHECK(s.SchemaVersion() == 14);
+    GS_CHECK(s.SchemaVersion() == 15);
     GS_CHECK(s.VerifyLogin("UpgradeV11", "secret1").ok());
     auto l = s.AcquireCharacterLease(cid, mmo::store::NodeIdentity{51, 0x5151}, 30000);
     GS_CHECK(l.ok());

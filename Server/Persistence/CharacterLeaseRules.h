@@ -4,6 +4,7 @@
 #include "GameStore.h"
 
 #include <cstdint>
+#include <climits>
 
 namespace mmo::persist::lease {
 
@@ -15,6 +16,14 @@ struct Row {
     uint64_t node = 0, boot = 0, epoch = 0;
     int64_t expiresDbMs = 0;
 };
+
+// Checked expiry: now + ttl without signed overflow (refused, never wrapped; callers return Io before any write).
+inline bool AddMs(int64_t now, int64_t ttl, int64_t& out)
+{
+    if (ttl < 0 || now < 0 || now > INT64_MAX - ttl) return false;
+    out = now + ttl;
+    return true;
+}
 
 inline bool ValidTtl(uint32_t ttlMs) { return ttlMs >= 1 && ttlMs <= kMaxCharacterLeaseTtlMs; }
 inline bool ValidOwner(const store::NodeIdentity& o) { return o.node != 0 && o.boot != 0; }

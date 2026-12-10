@@ -50,7 +50,7 @@ static void Run(const std::string& dir)
         auto fx = persist::Database::Open(path);
         CHECK(fx.ok());
         if (!fx.ok()) return;
-        CHECK(fx.value()->SchemaVersion() == 14);
+        CHECK(fx.value()->SchemaVersion() == 15);
         sqlite3* h = fx.value()->Handle();
         pa_cases::Hooks hk;
         hk.open = [&](partyauth::Config c) { return OpenOwned(path, c); };
@@ -90,7 +90,7 @@ static void RunUpgradeV13(const std::string& dir)
     }
     {
         auto db = persist::Database::Open(up);
-        CHECK(db.ok() && db.value()->SchemaVersion() == 14);
+        CHECK(db.ok() && db.value()->SchemaVersion() == 15);
         if (db.ok()) {
             sqlite3* h = db.value()->Handle();
             CHECK(Scalar(h, "SELECT COUNT(*) FROM characters WHERE name = 'Old13'") == 1);
@@ -98,7 +98,7 @@ static void RunUpgradeV13(const std::string& dir)
             pa_cases::CheckUpgraded(S);
         }
         auto again = persist::Database::Open(up);  // idempotent reopen
-        CHECK(again.ok() && again.value()->SchemaVersion() == 14);
+        CHECK(again.ok() && again.value()->SchemaVersion() == 15);
     }
     Clean(up);
 }

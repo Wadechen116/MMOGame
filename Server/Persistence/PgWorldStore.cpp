@@ -243,6 +243,45 @@ const char* const kPgMigrations[] = {
     "  dropped TEXT NOT NULL,"
     "  PRIMARY KEY (actor_id, session_gen, request_id),"
     "  FOREIGN KEY (actor_id, session_gen) REFERENCES party_auth_sessions(actor_id, session_gen));",
+    // v15: peer-authorized party authority (.claude/proposals/peer-auth-dal-v15-R5.1.md s7). Forward only, one
+    // transaction. M = one DB clock read. Presence rebuilt (u64 node, state 0..3 with per-state CHECK, lease_epoch,
+    // presence_seq := session_gen bit for bit, offline_since, logout_intent); party members become unbound (state 3,
+    // offline_since = M), others tombstones; every party pending_election = 1; dedupe dropped and re-keyed by
+    // presence_seq; lease party marker (party_epoch / party_end_db_ms = 0); tickets rebuilt with finalize_by_db_ms
+    // (claimed_db_ms + kTransferFinalizeWindowMs for claimed rows). Same meaning as SQLite v15; M = now() (transaction start).
+    "CREATE TABLE party_auth_presence_v15 (character_id BIGINT PRIMARY KEY CHECK (character_id > 0),"
+    "  state SMALLINT NOT NULL CHECK (state IN (0, 1, 2, 3)),"
+    "  node BIGINT NOT NULL, boot BIGINT NOT NULL, lease_epoch BIGINT NOT NULL DEFAULT 0,"
+    "  session_gen BIGINT NOT NULL CHECK (session_gen <> 0),"
+    "  presence_seq BIGINT NOT NULL CHECK (presence_seq <> 0),"
+    "  offline_since_db_ms BIGINT NOT NULL DEFAULT 0,"
+    "  logout_intent SMALLINT NOT NULL DEFAULT 0 CHECK (logout_intent IN (0, 1)),"
+    "  CONSTRAINT party_auth_presence_state_fields CHECK (CASE state WHEN 0 THEN node = 0 AND boot = 0 AND lease_epoch = 0 AND offline_since_db_ms = 0 AND logout_intent = 0 WHEN 1 THEN node <> 0 AND boot <> 0 AND lease_epoch <> 0 AND offline_since_db_ms = 0 WHEN 2 THEN node <> 0 AND boot <> 0 AND lease_epoch <> 0 AND offline_since_db_ms > 0 AND logout_intent = 0 WHEN 3 THEN node = 0 AND boot = 0 AND lease_epoch = 0 AND offline_since_db_ms > 0 AND logout_intent = 0 ELSE FALSE END));"
+    "INSERT INTO party_auth_presence_v15(character_id, state, node, boot, lease_epoch, session_gen, presence_seq, offline_since_db_ms, logout_intent) SELECT p.character_id, CASE WHEN m.character_id IS NULL THEN 0 ELSE 3 END, 0, 0, 0, p.session_gen, p.session_gen, CASE WHEN m.character_id IS NULL THEN 0 ELSE (extract(epoch from now()) * 1000)::bigint END, 0 FROM party_auth_presence p LEFT JOIN party_auth_members m ON m.character_id = p.character_id;"
+    "INSERT INTO party_auth_presence_v15(character_id, state, node, boot, lease_epoch, session_gen, presence_seq, offline_since_db_ms, logout_intent) SELECT m.character_id, 3, 0, 0, 0, 1, 1, (extract(epoch from now()) * 1000)::bigint, 0 FROM party_auth_members m WHERE NOT EXISTS (SELECT 1 FROM party_auth_presence p WHERE p.character_id = m.character_id);"
+    "DROP TABLE party_auth_presence;"
+    "ALTER TABLE party_auth_presence_v15 RENAME TO party_auth_presence;"
+    "ALTER TABLE party_auth_parties ADD COLUMN pending_election SMALLINT NOT NULL DEFAULT 0 CHECK (pending_election IN (0, 1));"
+    "UPDATE party_auth_parties SET pending_election = 1;"
+    "DROP TABLE party_auth_requests;"
+    "DROP TABLE party_auth_sessions;"
+    "CREATE TABLE party_auth_sessions (actor_id BIGINT NOT NULL CHECK (actor_id > 0),"
+    "  presence_seq BIGINT NOT NULL CHECK (presence_seq <> 0), high_water BIGINT NOT NULL CHECK (high_water <> 0),"
+    "  PRIMARY KEY (actor_id, presence_seq));"
+    "CREATE TABLE party_auth_requests (actor_id BIGINT NOT NULL, presence_seq BIGINT NOT NULL,"
+    "  request_id BIGINT NOT NULL CHECK (request_id <> 0),"
+    "  op INTEGER NOT NULL CHECK (op BETWEEN 0 AND 6), target BIGINT NOT NULL, invite_id BIGINT NOT NULL,"
+    "  expected_gen BIGINT NOT NULL, result INTEGER NOT NULL CHECK (result BETWEEN 0 AND 26 OR result IN (34, 35)),"
+    "  party_id BIGINT NOT NULL, generation BIGINT NOT NULL, out_invite_id BIGINT NOT NULL, epoch BIGINT NOT NULL,"
+    "  dropped TEXT NOT NULL,"
+    "  PRIMARY KEY (actor_id, presence_seq, request_id),"
+    "  FOREIGN KEY (actor_id, presence_seq) REFERENCES party_auth_sessions(actor_id, presence_seq));"
+    "ALTER TABLE character_leases ADD COLUMN party_epoch BIGINT NOT NULL DEFAULT 0,"
+    "  ADD COLUMN party_end_db_ms BIGINT NOT NULL DEFAULT 0,"
+    "  ADD CONSTRAINT character_leases_party_marker CHECK (party_end_db_ms >= 0 AND (party_end_db_ms = 0 OR party_epoch <> 0));"
+    "ALTER TABLE transfer_tickets ADD COLUMN finalize_by_db_ms BIGINT NOT NULL DEFAULT 0;"
+    "UPDATE transfer_tickets SET finalize_by_db_ms = claimed_db_ms + 30000 WHERE state = 1 OR claimed_db_ms <> 0;"
+    "ALTER TABLE transfer_tickets ADD CONSTRAINT transfer_tickets_finalize_by CHECK (state <> 1 OR finalize_by_db_ms <> 0);",
 };
 constexpr int kPgLatest = int(sizeof(kPgMigrations) / sizeof(kPgMigrations[0]));
 

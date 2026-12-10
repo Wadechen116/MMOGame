@@ -2,6 +2,8 @@
 #include "PgPartyAuthorityStore.h"
 #include "PgWorldStore.h"  // ApplyPgSchema
 
+#include <cstring>
+
 namespace mmo::store {
 
 using namespace mmo::core::partyauth;
@@ -10,11 +12,12 @@ using detail::PaDedupeRow;
 using detail::S64;
 using detail::U64;
 using pg::Param;
+namespace v15 = partyauth::v15;
 
 namespace {
 
 bool ValidOp(int64_t v) { return v >= int64_t(Op::Create) && v <= int64_t(Op::Delegate); }
-bool ValidResult(int64_t v) { return v >= int64_t(Result::Ok) && v <= int64_t(Result::SessionMismatch); }
+bool ValidResult(int64_t v) { return (v >= int64_t(Result::Ok) && v <= int64_t(Result::SessionMismatch)) || v == 34 || v == 35; }
 
 constexpr const char* kInviteCols = "target_id, invite_id, inviter_id, party_id, expires_ms";
 PendingInvite ReadInvite(const pg::Result& r, int i)
@@ -30,9 +33,9 @@ public:
     {
         if (!t_.begun()) return;
         if (write) {
-            // The authority writer lock (see PgPartyAuthorityStore.h), always the first lock taken.
-            auto r = c_.Exec("SELECT id FROM party_auth_counters WHERE id = 1 FOR UPDATE");
-            ok_ = r.Ok() && r.Rows() == 1;
+            // v15 (R5.1 s8.2): the constructor takes NO lock. Writers take party_auth_counters (L6) explicitly
+            // through LockCounters, after their L1-L4 rows (the v14 fixture paths take it first and then only L7).
+            ok_ = true;
         } else {
             ok_ = c_.Run("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
         }
@@ -181,16 +184,19 @@ public:
     bool SavePresence(CharId id, const Presence& p) override
     {
         // An upsert affects exactly 1 row (insert or update).
-        return Exact(c_.Exec("INSERT INTO party_auth_presence(character_id, node, boot, session_gen) VALUES($1, $2, $3, $4)"
-                             " ON CONFLICT (character_id) DO UPDATE SET node = EXCLUDED.node, boot = EXCLUDED.boot,"
-                             " session_gen = EXCLUDED.session_gen",
+        // v14 fixture row on the v15 schema: online, presence_seq = session_gen, placeholder lease_epoch 1.
+        return Exact(c_.Exec("INSERT INTO party_auth_presence(character_id, state, node, boot, lease_epoch, session_gen,"
+                             " presence_seq) VALUES($1, 1, $2, $3, 1, $4, $4)"
+                             " ON CONFLICT (character_id) DO UPDATE SET state = 1, node = EXCLUDED.node, boot = EXCLUDED.boot,"
+                             " lease_epoch = 1, session_gen = EXCLUDED.session_gen, presence_seq = EXCLUDED.presence_seq,"
+                             " offline_since_db_ms = 0, logout_intent = 0",
                              {I(id), I(int64_t(p.node)), U(p.boot), U(p.sessionGeneration)}));
     }
     bool FindRequest(const RequestIdentity& rq, bool& found, PaDedupeRow& out) override
     {
         found = false;
         auto r = c_.Exec("SELECT op, target, invite_id, expected_gen, result, party_id, generation, out_invite_id, epoch, dropped"
-                         " FROM party_auth_requests WHERE actor_id = $1 AND session_gen = $2 AND request_id = $3",
+                         " FROM party_auth_requests WHERE actor_id = $1 AND presence_seq = $2 AND request_id = $3",
                          {I(rq.actor), U(rq.sessionGeneration), U(rq.requestId)});
         if (!r.Ok()) return false;
         if (r.Rows() == 0) return true;
@@ -209,7 +215,7 @@ public:
     bool HighWater(CharId actor, uint64_t session, uint64_t& out) override
     {
         out = 0;
-        auto r = c_.Exec("SELECT high_water FROM party_auth_sessions WHERE actor_id = $1 AND session_gen = $2",
+        auto r = c_.Exec("SELECT high_water FROM party_auth_sessions WHERE actor_id = $1 AND presence_seq = $2",
                          {I(actor), U(session)});
         if (!r.Ok()) return false;
         if (r.Rows() == 1) out = U64(r.I(0, 0));
@@ -217,12 +223,12 @@ public:
     }
     bool SaveRequest(const RequestIdentity& rq, const PaDedupeRow& row) override
     {
-        if (!Exact(c_.Exec("INSERT INTO party_auth_sessions(actor_id, session_gen, high_water) VALUES($1, $2, $3)"
-                           " ON CONFLICT (actor_id, session_gen) DO UPDATE SET high_water = EXCLUDED.high_water",
+        if (!Exact(c_.Exec("INSERT INTO party_auth_sessions(actor_id, presence_seq, high_water) VALUES($1, $2, $3)"
+                           " ON CONFLICT (actor_id, presence_seq) DO UPDATE SET high_water = EXCLUDED.high_water",
                            {I(rq.actor), U(rq.sessionGeneration), U(rq.requestId)})))
             return false;  // upsert: exactly 1 row
         const Outcome& o = row.outcome;
-        return Exact(c_.Exec("INSERT INTO party_auth_requests(actor_id, session_gen, request_id, op, target, invite_id, expected_gen,"
+        return Exact(c_.Exec("INSERT INTO party_auth_requests(actor_id, presence_seq, request_id, op, target, invite_id, expected_gen,"
                        " result, party_id, generation, out_invite_id, epoch, dropped)"
                        " VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
                        {I(rq.actor), U(rq.sessionGeneration), U(rq.requestId), I(int64_t(row.body.op)), I(row.body.target),
@@ -232,7 +238,7 @@ public:
     bool RequestIds(CharId actor, uint64_t session, std::vector<uint64_t>& out) override
     {
         out.clear();
-        auto r = c_.Exec("SELECT request_id FROM party_auth_requests WHERE actor_id = $1 AND session_gen = $2",
+        auto r = c_.Exec("SELECT request_id FROM party_auth_requests WHERE actor_id = $1 AND presence_seq = $2",
                          {I(actor), U(session)});
         if (!r.Ok()) return false;
         for (int i = 0; i < r.Rows(); i++) out.push_back(U64(r.I(i, 0)));
@@ -240,7 +246,7 @@ public:
     }
     bool DeleteRequest(CharId actor, uint64_t session, uint64_t requestId) override
     {
-        auto r = c_.Exec("DELETE FROM party_auth_requests WHERE actor_id = $1 AND session_gen = $2 AND request_id = $3",
+        auto r = c_.Exec("DELETE FROM party_auth_requests WHERE actor_id = $1 AND presence_seq = $2 AND request_id = $3",
                          {I(actor), U(session), U(requestId)});
         return r.Ok() && r.Affected() == 1;
     }
@@ -252,7 +258,7 @@ public:
         static const char* const kTables[] = { "party_auth_requests", "party_auth_sessions" };
         const std::vector<Param> args{ I(actor), U(keepA), U(keepB) };
         for (const char* t : kTables) {
-            const std::string where = std::string(" FROM ") + t + " WHERE actor_id = $1 AND session_gen NOT IN ($2, $3)";
+            const std::string where = std::string(" FROM ") + t + " WHERE actor_id = $1 AND presence_seq NOT IN ($2, $3)";
             uint64_t n = 0, left = 1;
             if (!Count("SELECT COUNT(*)" + where, n, args)) return false;
             if (!Exact(c_.Exec("DELETE" + where, args), int64_t(n))) return false;
@@ -305,6 +311,278 @@ public:
     {
         auto r = c_.Exec("UPDATE party_auth_parties SET generation = $2 WHERE party_id = $1", {I(p), U(g)});
         return r.Ok() && r.Affected() == 1;
+    }
+
+    // ---------------- v15 primitives (schema 15): row locks in the R5.1 s8 global order.
+    void Trace(int level, int64_t key, const std::string& sql) { if (trace) trace(level, key, sql); }
+    bool LockCounters(bool exclusive, PaCounters& c) override
+    {
+        const std::string sql = std::string("SELECT next_party_id, next_invite_id, next_epoch FROM party_auth_counters"
+                                            " WHERE id = 1 FOR ") + (exclusive ? "UPDATE" : "SHARE");
+        Trace(6, 1, sql);
+        auto r = c_.Exec(sql);
+        if (!r.Ok() || r.Rows() != 1) return false;
+        c.nextParty = r.I(0, 0); c.nextInvite = U64(r.I(0, 1)); c.nextEpoch = U64(r.I(0, 2));
+        return true;
+    }
+    bool LockNode(uint64_t node, detail::PaNodeRow& out) override
+    {
+        out = detail::PaNodeRow{};
+        static const std::string kSql =
+            "SELECT active_boot, role, registration_epoch FROM registry_nodes WHERE node_id = $1 FOR SHARE";
+        Trace(1, S64(node), kSql);
+        auto r = c_.Exec(kSql, {U(node)});
+        if (!r.Ok()) return false;
+        if (r.Rows() == 1) { out.reg = true; out.r = v15::RegistryRow{ U64(r.I(0, 0)), uint8_t(r.I(0, 1)), U64(r.I(0, 2)) }; }
+        auto p = c_.Exec("SELECT authorized_role, enabled FROM registry_node_policy WHERE node_id = $1", {U(node)});
+        if (!p.Ok()) return false;
+        if (p.Rows() == 1) { out.pol = true; out.p = v15::PolicyRow{ p.Text(0, 1) == "t", uint8_t(p.I(0, 0)) }; }
+        return true;
+    }
+    bool LockCharacter(CharId c, bool& exists) override
+    {
+        static const std::string kSql = "SELECT 1 FROM characters WHERE id = $1 FOR SHARE";  // rule N-X
+        Trace(2, c, kSql);
+        auto r = c_.Exec(kSql, {I(c)});
+        if (!r.Ok()) return false;
+        exists = r.Rows() == 1;
+        return true;
+    }
+    static constexpr const char* kLeaseCols = "owner_node, owner_boot, epoch, expires_db_ms, party_epoch, party_end_db_ms";
+    bool LeaseQ(const std::string& sql, CharId c, bool& found, v15::LeaseRow& out)
+    {
+        found = false;
+        auto r = c_.Exec(sql, {I(c)});
+        if (!r.Ok()) return false;
+        if (r.Rows() == 1) {
+            out = v15::LeaseRow{ U64(r.I(0, 0)), U64(r.I(0, 1)), U64(r.I(0, 2)), r.I(0, 3), U64(r.I(0, 4)), r.I(0, 5) };
+            found = true;
+        }
+        return true;
+    }
+    bool LockLease(CharId c, bool exclusive, bool& found, v15::LeaseRow& out) override
+    {
+        const std::string sql = std::string("SELECT ") + kLeaseCols + " FROM character_leases WHERE character_id = $1 FOR " +
+                                (exclusive ? "UPDATE" : "SHARE");
+        Trace(3, c, sql);
+        return LeaseQ(sql, c, found, out);
+    }
+    bool ReadLease(CharId c, bool& found, v15::LeaseRow& out) override
+    {
+        return LeaseQ(std::string("SELECT ") + kLeaseCols + " FROM character_leases WHERE character_id = $1", c, found, out);
+    }
+    static constexpr const char* kTicketCols =
+        "transfer_id, character_id, state, source_node, source_boot, source_epoch, issued_db_ms, expires_db_ms,"
+        " claimed_db_ms, finalize_by_db_ms, ended_db_ms, claim_attempt, claim_node, claim_boot, claim_epoch";
+    static bool Bytes16(const pg::Result& r, int row, int col, TransferId16& out)
+    {
+        if (r.IsNull(row, col)) return false;
+        const std::string b = r.Bytea(row, col);
+        if (b.size() != 16) return false;
+        std::memcpy(out.data(), b.data(), 16);
+        return true;
+    }
+    static Param B16(const TransferId16& v) { return Param::B(std::string(reinterpret_cast<const char*>(v.data()), 16)); }
+    static bool ReadTicketRow(const pg::Result& r, int i, detail::PaTicket& t)
+    {
+        t = detail::PaTicket{};
+        if (!Bytes16(r, i, 0, t.id)) return false;
+        v15::TicketRow& x = t.row;
+        x.character = r.I(i, 1);
+        x.state = v15::TicketState(r.I(i, 2));
+        x.sourceNode = U64(r.I(i, 3)); x.sourceBoot = U64(r.I(i, 4)); x.sourceEpoch = U64(r.I(i, 5));
+        x.issuedDbMs = r.I(i, 6); x.expiresDbMs = r.I(i, 7); x.claimedDbMs = r.I(i, 8); x.finalizeByDbMs = r.I(i, 9);
+        x.endedDbMs = r.I(i, 10);
+        t.hasAttempt = Bytes16(r, i, 11, t.attempt);
+        x.claimNode = U64(r.I(i, 12)); x.claimBoot = U64(r.I(i, 13)); x.claimEpoch = U64(r.I(i, 14));
+        return true;
+    }
+    bool TicketsQ(const std::string& sql, const std::vector<Param>& p, std::vector<detail::PaTicket>& out)
+    {
+        auto r = c_.Exec(sql, p);
+        if (!r.Ok()) return false;
+        for (int i = 0; i < r.Rows(); i++) {
+            detail::PaTicket t;
+            if (!ReadTicketRow(r, i, t)) return false;
+            out.push_back(t);
+        }
+        return true;
+    }
+    // L4: (character_id, transfer_id) order; each row once in its final mode (the finalize ticket FOR UPDATE).
+    bool LockTickets(CharId c, const TransferId16* x, std::vector<detail::PaTicket>& out) override
+    {
+        out.clear();
+        const std::string base = std::string("SELECT ") + kTicketCols + " FROM transfer_tickets WHERE character_id = $1";
+        if (!x) {
+            const std::string sql = base + " ORDER BY transfer_id FOR SHARE";
+            Trace(4, c, sql);
+            return TicketsQ(sql, {I(c)}, out);
+        }
+        const std::string a = base + " AND transfer_id < $2 ORDER BY transfer_id FOR SHARE";
+        const std::string b = base + " AND transfer_id = $2 FOR UPDATE";
+        const std::string d = base + " AND transfer_id > $2 ORDER BY transfer_id FOR SHARE";
+        Trace(4, c, a);
+        if (!TicketsQ(a, {I(c), B16(*x)}, out)) return false;
+        Trace(4, c, b);
+        if (!TicketsQ(b, {I(c), B16(*x)}, out)) return false;
+        Trace(4, c, d);
+        return TicketsQ(d, {I(c), B16(*x)}, out);
+    }
+    bool ReadTicket(const TransferId16& id, bool& found, detail::PaTicket& out) override
+    {
+        std::vector<detail::PaTicket> v;
+        if (!TicketsQ(std::string("SELECT ") + kTicketCols + " FROM transfer_tickets WHERE transfer_id = $1", {B16(id)}, v))
+            return false;
+        found = v.size() == 1;
+        if (found) out = v[0];
+        return true;
+    }
+    static constexpr const char* kPresCols =
+        "state, node, boot, lease_epoch, session_gen, presence_seq, offline_since_db_ms, logout_intent";
+    static bool ReadPres(const pg::Result& r, int i, int o, v15::PresenceRow& p)
+    {
+        const int64_t st = r.I(i, o);
+        if (st < 0 || st > 3) return false;
+        p.state = v15::PresenceState(st);
+        p.node = U64(r.I(i, o + 1)); p.boot = U64(r.I(i, o + 2)); p.leaseEpoch = U64(r.I(i, o + 3));
+        p.sessionGen = U64(r.I(i, o + 4)); p.presenceSeq = U64(r.I(i, o + 5)); p.offlineSinceDbMs = r.I(i, o + 6);
+        p.logoutIntent = r.I(i, o + 7) != 0;
+        return true;
+    }
+    bool LoadPresenceV15(CharId c, bool& found, v15::PresenceRow& out) override
+    {
+        found = false;
+        auto r = c_.Exec(std::string("SELECT ") + kPresCols + " FROM party_auth_presence WHERE character_id = $1", {I(c)});
+        if (!r.Ok()) return false;
+        if (r.Rows() == 1) { if (!ReadPres(r, 0, 0, out)) return false; found = true; }
+        return true;
+    }
+    bool SavePresenceV15(CharId c, const v15::PresenceRow& p) override
+    {
+        return Exact(c_.Exec("INSERT INTO party_auth_presence(character_id, state, node, boot, lease_epoch, session_gen,"
+                             " presence_seq, offline_since_db_ms, logout_intent) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9)"
+                             " ON CONFLICT (character_id) DO UPDATE SET state = EXCLUDED.state, node = EXCLUDED.node,"
+                             " boot = EXCLUDED.boot, lease_epoch = EXCLUDED.lease_epoch, session_gen = EXCLUDED.session_gen,"
+                             " presence_seq = EXCLUDED.presence_seq, offline_since_db_ms = EXCLUDED.offline_since_db_ms,"
+                             " logout_intent = EXCLUDED.logout_intent",
+                             {I(c), I(int64_t(p.state)), U(p.node), U(p.boot), U(p.leaseEpoch), U(p.sessionGen),
+                              U(p.presenceSeq), I(p.offlineSinceDbMs), I(p.logoutIntent ? 1 : 0)}));
+    }
+    bool LoadPending(PartyId p, bool& pending) override
+    {
+        auto r = c_.Exec("SELECT pending_election FROM party_auth_parties WHERE party_id = $1", {I(p)});
+        if (!r.Ok()) return false;
+        pending = r.Rows() == 1 && r.I(0, 0) != 0;
+        return true;
+    }
+    bool UpdatePartyV15(PartyId p, uint64_t expectedGen, const Party& x, bool pending) override
+    {
+        if (!Exact(c_.Exec("UPDATE party_auth_parties SET generation = $3, pending_election = $4"
+                           " WHERE party_id = $1 AND generation = $2", {I(p), U(expectedGen), U(x.generation), I(pending ? 1 : 0)})))
+            return false;
+        return DeleteMembers(p) && InsertMembers(p, x);
+    }
+    bool DeletePartyInvites(PartyId p, std::vector<PendingInvite>& out) override
+    {
+        if (!Invites(c_.Exec(std::string("SELECT ") + kInviteCols +
+                             " FROM party_auth_invites WHERE party_id = $1 ORDER BY target_id", {I(p)}), out))
+            return false;
+        for (const PendingInvite& i : out) if (!DeleteInvite(i.target)) return false;
+        return true;
+    }
+    bool WriteLeaseMarker(CharId c, const v15::LeaseRow& e, uint64_t partyEpoch) override
+    {
+        return Exact(c_.Exec("UPDATE character_leases SET party_epoch = $7, party_end_db_ms = 0 WHERE character_id = $1"
+                             " AND owner_node = $2 AND owner_boot = $3 AND epoch = $4 AND expires_db_ms = $5"
+                             " AND party_epoch = $6 AND party_end_db_ms = $8",
+                             {I(c), U(e.ownerNode), U(e.ownerBoot), U(e.epoch), I(e.expiresDbMs), U(e.partyEpoch),
+                              U(partyEpoch), I(e.partyEndDbMs)}));
+    }
+    bool RevokeLeaseW1(CharId c, uint64_t node, uint64_t boot, uint64_t epoch, int64_t now) override
+    {
+        return Exact(c_.Exec("UPDATE character_leases SET party_end_db_ms = CASE WHEN party_epoch <> 0 AND epoch = party_epoch"
+                             " AND party_end_db_ms = 0 AND expires_db_ms > 0 THEN LEAST(expires_db_ms, $5) ELSE party_end_db_ms END,"
+                             " expires_db_ms = 0 WHERE character_id = $1 AND owner_node = $2 AND owner_boot = $3 AND epoch = $4",
+                             {I(c), U(node), U(boot), U(epoch), I(now)}));
+    }
+    bool FinalizeTicket(const TransferId16& id, int64_t ended) override
+    {
+        return Exact(c_.Exec("UPDATE transfer_tickets SET state = 2, ended_db_ms = $2 WHERE transfer_id = $1 AND state = 1",
+                             {B16(id), I(ended)}));
+    }
+    bool SweepCandidates(int64_t now, uint32_t limit, std::vector<std::pair<CharId, v15::PresenceRow>>& out) override
+    {
+        out.clear();
+        auto r = c_.Exec("SELECT p.character_id, p.state, p.node, p.boot, p.lease_epoch, p.session_gen, p.presence_seq,"
+                         " p.offline_since_db_ms, p.logout_intent FROM party_auth_presence p"
+                         " LEFT JOIN character_leases l ON l.character_id = p.character_id"
+                         " WHERE p.state IN (2, 3) OR (p.state = 1 AND (p.logout_intent = 1 OR l.character_id IS NULL"
+                         "  OR l.owner_node <> p.node OR l.owner_boot <> p.boot OR l.epoch <> p.lease_epoch"
+                         "  OR l.expires_db_ms <= $1))"
+                         " ORDER BY p.character_id LIMIT $2", {I(now), I(int64_t(limit))});
+        if (!r.Ok()) return false;
+        for (int i = 0; i < r.Rows(); i++) {
+            v15::PresenceRow p;
+            if (!ReadPres(r, i, 1, p)) return false;
+            out.emplace_back(r.I(i, 0), p);
+        }
+        return true;
+    }
+    bool SnapshotV15(v15::State& s) override
+    {
+        s = v15::State{};
+        auto a = c_.Exec("SELECT node_id, active_boot, role, registration_epoch FROM registry_nodes");
+        if (!a.Ok()) return false;
+        for (int i = 0; i < a.Rows(); i++) s.registry[U64(a.I(i, 0))] = v15::RegistryRow{ U64(a.I(i, 1)), uint8_t(a.I(i, 2)), U64(a.I(i, 3)) };
+        auto b = c_.Exec("SELECT node_id, authorized_role, enabled FROM registry_node_policy");
+        if (!b.Ok()) return false;
+        for (int i = 0; i < b.Rows(); i++) s.policy[U64(b.I(i, 0))] = v15::PolicyRow{ b.Text(i, 2) == "t", uint8_t(b.I(i, 1)) };
+        auto ch = c_.Exec("SELECT id FROM characters");
+        if (!ch.Ok()) return false;
+        for (int i = 0; i < ch.Rows(); i++) s.characters.insert(ch.I(i, 0));
+        auto l = c_.Exec(std::string("SELECT character_id, ") + kLeaseCols + " FROM character_leases");
+        if (!l.Ok()) return false;
+        for (int i = 0; i < l.Rows(); i++)
+            s.leases[l.I(i, 0)] = v15::LeaseRow{ U64(l.I(i, 1)), U64(l.I(i, 2)), U64(l.I(i, 3)), l.I(i, 4), U64(l.I(i, 5)), l.I(i, 6) };
+        auto p = c_.Exec(std::string("SELECT character_id, ") + kPresCols + " FROM party_auth_presence");
+        if (!p.Ok()) return false;
+        for (int i = 0; i < p.Rows(); i++) { v15::PresenceRow x; if (!ReadPres(p, i, 1, x)) return false; s.presence[p.I(i, 0)] = x; }
+        std::vector<detail::PaTicket> tv;
+        if (!TicketsQ(std::string("SELECT ") + kTicketCols + " FROM transfer_tickets", {}, tv)) return false;
+        for (detail::PaTicket& t : tv) {
+            uint64_t key = 0, att = 0;
+            if (!detail::FixtureKey(t.id, key)) return false;
+            if (t.hasAttempt && !detail::FixtureKey(t.attempt, att)) return false;
+            t.row.claimAttempt = att;
+            s.tickets[key] = t.row;
+        }
+        std::map<PartyId, Party> parties;
+        if (!AllParties(parties)) return false;
+        for (auto& kv : parties) {
+            bool pend = false;
+            if (!LoadPending(kv.first, pend)) return false;
+            s.parties[kv.first] = v15::PartyRow{ kv.second, pend };
+            for (const Member& m : kv.second.members) s.memberOf[m.id] = kv.first;
+        }
+        if (!AllInvites(s.invites)) return false;
+        auto ss = c_.Exec("SELECT actor_id, presence_seq, high_water FROM party_auth_sessions");
+        if (!ss.Ok()) return false;
+        for (int i = 0; i < ss.Rows(); i++) s.dedupe[ss.I(i, 0)][U64(ss.I(i, 1))].highWater = U64(ss.I(i, 2));
+        auto rq = c_.Exec("SELECT actor_id, presence_seq, request_id FROM party_auth_requests");
+        if (!rq.Ok()) return false;
+        for (int i = 0; i < rq.Rows(); i++) {
+            const RequestIdentity id{ rq.I(i, 0), U64(rq.I(i, 1)), U64(rq.I(i, 2)) };
+            bool f = false;
+            PaDedupeRow row;
+            if (!FindRequest(id, f, row) || !f) return false;
+            s.dedupe[id.actor][id.sessionGeneration].entries[id.requestId] = v15::DedupeEntry{ row.body, row.outcome };
+        }
+        PaCounters c;
+        if (!LoadCounters(c)) return false;
+        s.nextPartyId = c.nextParty;
+        s.nextInviteId = c.nextInvite;
+        s.nextEpoch = c.nextEpoch;
+        return true;
     }
 
 private:

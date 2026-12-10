@@ -169,7 +169,9 @@ public:
         if (!c_.Exec("SELECT 1 FROM character_leases WHERE owner_node=$1 AND owner_boot=$2"
                      " ORDER BY character_id FOR UPDATE", {P(node), P(boot)}).Ok())
             return false;
-        return c_.Exec("UPDATE character_leases SET expires_db_ms=0 WHERE owner_node=$1 AND owner_boot=$2", {P(node), P(boot)}).Ok();
+        // v15 W1 per row, with a DB clock read after the lease locks above.
+        return c_.Exec("UPDATE character_leases SET party_end_db_ms=CASE WHEN party_epoch<>0 AND epoch=party_epoch AND party_end_db_ms=0 AND expires_db_ms>0 THEN LEAST(expires_db_ms, (extract(epoch from clock_timestamp()) * 1000)::bigint) ELSE party_end_db_ms END, expires_db_ms=0"
+                       " WHERE owner_node=$1 AND owner_boot=$2", {P(node), P(boot)}).Ok();
     }
     bool UpdateHeartbeat(uint64_t node, const services::Heartbeat& hb, const std::string& payload, int64_t now) override
     {

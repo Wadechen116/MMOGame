@@ -521,6 +521,8 @@ PResult<Unit> PgGameStore::TransferIn(const CharacterRecord& rec, const persist:
         // Ticket row in the same transaction: resulting data_version, DB-clock expiry, hash only (never the secret).
         int64_t now = 0;
         if (!DbNow(*conn_, now)) return Error::Io;
+        int64_t tixExp = 0;  // checked: no signed overflow, refused before the insert
+        if (!L::AddMs(now, int64_t(ticket->ttlMs), tixExp)) return Error::Io;
         auto ins = conn_->Exec(
             "INSERT INTO transfer_tickets(transfer_id, character_id, account_id, op_id, fingerprint, source_node,"
             " source_boot, source_epoch, dest_world, dest_map, dest_region, result_data_version, ticket_hash,"
@@ -528,14 +530,15 @@ PResult<Unit> PgGameStore::TransferIn(const CharacterRecord& rec, const persist:
             " data_version, $11, $12, $13, 0 FROM characters WHERE id=$2",
             {Bytes(ticket->transferId), Param::I(f.characterId), PU(curOp_.opId), PU(curOp_.fingerprint), PU(f.owner.node),
              PU(f.owner.boot), PU(f.epoch), PU(ticket->destination.world), Param::I(int64_t(ticket->destination.map)),
-             PU(ticket->destination.region), Bytes(ticket->ticketHash), Param::I(now), Param::I(now + int64_t(ticket->ttlMs))});
+             PU(ticket->destination.region), Bytes(ticket->ticketHash), Param::I(now), Param::I(tixExp)});
         if (!ins.Ok() || ins.Affected() != 1) return Error::Io;
     }
     // Final fresh-clock recheck BEFORE the release: the release clears the owner, so the fence cannot match after
     // it. The lease row lock is held from FenceIn to COMMIT, so nothing changes between this check and the release.
     if (Error e = RecheckFenceIn(*conn_, f); e != Error::Ok) return e;
-    auto rel = conn_->Exec("UPDATE character_leases SET owner_node=0, owner_boot=0, epoch=epoch+1, expires_db_ms=0"
-                           " WHERE character_id=$1 AND epoch=$2", {Param::I(f.characterId), PU(f.epoch)});
+    auto rel = conn_->Exec("UPDATE character_leases SET party_end_db_ms=CASE WHEN party_epoch<>0 AND epoch=party_epoch AND party_end_db_ms=0 AND expires_db_ms>0 THEN LEAST(expires_db_ms, (extract(epoch from clock_timestamp()) * 1000)::bigint) ELSE party_end_db_ms END, owner_node=0, owner_boot=0,"
+                           " epoch=epoch+1, expires_db_ms=0 WHERE character_id=$1 AND epoch=$2",  // v15 W1
+                           {Param::I(f.characterId), PU(f.epoch)});
     if (!rel.Ok() || rel.Affected() != 1) return Error::Io;
     if (!t.Commit()) return Error::Io;
     lastOp_ = op;
@@ -564,7 +567,7 @@ PResult<persist::CharacterLease> PgGameStore::AcquireCharacterLease(CharacterId 
     l.characterId = id;
     l.owner = owner;
     l.dbNowMs = now;
-    l.expiresAtMs = now + int64_t(ttlMs);
+    if (!L::AddMs(now, int64_t(ttlMs), l.expiresAtMs)) return Error::Io;  // checked: no signed overflow
     L::Acquire d = L::DecideAcquire(row, owner, now);
     if (d == L::Acquire::Held) {
         // A claimed transfer that was never finalized within the window does not block a normal login.
@@ -587,8 +590,12 @@ PResult<persist::CharacterLease> PgGameStore::AcquireCharacterLease(CharacterId 
     auto w = d == L::Acquire::Insert
         ? conn_->Exec("INSERT INTO character_leases(character_id, owner_node, owner_boot, epoch, expires_db_ms) VALUES($1,$2,$3,$4,$5)",
                       {Param::I(id), PU(owner.node), PU(owner.boot), PU(l.epoch), Param::I(l.expiresAtMs)})
-        : conn_->Exec("UPDATE character_leases SET owner_node=$2, owner_boot=$3, epoch=$4, expires_db_ms=$5 WHERE character_id=$1",
-                      {Param::I(id), PU(owner.node), PU(owner.boot), PU(l.epoch), Param::I(l.expiresAtMs)});
+        : d == L::Acquire::Keep
+        ? conn_->Exec("UPDATE character_leases SET owner_node=$2, owner_boot=$3, epoch=$4, expires_db_ms=$5 WHERE character_id=$1",
+                      {Param::I(id), PU(owner.node), PU(owner.boot), PU(l.epoch), Param::I(l.expiresAtMs)})
+        // v15 W1: a Takeover ends the previous binding (Keep never writes the marker).
+        : conn_->Exec("UPDATE character_leases SET owner_node=$2, owner_boot=$3, epoch=$4, expires_db_ms=$5, party_end_db_ms=CASE WHEN party_epoch<>0 AND epoch=party_epoch AND party_end_db_ms=0 AND expires_db_ms>0 THEN LEAST(expires_db_ms, $6) ELSE party_end_db_ms END WHERE character_id=$1",
+                      {Param::I(id), PU(owner.node), PU(owner.boot), PU(l.epoch), Param::I(l.expiresAtMs), Param::I(now)});
     if (!w.Ok() || w.Affected() != 1) return Error::Io;
     // Normal login: outstanding handoff tickets of this character can no longer be redeemed (same transaction).
     if (!InvalidateTicketsIn(*conn_, id, now)) return Error::Io;
@@ -622,7 +629,7 @@ PResult<persist::CharacterLease> PgGameStore::RenewCharacterLease(const persist:
     l.owner = f.owner;
     l.epoch = f.epoch;
     l.dbNowMs = now;
-    l.expiresAtMs = now + int64_t(ttlMs);
+    if (!L::AddMs(now, int64_t(ttlMs), l.expiresAtMs)) return Error::Io;  // checked: no signed overflow
     auto w = conn_->Exec("UPDATE character_leases SET expires_db_ms=$2 WHERE character_id=$1",
                          {Param::I(f.characterId), Param::I(l.expiresAtMs)});
     if (!w.Ok() || w.Affected() != 1) return Error::Io;
@@ -644,7 +651,8 @@ PResult<Unit> PgGameStore::ReleaseCharacterLease(const persist::CharacterFence& 
     L::Row row;
     if (!LockLease(*conn_, f.characterId, row)) return Error::Io;
     if (Error e = L::CheckRelease(row, f); e != Error::Ok) return e;
-    auto w = conn_->Exec("UPDATE character_leases SET expires_db_ms=0 WHERE character_id=$1", {Param::I(f.characterId)});
+    auto w = conn_->Exec("UPDATE character_leases SET party_end_db_ms=CASE WHEN party_epoch<>0 AND epoch=party_epoch AND party_end_db_ms=0 AND expires_db_ms>0 THEN LEAST(expires_db_ms, (extract(epoch from clock_timestamp()) * 1000)::bigint) ELSE party_end_db_ms END, expires_db_ms=0 WHERE character_id=$1",
+                         {Param::I(f.characterId)});  // v15 W1
     if (!w.Ok() || w.Affected() != 1 || !t.Commit()) return Error::Io;
     return Unit{};
 }
@@ -1072,17 +1080,20 @@ PResult<persist::TransferClaimResult> PgGameStore::ClaimTransferTicket(const per
     out.lease.characterId = out.characterId;
     out.lease.owner = owner;
     out.lease.epoch = row.exists ? row.epoch + 1 : 1;
-    out.lease.expiresAtMs = now + int64_t(leaseTtlMs);
+    if (!L::AddMs(now, int64_t(leaseTtlMs), out.lease.expiresAtMs)) return Error::Io;  // checked: no signed overflow
+    int64_t finalizeBy = 0;
+    if (!L::AddMs(now, int64_t(persist::kTransferFinalizeWindowMs), finalizeBy)) return Error::Io;
     auto w = row.exists
-        ? conn_->Exec("UPDATE character_leases SET owner_node=$2, owner_boot=$3, epoch=$4, expires_db_ms=$5 WHERE character_id=$1",
-                      {Param::I(out.characterId), PU(owner.node), PU(owner.boot), PU(out.lease.epoch), Param::I(out.lease.expiresAtMs)})
+        ? conn_->Exec("UPDATE character_leases SET owner_node=$2, owner_boot=$3, epoch=$4, expires_db_ms=$5, party_end_db_ms=CASE WHEN party_epoch<>0 AND epoch=party_epoch AND party_end_db_ms=0 AND expires_db_ms>0 THEN LEAST(expires_db_ms, $6) ELSE party_end_db_ms END WHERE character_id=$1",
+                      {Param::I(out.characterId), PU(owner.node), PU(owner.boot), PU(out.lease.epoch), Param::I(out.lease.expiresAtMs),
+                       Param::I(now)})
         : conn_->Exec("INSERT INTO character_leases(character_id, owner_node, owner_boot, epoch, expires_db_ms) VALUES($1,$2,$3,$4,$5)",
                       {Param::I(out.characterId), PU(owner.node), PU(owner.boot), PU(out.lease.epoch), Param::I(out.lease.expiresAtMs)});
     if (!w.Ok() || w.Affected() != 1) return Error::Io;
     auto u = conn_->Exec("UPDATE transfer_tickets SET state=1, claim_attempt=$2, claim_node=$3, claim_boot=$4, claim_epoch=$5,"
-                         " claimed_db_ms=$6 WHERE transfer_id=$1 AND state=0",
+                         " claimed_db_ms=$6, finalize_by_db_ms=$7 WHERE transfer_id=$1 AND state=0",  // v15 deadline
                          {Bytes(out.transferId), Bytes(c.clientAttempt), PU(owner.node), PU(owner.boot), PU(out.lease.epoch),
-                          Param::I(now)});
+                          Param::I(now), Param::I(finalizeBy)});
     if (!u.Ok() || u.Affected() != 1) return Error::Io;
     int64_t fresh = 0;  // final check: the granted lease must still be unexpired
     if (!DbNow(*conn_, fresh) || fresh >= out.lease.expiresAtMs) return Error::Io;

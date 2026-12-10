@@ -55,6 +55,11 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   target_include_directories(party_authority_store_tests PRIVATE ${MMO_ROOT}/Server/Core)
   target_link_libraries(party_authority_store_tests PRIVATE mmo_persistence mmo_sqlite)
   add_test(NAME party_authority_store_tests COMMAND party_authority_store_tests ${CMAKE_CURRENT_BINARY_DIR})
+  add_executable(party_authority_v15_store_tests ${MMO_ROOT}/tests/persistence/party_authority_v15_store_tests.cpp
+                 ${MMO_ROOT}/Server/Core/PartyAuthorityCore.cpp ${MMO_ROOT}/Server/Core/PartyAuthorityV15Model.cpp)
+  target_include_directories(party_authority_v15_store_tests PRIVATE ${MMO_ROOT}/Server/Core)
+  target_link_libraries(party_authority_v15_store_tests PRIVATE mmo_persistence mmo_sqlite)
+  add_test(NAME party_authority_v15_store_tests COMMAND party_authority_v15_store_tests ${CMAKE_CURRENT_BINARY_DIR})
 endif()
 
 # PostgreSQL backend: built when libpq is available (Windows: portable bundle in third_party/pgsql).
@@ -91,7 +96,7 @@ if(NOT MMO_WITH_POSTGRES STREQUAL "OFF" AND MMO_PQ_INCLUDE AND MMO_PQ_LIBRARY)
   endif()
   if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
     add_executable(pg_world_store_tests ${MMO_ROOT}/tests/persistence/pg_world_store_tests.cpp
-                   ${MMO_ROOT}/Server/Core/PartyAuthorityCore.cpp)
+                   ${MMO_ROOT}/Server/Core/PartyAuthorityCore.cpp ${MMO_ROOT}/Server/Core/PartyAuthorityV15Model.cpp)
     target_include_directories(pg_world_store_tests PRIVATE ${MMO_ROOT}/Server/Core)
     target_link_libraries(pg_world_store_tests PRIVATE mmo_pg)
     add_test(NAME pg_world_store_tests COMMAND pg_world_store_tests)

@@ -9,7 +9,9 @@
 // signed 64-bit columns; all ordering comparisons on them are done here in C++ on the u64 value, never in SQL.
 #include "IPartyAuthorityStore.h"
 
+#include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -24,6 +26,20 @@ struct PaCounters {
 struct PaDedupeRow {
     partyauth::RequestBody body;
     partyauth::Outcome outcome;
+};
+
+// v15 L1 row: registry_nodes (locked FOR SHARE) and its policy (plain read, separate statement, F29).
+struct PaNodeRow {
+    bool reg = false, pol = false;
+    v15::RegistryRow r;
+    v15::PolicyRow p;
+};
+// v15 L4 row: one transfer ticket of a planned character.
+struct PaTicket {
+    TransferId16 id{};
+    v15::TicketRow row;
+    TransferId16 attempt{};
+    bool hasAttempt = false;
 };
 
 // One open transaction. Destruction without a successful Commit() rolls everything back.
@@ -74,17 +90,59 @@ public:
     virtual bool AllInvites(std::map<partyauth::CharId, partyauth::PendingInvite>& out) = 0;
     virtual bool AllPresences(std::map<partyauth::CharId, partyauth::Presence>& out) = 0;
     virtual bool SetGeneration(partyauth::PartyId p, uint64_t g) = 0;
+
+    // ---- v15 (schema 15). Lock primitives in the global order of R5.1 s8 (PG: row locks; SQLite: the whole
+    // transaction already holds the file write lock from BEGIN IMMEDIATE, the statements are the same reads).
+    virtual bool LockCounters(bool exclusive, PaCounters& c) = 0;  // L6: party_auth_counters id = 1
+    virtual bool LockNode(uint64_t node, PaNodeRow& out) = 0;     // L1: registry_nodes FOR SHARE, then the policy
+    virtual bool LockCharacter(partyauth::CharId c, bool& exists) = 0;  // L2: characters FOR SHARE (rule N-X)
+    virtual bool LockLease(partyauth::CharId c, bool exclusive, bool& found, v15::LeaseRow& out) = 0;  // L3
+    // L4: the character's tickets in transfer_id order, FOR SHARE; `exclusive` (if given) FOR UPDATE in its place.
+    virtual bool LockTickets(partyauth::CharId c, const TransferId16* exclusive, std::vector<PaTicket>& out) = 0;
+    virtual bool ReadLease(partyauth::CharId c, bool& found, v15::LeaseRow& out) = 0;  // FC re-read (already locked)
+    virtual bool ReadTicket(const TransferId16& id, bool& found, PaTicket& out) = 0;   // FC re-read (already locked)
+    virtual bool LoadPresenceV15(partyauth::CharId c, bool& found, v15::PresenceRow& out) = 0;
+    virtual bool SavePresenceV15(partyauth::CharId c, const v15::PresenceRow& p) = 0;  // upsert, exactly 1 row
+    virtual bool LoadPending(partyauth::PartyId p, bool& pending) = 0;
+    // Generation CAS + pending flag + member rewrite (exactly one party row).
+    virtual bool UpdatePartyV15(partyauth::PartyId p, uint64_t expectedGen, const partyauth::Party& x, bool pending) = 0;
+    // Deletes every invite of party p (ORDER BY target); each delete exactly one row.
+    virtual bool DeletePartyInvites(partyauth::PartyId p, std::vector<partyauth::PendingInvite>& out) = 0;
+    // W2 (finalize): party_epoch / party_end_db_ms, CAS on the full locked lease row; exactly one row.
+    virtual bool WriteLeaseMarker(partyauth::CharId c, const v15::LeaseRow& expect, uint64_t partyEpoch) = 0;
+    // Composite release revoke (R5.1 s9.2 step 5): W1 with `now` and expires_db_ms = 0, CAS on owner + epoch.
+    virtual bool RevokeLeaseW1(partyauth::CharId c, uint64_t node, uint64_t boot, uint64_t epoch, int64_t now) = 0;
+    virtual bool FinalizeTicket(const TransferId16& id, int64_t ended) = 0;  // state 1 -> 2, exactly one row
+    // Unlocked bounded scan of sweep candidates in character order (R5.1 s9.6).
+    virtual bool SweepCandidates(int64_t now, uint32_t limit,
+                                 std::vector<std::pair<partyauth::CharId, v15::PresenceRow>>& out) = 0;
+    virtual bool SnapshotV15(v15::State& out) = 0;  // fixture
+    std::function<void(int, int64_t, const std::string&)> trace;  // lock trace (fixtures)
 };
 
 inline int64_t S64(uint64_t v) { return static_cast<int64_t>(v); }
 inline uint64_t U64(int64_t v) { return static_cast<uint64_t>(v); }
+// Fixture transfer ids / attempts: 8 zero bytes, then the big-endian u64 key (snapshot decoding only).
+inline bool FixtureKey(const TransferId16& v, uint64_t& key)
+{
+    key = 0;
+    for (int i = 0; i < 8; i++) if (v[std::size_t(i)] != 0) return false;
+    for (int i = 8; i < 16; i++) key = (key << 8) | v[std::size_t(i)];
+    return true;
+}
+inline TransferId16 FixtureId(uint64_t key)
+{
+    TransferId16 v{};
+    for (int i = 15; i >= 8; i--) { v[std::size_t(i)] = uint8_t(key & 0xff); key >>= 8; }
+    return v;
+}
 
 // Canonical text of Outcome::droppedInvites ("" or "id,id,..."; decimal u64).
 std::string EncodeDropped(const std::vector<uint64_t>& v);
 bool DecodeDropped(const std::string& s, std::vector<uint64_t>& out);
 
 // Implements every IPartyAuthorityStore method on top of BeginTx().
-class PartyAuthorityStoreBase : public IPartyAuthorityStore {
+class PartyAuthorityStoreBase : public IPartyAuthorityStore, public IPartyAuthorityV15 {
 public:
     PaResult<partyauth::Outcome> Create(partyauth::RequestIdentity rq, uint64_t expectedGeneration) override;
     PaResult<partyauth::Outcome> Invite(partyauth::RequestIdentity rq, uint64_t expectedGeneration,
@@ -114,17 +172,63 @@ public:
     bool SetCountersForTest(partyauth::PartyId nextPartyId, uint64_t nextInviteId, uint64_t nextEpoch) override;
     bool SetGenerationForTest(partyauth::PartyId p, uint64_t generation) override;
 
+    // ---- v15 (IPartyAuthorityV15)
+    PaResult<partyauth::Outcome> Create(const MutationAuth& a, uint64_t expectedGeneration) override;
+    PaResult<partyauth::Outcome> Invite(const MutationAuth& a, uint64_t expectedGeneration, partyauth::CharId target) override;
+    PaResult<partyauth::Outcome> Accept(const MutationAuth& a, uint64_t expectedGeneration, uint64_t inviteId) override;
+    PaResult<partyauth::Outcome> Decline(const MutationAuth& a, uint64_t expectedGeneration, uint64_t inviteId) override;
+    PaResult<partyauth::Outcome> Leave(const MutationAuth& a, uint64_t expectedGeneration) override;
+    PaResult<partyauth::Outcome> Kick(const MutationAuth& a, uint64_t expectedGeneration, partyauth::CharId target) override;
+    PaResult<partyauth::Outcome> Delegate(const MutationAuth& a, uint64_t expectedGeneration, partyauth::CharId target) override;
+    PaResult<PresenceReceipt> FinalizeLoginPresence(const PresenceClaim& c) override;
+    PaResult<PresenceReceipt> FinalizeLoginWithPresence(const PresenceClaim& c) override { return FinalizeLoginPresence(c); }
+    PaResult<PresenceReceipt> FinalizeTransferWithPresence(PeerIdentity map, const TransferId16& transferId,
+                                                           const TransferId16& attempt, const v15::TransferFence& fence,
+                                                           uint64_t sessionGeneration) override;
+    PaResult<partyauth::Outcome> RecordLogoutIntent(const MutationAuth& a) override;
+    PaResult<partyauth::Outcome> ReleasePresenceAndLease(const MutationAuth& a, ReleaseMode mode) override;
+    PaResult<SweepReport> SweepExpiredBindings(PeerIdentity map, uint32_t limit) override;
+    PaResult<BoundGrantDecision> AuthorizeGrant(PeerIdentity social, partyauth::CharId sender,
+                                                partyauth::CharId recipient) override;
+    PaResult<partyauth::Result> AuthorizeBoundDelivery(PeerIdentity social, const BoundGrant& g) override;
+    void SetElectionEntropy(IElectionEntropy* e) override { entropy_ = e ? e : &osEntropy_; }
+    void SetGraceMs(int64_t ms) override
+    {
+        graceMs_ = ms < v15::kMinGraceMs ? v15::kMinGraceMs : (ms > v15::kMaxGraceMs ? v15::kMaxGraceMs : ms);
+    }
+    bool SnapshotV15ForTest(v15::State& out) override;
+    void SetPreFinalCheckHookForTests(std::function<void()> h) override { preFc_ = std::move(h); }
+    void SetPlanHookForTests(std::function<void(int)> h) override { planHook_ = std::move(h); }
+    int LastAttemptsForTest() const override { return lastAttempts_; }
+    void SetLockTraceForTests(std::function<void(int, int64_t, const std::string&)> h) override { trace_ = std::move(h); }
+    void SetClockForTestsV15(std::function<int64_t()> clock) override { testClock_ = std::move(clock); }
+
 protected:
     explicit PartyAuthorityStoreBase(partyauth::Config cfg) : IPartyAuthorityStore(cfg) {}
     // write = true: the authority writer lock is held when this returns (see IPartyAuthorityStore.h).
     // nullptr = could not begin (Io).
     virtual std::unique_ptr<PartyTx> BeginTx(bool write) = 0;
 
-private:
+public:
+    // Internal engine classes (defined in PartyAuthorityStoreCommon.cpp; incomplete everywhere else).
     class Engine;
+    class V15;
+
+private:
     template <class F> PaResult<partyauth::Outcome> Mutate(partyauth::RequestIdentity rq,
                                                             const partyauth::RequestBody& body, F&& exec);
+
+public:  // internal state of the engine (used by the .cpp-local helpers; not an API)
     std::function<int64_t()> testClock_;
+    // v15 engine (PartyAuthorityStoreCommon.cpp)
+    std::unique_ptr<PartyTx> BeginV15();
+    OsElectionEntropy osEntropy_;
+    IElectionEntropy* entropy_ = &osEntropy_;
+    int64_t graceMs_ = v15::kDefaultGraceMs;
+    std::function<void()> preFc_;
+    std::function<void(int)> planHook_;
+    std::function<void(int, int64_t, const std::string&)> trace_;
+    int lastAttempts_ = 0;
 };
 
 }  // namespace mmo::store::detail

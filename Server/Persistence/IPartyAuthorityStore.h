@@ -38,6 +38,10 @@
 //   nothing changes); any request of an old session that was never recorded is StaleSession and never runs.
 //   FinalizePresence keeps the dedupe tables of exactly the new and the immediately previous session.
 #include "../Core/PartyAuthorityCore.h"
+#include "../Core/PartyAuthorityV15Model.h"  // v15 DTO and row types only (the model itself is never linked here)
+
+#include <array>
+#include <string>
 
 #include <cstdint>
 #include <functional>
@@ -81,9 +85,88 @@ struct DedupeStats {
     std::size_t sessions = 0;  // = PartyAuthorityCore::DedupeSessions
 };
 
+// ---------------------------------------------------------------------------------------------------------------
+// Schema v15: peer-authorized DAL (.claude/proposals/peer-auth-dal-v15-R5.1.md, "R5.1"). The DTOs are the ones of
+// the pure reference model (Server/Core/PartyAuthorityV15Model.h); only the types are shared, never the code.
+namespace v15 = partyauth::v15;
+using v15::ActorBinding;
+using v15::BoundGrant;
+using v15::BoundGrantDecision;
+using v15::BoundGrantParty;
+using v15::IElectionEntropy;
+using v15::MutationAuth;
+using v15::PeerIdentity;
+using v15::PresenceClaim;
+using v15::PresenceReceipt;
+using v15::ReleaseMode;
+using v15::SweepReport;
+using TransferId16 = std::array<uint8_t, 16>;  // = persist::TransferId / persist::TransferAttempt
+
+// Production election entropy: the OS CSPRNG (Linux getrandom, Windows BCryptGenRandom with the system RNG).
+class OsElectionEntropy final : public IElectionEntropy {
+public:
+    bool Next64(uint64_t& out) override;
+};
+
+// Composite (R5.1 s3.4): runs on the party store's own connection, which must be the connection/file that also
+// holds characters, character_leases, transfer_tickets and the registry tables (one backend). Fixture/store form.
+class IPartyGameComposite {
+public:
+    virtual ~IPartyGameComposite() = default;
+    virtual PaResult<PresenceReceipt> FinalizeLoginWithPresence(const PresenceClaim& c) = 0;                     // s5.2
+    virtual PaResult<PresenceReceipt> FinalizeTransferWithPresence(PeerIdentity map, const TransferId16& transferId,
+                                                                   const TransferId16& attempt,
+                                                                   const v15::TransferFence& fence,
+                                                                   uint64_t sessionGeneration) = 0;            // s5.3
+    virtual PaResult<partyauth::Outcome> ReleasePresenceAndLease(const MutationAuth& binding, ReleaseMode mode) = 0;  // s9.2
+    virtual PaResult<SweepReport> SweepExpiredBindings(PeerIdentity map, uint32_t limit) = 0;                       // s9.6
+};
+
+// The v15 API is a separate interface (its MutationAuth overloads would be ambiguous with the v14 RequestIdentity
+// ones for braced arguments). The stores implement both; production code uses only IPartyAuthorityV15.
+class IPartyAuthorityV15 : public IPartyGameComposite {
+public:
+    // ---- v15 peer-authorized API (R5.1 s3.3, s5). Every call is one transaction with the lock order of R5.1 s8.
+    virtual PaResult<partyauth::Outcome> Create(const MutationAuth& a, uint64_t expectedGeneration) = 0;
+    virtual PaResult<partyauth::Outcome> Invite(const MutationAuth& a, uint64_t expectedGeneration, partyauth::CharId target) = 0;
+    virtual PaResult<partyauth::Outcome> Accept(const MutationAuth& a, uint64_t expectedGeneration, uint64_t inviteId) = 0;
+    virtual PaResult<partyauth::Outcome> Decline(const MutationAuth& a, uint64_t expectedGeneration, uint64_t inviteId) = 0;
+    virtual PaResult<partyauth::Outcome> Leave(const MutationAuth& a, uint64_t expectedGeneration) = 0;
+    virtual PaResult<partyauth::Outcome> Kick(const MutationAuth& a, uint64_t expectedGeneration, partyauth::CharId target) = 0;
+    virtual PaResult<partyauth::Outcome> Delegate(const MutationAuth& a, uint64_t expectedGeneration, partyauth::CharId target) = 0;
+    // Store-only form of the login finalize (identical to FinalizeLoginWithPresence: same connection, same tables).
+    virtual PaResult<PresenceReceipt> FinalizeLoginPresence(const PresenceClaim& c) = 0;
+    virtual PaResult<partyauth::Outcome> RecordLogoutIntent(const MutationAuth& a) = 0;  // s9.2.1
+    virtual PaResult<BoundGrantDecision> AuthorizeGrant(PeerIdentity social, partyauth::CharId sender,
+                                                        partyauth::CharId recipient) = 0;
+    virtual PaResult<partyauth::Result> AuthorizeBoundDelivery(PeerIdentity social, const BoundGrant& g) = 0;
+
+    // v15 configuration (fixture-replaceable): election entropy (nullptr = OS CSPRNG) and the offline grace
+    // (partyOfflineGraceMs, clamped to 1..300000, default 300000).
+    virtual void SetElectionEntropy(IElectionEntropy* e) = 0;
+    virtual void SetGraceMs(int64_t ms) = 0;
+    // v15 FIXTURES ONLY: complete stored state in the model's shape (transfer ids must be fixture ids: 8 zero bytes
+    // then the big-endian u64 key, else false); a hook run before every FC/FR clock read (it may move the test
+    // clock); a hook run after the unlocked plan read of every planner-set attempt (attempt 0..2); the attempts used
+    // by the last planner-set op; a trace of every lock statement (level 1..6, key, SQL text).
+    virtual bool SnapshotV15ForTest(v15::State& out) = 0;
+    virtual void SetPreFinalCheckHookForTests(std::function<void()> h) = 0;
+    virtual void SetPlanHookForTests(std::function<void(int)> h) = 0;
+    virtual int LastAttemptsForTest() const = 0;
+    virtual void SetLockTraceForTests(std::function<void(int level, int64_t key, const std::string& sql)> h) = 0;
+    // The shared fixture clock (same hook as IPartyAuthorityStore::SetClockForTests).
+    virtual void SetClockForTestsV15(std::function<int64_t()> clock) = 0;
+};
+
 class IPartyAuthorityStore {
 public:
     virtual ~IPartyAuthorityStore() = default;
+
+    // ---- v14 API: FIXTURE / SNAPSHOT section since v15 (R5.1 s3.3). Production code must not call the v14
+    // mutations, FinalizePresence, AuthorizeDelivery or CurrentGrant. On a v15 database they keep the v14 rules with
+    // the dedupe key column presence_seq holding the v14 sessionGeneration; FinalizePresence writes an online row
+    // with presence_seq = session_gen = sessionGeneration and the placeholder lease_epoch 1 (refuses node or boot 0
+    // with InvalidId: an online v15 row needs a binding). Never mix v14 fixture calls and v15 calls on one character.
 
     // Mutations: same arguments as PartyAuthorityCore minus nowMs (DB clock, see above).
     virtual PaResult<partyauth::Outcome> Create(partyauth::RequestIdentity rq, uint64_t expectedGeneration) = 0;

@@ -35,7 +35,7 @@ static void Run(const std::string& dir)
         auto dbB = persist::Database::Open(path);
         CHECK(dbA.ok() && dbB.ok());
         if (!dbA.ok() || !dbB.ok()) return;
-        CHECK(dbA.value()->SchemaVersion() == 14);
+        CHECK(dbA.value()->SchemaVersion() == 15);
         WorldStore A(*dbA.value()), B(*dbB.value());
         sqlite3* h = dbA.value()->Handle();
         persist::AccountRepo acc(*dbA.value(), 1000);
@@ -78,7 +78,7 @@ static void RunUpgradeV12(const std::string& dir)
     }
     {
         auto db = persist::Database::Open(up);
-        CHECK(db.ok() && db.value()->SchemaVersion() == 14);
+        CHECK(db.ok() && db.value()->SchemaVersion() == 15);
         if (db.ok()) {
             sqlite3* h = db.value()->Handle();
             CHECK(Scalar(h, "SELECT loot_owner FROM world_ground_items WHERE entity_id=70900") == 0);
