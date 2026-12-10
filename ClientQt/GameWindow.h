@@ -39,6 +39,7 @@ private:
     void refreshParty();
     void refreshPartyInvite();
     void refreshPartyTargets();
+    void refreshFollow();
     void refreshRankings();
     void sendChat();
     uint32_t selectedMember() const;
@@ -68,6 +69,8 @@ private:
     QComboBox* partyInviteTarget_ = nullptr;
     QPushButton *partyCreate_ = nullptr,*partyInvite_ = nullptr,*partyLeave_ = nullptr,*partyKick_ = nullptr,*partyDelegate_ = nullptr;
     QPushButton *partyAccept_ = nullptr,*partyDecline_ = nullptr,*partySync_ = nullptr;
+    QPushButton *partyFollow_ = nullptr,*partyFollowStop_ = nullptr;
+    QLabel* partyFollowStatus_ = nullptr;
     uint32_t shownPartyInvite_ = 0;
     QWidget* deathPanel_ = nullptr;
     QLabel* deathStatus_ = nullptr;

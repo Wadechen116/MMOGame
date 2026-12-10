@@ -1,6 +1,6 @@
 # 目前能力與剩餘工作
 
-更新：2026-12-10；實際 `HEAD` 為 `6c7dad0`，本批隊伍整合仍在工作樹，未由 Codex 提交／推送。
+更新：2026-12-10；Follow驗收基底為 `d761a62`，PartyAuthority STORE驗收快照為 `d65477f1`；Follow與STORE均已回寫工作樹並核對受驗來源雜湊；Codex未提交／推送。
 本頁整理目前狀態，不修改 `PROJECT_BLUEPRINT.md` 的歷史階段紀錄。
 各測試數字只對應其受驗快照；不能相加成目前提交的完整 server／PG／Qt 聯合驗收。
 
@@ -8,8 +8,10 @@
 
 | 能力 | 目前可確認內容 | 證據與範圍 |
 | --- | --- | --- |
+| 每人獨立隊員跟隨 | 隊伍選可見同Map存活目標、約1.5停距等待／再跟進，nonleader可用；手動操作／死亡／AOI／離隊／轉圖等取消並顯示原因 | Linux strict ASan／UBSan26,248 checks；Windows完整freshTLS13/13 PASS104.84s、0skip，含Qt Follow27cases及真雙Qt SQLite跟隨／存檔。45來源前後相同，打包v1／v2 cleanPATH smoke通過。`build-reports/follow-20261210-final-manifest.json`；不含尋路／視野外或跨Map跟隨。 |
 | 持久掉落物歸屬 | schema13永久角色owner、不可變kill-time eligible、DB絕對30／60秒窗口、pickup授權與唯一consume／fencing同交易；舊ownerless公開 | 獨立Linux ASan／UBSan89/89、Windows PG12/12、P2後SQLite5/5及真TCP12checks通過；分階段快照見`build-reports/ground-owner-20261210-acceptance-status.json`。修正並複驗SQLite CAS SQL錯誤映射；不含金錢分配或跨Map隊伍。 |
-| PartyAuthority純模組 | generation／membership與session epoch、grant與去重；修正空session cache保留及極值時間溢位 | immutable c9b76d9；Linux strict ASan／UBSan1,560,050 checks與獨立87checks、Windows strict suite1/1通過。僅純模組；DB／RPC／lease／跨Map仍待整合。 |
+| PartyAuthority持久層 | schema14 SQLite／PG、每op同交易rules／generation CAS／durable receipt、session fencing、DB clock、升級、並行與故障恢復 | d65477f1獨立驗收：Windows基線SQLite11/11＋PG12/12，修正後affected2/2（9426／9926checks）；Linux ASan／UBSan91初輪90/1、唯一CLI路徑誤判以同binary定向補驗通過，942tracked source吻合。`build-reports/authstore-20261210-acceptance-status.json`；不含service／wire／GameServer／ticket+presence整合。 |
+| PartyAuthority純模組 | generation／membership與session epoch、grant與去重；修正空session cache保留及極值時間溢位 | immutable c9b76d9；Linux strict ASan／UBSan1,560,050 checks與獨立87checks、Windows strict suite1/1通過。僅純模組；已在d761a62合入純模組；schema14 DB store已另行驗收，RPC／lease／跨Map仍待整合。 |
 | 同Map隊員HP | Party v2／1046完整與部分狀態、自己與其他成員HP／MaxHP、Snapshot清理、每收件者250ms delta限頻、有界合併、v1隔離；Shield明示未提供 | Qt完整10/10 PASS74.08s、Windows Core7/7 PASS22.91s（Vitals接線7,980 checks）、v1 TCP八階段PASS7.76s；後續僅欄寬修正，另以party29cases與最終打包v1／v2 smoke通過。`build-reports/vitals-20261210-final-manifest.json`。真雙Qt測Full／membership流程；delta／故障／rate採in-process server harness。 |
 | 同 Map 七人隊伍 | 可單人成隊、邀請／接受／拒絕、七人上限、踢人、手動轉讓、登出／斷線交接、最後離隊刪除、成員聊天、快取重送與能力協商 | 本方真 TCP 八階段 PASS6.27s；native Core6/6 PASS12.60s；Qt完整10/10 PASS53.88s（含真雙 GameSession，零skip）。`build-reports/party-20261210-final-manifest.json`。同 Map、SQLite／offscreen範圍；不含跨Map、分配或人工遊玩。 |
 | Registry 持久後端與服務程序 | SQLite／PG provider、啟動核准、註冊／心跳／Resolve、Registry daemon 與 mmoctl 已存在 | `Server/Services/RegistryBackendFactory.cpp`、`RegistryDaemon.cpp`、`tools/registry_main.cpp`；`VERIFICATION.md` 的 Registry／bootstrap 紀錄。不是多 Registry HA。 |

@@ -190,6 +190,13 @@ QWidget* GameWindow::makeParty()
     partyMembers_ = table({tr("Member"),tr("Role"),tr("HP"),tr("Shield")},page); partyMembers_->setObjectName(QStringLiteral("partyMembers")); layout->addWidget(partyMembers_,1);
     partyMembers_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
     partyMembers_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
+    auto* follow = new QHBoxLayout;
+    partyFollow_ = button(tr("Follow selected"),page); partyFollow_->setObjectName(QStringLiteral("partyFollow"));
+    partyFollowStop_ = button(tr("Stop following"),page); partyFollowStop_->setObjectName(QStringLiteral("partyFollowStop"));
+    follow->addWidget(partyFollow_); follow->addWidget(partyFollowStop_); layout->addLayout(follow);
+    partyFollowStatus_ = new QLabel(page); partyFollowStatus_->setObjectName(QStringLiteral("partyFollowStatus"));
+    partyFollowStatus_->setWordWrap(true); layout->addWidget(partyFollowStatus_);
+    partyFollow_->setToolTip(tr("Follow a visible, living party member on this map. Moving or attacking stops following."));
     auto* admin = new QHBoxLayout;
     partyCreate_ = button(tr("Create"),page); partyCreate_->setObjectName(QStringLiteral("partyCreate"));
     partyLeave_ = button(tr("Leave"),page); partyLeave_->setObjectName(QStringLiteral("partyLeave"));
@@ -219,10 +226,18 @@ QWidget* GameWindow::makeParty()
     connect(partyDelegate_,&QPushButton::clicked,this,[this,report] { report(session_.delegateParty(selectedPartyMember())); });
     connect(partyAccept_,&QPushButton::clicked,this,[this,report] { report(session_.respondParty(true)); });
     connect(partyDecline_,&QPushButton::clicked,this,[this,report] { report(session_.respondParty(false)); });
+    connect(partyFollow_,&QPushButton::clicked,this,[this] {
+        world_->stopActions();
+        if (!session_.followParty(selectedPartyMember()))
+            statusBar()->showMessage(tr("Choose a visible, living party member on this map to follow."),5000);
+        world_->setFocus();
+    });
+    connect(partyFollowStop_,&QPushButton::clicked,this,[this] { session_.stopFollowing(); });
     connect(partyMembers_,&QTableWidget::itemSelectionChanged,this,[this] {
         const bool enabled = session_.inGame && session_.partyReady && session_.party.leader == session_.sessionId &&
             selectedPartyMember() && selectedPartyMember() != session_.sessionId;
         partyKick_->setEnabled(enabled); partyDelegate_->setEnabled(enabled);
+        refreshFollow();
     });
     return page;
 }
@@ -320,6 +335,7 @@ void GameWindow::refresh(unsigned flags)
     if (flags & GameSession::Inventory) refreshInventory();
     if (flags & GameSession::GuildChanged) refreshGuild();
     if (flags & (GameSession::PartyChanged|GameSession::Connection)) refreshParty();
+    if (flags & (GameSession::FollowChanged|GameSession::World|GameSession::Stats|GameSession::Connection)) refreshFollow();
     if (flags & GameSession::Rankings) refreshRankings();
     if (flags & GameSession::World) { world_->update(); refreshPartyTargets(); }
 }
@@ -377,6 +393,12 @@ void GameWindow::refreshPartyTargets()
         (!session_.party.id || (session_.party.leader == session_.sessionId && session_.party.members.size() < session_.partyMaximum));
     partyInviteTarget_->setEnabled(allowed); partyInvite_->setEnabled(allowed && partyInviteTarget_->count() > 0);
 }
+void GameWindow::refreshFollow()
+{
+    partyFollow_->setEnabled(session_.canFollowParty(selectedPartyMember()));
+    partyFollowStop_->setEnabled(session_.followTarget() != 0);
+    partyFollowStatus_->setText(session_.followStatus().isEmpty() ? tr("Not following") : session_.followStatus());
+}
 void GameWindow::refreshPartyInvite()
 {
     const auto remaining = session_.partyInviteRemainingMs();
@@ -411,7 +433,7 @@ void GameWindow::refreshParty()
     partyCreate_->setEnabled(enabled && !session_.party.id); partyLeave_->setEnabled(enabled && session_.party.id); partySync_->setEnabled(enabled);
     const bool leader = enabled && session_.party.leader == session_.sessionId && selectedPartyMember() && selectedPartyMember() != session_.sessionId;
     partyKick_->setEnabled(leader); partyDelegate_->setEnabled(leader);
-    refreshPartyTargets(); refreshPartyInvite();
+    refreshPartyTargets(); refreshPartyInvite(); refreshFollow();
 }
 void GameWindow::refreshRankings()
 {

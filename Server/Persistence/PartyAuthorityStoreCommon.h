@@ -1,0 +1,130 @@
+#pragma once
+// Shared engine of the party authority stores (owner: Claude lane). Contract: IPartyAuthorityStore.h.
+// The engine runs the PartyAuthorityCore rules statement by statement against one open backend transaction
+// (detail::PartyTx). A backend implements only the primitive row operations; every primitive returns false on any
+// statement error, which the engine turns into StoreStatus::Io (the transaction is then rolled back by the PartyTx
+// destructor, never committed).
+//
+// Values: u64 quantities (generation, epoch, inviteId, sessionGeneration, requestId, boot) are stored bit-cast in
+// signed 64-bit columns; all ordering comparisons on them are done here in C++ on the u64 value, never in SQL.
+#include "IPartyAuthorityStore.h"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace mmo::store::detail {
+
+struct PaCounters {
+    partyauth::PartyId nextParty = 1;  // 0 = exhausted
+    uint64_t nextInvite = 1;           // 0 = exhausted
+    uint64_t nextEpoch = 1;            // 0 = exhausted
+};
+
+struct PaDedupeRow {
+    partyauth::RequestBody body;
+    partyauth::Outcome outcome;
+};
+
+// One open transaction. Destruction without a successful Commit() rolls everything back.
+class PartyTx {
+public:
+    virtual ~PartyTx() = default;
+    virtual bool Commit() = 0;
+    virtual bool NowMs(int64_t& out) = 0;  // DB clock, ms
+
+    virtual bool LoadCounters(PaCounters& c) = 0;
+    virtual bool SaveCounters(const PaCounters& c) = 0;
+
+    virtual bool PartyOf(partyauth::CharId id, partyauth::PartyId& out) = 0;  // 0 if none
+    virtual bool LoadParty(partyauth::PartyId p, bool& found, partyauth::Party& out) = 0;
+    // Party row + its member rows (positions 0..n-1 in vector order).
+    virtual bool InsertParty(partyauth::PartyId p, const partyauth::Party& x) = 0;
+    // Generation CAS: false unless exactly one row had generation == expectedGen. Rewrites the member rows.
+    virtual bool UpdateParty(partyauth::PartyId p, uint64_t expectedGen, const partyauth::Party& x) = 0;
+    // Generation CAS: deletes the member rows and the party row.
+    virtual bool DeleteParty(partyauth::PartyId p, uint64_t expectedGen) = 0;
+    virtual bool CountParties(uint64_t& out) = 0;
+
+    virtual bool InviteFor(partyauth::CharId target, bool& found, partyauth::PendingInvite& out) = 0;
+    virtual bool InsertInvite(const partyauth::PendingInvite& v) = 0;
+    virtual bool DeleteInvite(partyauth::CharId target) = 0;  // exactly one row, else false
+    virtual bool CountInvites(uint64_t& out) = 0;
+    virtual bool CountLiveInvites(int64_t now, uint64_t& out) = 0;                           // now < expiresAt
+    virtual bool ExpiredInvites(int64_t now, std::vector<partyauth::PendingInvite>& out) = 0;  // ORDER BY target
+    // Invites of party p or targeting `joined` that violate the invariant (inviter not the leader of its party,
+    // target in a party, target == inviter), ORDER BY target.
+    virtual bool BrokenInvites(partyauth::PartyId p, partyauth::CharId joined,
+                               std::vector<partyauth::PendingInvite>& out) = 0;
+
+    virtual bool LoadPresence(partyauth::CharId id, bool& found, partyauth::Presence& out) = 0;
+    virtual bool SavePresence(partyauth::CharId id, const partyauth::Presence& p) = 0;  // upsert
+
+    virtual bool FindRequest(const partyauth::RequestIdentity& rq, bool& found, PaDedupeRow& out) = 0;
+    virtual bool HighWater(partyauth::CharId actor, uint64_t session, uint64_t& out) = 0;  // 0 if no table
+    // Upserts the (actor, session) table with high_water = rq.requestId and inserts the request row.
+    virtual bool SaveRequest(const partyauth::RequestIdentity& rq, const PaDedupeRow& row) = 0;
+    virtual bool RequestIds(partyauth::CharId actor, uint64_t session, std::vector<uint64_t>& out) = 0;
+    virtual bool DeleteRequest(partyauth::CharId actor, uint64_t session, uint64_t requestId) = 0;
+    // Drops every session table (and its requests) of actor except keepA and keepB.
+    virtual bool RetainSessions(partyauth::CharId actor, uint64_t keepA, uint64_t keepB) = 0;
+    virtual bool DedupeCounts(partyauth::CharId actor, DedupeStats& out) = 0;
+
+    virtual bool AllParties(std::map<partyauth::PartyId, partyauth::Party>& out) = 0;
+    virtual bool AllInvites(std::map<partyauth::CharId, partyauth::PendingInvite>& out) = 0;
+    virtual bool AllPresences(std::map<partyauth::CharId, partyauth::Presence>& out) = 0;
+    virtual bool SetGeneration(partyauth::PartyId p, uint64_t g) = 0;
+};
+
+inline int64_t S64(uint64_t v) { return static_cast<int64_t>(v); }
+inline uint64_t U64(int64_t v) { return static_cast<uint64_t>(v); }
+
+// Canonical text of Outcome::droppedInvites ("" or "id,id,..."; decimal u64).
+std::string EncodeDropped(const std::vector<uint64_t>& v);
+bool DecodeDropped(const std::string& s, std::vector<uint64_t>& out);
+
+// Implements every IPartyAuthorityStore method on top of BeginTx().
+class PartyAuthorityStoreBase : public IPartyAuthorityStore {
+public:
+    PaResult<partyauth::Outcome> Create(partyauth::RequestIdentity rq, uint64_t expectedGeneration) override;
+    PaResult<partyauth::Outcome> Invite(partyauth::RequestIdentity rq, uint64_t expectedGeneration,
+                                        partyauth::CharId target) override;
+    PaResult<partyauth::Outcome> Accept(partyauth::RequestIdentity rq, uint64_t expectedGeneration,
+                                        uint64_t inviteId) override;
+    PaResult<partyauth::Outcome> Decline(partyauth::RequestIdentity rq, uint64_t expectedGeneration,
+                                         uint64_t inviteId) override;
+    PaResult<partyauth::Outcome> Leave(partyauth::RequestIdentity rq, uint64_t expectedGeneration) override;
+    PaResult<partyauth::Outcome> Kick(partyauth::RequestIdentity rq, uint64_t expectedGeneration,
+                                      partyauth::CharId target) override;
+    PaResult<partyauth::Outcome> Delegate(partyauth::RequestIdentity rq, uint64_t expectedGeneration,
+                                          partyauth::CharId target) override;
+    PaResult<partyauth::Result> FinalizePresence(partyauth::CharId who, uint32_t node, uint64_t boot,
+                                                 uint64_t sessionGeneration) override;
+
+    PaResult<partyauth::Result> AuthorizeDelivery(const partyauth::Grant& g) override;
+    PaResult<partyauth::Grant> CurrentGrant(partyauth::CharId sender, partyauth::CharId recipient) override;
+    PaResult<partyauth::PartyId> PartyOf(partyauth::CharId id) override;
+    PaResult<std::optional<partyauth::Party>> FindParty(partyauth::PartyId p) override;
+    PaResult<std::optional<partyauth::Presence>> PresenceOf(partyauth::CharId id) override;
+    PaResult<std::optional<partyauth::PendingInvite>> InviteFor(partyauth::CharId target) override;
+    PaResult<PartyAuthoritySnapshot> Snapshot() override;
+    PaResult<DedupeStats> Dedupe(partyauth::CharId actor) override;
+
+    void SetClockForTests(std::function<int64_t()> clock) override { testClock_ = std::move(clock); }
+    bool SetCountersForTest(partyauth::PartyId nextPartyId, uint64_t nextInviteId, uint64_t nextEpoch) override;
+    bool SetGenerationForTest(partyauth::PartyId p, uint64_t generation) override;
+
+protected:
+    explicit PartyAuthorityStoreBase(partyauth::Config cfg) : IPartyAuthorityStore(cfg) {}
+    // write = true: the authority writer lock is held when this returns (see IPartyAuthorityStore.h).
+    // nullptr = could not begin (Io).
+    virtual std::unique_ptr<PartyTx> BeginTx(bool write) = 0;
+
+private:
+    class Engine;
+    template <class F> PaResult<partyauth::Outcome> Mutate(partyauth::RequestIdentity rq,
+                                                            const partyauth::RequestBody& body, F&& exec);
+    std::function<int64_t()> testClock_;
+};
+
+}  // namespace mmo::store::detail

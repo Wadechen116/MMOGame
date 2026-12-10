@@ -83,6 +83,14 @@ chat channel or prefix a message with `;`. Membership comes from server
 snapshots; an operation result cannot replace the current member list.
 This stage keeps parties on one map and leaves the party on transfer.
 
+Every member can select a visible, living party member in the list and choose
+Follow selected, independently of the leader and other followers. Following
+uses normal movement inputs and waits about 1.5 units from the target; it
+resumes when the target moves away. Stop following cancels it. Manual movement,
+attack or skill, death, leaving the party or view, transfer and logout also
+cancel it; the Party panel shows the reason. It does not follow through portals
+or locate members outside the current view.
+
 Party v2 adds authoritative member HP/MaxHP (including yourself). Every roster
 snapshot clears old values and waits for a complete state before applying
 partial updates. Shield is shown as Not provided while the server has no

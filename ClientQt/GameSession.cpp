@@ -34,6 +34,9 @@ constexpr qsizetype MaxEntities = 16384;
 GameSession::GameSession(QObject* parent) : QObject(parent)
 {
     elapsed_.start();
+    followTimer_.setInterval(int(mmo::client::PartyFollow::IntervalMs));
+    followTimer_.setTimerType(Qt::PreciseTimer);
+    connect(&followTimer_,&QTimer::timeout,this,[this] { advanceFollow(); });
     partyInviteTimeout_.setSingleShot(true);
     partyInviteTimeout_.setTimerType(Qt::PreciseTimer);
     connect(&partyInviteTimeout_,&QTimer::timeout,this,[this] {
@@ -80,6 +83,7 @@ GameSession::GameSession(QObject* parent) : QObject(parent)
         } else sendLogin();
     };
     wire.disconnected = [this] {
+        cancelFollowing(tr("Follow stopped: disconnected."));
         clearPartyState();
         if (transfer_.Active()) { transferDisconnected(); return; }
         clearRespawnState();
@@ -91,6 +95,7 @@ GameSession::GameSession(QObject* parent) : QObject(parent)
         setStatus(tr("Disconnected"));
     };
     wire.error = [this](const QString& message) {
+        cancelFollowing(tr("Follow stopped: connection failed."));
         clearPartyState();
         if (transfer_.Active()) { transferDisconnected(); return; }
         timing_.Reset(tickHz_);
@@ -101,10 +106,15 @@ GameSession::GameSession(QObject* parent) : QObject(parent)
 }
 GameSession::~GameSession()
 {
+    followTimer_.stop(); following_.Stop();
     clearTransfer();
     wire.connected = {}; wire.disconnected = {}; wire.packet = {}; wire.error = {}; wire.close();
 }
-void GameSession::notify(unsigned flags) { if (changed) changed(flags); }
+void GameSession::notify(unsigned flags)
+{
+    if (flags & (World|Stats|PartyChanged|Connection)) recheckFollowing();
+    if (changed) changed(flags);
+}
 void GameSession::setStatus(const QString& value) { status = value; notify(Connection); }
 void GameSession::appendChat(const QString& value)
 {
@@ -114,6 +124,7 @@ void GameSession::appendChat(const QString& value)
 }
 bool GameSession::login(const LoginRequest& request)
 {
+    cancelFollowing(tr("Follow stopped: a new sign-in was requested."));
     static const QRegularExpression account(QStringLiteral("^[A-Za-z0-9_]{3,31}$"));
     static const QRegularExpression character(QStringLiteral("^[A-Za-z0-9_]{2,15}$"));
     const auto password = request.password.toUtf8();
@@ -146,6 +157,7 @@ void GameSession::sendLogin()
 }
 void GameSession::logout()
 {
+    cancelFollowing(tr("Follow stopped: signed out."));
     clearPartyState();
     timing_.Reset(tickHz_);
     motionReady = haveSnapshot_ = false; tracks_.clear();
@@ -156,6 +168,7 @@ void GameSession::logout()
 }
 void GameSession::protocolError()
 {
+    cancelFollowing(tr("Follow stopped: invalid server data."));
     clearPartyState();
     timing_.Reset(tickHz_);
     motionReady = haveSnapshot_ = false; tracks_.clear();
@@ -177,6 +190,7 @@ void GameSession::clearTransfer()
 }
 void GameSession::failTransfer()
 {
+    cancelFollowing(tr("Follow stopped: map transfer failed."));
     clearPartyState();
     clearTransfer(); clearRespawnState(); authTimeout_.stop();
     request_.password.clear(); request_.createAccount = false;
@@ -199,6 +213,7 @@ void GameSession::transferDisconnected()
 }
 void GameSession::beginTransfer(S2C_MapTransfer& value)
 {
+    cancelFollowing(tr("Follow stopped: map transfer."));
     if (!inGame || !portalNegotiated_ || !securePortalProfile() || !PortalRules::Valid(value) || transfer_.Active()) {
         mmo::client::WipeTransferBytes(&value,sizeof value); protocolError(); return;
     }
@@ -301,11 +316,18 @@ void GameSession::updateDeathState()
 }
 void GameSession::move(QPointF point,uint8_t direction)
 {
-    if (!inGame || local.hp <= 0 || direction > 3) return;
+    cancelFollowing(tr("Follow stopped: manual movement."));
+    sendMove(point,direction,true);
+}
+bool GameSession::sendMove(QPointF point,uint8_t direction,bool allowLegacy)
+{
+    if (!inGame || local.hp <= 0 || transfer_.Active() || direction > 3 ||
+        !position(float(point.x()),float(point.y()))) return false;
     if (motionReady) {
         const auto input = prediction_.Move({float(point.x()),float(point.y())},direction,now(),local.hp);
-        if (input) wire.send(PacketType::C2S_MoveInput,*input);
-    } else wire.send(PacketType::C2S_Move,C2S_Move{float(point.x()),float(point.y()),direction});
+        return input && wire.send(PacketType::C2S_MoveInput,*input);
+    }
+    return allowLegacy && wire.send(PacketType::C2S_Move,C2S_Move{float(point.x()),float(point.y()),direction});
 }
 QPointF GameSession::movementOrigin() const
 {
@@ -336,12 +358,14 @@ bool GameSession::sendAction(uint8_t kind,uint32_t skill,uint32_t target,QPointF
 }
 void GameSession::attack(uint32_t id)
 {
+    cancelFollowing(tr("Follow stopped: manual attack."));
     if (!inGame || local.hp <= 0 || !id) return;
     if (motionReady) sendAction(1,0,id,{});
     else if (wire.send(PacketType::C2S_Attack,C2S_Attack{id})) actionStartedAt = now()+1;
 }
 void GameSession::skill(unsigned slot,uint32_t target,QPointF point)
 {
+    cancelFollowing(tr("Follow stopped: manual skill."));
     if (!inGame || local.hp <= 0 || slot >= 4) return;
     const uint32_t skill = uint32_t(local.characterClass)*4+slot+1;
     if (motionReady) sendAction(2,skill,target,point);
@@ -365,10 +389,81 @@ void GameSession::requestRankings() { if (inGame && !expectedRankings_) wire.sen
 void GameSession::heartbeat() { wire.send(PacketType::C2S_Heartbeat,QByteArray(1,'\1')); }
 void GameSession::clearPartyState()
 {
+    cancelFollowing(tr("Follow stopped: party is unavailable."));
+    visibleFollowPlayers_.clear();
     partyInviteTimeout_.stop(); partyReady = partyResponding = partyNegotiated_ = false;
     partyVitalsReady = partySnapshotSeen_ = false; partyVersion = 0;
     partyMaximum = 0; partyInviteTtlMs_ = partyRequestSequence_ = 0;
     party = {}; partyInvitation = {}; partyRequests_.clear(); notify(PartyChanged);
+}
+QString GameSession::followRefusal(uint32_t target,bool starting) const
+{
+    if (transfer_.Active()) return tr("Follow stopped: map transfer.");
+    if (!inGame || !wire.isConnected()) return tr("Follow stopped: disconnected.");
+    if (!motionReady) return tr("Follow stopped: motion is unavailable.");
+    if (local.hp <= 0) return tr("Follow stopped: you are defeated.");
+    if (!mapId || (!starting && following_.Map() != mapId)) return tr("Follow stopped: map changed.");
+    if (!partyReady || !party.id || (!starting && following_.Party() != party.id))
+        return tr("Follow stopped: your party changed.");
+    const auto self = std::find_if(party.members.cbegin(),party.members.cend(),
+        [this](const PartyMemberView& entry) { return entry.alias == sessionId; });
+    if (self != party.members.cend() && self->vitalsKnown && self->hp <= 0)
+        return tr("Follow stopped: you are defeated.");
+    if (!target || target == sessionId) return tr("Choose another party member to follow.");
+    const auto member = std::find_if(party.members.cbegin(),party.members.cend(),
+        [target](const PartyMemberView& entry) { return entry.alias == target; });
+    if (member == party.members.cend()) return tr("Follow stopped: target left your party.");
+    const auto player = players.constFind(target);
+    if (player == players.cend() || !visibleFollowPlayers_.contains(target))
+        return tr("Follow stopped: target is no longer visible.");
+    if (player->motionState == 3 || (player->hpKnown && player->hp <= 0) ||
+        (member->vitalsKnown && member->hp <= 0)) return tr("Follow stopped: target is defeated.");
+    if (starting && !(player->hpKnown && player->hp > 0) && !(member->vitalsKnown && member->hp > 0))
+        return tr("Follow unavailable: target health is not known.");
+    if (!position(float(player->position.x()),float(player->position.y())) ||
+        !position(float(movementOrigin().x()),float(movementOrigin().y())))
+        return tr("Follow stopped: invalid position.");
+    return {};
+}
+bool GameSession::canFollowParty(uint32_t target) const { return followRefusal(target,true).isEmpty(); }
+bool GameSession::followParty(uint32_t target)
+{
+    const auto refused = followRefusal(target,true);
+    if (!refused.isEmpty()) {
+        if (following_.Target()) cancelFollowing(refused);
+        else { followStatus_ = refused; notify(FollowChanged); }
+        return false;
+    }
+    following_.Start(target,party.id,mapId,now());
+    followStatus_ = tr("Following %1").arg(players.value(target).name);
+    followTimer_.start(); notify(FollowChanged); return true;
+}
+void GameSession::cancelFollowing(const QString& reason)
+{
+    if (!following_.Target()) return;
+    following_.Stop(); followTimer_.stop(); followStatus_ = reason; notify(FollowChanged);
+}
+void GameSession::stopFollowing() { cancelFollowing(tr("Follow stopped by manual control.")); }
+void GameSession::recheckFollowing()
+{
+    if (!following_.Target()) return;
+    const auto refused = followRefusal(following_.Target(),false);
+    if (!refused.isEmpty()) cancelFollowing(refused);
+}
+void GameSession::advanceFollow()
+{
+    recheckFollowing();
+    const auto target = following_.Target();
+    if (!target) return;
+    const auto origin = movementOrigin();
+    const auto destination = players.value(target).position;
+    const auto step = following_.Step({origin.x(),origin.y()},{destination.x(),destination.y()},now(),PLAYER_MOVE_SPEED);
+    const auto status = following_.Nearby() ? tr("Following %1 · Waiting nearby.").arg(players.value(target).name)
+                                          : tr("Following %1").arg(players.value(target).name);
+    if (followStatus_ != status) { followStatus_ = status; notify(FollowChanged); }
+    // Prediction can temporarily refuse a step (no elapsed credit or a bounded
+    // pending queue). Keep the intent and retry at the normal timer rate.
+    if (step) sendMove({step->position.x,step->position.y},step->direction,false);
 }
 uint32_t GameSession::partyInviteRemainingMs() const
 {
@@ -623,6 +718,9 @@ void GameSession::receive(PacketType type,const QByteArray& bytes)
         const uint64_t area = uint64_t(value.width)*value.height;
         if (!value.width || !value.height || value.width > 8192 || value.height > 8192 ||
             (value.tileCount && (value.tileCount != area || value.tileCount > uint32_t(WireClient::MaxFrame)))) { protocolError(); return; }
+        if (mapId != value.mapId) {
+            cancelFollowing(tr("Follow stopped: map changed.")); visibleFollowPlayers_.clear();
+        }
         mapId = value.mapId; mapWidth = value.width; mapHeight = value.height; expectedTiles_ = value.tileCount;
         tiles_.clear(); notify(World); break;
     }
@@ -634,16 +732,18 @@ void GameSession::receive(PacketType type,const QByteArray& bytes)
             !text(value.name,player.name) || !text(value.guildName,player.guildName)) { protocolError(); return; }
         if (player.id == sessionId) {
             player.hp = local.hp; player.maxHp = local.maxHp; player.mp = local.mp; player.maxMp = local.maxMp;
-            player.attack = local.attack; player.defense = local.defense; local = player;
+            player.attack = local.attack; player.defense = local.defense; player.hpKnown = local.hpKnown; local = player;
         } else {
             if (!players.contains(player.id) && players.size() >= MaxEntities) { protocolError(); return; }
             players.insert(player.id,player);
+            visibleFollowPlayers_.insert(player.id);
         }
         notify(World|Stats); break;
     }
     case PacketType::S2C_PlayerLeave: {
         READ_PACKET(S2C_PlayerLeave)
-        const uint32_t id = value.playerId; players.remove(id); tracks_.remove((quint64(1)<<32)|id); notify(World); break;
+        const uint32_t id = value.playerId; players.remove(id); visibleFollowPlayers_.remove(id);
+        tracks_.remove((quint64(1)<<32)|id); notify(World); break;
     }
     case PacketType::S2C_PlayerMove: {
         READ_PACKET(S2C_PlayerMove)
@@ -660,6 +760,7 @@ void GameSession::receive(PacketType type,const QByteArray& bytes)
         Player* player = id == sessionId ? &local : players.contains(id) ? &players[id] : nullptr;
         if (player) {
             player->level = value.level; player->hp = value.hp; player->maxHp = value.maxHp;
+            player->hpKnown = true;
             player->mp = value.mp; player->maxMp = value.maxMp; player->attack = value.attack; player->defense = value.defense;
         }
         if (id == sessionId) updateDeathState();
@@ -676,6 +777,7 @@ void GameSession::receive(PacketType type,const QByteArray& bytes)
         if (!player) break; // AOI membership requires PlayerEnter metadata.
         if (self && !isDead() && !respawnPending) break; // Late duplicate cannot rewind live prediction.
         player->position = {value.x,value.y}; player->hp = value.hp; player->maxHp = value.maxHp;
+        player->hpKnown = true;
         player->mp = value.mp; player->maxMp = value.maxMp; player->motionState = 0;
         tracks_.remove((quint64(1)<<32)|value.playerId);
         if (self) {
@@ -822,19 +924,23 @@ void GameSession::receive(PacketType type,const QByteArray& bytes)
         if (haveSnapshot_) snapshotTicks_ += uint32_t(tick-snapshotTick_);
         else { haveSnapshot_ = true; snapshotTicks_ = 0; }
         snapshotTick_ = tick; snapshotArrival_ = now();
-        QSet<uint32_t> presentMonsters;
+        QSet<uint32_t> presentMonsters,presentPlayers;
         bool acceptedRemote = false;
         for (const auto& entity : snapshots_.Batch()) {
             const uint32_t id = entity.id;
             if (entity.kind == 2) presentMonsters.insert(id);
             QPointF position{qreal(entity.qx)/64.0,qreal(entity.qy)/64.0};
-            if (entity.kind == 1 && players.contains(id)) { players[id].position = position; players[id].motionState = entity.state; }
+            if (entity.kind == 1 && players.contains(id)) {
+                presentPlayers.insert(id); visibleFollowPlayers_.insert(id);
+                players[id].position = position; players[id].motionState = entity.state;
+            }
             else if (entity.kind == 2 && monsters.contains(id)) { monsters[id].position = position; monsters[id].motionState = entity.state; }
             else continue;  // Metadata enter/spawn defines AOI membership.
             tracks_[mmo::client::EntityKey(entity)].Push({float(position.x()),float(position.y())},snapshotTicks_*1000/tickHz_);
             if (entity.kind != 1 || id != sessionId) acceptedRemote = true;
         }
         if (snapshots_.Keyframe()) {
+            visibleFollowPlayers_ = presentPlayers;
             for (auto it = monsters.begin(); it != monsters.end();) {
                 if (!presentMonsters.contains(it.key())) { tracks_.remove((quint64(2)<<32)|it.key()); it = monsters.erase(it); }
                 else ++it;
@@ -861,8 +967,8 @@ void GameSession::receive(PacketType type,const QByteArray& bytes)
         const uint32_t target = value.targetId;
         if (value.attackerId == sessionId || players.contains(value.attackerId)) {
             if (monsters.contains(target)) monsters[target].hp = value.targetHp;
-        } else if (target == sessionId) local.hp = value.targetHp;
-        else if (players.contains(target)) players[target].hp = value.targetHp;
+        } else if (target == sessionId) { local.hp = value.targetHp; local.hpKnown = true; }
+        else if (players.contains(target)) { players[target].hp = value.targetHp; players[target].hpKnown = true; }
         notify(Stats|World); break;
     }
     case PacketType::S2C_TimeSync: {

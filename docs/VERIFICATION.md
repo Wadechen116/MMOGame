@@ -1,5 +1,22 @@
 # 驗證紀錄
 
+## 2026-12-10 PartyAuthority STORE schema14 獨立驗收
+
+- 原immutable30fe0a2經23檔hash核對，Windows fresh VS18／MSVC Debug全build成功，SQLite／Core selected11/11 PASS67.09s、PG selected12/12 PASS121.76s／0skip（pg_world9456）。Linux C/CXX ASan／UBSan原priority10/10 PASS50.13s／Store8956，最終整套有意hold至修正。
+- 獨立SQLite與PG publicAPI重現P2：silent-zero-row trigger略過必要receipt／presence寫入仍回Ok，使重送變RequestExpired或後續合法request變StaleSession。Claude059修正d65477f1，6檔變／17同，mandatorysingleton恰1與成員批次delete原有N驗證；固定23hash全符。Windows增量全build成功，affected SQLiteAuthority＋PGWorld2/2 PASS44.19s（9426／9926），獨立同trigger原repro也全過Io、確定失敗回滾、同identity retry／replay；原FAIL證據保留。
+- Fixed Linux增量全build30.726s，serial完整91初輪90PASS／1FAIL／0skip，213.75s。唯一server_cli_social誤把argv0 buildpath的-3當badarg洩漏；維持source與test/server binary SHA，改自有symlink argv0定向CTest1/1 PASS1.912s／native38/0，alias自清。保留初輪exit8／raw37+1與JUnit，不冒稱同次91/91。305來源前後不變、942tracked source bytes全符fixedgit；Store9426、四類race各25輪、3000op／947compare零mismatch通過。19001已釋放。
+- 聚合`build-reports/authstore-20261210-acceptance-status.json`標accepted_party_authority_store；Linuxmanifest、original/fixed sourcefreeze、review-fresh／fixed-review、獨立PG原／fixed程式與logs、初輪及alias JUnit皆同前綴。root074已交Claude接受與解除mergehold，保留Follow WIP。本批為DAL／schema14，沒有service／wire／GameServer或ticket消耗＋presence原子整合；各階段不相加為同次最新server／PG／Qt全回歸。
+- Unknown COMMIT之Io為未確認，需同identity收斂；FinalizePresence無receipt須PresenceOf確認。僅契約註解澄清，沒有新networkfault驗證。17個silent cases只有5類能區分原實作，29個反證（其餘12原FK/check已拒絕）。非blocking後續：silent忽略obsolete sessionDELETE可留空舊session列超出2，但舊receipt已刪、舊request實測StaleSession18／replayedfalse；另留CLI privacy oracle的argv0敏感改善。
+- PG依Claude060已停，root獨立Windows程序盤點0postgres／專案exe；AppData候選0、刪除0bytes，SDK／其他app未動。Linux無active服務／command，暫存build留供review。只有專責memory monitor持續運行，兩驗收代理已完成。
+
+## 2026-12-10 每人獨立隊員 Follow
+
+- ClientCore／Qt獨立worktree base d761a62實作，server／wire未改。每人獨立選同Map可見存活隊員，100ms普通Motion v1經prediction，約1.5停距等待，手動意圖與party／AOI／death／transfer／logout取消；面板可見狀態／原因。
+- 獨立純geometry property找到浮點停距zero-progress，修容差與guard後Linux strict ASan／UBSan26,248 checks通過。Windows strict Qt6.5.1／MinGW11.2完整freshTLS13/13 PASS104.84s、0skip，45個runtime/test來源前後相同。八JUnit baseline27／TLS32／portal18／portalUI3／party29／partyProcess3／follow27／followProcess3均零failure/error/skip。較早targeted2/2 PASS16.63s（Follow23cases）另存，不混稱最終27cases快照。
+- 真QTcpServer驗普通MoveInput／SelfAck路徑、停距／恢復、兩session不同目標互不影響、未知HP／Vitals gap、19取消rows（含無效manual intent及selfVitals0）、nonleader可見UI／按鈕。面板PNG已看，Follow／Stop／狀態與HP欄完整可見。
+- 真owned SQLite server＋雙Qt process驗真建隊、正常walk分離、非leader跟進／停步、手動取消、兩人各自選擇、目標再走恢復、離隊停止／quiet ACK window，拒絕moveACK0／errors0、兩角色移動持久化。無DB teleport或假Snapshot。新transfer case僅plain profile拒絕handoff清理；合法TLS跟隨期間轉圖未另實測，不冒稱跨Map跟隨。
+- 新打包runtime11hash／ZIP14files完整，保留舊Vitals ZIP；主程式cleanPATH v1／v2真server smoke過motion/action/chat/heartbeat/logout存檔。彙整`build-reports/follow-20261210-final-manifest.json`，同前綴含logs／八JUnit／source-before/after／PNG。最後AppData candidates0、專案程序0、刪除0bytes，owned TemporaryDirectory自行清除；PG由Claude的隔離schema14工作持有，不宣稱本方已停PG。
+
 ## 2026-12-10 GroundOwner schema13與Authority純模組獨立驗收
 
 - Claude040交23檔freeze後，獨立審查／Windows／Linux驗收啟動。初始Windows全build成功，SQLite／Core16/16 PASS88.06s。

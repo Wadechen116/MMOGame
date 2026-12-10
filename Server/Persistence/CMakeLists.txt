@@ -14,7 +14,7 @@ if(UNIX)
 endif()
 
 add_library(mmo_persistence STATIC Crypto.cpp Persistence.cpp PersistenceService.cpp SqliteGameStore.cpp WorldStore.cpp
-            SocialCore.cpp SqliteSocialStore.cpp)
+            SocialCore.cpp SqliteSocialStore.cpp PartyAuthorityStoreCommon.cpp PartyAuthorityStore.cpp)
 target_compile_features(mmo_persistence PUBLIC cxx_std_17)
 target_include_directories(mmo_persistence PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(mmo_persistence PRIVATE mmo_sqlite)
@@ -48,6 +48,13 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   add_executable(world_loot_tests ${MMO_ROOT}/tests/persistence/world_loot_tests.cpp)
   target_link_libraries(world_loot_tests PRIVATE mmo_persistence mmo_sqlite)
   add_test(NAME world_loot_tests COMMAND world_loot_tests ${CMAKE_CURRENT_BINARY_DIR})
+  # Party authority store (schema v14) on SQLite, incl. a differential run against PartyAuthorityCore; the same
+  # cases run against PG in pg_world_store_tests.
+  add_executable(party_authority_store_tests ${MMO_ROOT}/tests/persistence/party_authority_store_tests.cpp
+                 ${MMO_ROOT}/Server/Core/PartyAuthorityCore.cpp)
+  target_include_directories(party_authority_store_tests PRIVATE ${MMO_ROOT}/Server/Core)
+  target_link_libraries(party_authority_store_tests PRIVATE mmo_persistence mmo_sqlite)
+  add_test(NAME party_authority_store_tests COMMAND party_authority_store_tests ${CMAKE_CURRENT_BINARY_DIR})
 endif()
 
 # PostgreSQL backend: built when libpq is available (Windows: portable bundle in third_party/pgsql).
@@ -66,7 +73,7 @@ if(MMO_WITH_POSTGRES STREQUAL "ON" AND (NOT MMO_PQ_INCLUDE OR NOT MMO_PQ_LIBRARY
 endif()
 if(NOT MMO_WITH_POSTGRES STREQUAL "OFF" AND MMO_PQ_INCLUDE AND MMO_PQ_LIBRARY)
   message(STATUS "PostgreSQL backend: ON (libpq ${MMO_PQ_LIBRARY})")
-  add_library(mmo_pg STATIC PgConn.cpp PgWorldStore.cpp PgGameStore.cpp PgSocialStore.cpp)
+  add_library(mmo_pg STATIC PgConn.cpp PgWorldStore.cpp PgGameStore.cpp PgSocialStore.cpp PgPartyAuthorityStore.cpp)
   set(MMO_HAVE_POSTGRES ON)
   target_compile_features(mmo_pg PUBLIC cxx_std_17)
   target_include_directories(mmo_pg PUBLIC ${CMAKE_CURRENT_LIST_DIR} PRIVATE ${MMO_PQ_INCLUDE})
@@ -83,7 +90,9 @@ if(NOT MMO_WITH_POSTGRES STREQUAL "OFF" AND MMO_PQ_INCLUDE AND MMO_PQ_LIBRARY)
     target_compile_options(mmo_pg PRIVATE -Wall -Wextra -Werror)
   endif()
   if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
-    add_executable(pg_world_store_tests ${MMO_ROOT}/tests/persistence/pg_world_store_tests.cpp)
+    add_executable(pg_world_store_tests ${MMO_ROOT}/tests/persistence/pg_world_store_tests.cpp
+                   ${MMO_ROOT}/Server/Core/PartyAuthorityCore.cpp)
+    target_include_directories(pg_world_store_tests PRIVATE ${MMO_ROOT}/Server/Core)
     target_link_libraries(pg_world_store_tests PRIVATE mmo_pg)
     add_test(NAME pg_world_store_tests COMMAND pg_world_store_tests)
     set_tests_properties(pg_world_store_tests PROPERTIES SKIP_RETURN_CODE 77)

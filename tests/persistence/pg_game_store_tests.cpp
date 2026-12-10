@@ -130,7 +130,7 @@ int main()
             auto S = PgGameStore::Open(upInfo, 1000, err);
             GS_CHECK(S != nullptr);
             if (S) {
-                GS_CHECK(S->SchemaVersion() == 13);
+                GS_CHECK(S->SchemaVersion() == 14);
                 auto ids = rawc->Exec("SELECT id FROM characters WHERE name='OldHero'");
                 GS_CHECK(ids.Ok() && ids.Rows() == 1);
                 const persist::CharacterId cid = ids.Ok() && ids.Rows() == 1 ? ids.I(0, 0) : 0;

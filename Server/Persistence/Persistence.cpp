@@ -395,6 +395,58 @@ const char* const kMigrations[] = {
     "  character_id INTEGER NOT NULL CHECK (character_id > 0),"
     "  PRIMARY KEY (world_id, entity_id, generation, character_id)"
     ");",
+    // v14: cross-map party authority (IPartyAuthorityStore.h, PartyAuthorityCore rules). u64 values (generation,
+    // epoch, invite ids, session generations, request ids, boot) are stored bit-cast in INTEGER, so only <> 0 is
+    // checked here. party_auth_counters: the single id-counter row (0 = exhausted) and the authority writer lock row.
+    // Members: one row per character (PRIMARY KEY = UNIQUE(char)), pos 0 = leader, epochs globally unique.
+    // Invites: one per target; the party reference is checked at COMMIT (a leaving last member deletes the party
+    // before the same transaction drops its invites). Dedupe: party_auth_sessions = (actor, session) table with its
+    // high-water; party_auth_requests = canonical body + stored Outcome. Same meaning as PG v14.
+    "CREATE TABLE party_auth_counters ("
+    "  id INTEGER PRIMARY KEY CHECK (id = 1),"
+    "  next_party_id INTEGER NOT NULL CHECK (next_party_id >= 0),"
+    "  next_invite_id INTEGER NOT NULL, next_epoch INTEGER NOT NULL"
+    ");"
+    "INSERT INTO party_auth_counters(id, next_party_id, next_invite_id, next_epoch) VALUES (1, 1, 1, 1);"
+    "CREATE TABLE party_auth_parties ("
+    "  party_id INTEGER PRIMARY KEY CHECK (party_id > 0),"
+    "  generation INTEGER NOT NULL CHECK (generation <> 0)"
+    ");"
+    "CREATE TABLE party_auth_members ("
+    "  character_id INTEGER PRIMARY KEY CHECK (character_id > 0),"
+    "  party_id INTEGER NOT NULL REFERENCES party_auth_parties(party_id),"
+    "  pos INTEGER NOT NULL CHECK (pos BETWEEN 0 AND 6),"
+    "  epoch INTEGER NOT NULL UNIQUE CHECK (epoch <> 0),"
+    "  UNIQUE (party_id, pos)"
+    ");"
+    "CREATE TABLE party_auth_invites ("
+    "  target_id INTEGER PRIMARY KEY CHECK (target_id > 0),"
+    "  invite_id INTEGER NOT NULL UNIQUE CHECK (invite_id <> 0),"
+    "  inviter_id INTEGER NOT NULL CHECK (inviter_id > 0),"
+    "  party_id INTEGER NOT NULL REFERENCES party_auth_parties(party_id) DEFERRABLE INITIALLY DEFERRED,"
+    "  expires_ms INTEGER NOT NULL"
+    ");"
+    "CREATE INDEX ix_party_auth_invites_party ON party_auth_invites(party_id);"
+    "CREATE INDEX ix_party_auth_invites_expires ON party_auth_invites(expires_ms);"
+    "CREATE TABLE party_auth_presence ("
+    "  character_id INTEGER PRIMARY KEY CHECK (character_id > 0),"
+    "  node INTEGER NOT NULL CHECK (node BETWEEN 0 AND 4294967295),"
+    "  boot INTEGER NOT NULL, session_gen INTEGER NOT NULL CHECK (session_gen <> 0)"
+    ");"
+    "CREATE TABLE party_auth_sessions ("
+    "  actor_id INTEGER NOT NULL CHECK (actor_id > 0), session_gen INTEGER NOT NULL CHECK (session_gen <> 0),"
+    "  high_water INTEGER NOT NULL CHECK (high_water <> 0),"
+    "  PRIMARY KEY (actor_id, session_gen)"
+    ");"
+    "CREATE TABLE party_auth_requests ("
+    "  actor_id INTEGER NOT NULL, session_gen INTEGER NOT NULL, request_id INTEGER NOT NULL CHECK (request_id <> 0),"
+    "  op INTEGER NOT NULL CHECK (op BETWEEN 0 AND 6), target INTEGER NOT NULL, invite_id INTEGER NOT NULL,"
+    "  expected_gen INTEGER NOT NULL, result INTEGER NOT NULL CHECK (result BETWEEN 0 AND 26),"
+    "  party_id INTEGER NOT NULL, generation INTEGER NOT NULL, out_invite_id INTEGER NOT NULL, epoch INTEGER NOT NULL,"
+    "  dropped TEXT NOT NULL,"
+    "  PRIMARY KEY (actor_id, session_gen, request_id),"
+    "  FOREIGN KEY (actor_id, session_gen) REFERENCES party_auth_sessions(actor_id, session_gen)"
+    ");",
 };
 constexpr int kLatestVersion = int(sizeof(kMigrations) / sizeof(kMigrations[0]));
 

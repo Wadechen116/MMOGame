@@ -41,7 +41,10 @@ QPointF WorldView::world(QPointF point) const
 QPointF WorldView::selectedPosition() const
 { return session_.monsters.contains(selected_) ? session_.monsters.value(selected_).position : session_.local.position; }
 void WorldView::attack()
-{ if (session_.inGame && !session_.isDead() && selected_) { session_.attack(selected_); lastAttack_ = elapsed_.elapsed(); } }
+{
+    session_.stopFollowing();
+    if (session_.inGame && !session_.isDead() && selected_) { session_.attack(selected_); lastAttack_ = elapsed_.elapsed(); }
+}
 void WorldView::stopActions()
 { keys_.clear(); walking_ = false; selected_ = 0; lastMove_ = elapsed_.elapsed(); }
 void WorldView::pickup()
@@ -159,6 +162,12 @@ void WorldView::paintEvent(QPaintEvent*)
 void WorldView::keyPressEvent(QKeyEvent* event)
 {
     if (!session_.inGame || session_.isDead()) { stopActions(); event->accept(); return; }
+    switch (event->key()) {
+    case Qt::Key_W: case Qt::Key_A: case Qt::Key_S: case Qt::Key_D:
+    case Qt::Key_Up: case Qt::Key_Left: case Qt::Key_Down: case Qt::Key_Right:
+        session_.stopFollowing(); break;
+    default: break;
+    }
     keys_.insert(event->key());
     if (!event->isAutoRepeat()) {
         if (event->key() == Qt::Key_Space) attack();
@@ -178,6 +187,7 @@ void WorldView::mousePressEvent(QMouseEvent* event)
         if (std::hypot(monster.position.x()-point.x(),monster.position.y()-point.y()) < 0.85) { selected_ = monster.id; break; }
     if (selected_) walking_ = false;
     else {
+        session_.stopFollowing();
         destination_ = {std::clamp(point.x(),0.5,qreal(session_.mapWidth)-0.5),std::clamp(point.y(),0.5,qreal(session_.mapHeight)-0.5)};
         walking_ = true;
     }

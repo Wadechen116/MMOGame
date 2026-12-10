@@ -31,7 +31,7 @@ static void Run(const std::string& dir)
     auto dbB = persist::Database::Open(path);
     CHECK(dbA.ok() && dbB.ok());
     if (!dbA.ok() || !dbB.ok()) return;
-    CHECK(dbA.value()->SchemaVersion() == 13);
+    CHECK(dbA.value()->SchemaVersion() == 14);
     WorldStore A(*dbA.value()), B(*dbB.value());
     // Fixtures below commit kills/pickups without a character lease; actor_cases turns the flag off for its cases.
     A.AllowUnfencedActorsForTests(true);
@@ -269,7 +269,7 @@ static void RunUpgradeV10(const std::string& dir)
     }
     {
         auto db = persist::Database::Open(up);
-        CHECK(db.ok() && db.value()->SchemaVersion() == 13);
+        CHECK(db.ok() && db.value()->SchemaVersion() == 14);
         if (db.ok()) {
             WorldStore S(*db.value());
             hp_cases::CheckAfterV11Upgrade(S);

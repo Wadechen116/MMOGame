@@ -6,9 +6,11 @@
 #include "Motion.h"
 #include "SnapshotTiming.h"
 #include "Transfer.h"
+#include "Follow.h"
 #include <QElapsedTimer>
 #include <QHash>
 #include <QPointF>
+#include <QSet>
 #include <QStringList>
 #include <QVector>
 #include <array>
@@ -20,6 +22,7 @@ struct Player {
     uint8_t characterClass = 0,motionState = 0; uint16_t level = 1; QPointF position{50,50};
     int hp = 0,maxHp = 1,mp = 0,maxMp = 1,attack = 0,defense = 0;
     uint32_t guildId = 0;
+    bool hpKnown = false;
 };
 struct Monster { uint32_t id = 0; uint8_t type = 0,motionState = 0; uint16_t level = 1; QPointF position; int hp = 0,maxHp = 1; };
 struct GroundItem { uint32_t id = 0,itemId = 0; QString name; uint8_t rarity = 0; QPointF position; };
@@ -44,7 +47,7 @@ struct LoginRequest {
 
 class GameSession : public QObject {
 public:
-    enum Change : unsigned { World = 1,Stats = 2,Inventory = 4,GuildChanged = 8,Rankings = 16,Connection = 32,PartyChanged = 64,All = 127 };
+    enum Change : unsigned { World = 1,Stats = 2,Inventory = 4,GuildChanged = 8,Rankings = 16,Connection = 32,PartyChanged = 64,FollowChanged = 128,All = 255 };
     explicit GameSession(QObject* parent = nullptr);
     ~GameSession() override;
     bool login(const LoginRequest&);
@@ -72,6 +75,11 @@ public:
     bool kickParty(uint32_t target);
     bool delegateParty(uint32_t target);
     bool syncParty();
+    bool canFollowParty(uint32_t target) const;
+    bool followParty(uint32_t target);
+    void stopFollowing();
+    uint32_t followTarget() const { return following_.Target(); }
+    QString followStatus() const { return followStatus_; }
     uint32_t partyInviteRemainingMs() const;
     bool createGuild(const QString& name);
     void joinGuild(uint32_t id);
@@ -136,6 +144,15 @@ private:
     void clearPartyState();
     uint32_t nextPartyRequest(uint8_t operation);
     bool partyTarget(uint32_t alias) const;
+    bool sendMove(QPointF position,uint8_t direction,bool allowLegacy);
+    void advanceFollow();
+    QString followRefusal(uint32_t target,bool starting) const;
+    void cancelFollowing(const QString& reason);
+    void recheckFollowing();
+    mmo::client::PartyFollow following_;
+    QTimer followTimer_;
+    QString followStatus_;
+    QSet<uint32_t> visibleFollowPlayers_;
     uint32_t partyRequestSequence_ = 0;
     QHash<uint32_t,uint8_t> partyRequests_;
     QTimer partyInviteTimeout_;

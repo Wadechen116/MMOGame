@@ -1,5 +1,30 @@
 # MMOGame 接續紀錄
 
+## 2026-12-10 PartyAuthority STORE 修正版已通過獨立驗收（最新）
+
+Follow已完成交付，見下節。Claude054交schema14 STORE immutable30fe0a2，root退修silent-zero-row後，Claude059交`d65477f1079d177b58be7da4416fa7541169e0d7`（parent30fe0a2）。受驗detached`/mnt/c/Users/user/swork/MMOGame-authstore-accept`最終23檔hash全符，精確6變／其餘17同；root074已接受並解除freeze／main merge hold，Claude已回寫main工作樹，root再核23個STORE來源與45個Follow runtime/test來源全符各自受驗快照。HEAD核對時仍d761a62，保留Follow WIP，Codex未commit／push。
+
+- 原快照Windows fresh VS18／MSVC Debug全build成功，SQLite／Core selected11/11 PASS67.09s、PG selected12/12 PASS121.76s／0skip（pg_world9456）。修正後Windows增量全build成功，affected SQLiteAuthority＋PGWorld2/2 PASS44.19s（9426／9926），兩backend原始trigger故障另經獨立公開API複驗通過。
+- 原P2：必要寫入遭SQLite RAISE(IGNORE)／PG BEFORE trigger RETURN NULL靜默略過，Create回Ok卻沒receipt，同request變RequestExpired；FinalizePresence回Ok卻沒presence，下個合法request變StaleSession。修正版檢查mandatorysingleton恰1列及DeleteMembers原有N列；失敗Io與確定交易回滾，移除trigger同identity retry／持久replay正常，原兩案例已關閉。nested caller txn／deferredFK COMMIT fail／CAS0 retry／uint64跨2^63／64eviction控制亦通過。17新fault cases中僅5類有29反證，其他12由原FK/check拒絕，不誇稱皆discriminator。
+- Linux C/CXX GCC ASan／UBSan：固定commit增量全build30.726s；唯一最終serial完整91初輪 **90PASS／1FAIL／0skip，213.75s**。唯一server_cli_social將argv0建置路徑的`-3`誤當badarg外洩；同test／server SHA只改自有symlink argv0，定向CTest **1/1 PASS1.912s、native38/0**。原exit8／37+1 raw與JUnit保留，不冒稱同次91/91。Store9426、四類race各25輪、3000op／947statecompare零mismatch；305來源前後未變，942 tracked source bytes全符fixed git。19001已釋放，無active command/service，alias自清。
+- PG窗口已由root073交回；Claude060停dev55432並驗0postgres，root最終Windows程序盤點也0。AppData候選0／刪除0bytes，SDK及其他app未動。55442／firewall未動。新Io註解明確unknown COMMIT表示未確認、需同identity重試；FinalizePresence無receipt須PresenceOf確認。此為契約澄清，未新增networkfault驗證。
+- 聚合`build-reports/authstore-20261210-acceptance-status.json`狀態accepted_party_authority_store；原／fixed sourcefreeze、兩backend原repro與fixed-review、Linux初輪及定向logs／JUnit完整保存。不是Windows＋PG＋Qt同一HEAD的合併全回歸。此批僅DAL／schema14；party service／wire／GameServer及transfer ticket＋presence同交易仍未接。
+- 非阻斷後續：RetainSessions的obsolete session DELETE遭silent忽略會留下空舊列，Dedupe.sessions可能3而非2；舊receipt正常刪除、舊request實測StaleSession18／replayedfalse，無歷史replay／授權影響。可補cleanup countpostcondition。另一項為CLI privacy oracle排除argv0路徑敏感。兩者已交Claude，不混原P2 closure。
+- 兩驗收代理已完成；memory monitor有持續工作，約30秒輪詢當地日sender、每5分鐘跨日期廣義重查，新增或追加即轉交，heartbeat低頻。工作階段中斷後不保證常駐。後續新整合／新功能另交READY／hash再驗收，不冒用本批結果。
+
+## 2026-12-10 隊員 Follow 已完成並驗收（最新）
+
+使用者要求「繼續你分配到的工作項目」。Claude050／052確認client Follow歸Codex；root062已ACK schema14 DAL範圍，Claude之後交schema14 DAL並已完成上節獨立驗收，整合仍由Claude負責。PG55432生命週期由Claude管理，不碰55442／firewall／固定19001。
+
+- Follow在獨立`/mnt/c/Users/user/swork/MMOGame-follow`（branch `codex/party-follow-20261210`，base d761a62）並行完成：qt_party_integration負責Follow.h／GameSession，root負責UI／整合／文件／打包，party_tcp_acceptance負責獨立fixture／真process／review。本批回寫main工作樹供review，未commit／push；不改server或wire。
+- 每人獨立選可見、同Map、存活非自己隊員，nonleader可操作；普通Motion v1每100ms、停距約1.5、延遲不累積追趕。手動move／attack／skill（含無效意圖）、party／AOI／death／transfer／logout／disconnect取消並保留原因。無尋路／視野外追蹤／自動portal。
+- PlayerEnter不帶HP，區分hpKnown，v2可用Vitals、v1需可見PlayerUpdate；Snapshot清Vitals到Full間不誤停已有Follow。完整keyframe缺目標會取消，不因cached metadata持續追蹤。UI啟動前清舊keys/walking，已查看真面板PNG。
+- 獨立property測出浮點停距zero-progress，修容差與guard後Linux strict ASan／UBSan **26,248 checks PASS**。Windows Qt6.5.1／MinGW11.2 strict編譯與完整freshTLS **13/13 PASS104.84s、0skip**；45個runtime/test來源前後相同。JUnit baseline27／TLS32／portal18／portalUI3／party29／partyProcess3／follow27／followProcess3均零failure/error/skip。
+- 真雙Qt／owned SQLite驗真建隊、普通移動形成距離、非leader跟進並得SelfAck、約1.5停步、manual取消、兩session獨立選目標、停止其中一人不影響另一人、目標再走會跟進、離隊停止、兩角色移動存檔。Follow transfer新case只驗plain profile拒絕handoff後清理，沒有冒稱真TLS跟隨轉圖、跨Map／PG／HA或人工遊玩。
+- 正式Windows ZIP已更新Follow，舊Vitals備份`MMOGameQtClient-Windows-before-follow-20261210.zip`保留。11runtime hashes／ZIP14files完整，打包主程式cleanPATH v1與v2 smoke均過（motion／action／chat／heartbeat及登出DB各1帳號1角色）。彙整`build-reports/follow-20261210-final-manifest.json`；配置／build／13項logs、八JUnit及PNG同前綴保存。
+- 最後AppData精準盤點候選0、專案程序0、刪除0bytes；owned fixtures自行清除。開發／測試代理完成後停止；party_independent_review有專責memory監控工作，維持約30秒輪詢，新消息立即轉交，約5分鐘heartbeat。不保證工作階段中斷後常駐。
+- schema14 PartyAuthorityStore後續已另行驗收完成，見上節；本批Follow數字保持獨立快照，不套用DAL或跨Map服務。
+
 ## 2026-12-10 掉落物歸屬已通過獨立驗收
 
 使用者指示「待claud通知完成後，你接下去驗收」。Claude040交GroundOwner CORE／DAL READY（schema13），root核對23檔freeze後啟動獨立多代理驗收。沒有搶寫Core／Persistence、提交或推送。

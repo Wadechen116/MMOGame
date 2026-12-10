@@ -41,7 +41,7 @@ if(BUILD_TESTING)
     add_test(NAME qt_client_tls_profiles COMMAND qt_tls_tests
         -o "${CMAKE_CURRENT_BINARY_DIR}/qt-tls-results.xml,junitxml" -o "-,txt")
     set_tests_properties(qt_client_tls_profiles PROPERTIES TIMEOUT 45)
-    foreach(suite IN ITEMS portal portal_ui party party_process)
+    foreach(suite IN ITEMS portal portal_ui party party_process follow follow_process)
         add_executable(qt_${suite}_tests tests/qt_${suite}_tests.cpp)
         target_link_libraries(qt_${suite}_tests PRIVATE mmo_qt_client Qt6::Test)
         if(MSVC)
@@ -59,6 +59,9 @@ if(BUILD_TESTING)
     set_tests_properties(qt_client_portal_transfer PROPERTIES TIMEOUT 60)
     set_tests_properties(qt_client_portal_ui PROPERTIES TIMEOUT 30)
     set_tests_properties(qt_client_party PROPERTIES TIMEOUT 40)
+    add_test(NAME qt_client_follow COMMAND qt_follow_tests -platform offscreen
+        -o "${CMAKE_CURRENT_BINARY_DIR}/qt-follow-results.xml,junitxml" -o "-,txt")
+    set_tests_properties(qt_client_follow PROPERTIES TIMEOUT 60)
     option(MMO_ENABLE_QT_PARTY_PROCESS_TESTS "Run a real SQLite server and two Qt GameSessions for Party v1" OFF)
     set(MMO_QT_PARTY_SERVER_EXE "" CACHE FILEPATH "Matching server executable for the optional Qt party process test")
     if(MMO_ENABLE_QT_PARTY_PROCESS_TESTS OR MMO_QT_PARTY_SERVER_EXE)
@@ -72,16 +75,21 @@ if(BUILD_TESTING)
                 --client $<TARGET_FILE:qt_party_process_tests>
                 --junit "${CMAKE_CURRENT_BINARY_DIR}/qt-party-process-results.xml" ${_party_server_argument})
         set_tests_properties(qt_client_party_process PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+        add_test(NAME qt_client_follow_process
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tests/qt_follow_process_smoke.py
+                --client $<TARGET_FILE:qt_follow_process_tests>
+                --junit "${CMAKE_CURRENT_BINARY_DIR}/qt-follow-process-results.xml" ${_party_server_argument})
+        set_tests_properties(qt_client_follow_process PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     endif()
     if(WIN32)
         get_target_property(_qt_core_dll Qt6::Core IMPORTED_LOCATION_RELEASE)
         get_filename_component(_qt_bin "${_qt_core_dll}" DIRECTORY)
         set_tests_properties(qt_client_network_and_state PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin}")
         set_tests_properties(qt_client_tls_profiles PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin}")
-        set_tests_properties(qt_client_portal_transfer qt_client_portal_ui qt_client_party PROPERTIES
+        set_tests_properties(qt_client_portal_transfer qt_client_portal_ui qt_client_party qt_client_follow PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin}")
         if(TEST qt_client_party_process)
-            set_tests_properties(qt_client_party_process PROPERTIES
+            set_tests_properties(qt_client_party_process qt_client_follow_process PROPERTIES
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin}")
         endif()
     endif()

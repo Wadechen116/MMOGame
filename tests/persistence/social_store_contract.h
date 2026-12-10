@@ -107,7 +107,7 @@ inline void SetNode(Env& e, uint64_t node, uint64_t boot, int role, bool enabled
 
 inline void Run(Env& e)
 {
-    SS_CHECK(e.game->SchemaVersion() == 13);
+    SS_CHECK(e.game->SchemaVersion() == 14);
     auto acct = e.game->CreateAccount("social_acct", "secret1");
     SS_CHECK(acct.ok());
     if (!acct.ok()) return;
@@ -701,7 +701,7 @@ inline void RunUpgradeFromV6(UpgradeEnv& u)
     auto game = u.openGame();
     SS_CHECK(game != nullptr);
     if (!game) return;
-    SS_CHECK(game->SchemaVersion() == 13 && u.scalar(u.schemaVersionSql) == 13);
+    SS_CHECK(game->SchemaVersion() == 14 && u.scalar(u.schemaVersionSql) == 14);
     // Existing members: every row got a valid, distinct generation.
     SS_CHECK(u.scalar("SELECT COUNT(*) FROM guild_members WHERE guild_id=2001") == 3);
     SS_CHECK(u.scalar("SELECT COUNT(*) FROM guild_members WHERE generation > 0") == 3);
@@ -720,7 +720,7 @@ inline void RunUpgradeFromV6(UpgradeEnv& u)
     const int64_t maxGen = u.scalar("SELECT MAX(generation) FROM guild_members");
     {
         auto again = u.openGame();
-        SS_CHECK(again != nullptr && again->SchemaVersion() == 13);
+        SS_CHECK(again != nullptr && again->SchemaVersion() == 14);
         SS_CHECK(u.scalar("SELECT SUM(generation) FROM guild_members") == sumGen);
         SS_CHECK(u.scalar("SELECT COUNT(*) FROM guild_members") == 3);
     }
@@ -757,9 +757,9 @@ inline void RunUpgradeFromV6(UpgradeEnv& u)
     const int64_t sumAfter = u.scalar("SELECT SUM(generation) FROM guild_members");
     {
         auto again = u.openGame();
-        SS_CHECK(again != nullptr && again->SchemaVersion() == 13);
+        SS_CHECK(again != nullptr && again->SchemaVersion() == 14);
         SS_CHECK(u.scalar("SELECT SUM(generation) FROM guild_members") == sumAfter);
-        SS_CHECK(u.scalar(u.schemaVersionSql) == 13);
+        SS_CHECK(u.scalar(u.schemaVersionSql) == 14);
     }
 }
 
@@ -788,7 +788,7 @@ inline void RunUpgradeFromV9(UpgradeEnv& u)
     auto game = u.openGame();
     SS_CHECK(game != nullptr);
     if (!game) return;
-    SS_CHECK(game->SchemaVersion() == 13 && u.scalar(u.schemaVersionSql) == 13);
+    SS_CHECK(game->SchemaVersion() == 14 && u.scalar(u.schemaVersionSql) == 14);
     SS_CHECK(u.scalar("SELECT COUNT(*) FROM social_sender_dedup_floor") == 0);
     SS_CHECK(u.scalar("SELECT COUNT(*) FROM social_messages WHERE sender_id=1101") == 2);
     auto s = u.openSocial();
@@ -806,7 +806,7 @@ inline void RunUpgradeFromV9(UpgradeEnv& u)
     SS_CHECK(s->Publish(kMap, kReq, Msg(1101, 3, 7, ChatScope::Whisper, 1102, "new seven")).status == SocialStatus::Ok);
     {
         auto again = u.openGame();
-        SS_CHECK(again != nullptr && again->SchemaVersion() == 13);
+        SS_CHECK(again != nullptr && again->SchemaVersion() == 14);
         SS_CHECK(u.scalar("SELECT floor_lo FROM social_sender_dedup_floor WHERE sender_id=1101") == 5);
     }
 }

@@ -3,6 +3,7 @@
 // Unset -> exit 77 (CTest SKIP_RETURN_CODE): a skip is never counted as a pass. Set but unreachable -> FAIL.
 // Each run uses its own schema mmo_test_<pid>_<ms> and drops only that schema.
 #include "PgWorldStore.h"
+#include "PgPartyAuthorityStore.h"
 
 #include <chrono>
 #include <cstdio>
@@ -30,6 +31,7 @@ static int g_fail = 0, g_pass = 0;
 #include "world_hp_cases.h"
 #include "world_head_cases.h"
 #include "world_loot_cases.h"
+#include "party_authority_store_cases.h"
 
 template <typename T> static bool Ok(const WResult<T>& r) { return std::holds_alternative<T>(r); }
 template <typename T> static WErr Err(const WResult<T>& r) { return Ok(r) ? WErr::Ok : std::get<WErr>(r); }
@@ -263,7 +265,7 @@ static void Run(PgWorldStore& A, PgWorldStore& B)
         hk.allowUnfenced(true);
     }
     auto ver = c.Exec("SELECT version FROM mmo_schema_version");
-    CHECK(ver.Ok() && ver.Rows() == 1 && ver.I(0, 0) == 13);
+    CHECK(ver.Ok() && ver.Rows() == 1 && ver.I(0, 0) == 14);
 }
 
 int main()
@@ -293,6 +295,84 @@ int main()
     }
     admin->Run("DROP SCHEMA " + schema + " CASCADE");
 
+    // Party authority store (schema v14; same cases as party_authority_store_tests), in its own schema.
+    const std::string paSchema = schema + "_pa";
+    if (!admin->Run("CREATE SCHEMA " + paSchema)) {
+        std::printf("FAIL: create party authority schema: %s\n", admin->LastError().c_str());
+        g_fail++;
+    } else {
+        const std::string paInfo = std::string(base) + " options='-csearch_path=" + paSchema + "'";
+        auto fx = pg::Conn::Open(paInfo, err);
+        auto first = fx ? PgPartyAuthorityStore::Open(paInfo, err) : nullptr;  // applies the schema
+        if (!fx || !first) {
+            std::printf("FAIL: open party authority store: %s\n", err.c_str());
+            g_fail++;
+        } else {
+            pg::Conn& c = *fx;
+            pa_cases::Hooks hk;
+            hk.open = [&](partyauth::Config cfg) -> pa_cases::StorePtr {
+                std::string e;
+                auto s = PgPartyAuthorityStore::Open(paInfo, e, cfg);
+                if (!s) { std::printf("FAIL: reopen party authority store: %s\n", e.c_str()); std::abort(); }
+                return pa_cases::StorePtr(std::move(s));
+            };
+            hk.exec = [&](const std::string& sql) { return c.Run(sql); };
+            hk.scalar = [&](const std::string& sql) -> int64_t {
+                auto r = c.Exec(sql);
+                return r.Ok() && r.Rows() == 1 && !r.IsNull(0, 0) ? r.I(0, 0) : INT64_MIN;
+            };
+            hk.dbNow = "(extract(epoch from clock_timestamp()) * 1000)::bigint";
+            hk.failInsert = [&](const std::string& table, bool on) {
+                return on ? c.Run("CREATE OR REPLACE FUNCTION pa_fail_fn() RETURNS trigger LANGUAGE plpgsql AS"
+                                  " $$BEGIN RAISE EXCEPTION 'party authority fixture'; END$$") &&
+                                c.Run("CREATE TRIGGER pa_fail_" + table + " BEFORE INSERT ON " + table +
+                                      " FOR EACH ROW EXECUTE FUNCTION pa_fail_fn()")
+                          : c.Run("DROP TRIGGER pa_fail_" + table + " ON " + table);
+            };
+            hk.silentSkip = [&](const std::string& table, const std::string& ev, bool on) {
+                const std::string name = "pa_skip_" + table + "_" + ev;
+                return on ? c.Run("CREATE OR REPLACE FUNCTION pa_skip_fn() RETURNS trigger LANGUAGE plpgsql AS"
+                                  " $$BEGIN RETURN NULL; END$$") &&
+                                c.Run("CREATE TRIGGER " + name + " BEFORE " + ev + " ON " + table +
+                                      " FOR EACH ROW EXECUTE FUNCTION pa_skip_fn()")
+                          : c.Run("DROP TRIGGER " + name + " ON " + table);
+            };
+            pa_cases::Run(hk, 3000, 25);
+        }
+    }
+    admin->Run("DROP SCHEMA " + paSchema + " CASCADE");
+
+    // v13 -> v14 upgrade: an existing v13 database gains the empty party authority tables.
+    const std::string up13 = schema + "_up13";
+    if (!admin->Run("CREATE SCHEMA " + up13)) {
+        std::printf("FAIL: create v13 upgrade schema: %s\n", admin->LastError().c_str());
+        g_fail++;
+    } else {
+        const std::string upInfo = std::string(base) + " options='-csearch_path=" + up13 + "'";
+        auto raw = pg::Conn::Open(upInfo, err);
+        if (!raw || !ApplyPgSchemaUpTo(*raw, 13, err)) {
+            std::printf("FAIL: build v13 schema: %s\n", err.c_str());
+            g_fail++;
+        } else {
+            pg::Conn& rc = *raw;
+            const int64_t old = NewCharacter(rc, "Old13");
+            CHECK(old > 0);
+            auto t = rc.Exec("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema()"
+                             " AND table_name = 'party_auth_counters'");
+            CHECK(t.Ok() && t.I(0, 0) == 0);
+            auto S = PgPartyAuthorityStore::Open(upInfo, err);
+            CHECK(S != nullptr);
+            if (S) {
+                auto v = rc.Exec("SELECT version FROM mmo_schema_version");
+                CHECK(v.Ok() && v.Rows() == 1 && v.I(0, 0) == 14);
+                auto n = rc.Exec("SELECT COUNT(*) FROM characters WHERE name = 'Old13'");
+                CHECK(n.Ok() && n.I(0, 0) == 1);
+                pa_cases::CheckUpgraded(*S);
+            }
+        }
+    }
+    admin->Run("DROP SCHEMA " + up13 + " CASCADE");
+
     // v10 -> v11 upgrade of an existing database with world entities, in its own schema.
     const std::string upSchema = schema + "_up10";
     if (!admin->Run("CREATE SCHEMA " + upSchema)) {
@@ -311,7 +391,7 @@ int main()
             CHECK(S != nullptr);
             if (S) {
                 auto v = rc.Exec("SELECT version FROM mmo_schema_version");
-                CHECK(v.Ok() && v.Rows() == 1 && v.I(0, 0) == 13);
+                CHECK(v.Ok() && v.Rows() == 1 && v.I(0, 0) == 14);
                 hp_cases::CheckAfterV11Upgrade(*S);
             }
         }
@@ -336,7 +416,7 @@ int main()
             CHECK(S != nullptr);
             if (S) {
                 auto v = rc.Exec("SELECT version FROM mmo_schema_version");
-                CHECK(v.Ok() && v.Rows() == 1 && v.I(0, 0) == 13);
+                CHECK(v.Ok() && v.Rows() == 1 && v.I(0, 0) == 14);
                 const int64_t who = NewCharacter(rc, "Anyone12");
                 CHECK(who > 0);
                 if (who > 0) loot_cases::CheckV12Public(*S, who);
