@@ -229,6 +229,16 @@ inline Hooks MakeHooks(Env15& e)
                         c.Run("CREATE TRIGGER " + n + " BEFORE " + ev + " ON " + t + " FOR EACH ROW EXECUTE FUNCTION v15_skip_fn()")
                   : c.Run("DROP TRIGGER IF EXISTS " + n + " ON " + t);
     };
+    hk.silentWhere = [&e](const std::string& t, const std::string& ev, const std::string& when, bool on) {
+        pg::Conn& c = *e.fx[e.cur];
+        const std::string n = "v15_skipw_" + t + "_" + ev;
+        return on ? c.Run("CREATE SEQUENCE IF NOT EXISTS v15_fault_hits") &&
+                        c.Run("CREATE OR REPLACE FUNCTION v15_skip_fn() RETURNS trigger LANGUAGE plpgsql AS"
+                              " $$BEGIN PERFORM nextval('v15_fault_hits'); RETURN NULL; END$$") &&
+                        c.Run("CREATE TRIGGER " + n + " BEFORE " + ev + " ON " + t + " FOR EACH ROW" +
+                              (when.empty() ? "" : " WHEN (" + when + ")") + " EXECUTE FUNCTION v15_skip_fn()")
+                  : c.Run("DROP TRIGGER IF EXISTS " + n + " ON " + t);
+    };
     // nextval is not transactional: the count survives the rollback of the faulted op
     hk.faultHits = [&e]() -> int64_t {
         pg::Conn& c = *e.fx[e.cur];

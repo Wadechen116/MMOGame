@@ -39,6 +39,10 @@ struct Hooks {
     // silent zero-row fault: the statement succeeds but changes no row (SQLite RAISE(IGNORE), PG trigger RETURN NULL)
     std::function<bool(const std::string& table, const std::string& event, bool on)> silentWrite;
     std::function<int64_t()> faultHits;  // non-transactional count of silentWrite trigger firings (proves the fault was hit)
+    // SQL-01: row-selective silent skip. `when` is a row predicate on NEW/OLD (empty = every row of the event); only
+    // the matching rows are skipped (SQLite trigger WHEN + RAISE(IGNORE), PG row trigger WHEN + RETURN NULL), and only
+    // they count in faultHits.
+    std::function<bool(const std::string& table, const std::string& event, const std::string& when, bool on)> silentWhere;
     // ---- acceptance fixtures (party_authority_v15_acceptance_cases.h)
     // the REAL GameStore / Registry on the database of the selected store (same file / schema), owned by the runner
     std::function<mmo::persist::IGameStore*()> game;
@@ -842,6 +846,218 @@ inline void SilentZero(const Hooks& h)
     std::printf("  silent zero-row faults: %d cases\n", n);
 }
 
+// SQL-01 silent-row cardinality audit (proposal sql01-silent-row-audit.md): every remaining row of the audit table
+// forced to a wrong row count THROUGH THE v15 ENTRY POINTS, with a trigger hit counter and the FULL v15 state
+// (leases, tickets, markers, presence, counters, parties/members, invites, sessions, receipts) compared before/after.
+// A fault case: Io, state unchanged and equal to the (not advanced) model, the trigger fired; then the fault is
+// removed and the SAME request retries Ok against the model and (mutations) replays. A control case: the trigger
+// matches no row -> Ok against the model, 0 hits.
+//
+// Case IDs (audit row -> case):
+//   SQL01-Q01  row 11 INSERT event: SavePresenceV15 on the first finalize of a new character (also row 10 presence
+//              INSERT on the v15 path)
+//   SQL01-Q02  row 14: DeleteRequest eviction of the oldest receipt by the 65th request of one session
+//   SQL01-P01  row 7 partial: member DELETE 1 of 3 rows skipped (Kick); P01C control (no row matches) -> Ok
+//   SQL01-P02  row 15 partial: receipt retention DELETE 1 of 2 rows skipped (3rd login); P02C control -> Ok
+//   SQL01-P03  row 16 partial: session retention DELETE 1 of 2 rows skipped (3rd login); P03C control -> Ok
+//   SQL01-V01  row 1 counters UPDATE (Create)          SQL01-V02 row 2 party INSERT (Create)
+//   SQL01-V03  row 5 party DELETE (last member Leave)  SQL01-V04 row 6 member INSERT (Create)
+//   SQL01-V05  row 7 member DELETE, 0 of 2 (Kick)      SQL01-V06 row 8 invite INSERT (Invite)
+//   SQL01-V07  row 9 invite DELETE (Decline)           SQL01-V08 row 12 session UPDATE (2nd request of a session)
+//   SQL01-V09  row 15 receipt retention, 0 of n        SQL01-V10 row 16 session retention, 0 of n
+//   (presence INSERT on the v15 path = SQL01-Q01)
+//   SQL01-X17  row 17 SetGeneration: EXCLUDED, test-only helper (only caller SetGenerationForTest), no product path.
+//   SQL01-NA22 row 22 RevokeBoot world_regions UPDATE and SQL01-NA23 row 23 region_ready_proof DELETE: NOT APPLICABLE,
+//              idempotent set-based cleanup where 0..n rows is legitimate (no cardinality to check); not a v15 write.
+namespace sql01 {
+enum Kind { kCreate, kInvite, kAccept, kDecline, kLeave, kKick, kFinalize };
+inline int64_t h_count(Pair& p, const std::string& sql) { p.Use(); return p.h.scalar(sql); }
+struct Ctx { MutationAuth au{}; uint64_t g = 0, arg = 0; PresenceClaim pc{}; };
+
+inline mmo::store::StoreStatus Dal(Pair& p, int k, const Ctx& c)
+{
+    switch (k) {
+    case kCreate: return p.d->Create(c.au, c.g).status;
+    case kInvite: return p.d->Invite(c.au, c.g, CharId(c.arg)).status;
+    case kAccept: return p.d->Accept(c.au, c.g, c.arg).status;
+    case kDecline: return p.d->Decline(c.au, c.g, c.arg).status;
+    case kLeave: return p.d->Leave(c.au, c.g).status;
+    case kKick: return p.d->Kick(c.au, c.g, CharId(c.arg)).status;
+    default: return p.d->FinalizeLoginPresence(c.pc).status;
+    }
+}
+// model + DAL, result and full state compared; returns the DAL status
+inline mmo::store::StoreStatus Both(Pair& p, int k, const Ctx& c, const char* what)
+{
+    mmo::store::StoreStatus st = mmo::store::StoreStatus::Io;
+    auto run = [&](auto&& fm, auto&& fd) { auto a = fm(); auto b = fd(); p.Eq(what, a, b); p.Same(what); st = b.status; };
+    switch (k) {
+    case kCreate: run([&] { return p.m.Create(c.au, c.g); }, [&] { return p.d->Create(c.au, c.g); }); break;
+    case kInvite: run([&] { return p.m.Invite(c.au, c.g, CharId(c.arg)); }, [&] { return p.d->Invite(c.au, c.g, CharId(c.arg)); }); break;
+    case kAccept: run([&] { return p.m.Accept(c.au, c.g, c.arg); }, [&] { return p.d->Accept(c.au, c.g, c.arg); }); break;
+    case kDecline: run([&] { return p.m.Decline(c.au, c.g, c.arg); }, [&] { return p.d->Decline(c.au, c.g, c.arg); }); break;
+    case kLeave: run([&] { return p.m.Leave(c.au, c.g); }, [&] { return p.d->Leave(c.au, c.g); }); break;
+    case kKick: run([&] { return p.m.Kick(c.au, c.g, CharId(c.arg)); }, [&] { return p.d->Kick(c.au, c.g, CharId(c.arg)); }); break;
+    default: run([&] { return p.m.FinalizeLoginPresence(c.pc); }, [&] { return p.d->FinalizeLoginPresence(c.pc); }); break;
+    }
+    return st;
+}
+
+enum Setup { sNewChar, sEvict, sParty3, sParty2, sRelogin, sReloginExtraSession, sCreate, sLeave1, sInvite, sDecline };
+inline int SetUp(Pair& p, int s, Ctx& c)
+{
+    const mmo::store::StoreStatus Ok = mmo::store::StoreStatus::Ok;
+    switch (s) {
+    case sNewChar: {
+        CHECK(p.Login(1, A));
+        p.m.AddCharacter(3);
+        uint64_t e = 0;
+        CHECK(p.m.AcquireLease(3, A, &e) == EnvResult::Ok);
+        p.Env();
+        c.pc = PresenceClaim{ A, 3, e, ++p.sgc };
+        return kFinalize;
+    }
+    case sEvict: {  // 64 receipts in one session; the 65th request evicts the oldest (request_id 1)
+        CHECK(p.Login(1, A));
+        for (int i = 0; i < 64; ++i) {
+            Ctx d; d.au = p.Au(1); d.arg = 999;
+            CHECK(Both(p, kDecline, d, "fill decline") == Ok);
+        }
+        CHECK(h_count(p, "SELECT COUNT(*) FROM party_auth_requests WHERE actor_id = 1") == 64);
+        c.au = p.Au(1); c.arg = 999;
+        return kDecline;
+    }
+    case sParty3: case sParty2: {
+        const bool three = s == sParty3;
+        CHECK(p.Login(1, A) && p.Login(2, A));
+        if (three) CHECK(p.Login(3, A));
+        p.MakeParty(three ? std::vector<CharId>{ 1, 2, 3 } : std::vector<CharId>{ 1, 2 });
+        c.au = p.Au(1); c.g = p.G(1); c.arg = three ? 3 : 2;
+        return kKick;
+    }
+    case sRelogin: case sReloginExtraSession: {  // seq 1 holds 2 receipts + 1 session; the 3rd login retains {3, 2}
+        CHECK(p.Login(1, A));
+        Ctx d; d.au = p.Au(1);
+        CHECK(Both(p, kCreate, d, "seq1 create") == Ok);
+        d.au = p.Au(1); d.g = p.G(1);
+        CHECK(Both(p, kLeave, d, "seq1 leave") == Ok);
+        p.mc.now += 60000;
+        CHECK(p.Login(1, A));
+        p.mc.now += 60000;
+        if (s == sReloginExtraSession) {  // a second obsolete session row (both sides)
+            p.Use();
+            CHECK(p.h.exec("INSERT INTO party_auth_sessions(actor_id, presence_seq, high_water) VALUES(1, 1000, 5)"));
+            p.m.MutableStateForTest().dedupe[1][1000].highWater = 5;
+            CHECK(p.Same("inject obsolete session"));
+        }
+        uint64_t e = 0;
+        CHECK(p.m.AcquireLease(1, A, &e) == EnvResult::Ok);
+        p.Env();
+        c.pc = PresenceClaim{ A, 1, e, ++p.sgc };
+        return kFinalize;
+    }
+    case sCreate: CHECK(p.Login(1, A)); c.au = p.Au(1); return kCreate;
+    case sLeave1: {
+        CHECK(p.Login(1, A));
+        Ctx d; d.au = p.Au(1);
+        CHECK(Both(p, kCreate, d, "create") == Ok);
+        c.au = p.Au(1); c.g = p.G(1);
+        return kLeave;
+    }
+    case sInvite: case sDecline: {
+        CHECK(p.Login(1, A) && p.Login(2, A));
+        Ctx d; d.au = p.Au(1);
+        CHECK(Both(p, kCreate, d, "create") == Ok);
+        c.au = p.Au(1); c.g = p.G(1); c.arg = 2;
+        if (s == sInvite) return kInvite;
+        auto iv = p.m.Invite(c.au, c.g, 2);
+        auto dv = p.d->Invite(c.au, c.g, 2);
+        p.Eq("invite", iv, dv);
+        CHECK(p.Same("invite") && iv.status == Status::Ok && iv.value.inviteId != 0);
+        c.au = p.Au(2); c.g = 0; c.arg = iv.value.inviteId;
+        return kDecline;
+    }
+    }
+    return -1;
+}
+}  // namespace sql01
+
+inline void SilentRows(const Hooks& h)
+{
+    if (!h.silentWhere) return;
+    using namespace sql01;
+    const mmo::store::StoreStatus Ok = mmo::store::StoreStatus::Ok, Io = mmo::store::StoreStatus::Io;
+    // hits: exact expected trigger firings (-1 = at least one). rows: SQL counting the rows the faulted statement
+    // targets (partial cases: proves 0 < hits < n).
+    struct Case { const char* id; const char* table; const char* ev; const char* when; int setup; bool control; int64_t hits;
+                  const char* rows; const char* what; };
+    const char* kParty = "SELECT COUNT(*) FROM party_auth_members WHERE party_id = (SELECT party_id FROM party_auth_members WHERE character_id = 1)";
+    const char* kReq = "SELECT COUNT(*) FROM party_auth_requests WHERE actor_id = 1 AND presence_seq NOT IN (2, 3)";
+    const char* kSes = "SELECT COUNT(*) FROM party_auth_sessions WHERE actor_id = 1 AND presence_seq NOT IN (2, 3)";
+    const Case cases[] = {
+        { "SQL01-Q01", "party_auth_presence", "INSERT", "", sNewChar, false, 1, nullptr, "presence INSERT, first finalize of a new character" },
+        { "SQL01-Q02", "party_auth_requests", "DELETE", "", sEvict, false, 1, nullptr, "receipt eviction DELETE by the 65th request" },
+        { "SQL01-P01", "party_auth_members", "DELETE", "OLD.character_id = 2", sParty3, false, 1, kParty, "member DELETE partial (Kick)" },
+        { "SQL01-P01C", "party_auth_members", "DELETE", "OLD.character_id = 99", sParty3, true, 0, kParty, "member DELETE control" },
+        { "SQL01-P02", "party_auth_requests", "DELETE", "OLD.request_id = 1", sRelogin, false, 1, kReq, "receipt retention DELETE partial" },
+        { "SQL01-P02C", "party_auth_requests", "DELETE", "OLD.request_id = 99", sRelogin, true, 0, kReq, "receipt retention DELETE control" },
+        { "SQL01-P03", "party_auth_sessions", "DELETE", "OLD.presence_seq = 1000", sReloginExtraSession, false, 1, kSes, "session retention DELETE partial" },
+        { "SQL01-P03C", "party_auth_sessions", "DELETE", "OLD.presence_seq = 99", sReloginExtraSession, true, 0, kSes, "session retention DELETE control" },
+        { "SQL01-V01", "party_auth_counters", "UPDATE", "", sCreate, false, -1, nullptr, "counters UPDATE (Create)" },
+        { "SQL01-V02", "party_auth_parties", "INSERT", "", sCreate, false, 1, nullptr, "party INSERT (Create)" },
+        { "SQL01-V03", "party_auth_parties", "DELETE", "", sLeave1, false, 1, nullptr, "party DELETE (last member Leave)" },
+        { "SQL01-V04", "party_auth_members", "INSERT", "", sCreate, false, 1, nullptr, "member INSERT (Create)" },
+        { "SQL01-V05", "party_auth_members", "DELETE", "", sParty2, false, 2, kParty, "member DELETE 0 of 2 (Kick)" },
+        { "SQL01-V06", "party_auth_invites", "INSERT", "", sInvite, false, 1, nullptr, "invite INSERT (Invite)" },
+        { "SQL01-V07", "party_auth_invites", "DELETE", "", sDecline, false, 1, nullptr, "invite DELETE (Decline)" },
+        { "SQL01-V08", "party_auth_sessions", "UPDATE", "", sLeave1, false, 1, nullptr, "session UPDATE (2nd request)" },
+        { "SQL01-V09", "party_auth_requests", "DELETE", "", sRelogin, false, 2, kReq, "receipt retention DELETE 0 of 2" },
+        { "SQL01-V10", "party_auth_sessions", "DELETE", "", sRelogin, false, 1, kSes, "session retention DELETE 0 of 1" },
+    };
+    int n = 0;
+    for (const Case& cs : cases) {
+        Pair p(h, 61);
+        Ctx c;
+        const int k = SetUp(p, cs.setup, c);
+        const int64_t rows = cs.rows ? h_count(p, cs.rows) : -1;
+        State before;
+        CHECK(p.d->SnapshotV15ForTest(before) && p.Same("pre"));
+        p.Use();
+        const int64_t hits0 = h.faultHits();
+        CHECK(h.silentWhere(cs.table, cs.ev, cs.when, true));
+        bool ok;
+        int64_t hits;
+        if (cs.control) {
+            const mmo::store::StoreStatus st = Both(p, k, c, cs.id);  // vs the model
+            p.Use();
+            hits = h.faultHits() - hits0;
+            CHECK(h.silentWhere(cs.table, cs.ev, cs.when, false));
+            ok = st == Ok && hits == 0 && rows >= 2 && p.mismatches == 0;
+            std::printf("  %-10s %-52s %lld row(s), hits %lld: %s\n", cs.id, cs.what, (long long)rows, (long long)hits,
+                        ok ? "Ok (control)" : "FAIL");
+        } else {
+            const mmo::store::StoreStatus st = Dal(p, k, c);
+            p.Use();
+            hits = h.faultHits() - hits0;
+            CHECK(h.silentWhere(cs.table, cs.ev, cs.when, false));
+            State after;
+            CHECK(p.d->SnapshotV15ForTest(after));
+            const bool same = StateDiff(before, after) == nullptr && p.Same("after fault");  // full rollback, model not advanced
+            const bool hitOk = cs.hits < 0 ? hits > 0 : hits == cs.hits;
+            const bool partOk = !cs.rows || (*cs.when ? hits > 0 && hits < rows : hits == rows);
+            // the fault removed: the same request retries Ok and (mutations) replays, both against the model
+            const bool retry = Both(p, k, c, cs.id) == Ok;
+            const bool replay = k == kFinalize || Both(p, k, c, cs.id) == Ok;
+            ok = st == Io && same && hitOk && partOk && retry && replay && p.mismatches == 0;
+            std::printf("  %-10s %-52s %lld row(s), hits %lld: %s\n", cs.id, cs.what, (long long)rows, (long long)hits,
+                        ok ? (k == kFinalize ? "Io, unchanged; retry Ok" : "Io, unchanged; retry Ok, replay Ok") : "NOT DETECTED");
+        }
+        CHECK(ok);
+        ++n;
+    }
+    std::printf("  SQL-01 silent row cases: %d (X17 SetGeneration excluded: test-only; NA22/NA23 registry cleanup: not applicable)\n", n);
+}
+
 // Post-migration DDL grammar (reviewer M13/M14/M15), identical on both engines: every probe is one autocommit
 // statement on a fresh v15 store; a rejected probe must fail, an accepted one must succeed.
 inline void DdlGrammar(const Hooks& h)
@@ -1055,6 +1271,7 @@ inline void RunAll(const Hooks& h, int diffOps)
     LockOrder(h);
     Faults(h);
     SilentZero(h);
+    SilentRows(h);
     for (uint64_t seed : { 1ull, 2ull, 3ull }) Differential(h, seed, diffOps);
 }
 }  // namespace pa15

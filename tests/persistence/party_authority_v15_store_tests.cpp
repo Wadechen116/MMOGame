@@ -159,6 +159,12 @@ static void RunCases(const std::string& dir)
                   : Exec(h, "DROP TRIGGER " + n);
     };
     hk.faultHits = [] { return g_faultHits; };
+    hk.silentWhere = [&](const std::string& t, const std::string& ev, const std::string& when, bool on) {
+        const std::string n = "v15_skipw_" + t + "_" + ev;
+        return on ? Exec(h, "CREATE TRIGGER " + n + " BEFORE " + ev + " ON " + t + (when.empty() ? "" : " WHEN " + when) +
+                                " BEGIN SELECT v15_hit(); SELECT RAISE(IGNORE); END")
+                  : Exec(h, "DROP TRIGGER " + n);
+    };
     pa15::RunAll(hk, 1100);  // 3 seeds x 1100 = 3300 differential ops
     pa15::RunAcceptance(hk);
     worlds.clear();
