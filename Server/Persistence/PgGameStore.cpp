@@ -353,9 +353,11 @@ PResult<AccountId> PgGameStore::CreateAccount(const std::string& username, const
     std::string hash;
     try { hash = persist::crypto::HashPassword(password, iterations_); } catch (const persist::crypto::CryptoError&) { return Error::Io; }
     if (!conn_->Healthy()) conn_->Reset();
+    pg::Tx t(*conn_);  // C3b P1: RC write; the fence/guard (xact K + S + identity) runs before the INSERT
+    if (!t.begun()) return TxFail(*conn_);
     auto r = conn_->Exec("INSERT INTO accounts(username, password_hash) VALUES($1,$2) RETURNING id", {Param::T(username), Param::T(hash)});
     if (!r.Ok()) return MapFail(r);
-    if (r.Rows() != 1) return Error::Io;
+    if (r.Rows() != 1 || !t.Commit()) return Error::Io;
     return AccountId(r.I(0, 0));
 }
 
@@ -372,19 +374,34 @@ PResult<AccountId> PgGameStore::VerifyLogin(const std::string& username, const s
             return Error::InvalidCredentials;
         }
         if (!conn_->Healthy()) conn_->Reset();
-        auto s = conn_->Exec("SELECT id, password_hash FROM accounts WHERE lower(username) = lower($1)", {Param::T(username)});
-        if (!s.Ok()) return Error::Io;
-        if (s.Rows() == 0) {
+        // C3b P2: guarded RC read. The Tx ends before the KDF verify so the shared xact K is not held for the
+        // (deliberately slow) password hash; the rehash write below runs in its own guarded Tx (P3).
+        AccountId id = 0;
+        std::string stored;
+        bool found = false;
+        {
+            pg::Tx t(*conn_);
+            if (!t.begun()) return TxFail(*conn_);
+            auto s = conn_->Exec("SELECT id, password_hash FROM accounts WHERE lower(username) = lower($1)", {Param::T(username)});
+            if (!s.Ok() || !t.Commit()) return Error::Io;
+            if (s.Rows() > 0) { found = true; id = s.I(0, 0); stored = s.Text(0, 1); }
+        }
+        if (!found) {
             persist::crypto::VerifyPassword(password, dummy());
             return Error::InvalidCredentials;
         }
-        const AccountId id = s.I(0, 0);
-        const std::string stored = s.Text(0, 1);
         if (!persist::crypto::VerifyPassword(password, stored)) return Error::InvalidCredentials;
         if (persist::crypto::NeedsRehash(stored, iterations_)) {
-            // Best effort: login still succeeds if the upgrade write fails.
-            conn_->Exec("UPDATE accounts SET password_hash=$2 WHERE id=$1",
-                        {Param::I(id), Param::T(persist::crypto::HashPassword(password, iterations_))});
+            // Best effort: login still succeeds if the upgrade write fails, EXCEPT on ownership loss (C3b P3).
+            // Compare-and-set on the hash read in P2: the read and the write are separate guarded Txs.
+            const std::string upgraded = persist::crypto::HashPassword(password, iterations_);
+            pg::Tx t(*conn_);
+            if (!t.begun()) {
+                if (conn_->OwnershipLost()) return Error::OwnershipLost;
+            } else if (conn_->Exec("UPDATE accounts SET password_hash=$2 WHERE id=$1 AND password_hash=$3",
+                                   {Param::I(id), Param::T(upgraded), Param::T(stored)}).Ok()) {
+                t.Commit();
+            }
         }
         return id;
     } catch (const persist::crypto::CryptoError&) {
@@ -398,10 +415,12 @@ PResult<CharacterId> PgGameStore::CreateCharacter(AccountId account, const std::
 {
     if (!persist::rules::ValidIdent(name, 2, 15) || classId < 0 || classId > 15) return Error::InvalidInput;
     if (!conn_->Healthy()) conn_->Reset();
+    pg::Tx t(*conn_);  // C3b P4: RC write (also the !requireRegistration_ branch of CreateCharacterAs)
+    if (!t.begun()) return TxFail(*conn_);
     auto r = conn_->Exec("INSERT INTO characters(account_id, name, class_id) VALUES($1,$2,$3) RETURNING id",
                          {Param::I(account), Param::T(name), Param::I(classId)});
     if (!r.Ok()) return MapFail(r);
-    if (r.Rows() != 1) return Error::Io;
+    if (r.Rows() != 1 || !t.Commit()) return Error::Io;
     return CharacterId(r.I(0, 0));
 }
 
@@ -425,8 +444,10 @@ PResult<CharacterId> PgGameStore::CreateCharacterAs(AccountId account, const std
 PResult<std::vector<CharacterRecord>> PgGameStore::ListCharacters(AccountId account)
 {
     if (!conn_->Healthy()) conn_->Reset();
+    pg::Tx t(*conn_);  // C3b P5: one statement -> RC (a single statement is its own snapshot; RR adds nothing)
+    if (!t.begun()) return TxFail(*conn_);
     auto s = conn_->Exec(std::string("SELECT ") + kCharCols + " FROM characters WHERE account_id=$1 ORDER BY id", {Param::I(account)});
-    if (!s.Ok()) return Error::Io;
+    if (!s.Ok() || !t.Commit()) return Error::Io;
     std::vector<CharacterRecord> out;
     for (int k = 0; k < s.Rows(); k++) out.push_back(ReadCharRow(s, k));
     return out;
@@ -669,13 +690,15 @@ PResult<Unit> PgGameStore::AddGold(CharacterId id, int64_t delta)
     constexpr int64_t kMaxGold = 0xffffffffLL;
     if (delta < -kMaxGold || delta > kMaxGold) return Error::InvalidInput;
     if (!conn_->Healthy()) conn_->Reset();
+    pg::Tx t(*conn_);  // C3b P6: RC write; UPDATE and the NotFound/InvalidInput probe run under one guard
+    if (!t.begun()) return TxFail(*conn_);
     auto r = conn_->Exec("UPDATE characters SET gold = gold + $2, data_version = data_version + 1"
                          " WHERE id=$1 AND gold + $2 BETWEEN 0 AND $3",
                          {Param::I(id), Param::I(delta), Param::I(kMaxGold)});
     if (!r.Ok()) return MapFail(r);
-    if (r.Affected() == 1) return Unit{};
+    if (r.Affected() == 1) return t.Commit() ? PResult<Unit>(Unit{}) : PResult<Unit>(Error::Io);
     auto e = conn_->Exec("SELECT 1 FROM characters WHERE id=$1", {Param::I(id)});
-    if (!e.Ok()) return Error::Io;
+    if (!e.Ok() || !t.Commit()) return Error::Io;
     return e.Rows() == 1 ? Error::InvalidInput : Error::NotFound;
 }
 
@@ -685,9 +708,10 @@ PResult<persist::CharacterIdLookup> PgGameStore::LookupCharacterIdByName(const s
 {
     if (!persist::rules::ValidCharacterName(name)) return Error::InvalidInput;
     if (!conn_->Healthy()) conn_->Reset();
-    // Autocommit single statement, no row locks; matches ux_characters_name ON characters (lower(name)).
+    pg::Tx t(*conn_);  // C3b P7: guarded RC, one statement, no row locks; matches ux_characters_name (lower(name))
+    if (!t.begun()) return TxFail(*conn_);
     auto s = conn_->Exec("SELECT id FROM characters WHERE lower(name) = lower($1)", {Param::T(name)});
-    if (!s.Ok() || s.Rows() > 1) return Error::Io;
+    if (!s.Ok() || s.Rows() > 1 || !t.Commit()) return Error::Io;
     persist::CharacterIdLookup out;
     if (s.Rows() == 1) {
         out.found = true;
@@ -709,8 +733,10 @@ PResult<std::vector<persist::CharacterNameEntry>> PgGameStore::LookupCharacterNa
     std::vector<persist::CharacterNameEntry> out;
     if (ids.empty()) return out;
     if (!conn_->Healthy()) conn_->Reset();
+    pg::Tx t(*conn_);  // C3b P8: guarded RC, one statement
+    if (!t.begun()) return TxFail(*conn_);
     auto s = conn_->Exec("SELECT id, name FROM characters WHERE id = ANY($1::bigint[]) ORDER BY id", {Param::T(arr)});
-    if (!s.Ok()) return Error::Io;
+    if (!s.Ok() || !t.Commit()) return Error::Io;
     for (int k = 0; k < s.Rows(); k++) out.push_back({s.I(k, 0), s.Text(k, 1)});
     return out;
 }
@@ -719,8 +745,10 @@ PResult<persist::AppliedOpLookup> PgGameStore::LookupAppliedOp(CharacterId chara
 {
     if (characterId <= 0 || opId == 0) return Error::InvalidInput;
     if (!conn_->Healthy()) conn_->Reset();
+    pg::Tx t(*conn_);  // C3b P9: guarded RC, one statement
+    if (!t.begun()) return TxFail(*conn_);
     auto s = conn_->Exec("SELECT COUNT(*), COALESCE(SUM(CASE WHEN op_id=$2 THEN 1 ELSE 0 END), 0), COALESCE(MAX(CASE WHEN op_id=$2 THEN fingerprint END), 0) FROM character_applied_ops WHERE character_id=$1", {Param::I(characterId), PU(opId)});
-    if (!s.Ok() || s.Rows() != 1) return Error::Io;
+    if (!s.Ok() || s.Rows() != 1 || !t.Commit()) return Error::Io;
     persist::AppliedOpLookup out;
     out.ringSize = int(s.I(0, 0));
     out.found = s.I(0, 1) != 0;
@@ -991,8 +1019,10 @@ PResult<GuildRecord> PgGameStore::LoadGuild(GuildId g)
 PResult<GuildId> PgGameStore::FindGuildByCharacter(CharacterId c)
 {
     if (!conn_->Healthy()) conn_->Reset();
+    pg::Tx t(*conn_);  // C3b P11: guarded RC, one statement (GuildOf)
+    if (!t.begun()) return TxFail(*conn_);
     int64_t g = GuildOf(*conn_, c);
-    if (g < 0) return Error::Io;
+    if (g < 0 || !t.Commit()) return Error::Io;
     if (g == 0) return Error::NotInGuild;
     return GuildId(g);
 }
@@ -1003,10 +1033,12 @@ PResult<persist::TransferReceipt> PgGameStore::LookupTransferReceipt(const persi
 {
     if (AllZero(transferId)) return Error::InvalidInput;
     if (!conn_->Healthy()) conn_->Reset();
+    pg::Tx t(*conn_);  // C3b P12: guarded RC, one statement
+    if (!t.begun()) return TxFail(*conn_);
     auto q = conn_->Exec("SELECT character_id, account_id, op_id, fingerprint, dest_world, dest_map, dest_region,"
                          " result_data_version, expires_db_ms, state FROM transfer_tickets WHERE transfer_id=$1",
                          {Bytes(transferId)});
-    if (!q.Ok() || q.Rows() > 1) return Error::Io;
+    if (!q.Ok() || q.Rows() > 1 || !t.Commit()) return Error::Io;
     persist::TransferReceipt out;
     if (q.Rows() == 0) return out;
     out.found = true;

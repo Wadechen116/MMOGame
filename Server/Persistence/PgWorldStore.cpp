@@ -949,10 +949,13 @@ WResult<std::vector<Event>> PgWorldStore::ReadEvents(const RegionKey& r, uint64_
     auto p = RegionParams(r);
     p.push_back(Param::I(S(afterSeq)));
     p.push_back(Param::I(max));
-    auto res = conn_->Exec("SELECT seq, epoch, type, payload FROM world_events WHERE world_id=$1 AND map_id=$2 AND region_id=$3"
+    pg::Conn& c = *conn_;
+    pg::Tx t(c);  // C3b P13: guarded RC, one statement (RR adds nothing to a single-statement snapshot)
+    if (!t.begun()) return c.OwnershipLost() ? WErr::OwnershipLost : WErr::Io;
+    auto res = c.Exec("SELECT seq, epoch, type, payload FROM world_events WHERE world_id=$1 AND map_id=$2 AND region_id=$3"
                            " AND seq > $4 ORDER BY seq LIMIT $5",
                            p);
-    if (!res.Ok()) return WErr::Io;
+    if (!res.Ok() || !t.Commit()) return WErr::Io;
     std::vector<Event> out;
     for (int i = 0; i < res.Rows(); i++) out.push_back({U(res.I(i, 0)), U(res.I(i, 1)), uint32_t(res.I(i, 2)), res.Bytea(i, 3)});
     return out;
@@ -960,9 +963,12 @@ WResult<std::vector<Event>> PgWorldStore::ReadEvents(const RegionKey& r, uint64_
 
 WResult<RegionHead> PgWorldStore::ReadRegionHead(const RegionKey& r)
 {
-    // Autocommit single statement (READ COMMITTED snapshot of one row, no FOR UPDATE/SHARE: never waits on a writer).
+    // C3b P14: guarded RC Tx (no FOR UPDATE/SHARE: never waits on a writer). RC, not RR: the region row and the
+    // fallback clock read need no common snapshot (dbNowMs is a clock, not table state).
     pg::Conn& c = *conn_;
     if (!c.Idle()) return WErr::Io;
+    pg::Tx t(c);
+    if (!t.begun()) return c.OwnershipLost() ? WErr::OwnershipLost : WErr::Io;
     auto reg = c.Exec(std::string("SELECT owner_node, owner_boot, epoch, lease_expires_ms, committed_seq, ") + kNow +
                           " FROM world_regions WHERE world_id=$1 AND map_id=$2 AND region_id=$3",
                       RegionParams(r));
@@ -975,10 +981,11 @@ WResult<RegionHead> PgWorldStore::ReadRegionHead(const RegionKey& r)
         h.leaseExpiresDbMs = reg.I(0, 3);
         h.committedSeq = U(reg.I(0, 4));
         h.dbNowMs = reg.I(0, 5);
+        if (!t.Commit()) return WErr::Io;
         return h;
     }
     auto n = c.Exec(std::string("SELECT ") + kNow, {});
-    if (!n.Ok() || n.Rows() != 1) return WErr::Io;
+    if (!n.Ok() || n.Rows() != 1 || !t.Commit()) return WErr::Io;
     h.dbNowMs = n.I(0, 0);
     return h;
 }
