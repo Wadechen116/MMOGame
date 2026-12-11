@@ -113,11 +113,16 @@ public:
     // Composite release revoke (R5.1 s9.2 step 5): W1 with `now` and expires_db_ms = 0, CAS on owner + epoch.
     virtual bool RevokeLeaseW1(partyauth::CharId c, uint64_t node, uint64_t boot, uint64_t epoch, int64_t now) = 0;
     virtual bool FinalizeTicket(const TransferId16& id, int64_t ended) = 0;  // state 1 -> 2, exactly one row
-    // Unlocked bounded scan of sweep candidates in character order (R5.1 s9.6).
-    virtual bool SweepCandidates(int64_t now, uint32_t limit,
-                                 std::vector<std::pair<partyauth::CharId, v15::PresenceRow>>& out) = 0;
+    // Unlocked bounded scan of ACTIONABLE sweep candidates in character order (R5.1 s9.6), restricted to
+    // after < character_id <= upTo. Actionable: Offline / Unbound rows of non-members (tombstone) or of members whose
+    // grace deadline passed (offline_since_db_ms <= dueOrigin, i.e. origin + grace <= now without overflow), and
+    // Online rows with a logout intent or a binding that no longer matches a live lease. Unexpired Offline rows are
+    // NOT returned, so they cannot fill the bounded window and starve higher ids (no owner-node filter: global sweep).
+    virtual bool SweepCandidates(int64_t now, int64_t dueOrigin, partyauth::CharId after, partyauth::CharId upTo,
+                                 uint32_t limit, std::vector<std::pair<partyauth::CharId, v15::PresenceRow>>& out) = 0;
     virtual bool SnapshotV15(v15::State& out) = 0;  // fixture
     std::function<void(int, int64_t, const std::string&)> trace;  // lock trace (fixtures)
+    bool charLockExclusiveForTests = false;  // K2 negative control only; production is FOR SHARE (rule N-X)
 };
 
 inline int64_t S64(uint64_t v) { return static_cast<int64_t>(v); }
@@ -229,6 +234,33 @@ public:  // internal state of the engine (used by the .cpp-local helpers; not an
     std::function<void(int)> planHook_;
     std::function<void(int, int64_t, const std::string&)> trace_;
     int lastAttempts_ = 0;
+    bool charX_ = false;
+    // SweepExpiredBindings scheduling (DAL extension beyond the accepted model; per-binding semantics unchanged):
+    // - candidates: ACTIONABLE rows only (see SweepCandidates); due = scan - graceMs_ with a checked subtraction
+    //   (graceMs_ is the configured grace, clamped to [kMinGraceMs, kMaxGraceMs]); no SQL addition, no fixed 300000.
+    //   Offline/Unbound non-members are candidates at once (tombstone). An Online binding whose lease is not live is
+    //   EXCLUDED (not examined, untouched) while its transfer is in flight: exactly one ticket whose source
+    //   node/boot/epoch equals the binding, state 0 (issued, H = expires_db_ms) or 1 (claimed, H = finalize_by_db_ms),
+    //   and now < H strictly; at now == H, or for an invalidated/finalized ticket or a ticket of another binding, it
+    //   is selected. The per-candidate transaction still re-checks everything (CAS, Origin): a race only skips.
+    // - cursor: sweepAfter_ (in memory, per store instance, 0 at construction / process restart). One call scans
+    //   ids > cursor (at most `limit`, default and cap kMaxSweepLimit = 64), then, if the window is not full, wraps
+    //   to ids <= cursor for the remainder. Every call that examined `limit` rows moves the cursor to the last
+    //   EXAMINED id, whatever committed, skipped or failed (Io), so a poisoned row cannot pin the frontier; a pass
+    //   that examined fewer than `limit` rows (after + wrap segment: a full circle) resets it to 0 and sets
+    //   SweepWrapped(). A failed scan returns Io and leaves the cursor unchanged (the next call retries there).
+    // - budget: one scan transaction + at most `limit` single-candidate transactions per call; every actionable
+    //   row is examined within ceil(actionable / limit) + 1 calls at a fixed DB clock, even if every candidate
+    //   transaction fails or loses its CAS. Progress needs no durable cursor (actionable-only selection).
+    // - report: examined = scanned candidates; skipped = examined candidates that committed nothing (still in
+    //   grace, live/in-flight binding, CAS lost, or Io); the other counters as in the model.
+    partyauth::CharId sweepAfter_ = 0;
+    bool sweepWrapped_ = false;  // the last SweepExpiredBindings call reset the cursor to 0 (a full circle seen)
+    // Test-only negative control for the K2 edge: makes L2 take characters FOR UPDATE (violates N-X).
+    void SetCharacterLockExclusiveForTests(bool on) { charX_ = on; }
+    // Sweep progress (DAL-only extension; SweepReport belongs to the accepted model and is unchanged).
+    partyauth::CharId SweepCursorAfter() const { return sweepAfter_; }
+    bool SweepWrapped() const { return sweepWrapped_; }
 };
 
 }  // namespace mmo::store::detail

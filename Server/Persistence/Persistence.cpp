@@ -505,7 +505,7 @@ const char* const kMigrations[] = {
     "  finalize_by_db_ms INTEGER NOT NULL DEFAULT 0,"
     "  CHECK (state <> 1 OR finalize_by_db_ms <> 0)"
     ");"
-    "INSERT INTO transfer_tickets_v15 SELECT transfer_id, character_id, account_id, op_id, fingerprint, source_node, source_boot, source_epoch, dest_world, dest_map, dest_region, result_data_version, ticket_hash, issued_db_ms, expires_db_ms, state, claim_attempt, claim_node, claim_boot, claim_epoch, claimed_db_ms, ended_db_ms, CASE WHEN state = 1 OR claimed_db_ms <> 0 THEN claimed_db_ms + 30000 ELSE 0 END FROM transfer_tickets;"
+    "INSERT INTO transfer_tickets_v15 SELECT transfer_id, character_id, account_id, op_id, fingerprint, source_node, source_boot, source_epoch, dest_world, dest_map, dest_region, result_data_version, ticket_hash, issued_db_ms, expires_db_ms, state, claim_attempt, claim_node, claim_boot, claim_epoch, claimed_db_ms, ended_db_ms, CASE WHEN state = 1 OR claimed_db_ms <> 0 THEN CASE WHEN claimed_db_ms > 9223372036854775807 - 30000 THEN 9223372036854775807 ELSE claimed_db_ms + 30000 END ELSE 0 END FROM transfer_tickets;"
     "DROP TABLE transfer_tickets;"
     "ALTER TABLE transfer_tickets_v15 RENAME TO transfer_tickets;"
     "CREATE INDEX ix_transfer_tickets_expires ON transfer_tickets(expires_db_ms);"

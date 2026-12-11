@@ -16,6 +16,7 @@
 #include <functional>
 #include <map>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -27,11 +28,15 @@ using mmo::store::TransferId16;
 
 struct Hooks {
     std::function<IPartyAuthorityV15*()> fresh;       // empty PA + env tables, returns the store (schema 15)
-    std::function<bool(const std::string&)> exec;      // raw SQL on a separate fixture connection
+    std::function<bool(const std::string&)> exec;      // raw SQL on the fixture connection of the selected store
+    std::function<void(IPartyAuthorityV15*)> select;   // selects the fixture connection of that store (several worlds)
     std::function<int64_t(const std::string&)> scalar;
     std::string blobPrefix, blobSuffix;                // 16-byte literal: SQLite X'..'  PG '\x..'::bytea
     std::string boolTrue = "1", boolFalse = "0";       // registry_node_policy.enabled literal
     std::function<bool(const std::string& table, bool on)> failWrite;  // fault injection (statement error)
+    // silent zero-row fault: the statement succeeds but changes no row (SQLite RAISE(IGNORE), PG trigger RETURN NULL)
+    std::function<bool(const std::string& table, const std::string& event, bool on)> silentWrite;
+    std::function<int64_t()> faultHits;  // non-transactional count of silentWrite trigger firings (proves the fault was hit)
 };
 
 struct Clock : IDbClock {
@@ -100,6 +105,72 @@ inline bool SyncEnv(const Hooks& h, const State& s)
     return ok;
 }
 
+// v14 claimed tickets at the finalize_by bounds (migration M: finalize_by = claimed + 30000, saturating at INT64_MAX).
+inline const int64_t kClaimBounds[4] = { INT64_MAX - 30000, INT64_MAX - 29999, INT64_MAX - 1, INT64_MAX };
+inline int64_t ExpectedFinalizeBy(int64_t claimed) { return claimed > INT64_MAX - 30000 ? INT64_MAX : claimed + 30000; }
+// character 1 must exist; blob literal syntax from the hooks
+inline std::string V14ClaimedTicketsSql(const Hooks& h)
+{
+    std::string sql;
+    for (int i = 0; i < 4; ++i)
+        sql += "INSERT INTO transfer_tickets(transfer_id, character_id, account_id, op_id, fingerprint, source_node, source_boot,"
+               " source_epoch, dest_world, dest_map, dest_region, result_data_version, ticket_hash, issued_db_ms, expires_db_ms,"
+               " state, claim_attempt, claim_node, claim_boot, claim_epoch, claimed_db_ms) VALUES(" + Hex16(h, 900 + i) +
+               ", 1, 1, " + std::to_string(i + 1) + ", 0, 1, 1, 1, 0, 0, 0, 0, " + Hex32(h, 900 + i) + ", 1, 2, 1, " +
+               Hex16(h, 50 + i) + ", 2, 2, 2, " + std::to_string(kClaimBounds[i]) + ");";
+    return sql;
+}
+
+// Populated v14 party authority state (both backends): two parties, a pending invite, a session + receipt, counters
+// with high-bit u64 patterns, presences of a member / a non-member, members without presence. Characters 1..5 and
+// account 1 must exist.
+inline std::string V14PopulatedSql()
+{
+    const std::string hi = std::to_string(INT64_MIN), hi5 = std::to_string(INT64_MIN + 5);
+    return "INSERT INTO party_auth_parties(party_id, generation) VALUES(5, -1), (6, " + hi5 + ");"
+           "INSERT INTO party_auth_members(party_id, character_id, epoch, pos) VALUES(5, 1, " + hi + ", 0), (5, 2, -1, 1),"
+           " (6, 5, 9, 0), (6, 4, 10, 1);"
+           "INSERT INTO party_auth_invites(target_id, invite_id, inviter_id, party_id, expires_ms) VALUES(3, -2, 1, 5, 123456);"
+           "INSERT INTO party_auth_presence(character_id, node, boot, session_gen) VALUES(1, 4294967295, " + hi + ", -1),"
+           " (3, 7, 7, 7), (5, 1, 1, " + hi5 + ");"
+           "INSERT INTO party_auth_sessions(actor_id, session_gen, high_water) VALUES(1, -1, 9);"
+           "INSERT INTO party_auth_requests(actor_id, session_gen, request_id, op, target, invite_id, expected_gen, result,"
+           " party_id, generation, out_invite_id, epoch, dropped) VALUES(1, -1, 5, 0, 0, 0, 0, 0, 5, -1, 0, 0, '');"
+           "UPDATE party_auth_counters SET next_party_id = 7, next_invite_id = -1, next_epoch = " + hi5 + ";";
+}
+// Every table of the party authority + ticket state, for "unchanged" (failure rollback) comparisons.
+inline const char* const kPaTables[] = { "party_auth_counters", "party_auth_parties", "party_auth_members", "party_auth_invites",
+                                         "party_auth_presence", "party_auth_sessions", "party_auth_requests", "transfer_tickets",
+                                         "character_leases" };
+// Post-migration oracle; q = scalar query on the migrated database. Returns the migration clock M.
+inline int64_t CheckMigratedPopulated(const std::function<int64_t(const std::string&)>& q)
+{
+    CHECK(q("SELECT COUNT(*) FROM party_auth_parties") == 2);
+    CHECK(q("SELECT generation FROM party_auth_parties WHERE party_id = 5") == -1);
+    CHECK(q("SELECT generation FROM party_auth_parties WHERE party_id = 6") == INT64_MIN + 5);
+    CHECK(q("SELECT COUNT(*) FROM party_auth_parties WHERE pending_election = 1") == 2);
+    CHECK(q("SELECT epoch FROM party_auth_members WHERE character_id = 1") == INT64_MIN);
+    CHECK(q("SELECT pos FROM party_auth_members WHERE character_id = 4") == 1);
+    CHECK(q("SELECT invite_id FROM party_auth_invites WHERE target_id = 3") == -2);
+    CHECK(q("SELECT next_invite_id FROM party_auth_counters") == -1);
+    CHECK(q("SELECT next_epoch FROM party_auth_counters") == INT64_MIN + 5);
+    CHECK(q("SELECT next_party_id FROM party_auth_counters") == 7);
+    CHECK(q("SELECT COUNT(*) FROM party_auth_sessions") == 0);  // dedupe retired (re-keyed by presence_seq)
+    CHECK(q("SELECT COUNT(*) FROM party_auth_requests") == 0);
+    for (int c : { 1, 2, 4, 5 }) CHECK(q("SELECT state FROM party_auth_presence WHERE character_id = " + std::to_string(c)) == 3);
+    CHECK(q("SELECT presence_seq FROM party_auth_presence WHERE character_id = 1") == -1);
+    CHECK(q("SELECT presence_seq FROM party_auth_presence WHERE character_id = 5") == INT64_MIN + 5);
+    CHECK(q("SELECT presence_seq FROM party_auth_presence WHERE character_id = 2") == 1);  // member without presence
+    CHECK(q("SELECT state FROM party_auth_presence WHERE character_id = 3") == 0);          // non-member: tombstone
+    CHECK(q("SELECT presence_seq FROM party_auth_presence WHERE character_id = 3") == 7);
+    CHECK(q("SELECT node + boot + lease_epoch FROM party_auth_presence WHERE character_id = 1") == 0);
+    // one durable migration origin for every member
+    CHECK(q("SELECT COUNT(DISTINCT offline_since_db_ms) FROM party_auth_presence WHERE state = 3") == 1);
+    const int64_t M = q("SELECT MIN(offline_since_db_ms) FROM party_auth_presence WHERE state = 3");
+    CHECK(M > 0);
+    return M;
+}
+
 inline const char* StateDiff(const State& a, const State& b)
 {
     if (a.registry != b.registry) return "registry";
@@ -145,7 +216,8 @@ struct Pair {
         m.RegisterNode(S.node, S.boot, kRoleSocial);
         Env();
     }
-    void Env() { CHECK(SyncEnv(h, m.GetState())); }
+    void Use() { if (h.select) h.select(d); }
+    void Env() { Use(); CHECK(SyncEnv(h, m.GetState())); }
     bool Same(const char* what)
     {
         State ds;
@@ -160,10 +232,23 @@ struct Pair {
         }
         return true;
     }
+    template <class V> static bool SameValue(const V& a, const V& b) { return a == b; }
+    // Sweep EXTENSION CONTRACT (DOCUMENTED DIVERGENCE, not whole-model parity): the DAL scans only ACTIONABLE
+    // candidates with a keyset cursor; the frozen model scans every Offline/Unbound row from the lowest id and counts
+    // the unexpired ones as examined + skipped. Every differential world here has <= 7 characters, so both candidate
+    // sets fit one 64-row window and every binding either side sweeps is in both; after each sweep the full state
+    // is compared exactly (Same), every effect counter must match, and examined - skipped (the rows that did work)
+    // must be equal. All adversarial sweep cases of the suite still run through this comparison.
+    static bool SameValue(const SweepReport& a, const SweepReport& b)
+    {
+        return a.result == b.result && a.markedOffline == b.markedOffline && a.left == b.left && a.tombstoned == b.tombstoned &&
+               a.integrity == b.integrity && a.exhausted == b.exhausted && a.examined - a.skipped == b.examined - b.skipped &&
+               b.examined <= a.examined;
+    }
     template <class X, class Y> bool Eq(const char* what, const X& a, const Y& b)
     {
         const bool okA = a.status == Status::Ok, okB = b.status == mmo::store::StoreStatus::Ok;
-        const bool ok = okA == okB && (!okA || a.value == b.value);
+        const bool ok = okA == okB && (!okA || SameValue(a.value, b.value));
         if (!ok && ++mismatches <= 5) std::printf("  result mismatch in %s (status %d/%d)\n", what, int(a.status), int(b.status));
         CHECK(ok);
         return ok;
@@ -190,6 +275,23 @@ struct Pair {
         return false;
     }
     uint64_t G(CharId c) const { return m.Generation(m.PartyOf(c)); }
+    void Renew(CharId c) { CHECK(m.RenewLease(c, s[c].map, s[c].epoch) == EnvResult::Ok); Env(); }
+    // party: c[0] leader, the others invited + accepted (both sides)
+    void MakeParty(const std::vector<CharId>& v)
+    {
+        auto au = Au(v[0]);
+        Mut("Create", [&] { return m.Create(au, 0); }, [&] { return d->Create(au, 0); });
+        for (std::size_t i = 1; i < v.size(); ++i) {
+            au = Au(v[0]);
+            const uint64_t g = G(v[0]);
+            auto iv = m.Invite(au, g, v[i]);
+            auto dv = d->Invite(au, g, v[i]);
+            Eq("Invite", iv, dv);
+            au = Au(v[i]);
+            Mut("Accept", [&] { return m.Accept(au, 0, iv.value.inviteId); }, [&] { return d->Accept(au, 0, iv.value.inviteId); });
+        }
+        Same("MakeParty");
+    }
     template <class F, class G2> void Mut(const char* what, F&& fm, G2&& fd)
     {
         auto a = fm();
@@ -512,14 +614,422 @@ inline void LockOrder(const Hooks& h)
     p.d->AuthorizeGrant(S, 1, 3); ordered("Grant");
 }
 
+
+
+// FR winner expiry: the election winner's lease expires between now_d and now_f (the plan hook sets now_d = X-1
+// at every attempt, the pre-final-check hook sets now_f = X). Every attempt restarts; after 3 attempts: Io, no write.
+inline void FrWinnerExpiry(const Hooks& h)
+{
+    Pair p(h, 21);
+    CHECK(p.Login(1, A) && p.Login(2, A) && p.Login(3, B));
+    p.MakeParty({ 1, 2, 3 });
+    const int64_t X = p.m.LeaseOf(2)->expiresDbMs;
+    CHECK(X == p.m.LeaseOf(3)->expiresDbMs);
+    p.mc.now = X - 15000;
+    p.Renew(1);  // the actor stays live past X
+    State before;
+    CHECK(p.d->SnapshotV15ForTest(before));
+    int64_t* clk = &p.mc.now;
+    int plans = 0, finals = 0;
+    p.d->SetPlanHookForTests([clk, X, &plans](int) { *clk = X - 1; ++plans; });
+    p.d->SetPreFinalCheckHookForTests([clk, X, &finals] { *clk = X; ++finals; });
+    auto au = p.Au(1);
+    auto r = p.d->ReleasePresenceAndLease(au, ReleaseMode::Offline);
+    p.d->SetPlanHookForTests({});
+    p.d->SetPreFinalCheckHookForTests({});
+    CHECK(r.status == mmo::store::StoreStatus::Io);
+    CHECK(p.d->LastAttemptsForTest() == 3 && plans == 3 && finals == 3);
+    State after;
+    CHECK(p.d->SnapshotV15ForTest(after) && StateDiff(before, after) == nullptr);
+}
+
+// The authority decisions at a fixed time: membership, presence, leader / pending, and a grant decision per pair.
+struct Decisions {
+    std::map<CharId, PartyId> memberOf;
+    std::map<CharId, PresenceRow> presence;
+    std::map<PartyId, std::pair<CharId, bool>> lead;
+    std::vector<int> grants;
+    bool operator==(const Decisions& o) const
+    {
+        return memberOf == o.memberOf && presence == o.presence && lead == o.lead && grants == o.grants;
+    }
+};
+inline Decisions Decide(Pair& p, CharId n)
+{
+    Decisions d;
+    State st;
+    CHECK(p.d->SnapshotV15ForTest(st));
+    d.memberOf = st.memberOf;
+    d.presence = st.presence;
+    for (auto& kv : st.parties) d.lead[kv.first] = { kv.second.party.members.front().id, kv.second.pendingElection };
+    for (CharId a = 1; a <= n; ++a)
+        for (CharId b = 1; b <= n; ++b)
+            if (a != b) {
+                auto g = p.d->AuthorizeGrant(S, a, b);
+                d.grants.push_back(g.status == mmo::store::StoreStatus::Ok ? int(g.value.result) : -1);
+            }
+    return d;
+}
+
+// G1 equivalence: a sweep before the evaluation time changes nothing a later evaluation decides (generation excluded).
+inline void G1Equivalence(const Hooks& h)
+{
+    int compared = 0;
+    // (a) plain offline grace: 3 crashes (never renewed); evaluation before and after the grace deadline
+    for (int64_t evalAfter : { int64_t(100000), int64_t(400000) }) {
+        Pair a(h, 31), b(h, 31);
+        int64_t X = 0;
+        for (Pair* p : { &a, &b }) {
+            CHECK(p->Login(1, A) && p->Login(2, A) && p->Login(3, B));
+            p->MakeParty({ 1, 2, 3 });
+            X = p->m.LeaseOf(3)->expiresDbMs;
+        }
+        for (Pair* p : { &a, &b })
+            for (int64_t t = 20000; t <= X + evalAfter; t += 20000) { p->mc.now = t; p->Renew(1); p->Renew(2); }
+        a.mc.now = X + evalAfter / 2;
+        a.Mut("G1 early sweep", [&] { return a.m.SweepExpiredBindings(B, 64); }, [&] { return a.d->SweepExpiredBindings(B, 64); });
+        for (Pair* p : { &a, &b }) {
+            p->mc.now = X + evalAfter;
+            p->Renew(1); p->Renew(2);
+            uint64_t e = 0;
+            CHECK(p->m.AcquireLease(3, B, &e) == EnvResult::Ok);
+            p->Env();
+            const PresenceClaim pc{ B, 3, e, 500 };
+            auto rm = p->m.FinalizeLoginPresence(pc);
+            auto rd = p->d->FinalizeLoginPresence(pc);
+            p->Eq("G1 finalize", rm, rd);
+            p->Same("G1 finalize");
+        }
+        CHECK(Decide(a, 3) == Decide(b, 3));
+        ++compared;
+    }
+    // (b) msg-085 transfer variants: in-flight ticket expiring at 60 s; sweep at 200 s (before the deadline) or not
+    for (int64_t evalAt : { int64_t(300000), int64_t(600000) }) {
+        Pair a(h, 32), b(h, 32);
+        for (Pair* p : { &a, &b }) {
+            p->mc.now = 0;
+            CHECK(p->Login(1, A) && p->Login(2, A));
+            p->MakeParty({ 1, 2 });
+            uint64_t tk = 0;
+            CHECK(p->m.TransferIn(2, A, p->s[2].epoch, 60000, &tk) == EnvResult::Ok);
+            p->Env();
+            for (int64_t t = 20000; t <= evalAt; t += 20000) { p->mc.now = t; p->Renew(1); }
+        }
+        a.mc.now = 200000;
+        a.Mut("085 sweep", [&] { return a.m.SweepExpiredBindings(A, 64); }, [&] { return a.d->SweepExpiredBindings(A, 64); });
+        for (Pair* p : { &a, &b }) {
+            p->mc.now = evalAt;
+            p->Renew(1);
+            uint64_t e = 0;
+            CHECK(p->m.AcquireLease(2, B, &e) == EnvResult::Ok);
+            p->Env();
+            const PresenceClaim pc{ B, 2, e, 9 };
+            auto rm = p->m.FinalizeLoginPresence(pc);
+            auto rd = p->d->FinalizeLoginPresence(pc);
+            p->Eq("085 finalize", rm, rd);
+        }
+        CHECK(Decide(a, 2) == Decide(b, 2));
+        ++compared;
+    }
+    // (c) election: the leader 1 crashes; a sweep elects among {2,3} early; or the leader's reconnect elects later
+    {
+        Pair a(h, 33), b(h, 33);
+        for (Pair* p : { &a, &b }) {
+            CHECK(p->Login(1, A) && p->Login(2, A) && p->Login(3, B));
+            p->MakeParty({ 1, 2, 3 });
+        }
+        const int64_t X = a.m.LeaseOf(1)->expiresDbMs;
+        for (Pair* p : { &a, &b })
+            for (int64_t t = 20000; t <= X + 100000; t += 20000) { p->mc.now = t; p->Renew(2); p->Renew(3); }
+        a.mc.now = X + 50000;
+        a.Mut("elect sweep", [&] { return a.m.SweepExpiredBindings(A, 64); }, [&] { return a.d->SweepExpiredBindings(A, 64); });
+        for (Pair* p : { &a, &b }) {
+            p->mc.now = X + 100000;
+            p->Renew(2); p->Renew(3);
+            uint64_t e = 0;
+            CHECK(p->m.AcquireLease(1, A, &e) == EnvResult::Ok);
+            p->Env();
+            const PresenceClaim pc{ A, 1, e, 700 };
+            auto rm = p->m.FinalizeLoginPresence(pc);
+            auto rd = p->d->FinalizeLoginPresence(pc);
+            p->Eq("elect finalize", rm, rd);
+        }
+        const Decisions da = Decide(a, 3), db = Decide(b, 3);
+        CHECK(da == db);
+        CHECK(!da.lead.empty() && da.lead.begin()->second.first != 1);  // the old leader did not regain the lead
+        ++compared;
+    }
+    std::printf("  G1 equivalence: %d scenario pairs compared\n", compared);
+}
+
+// Silent zero-row faults on every new v15 write: Io and no state change.
+inline void SilentZero(const Hooks& h)
+{
+    if (!h.silentWrite) return;
+    struct Case { const char* table; const char* ev; int op; const char* what; };
+    const Case cases[] = {
+        { "party_auth_presence", "UPDATE", 0, "presence state 2 / offline_since (Release Offline)" },
+        { "party_auth_presence", "UPDATE", 1, "presence logout_intent (RecordLogoutIntent)" },
+        { "party_auth_presence", "UPDATE", 2, "presence rebind (FinalizeLogin)" },
+        { "character_leases", "UPDATE", 0, "W1 marker (Release revoke)" },
+        { "character_leases", "UPDATE", 2, "W2 marker (FinalizeLogin)" },
+        { "transfer_tickets", "UPDATE", 3, "ticket finalize (FinalizeTransfer, finalize_by window)" },
+        { "party_auth_parties", "UPDATE", 4, "pending_election (leader release, nobody eligible)" },
+        { "party_auth_requests", "INSERT", 5, "v15 dedupe row (presence_seq key)" },
+        { "party_auth_sessions", "INSERT", 5, "v15 dedupe high-water (presence_seq key)" },
+    };
+    int n = 0;
+    for (const Case& c : cases) {
+        Pair p(h, 41);
+        CHECK(p.Login(1, A) && p.Login(2, A));
+        if (c.op != 5) p.MakeParty({ 1, 2 });
+        uint64_t e = 0, tk = 0, ce = 0;
+        if (c.op == 2) { p.mc.now += 60000; CHECK(p.m.AcquireLease(2, A, &e) == EnvResult::Ok); p.Env(); }
+        if (c.op == 3) {
+            CHECK(p.m.TransferIn(2, A, p.s[2].epoch, 60000, &tk) == EnvResult::Ok);
+            CHECK(p.m.ClaimTicket(tk, 5, B, &ce) == EnvResult::Ok);
+            p.Env();
+        }
+        if (c.op == 4) { p.mc.now += 20000; p.Renew(1); p.mc.now += 11001; }  // 2's lease expired: nobody else eligible
+        State before;
+        CHECK(p.d->SnapshotV15ForTest(before));
+        const int64_t hits0 = h.faultHits ? h.faultHits() : 0;
+        CHECK(h.silentWrite(c.table, c.ev, true));
+        mmo::store::StoreStatus st = mmo::store::StoreStatus::Ok;
+        switch (c.op) {
+        case 0: { auto au = p.Au(2); st = p.d->ReleasePresenceAndLease(au, ReleaseMode::Offline).status; break; }
+        case 1: { auto au = p.Au(2); st = p.d->RecordLogoutIntent(au).status; break; }
+        case 2: st = p.d->FinalizeLoginPresence({ A, 2, e, 900 }).status; break;
+        case 3: st = p.d->FinalizeTransferWithPresence(B, mmo::store::detail::FixtureId(tk), mmo::store::detail::FixtureId(5),
+                                                       TransferFence{ 2, B, ce }, 901).status; break;
+        case 4: { auto au = p.Au(1); st = p.d->ReleasePresenceAndLease(au, ReleaseMode::Offline).status; break; }
+        case 5: { auto au = p.Au(1); st = p.d->Create(au, 0).status; break; }
+        }
+        CHECK(h.silentWrite(c.table, c.ev, false));
+        State after;
+        CHECK(p.d->SnapshotV15ForTest(after));
+        const int64_t hits = h.faultHits ? h.faultHits() - hits0 : -1;
+        const bool ok = st == mmo::store::StoreStatus::Io && StateDiff(before, after) == nullptr && hits > 0;
+        std::printf("  silent zero-row %-62s fault hit %lld time(s): %s\n", c.what, (long long)hits, ok ? "Io, unchanged" : "NOT DETECTED");
+        CHECK(ok);
+        ++n;
+    }
+    std::printf("  silent zero-row faults: %d cases\n", n);
+}
+
+// Post-migration DDL grammar (reviewer M13/M14/M15), identical on both engines: every probe is one autocommit
+// statement on a fresh v15 store; a rejected probe must fail, an accepted one must succeed.
+inline void DdlGrammar(const Hooks& h)
+{
+    h.fresh();
+    CHECK(h.exec("INSERT INTO accounts(id, username, password_hash) VALUES(77, 'ddl', 'x');"
+                 "INSERT INTO characters(id, account_id, name, class_id) VALUES(71, 77, 'ddl1', 0), (72, 77, 'ddl2', 0)"));
+    int probes = 0, wrong = 0;
+    auto probe = [&](bool accept, const std::string& sql) {
+        ++probes;
+        const bool ok = h.exec(sql);
+        if (ok != accept) { ++wrong; std::printf("  DDL probe expected %s: %s\n", accept ? "accept" : "reject", sql.c_str()); }
+        if (ok) h.exec("DELETE FROM party_auth_presence WHERE character_id = 900; DELETE FROM party_auth_parties WHERE party_id = 900;"
+                       " DELETE FROM character_leases WHERE character_id = 71; DELETE FROM transfer_tickets WHERE character_id = 71");
+    };
+    const std::string pres = "INSERT INTO party_auth_presence(character_id, state, node, boot, lease_epoch, session_gen,"
+                             " presence_seq, offline_since_db_ms, logout_intent) VALUES(900, ";
+    // M13 presence state grammar: one valid row per state, then one invalid field per state
+    probe(true, pres + "0, 0, 0, 0, 1, 1, 0, 0)");
+    probe(true, pres + "1, 1, 1, 1, 1, 1, 0, 1)");
+    probe(true, pres + "2, 1, 1, 1, 1, 1, 5, 0)");
+    probe(true, pres + "3, 0, 0, 0, 1, 1, 5, 0)");
+    probe(true, pres + "3, 0, 0, 0, " + N(UINT64_MAX) + ", " + N((uint64_t(1) << 63) + 5) + ", 5, 0)");  // signed u64 bits
+    probe(false, pres + "0, 1, 0, 0, 1, 1, 0, 0)");   // state 0 with a binding
+    probe(false, pres + "0, 0, 0, 0, 1, 1, 5, 0)");   // state 0 with an origin
+    probe(false, pres + "0, 0, 0, 0, 1, 1, 0, 1)");   // state 0 with intent
+    probe(false, pres + "1, 0, 1, 1, 1, 1, 0, 0)");   // state 1 without node
+    probe(false, pres + "1, 1, 1, 1, 1, 1, 5, 0)");   // state 1 with an origin
+    probe(false, pres + "2, 1, 1, 1, 1, 1, 0, 0)");   // state 2 without origin
+    probe(false, pres + "2, 1, 1, 1, 1, 1, 5, 1)");   // state 2 with intent
+    probe(false, pres + "3, 1, 0, 0, 1, 1, 5, 0)");   // state 3 with a binding
+    probe(false, pres + "3, 0, 0, 0, 1, 1, 0, 0)");   // state 3 without origin
+    probe(false, pres + "4, 0, 0, 0, 1, 1, 0, 0)");   // state outside 0..3
+    probe(false, pres + "-1, 0, 0, 0, 1, 1, 0, 0)");
+    probe(false, pres + "0, 0, 0, 0, 0, 1, 0, 0)");   // SG 0
+    probe(false, pres + "0, 0, 0, 0, 1, 0, 0, 0)");   // seq 0
+    probe(false, pres + "1, 1, 1, 1, 1, 1, 0, 2)");   // intent outside 0/1
+    // M14: pending_election only 0/1; lease party marker
+    probe(true, "INSERT INTO party_auth_parties(party_id, generation, pending_election) VALUES(900, 1, 1)");
+    probe(false, "INSERT INTO party_auth_parties(party_id, generation, pending_election) VALUES(900, 1, 2)");
+    probe(false, "INSERT INTO party_auth_parties(party_id, generation, pending_election) VALUES(900, 1, -1)");
+    const std::string lease = "INSERT INTO character_leases(character_id, owner_node, owner_boot, epoch, expires_db_ms, party_epoch,"
+                              " party_end_db_ms) VALUES(71, 1, 1, 1, 5, ";
+    probe(true, lease + "0, 0)");
+    probe(true, lease + "1, 7)");
+    probe(false, lease + "1, -1)");   // negative marker end
+    probe(false, lease + "0, 7)");    // end > 0 with party_epoch 0
+    // M15: claimed (state 1) requires finalize_by <> 0; other states may keep 0
+    const std::string tk = "INSERT INTO transfer_tickets(transfer_id, character_id, account_id, op_id, fingerprint, source_node,"
+                           " source_boot, source_epoch, dest_world, dest_map, dest_region, result_data_version, ticket_hash,"
+                           " issued_db_ms, expires_db_ms, state, claimed_db_ms, finalize_by_db_ms) VALUES(" + Hex16(h, 700) +
+                           ", 71, 77, 1, 0, 1, 1, 1, 0, 0, 0, 0, " + Hex32(h, 700) + ", 1, 2, ";
+    probe(false, tk + "1, 5, 0)");
+    probe(true, tk + "1, 5, 30005)");
+    probe(true, tk + "1, " + N(INT64_MAX) + ", " + N(INT64_MAX) + ")");
+    for (int st : { 0, 2, 3 }) probe(true, tk + std::to_string(st) + ", 0, 0)");
+    CHECK(probes == 32 && wrong == 0);
+    std::printf("  DDL grammar (M13/M14/M15): %d probes, %d wrong\n", probes, wrong);
+}
+
+// Sweep extension contract (DAL only; the frozen model keeps its lowest-id frontier). Fixed DB clock, finite budget.
+// Seeds 80 Unbound members, each the only member of its own pending party (a party holds at most 7). Rows 1..64 are
+// one ms inside grace (origin = now - grace + 1), rows 65..80 exactly due (origin = now - grace). With the old
+// unfiltered scan every call returned ids 1..64 (all Skip) and 65..80 were never reached.
+inline void SeedSweepRows(const Hooks& h, int64_t now, int64_t grace, int expiredFrom)
+{
+    std::string chars = "INSERT INTO characters(id, account_id, name, class_id) VALUES";
+    std::string sql = "INSERT INTO party_auth_parties(party_id, generation, pending_election) VALUES";
+    std::string mem = "INSERT INTO party_auth_members(party_id, character_id, epoch, pos) VALUES";
+    std::string pres = "INSERT INTO party_auth_presence(character_id, state, node, boot, lease_epoch, session_gen, presence_seq,"
+                       " offline_since_db_ms, logout_intent) VALUES";
+    for (int c = 1; c <= 80; ++c) {
+        const std::string sep = c > 1 ? ", " : " ", id = std::to_string(c);
+        chars += sep + "(" + id + ", 1, 'sw" + id + "', 0)";
+        sql += sep + "(" + id + ", 1, 1)";
+        mem += sep + "(" + id + ", " + id + ", " + id + ", 0)";
+        pres += sep + "(" + id + ", 3, 0, 0, 0, 1, 1, " + std::to_string(c >= expiredFrom ? now - grace : now - grace + 1) + ", 0)";
+    }
+    h.exec("DELETE FROM party_auth_presence; DELETE FROM characters WHERE id <= 80");
+    h.exec("INSERT INTO accounts(id, username, password_hash) VALUES(1, 'v15', 'x')");  // may exist already
+    CHECK(h.exec(chars) && h.exec(sql) && h.exec(mem) && h.exec(pres) &&
+          h.exec("UPDATE party_auth_counters SET next_party_id = 100, next_epoch = 100"));
+}
+inline void SweepStarvation(const Hooks& h)
+{
+    // (a) starvation at every grace configuration: 1, 300000, and the clamps of 0 (-> 1) and 10^9 (-> 300000)
+    const int64_t raw[4] = { 1, 300000, 0, 1000000000 }, eff[4] = { 1, 300000, 1, 300000 };
+    for (int g = 0; g < 4; ++g) {
+        Pair p(h, 4242 + uint64_t(g));
+        p.mc.now = 100000000;
+        p.d->SetGraceMs(raw[g]);
+        p.Use();
+        SeedSweepRows(h, p.mc.now, eff[g], 65);
+        int calls = 0;
+        uint32_t left = 0, examinedFirst = 0;
+        auto remainingQ = [&] { return h.scalar("SELECT COUNT(*) FROM party_auth_presence WHERE character_id > 64 AND state = 3"); };
+        for (; calls < 10 && remainingQ() > 0; ++calls) {
+            auto r = p.d->SweepExpiredBindings(A, 64);
+            CHECK(r.status == mmo::store::StoreStatus::Ok);
+            if (calls == 0) examinedFirst = r.value.examined;
+            left += r.value.left;
+        }
+        const int64_t remaining = remainingQ();
+        const int64_t untouched = h.scalar("SELECT COUNT(*) FROM party_auth_presence WHERE character_id <= 64 AND state = 3"
+                                           " AND offline_since_db_ms = " + std::to_string(p.mc.now - eff[g] + 1));
+        const int64_t members = h.scalar("SELECT COUNT(*) FROM party_auth_members WHERE character_id <= 64");
+        const bool ok = remaining == 0 && calls <= 2 && left == 16 && untouched == 64 && members == 64 && examinedFirst == 16;
+        std::printf("  sweep starvation grace %lld (effective %lld): %d bounded call(s), first examined %u, left %u, expired"
+                    " remaining %lld, in-grace untouched %lld/64, kept members %lld/64 -> %s\n", (long long)raw[g],
+                    (long long)eff[g], calls, examinedFirst, left, (long long)remaining, (long long)untouched,
+                    (long long)members, ok ? "PASS" : "FAIL");
+        CHECK(ok);
+    }
+    // (b) progress invariant: 80 actionable rows (all due), EVERY candidate transaction fails (Io: presence write
+    // error), limit 64: ceil(80/64)+1 = 3 calls must examine every actionable row at least once (character lock
+    // trace, level 2), the rows stay unchanged, and the cursor wraps.
+    {
+        Pair p(h, 4300);
+        p.mc.now = 100000000;
+        p.d->SetGraceMs(1000);
+        p.Use();
+        SeedSweepRows(h, p.mc.now, 1000, 1);
+        std::set<int64_t> seen;
+        p.d->SetLockTraceForTests([&](int lv, int64_t k, const std::string&) { if (lv == 2) seen.insert(k); });
+        CHECK(h.failWrite("party_auth_presence", true));
+        uint32_t examined = 0, skipped = 0;
+        int64_t stillDuringFault = 0;
+        auto* base = dynamic_cast<mmo::store::detail::PartyAuthorityStoreBase*>(p.d);
+        CHECK(base != nullptr);
+        const int64_t expectCursor[3] = { 64, 48, 32 };  // 1..64 | 65..80 + wrap 1..48 | 49..80 + wrap 1..32
+        for (int call = 0; call < 3; ++call) {
+            auto r = p.d->SweepExpiredBindings(A, 64);
+            CHECK(r.status == mmo::store::StoreStatus::Ok);
+            if (base) {
+                if (base->SweepCursorAfter() != expectCursor[call] || base->SweepWrapped())
+                    std::printf("  sweep cursor after call %d: %lld wrapped %d\n", call, (long long)base->SweepCursorAfter(), int(base->SweepWrapped()));
+                CHECK(base->SweepCursorAfter() == expectCursor[call] && !base->SweepWrapped());
+            }
+            examined += r.value.examined;
+            skipped += r.value.skipped + r.value.integrity;
+        }
+        stillDuringFault = h.scalar("SELECT COUNT(*) FROM party_auth_presence WHERE state = 3");
+        CHECK(stillDuringFault == 80);
+        CHECK(h.failWrite("party_auth_presence", false));
+        p.d->SetLockTraceForTests(nullptr);
+        // fault removed: the 80 due rows are swept; the pass that examines fewer than 64 resets (wrapped)
+        int resetCalls = 0;
+        for (int call = 0; call < 4 && h.scalar("SELECT COUNT(*) FROM party_auth_presence WHERE state = 3") > 0; ++call)
+            p.d->SweepExpiredBindings(A, 64);
+        auto rr = p.d->SweepExpiredBindings(A, 64);  // nothing left: examined 0 -> reset
+        if (base && base->SweepWrapped() && base->SweepCursorAfter() == 0) ++resetCalls;
+        CHECK(rr.value.examined == 0 && resetCalls == 1);
+        int covered = 0;
+        for (int c = 1; c <= 80; ++c) covered += seen.count(c) ? 1 : 0;
+        const int64_t still = stillDuringFault;  // counted while the fault was active
+        const bool ok = covered == 80 && examined == 3 * 64 && skipped == examined && still == 80;
+        std::printf("  sweep progress invariant (all %u candidate tx Io): 3 calls examined %u, distinct rows covered %d/80,"
+                    " rows unchanged %lld/80 -> %s\n", examined, examined, covered, (long long)still, ok ? "PASS" : "FAIL");
+        CHECK(ok);
+    }
+    // (c) an expired Online binding (lease epoch 5 expired) with a transfer in flight is EXCLUDED while now < H(T)
+    // (issued: H = expires_db_ms; claimed: H = finalize_by_db_ms; source node/boot/epoch = the binding). Controls:
+    // equality now == H, an invalidated ticket, and a ticket of an unrelated old binding (source epoch 4) select it.
+    struct TfCase { const char* what; int state; int64_t dh; int srcEpoch; bool excluded; };
+    const TfCase tf[] = { { "issued, now < H", 0, 1, 5, true },       { "claimed, now < H", 1, 1, 5, true },
+                          { "issued, now == H", 0, 0, 5, false },     { "claimed, now == H", 1, 0, 5, false },
+                          { "invalidated (state 3)", 3, 1, 5, false }, { "old binding's ticket", 1, 1, 4, false } };
+    int tfn = 0;
+    for (const TfCase& t : tf) {
+        Pair p(h, 4400 + uint64_t(tfn++));
+        p.mc.now = 100000000;
+        p.Use();
+        h.exec("DELETE FROM party_auth_presence; DELETE FROM transfer_tickets; DELETE FROM character_leases WHERE character_id = 90;"
+               " DELETE FROM characters WHERE id = 90");
+        h.exec("INSERT INTO accounts(id, username, password_hash) VALUES(1, 'v15', 'x')");
+        const int64_t H = p.mc.now + t.dh;
+        // issued: expires = H, finalize_by 0; claimed: finalize_by = H (expires already passed); invalidated: both H
+        const std::string exp = std::to_string(t.state == 1 ? p.mc.now - 5 : H);
+        const std::string fin = std::to_string(t.state == 0 ? 0 : H);
+        const std::string claim = t.state == 0 ? "NULL, 0, 0, 0, 0" : Hex16(h, 801) + ", 2, 21, 6, 1";
+        CHECK(h.exec("INSERT INTO characters(id, account_id, name, class_id) VALUES(90, 1, 'tf90', 0)") &&
+              h.exec("INSERT INTO character_leases(character_id, owner_node, owner_boot, epoch, expires_db_ms, party_epoch,"
+                     " party_end_db_ms) VALUES(90, 1, 11, 5, 1000, 5, 0)") &&
+              h.exec("INSERT INTO party_auth_presence(character_id, state, node, boot, lease_epoch, session_gen, presence_seq,"
+                     " offline_since_db_ms, logout_intent) VALUES(90, 1, 1, 11, 5, 1, 1, 0, 0)") &&
+              h.exec("INSERT INTO transfer_tickets(transfer_id, character_id, account_id, op_id, fingerprint, source_node,"
+                     " source_boot, source_epoch, dest_world, dest_map, dest_region, result_data_version, ticket_hash,"
+                     " issued_db_ms, expires_db_ms, state, claim_attempt, claim_node, claim_boot, claim_epoch, claimed_db_ms,"
+                     " finalize_by_db_ms) VALUES(" + Hex16(h, 800) + ", 90, 1, 1, 0, 1, 11, " + std::to_string(t.srcEpoch) +
+                     ", 0, 0, 0, 0, " + Hex32(h, 800) + ", 1, " + exp + ", " + std::to_string(t.state) + ", " + claim + ", " + fin + ")"));
+        auto r = p.d->SweepExpiredBindings(A, 64);
+        const int64_t online = h.scalar("SELECT COUNT(*) FROM party_auth_presence WHERE character_id = 90 AND state = 1");
+        const bool ok = r.status == mmo::store::StoreStatus::Ok && r.value.examined == (t.excluded ? 0u : 1u) &&
+                        (!t.excluded || online == 1);
+        std::printf("  sweep in-flight %-24s %s: examined %u, still online %lld -> %s\n", t.what,
+                    t.excluded ? "(excluded)" : "(CONTROL, selected)", r.value.examined, (long long)online, ok ? "PASS" : "FAIL");
+        CHECK(ok);
+    }
+}
+
 inline void RunAll(const Hooks& h, int diffOps)
 {
+    SweepStarvation(h);
+    DdlGrammar(h);
     GenerationAndInvites(h);
     Boundaries(h);
     FinalCheckExpiry(h);
+    FrWinnerExpiry(h);
+    G1Equivalence(h);
     C02AndMsg085(h);
     LockOrder(h);
     Faults(h);
+    SilentZero(h);
     for (uint64_t seed : { 1ull, 2ull, 3ull }) Differential(h, seed, diffOps);
 }
 }  // namespace pa15

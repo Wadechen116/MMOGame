@@ -166,12 +166,14 @@ public:
             return false;
         // Then character_leases rows (key order). No characters row is locked here: a lease row is never locked
         // before its characters row in any transaction, and this one waits only for lease rows, so no cycle.
-        if (!c_.Exec("SELECT 1 FROM character_leases WHERE owner_node=$1 AND owner_boot=$2"
-                     " ORDER BY character_id FOR UPDATE", {P(node), P(boot)}).Ok())
-            return false;
-        // v15 W1 per row, with a DB clock read after the lease locks above.
-        return c_.Exec("UPDATE character_leases SET party_end_db_ms=CASE WHEN party_epoch<>0 AND epoch=party_epoch AND party_end_db_ms=0 AND expires_db_ms>0 THEN LEAST(expires_db_ms, (extract(epoch from clock_timestamp()) * 1000)::bigint) ELSE party_end_db_ms END, expires_db_ms=0"
-                       " WHERE owner_node=$1 AND owner_boot=$2", {P(node), P(boot)}).Ok();
+        auto locked = c_.Exec("SELECT 1 FROM character_leases WHERE owner_node=$1 AND owner_boot=$2"
+                              " ORDER BY character_id FOR UPDATE", {P(node), P(boot)});
+        if (!locked.Ok()) return false;
+        // v15 W1 per row, with a DB clock read after the lease locks above. Exact count: every locked target row
+        // must be updated (0 is fine for a boot without leases); a skipped row fails the whole revoke (Io, rollback).
+        auto w = c_.Exec("UPDATE character_leases SET party_end_db_ms=CASE WHEN party_epoch<>0 AND epoch=party_epoch AND party_end_db_ms=0 AND expires_db_ms>0 THEN LEAST(expires_db_ms, (extract(epoch from clock_timestamp()) * 1000)::bigint) ELSE party_end_db_ms END, expires_db_ms=0"
+                       " WHERE owner_node=$1 AND owner_boot=$2", {P(node), P(boot)});
+        return w.Ok() && w.Affected() == int64_t(locked.Rows());
     }
     bool UpdateHeartbeat(uint64_t node, const services::Heartbeat& hb, const std::string& payload, int64_t now) override
     {

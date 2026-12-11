@@ -137,8 +137,17 @@ Result Conn::Exec(const std::string& sql, const std::vector<Param>& params)
         lengths[i] = int(params[i].value.size());
         formats[i] = params[i].binary ? 1 : 0;
     }
-    return Result(PQexecParams(c_, sql.c_str(), int(params.size()), nullptr, values.data(), lengths.data(),
-                               formats.data(), 0));
+    Result r(PQexecParams(c_, sql.c_str(), int(params.size()), nullptr, values.data(), lengths.data(),
+                          formats.data(), 0));
+    if (!r.Ok()) NoteFailure(r);
+    return r;
+}
+
+void Conn::NoteFailure(const Result& r)
+{
+    const std::string st = r.SqlState();
+    lastFailure_ = (st.empty() ? std::string("-----") : st) + " " + LastError();
+    while (!lastFailure_.empty() && (lastFailure_.back() == '\n' || lastFailure_.back() == ' ')) lastFailure_.pop_back();
 }
 
 std::string Result::CmdStatus() const { return r_ ? PQcmdStatus(r_) : ""; }
@@ -154,7 +163,13 @@ void Conn::Reset()
     }
 }
 
-bool Conn::Run(const std::string& sql) { return Result(PQexec(c_, sql.c_str())).Ok(); }  // simple protocol: may hold several statements
+bool Conn::Run(const std::string& sql)  // simple protocol: may hold several statements
+{
+    Result r(PQexec(c_, sql.c_str()));
+    if (r.Ok()) return true;
+    NoteFailure(r);
+    return false;
+}  // simple protocol: may hold several statements
 bool Conn::Healthy() const { return c_ && PQstatus(c_) == CONNECTION_OK; }
 std::string Conn::LastError() const { return c_ ? PQerrorMessage(c_) : "no connection"; }
 

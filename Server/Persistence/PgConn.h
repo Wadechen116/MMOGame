@@ -66,10 +66,15 @@ public:
     bool InFailedTx() const;    // PQTRANS_INERROR
     void Reset();               // drop + reconnect (used after an unknown transaction outcome)
     std::string LastError() const;
+    // "SQLSTATE message" of the most recent failed statement on this connection; unlike LastError() it survives the
+    // ROLLBACK a Tx issues afterwards ("" if none failed yet). Diagnostics only (tests).
+    const std::string& LastFailure() const { return lastFailure_; }
 private:
     Conn(pg_conn* c, std::string conninfo) : c_(c), conninfo_(std::move(conninfo)) {}
+    void NoteFailure(const Result& r);
     pg_conn* c_;
     std::string conninfo_;
+    std::string lastFailure_;
 };
 
 // Explicit transaction: BEGIN on construction; ROLLBACK in the destructor whenever the connection is still in a

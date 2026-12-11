@@ -1113,6 +1113,7 @@ public:
             t_ = b_.BeginV15();
             if (!t_) return io;
             t_->trace = b_.trace_;
+            t_->charLockExclusiveForTests = b_.charX_;
             Plan pl;
             if (!MakePlan(actor, peer.node, extra, pl)) return io;
             if (planned && b_.planHook_) b_.planHook_(a);
@@ -1628,12 +1629,25 @@ PaResult<SweepReport> PartyAuthorityStoreBase::SweepExpiredBindings(PeerIdentity
         v.t_ = BeginV15();
         if (!v.t_) return res;
         v.t_->trace = trace_;
+        v.t_->charLockExclusiveForTests = charX_;
         if (!v.t_->LockNode(map.node, v.nodes[map.node])) return res;
         res.status = StoreStatus::Ok;
         if (!v.NodeAllowed(map.node, map.boot, v15::kRoleMap)) { res.value.result = v15::kPeerUnauthorized; return res; }
         if (limit > v15::kMaxSweepLimit) limit = v15::kMaxSweepLimit;
         int64_t scan = 0;
-        if (!v.Now(scan) || !v.t_->SweepCandidates(scan, limit, cand)) return PaResult<SweepReport>{};
+        if (!v.Now(scan)) return PaResult<SweepReport>{};
+        // origin + grace <= scan  <=>  origin <= scan - grace (no overflow; Deadline() saturates at INT64_MAX)
+        const int64_t due = scan < INT64_MIN + graceMs_ ? INT64_MIN : scan - graceMs_;
+        // keyset continuation: ids after the cursor first, then wrap to the start (still at most `limit` rows)
+        const CharId after = sweepAfter_;
+        if (!v.t_->SweepCandidates(scan, due, after, CharId(INT64_MAX), limit, cand)) return PaResult<SweepReport>{};
+        if (after != 0 && cand.size() < limit) {
+            std::vector<std::pair<CharId, PresenceRow>> wrap;
+            if (!v.t_->SweepCandidates(scan, due, 0, after, uint32_t(limit - cand.size()), wrap)) return PaResult<SweepReport>{};
+            cand.insert(cand.end(), wrap.begin(), wrap.end());
+        }
+        sweepWrapped_ = !(limit > 0 && cand.size() >= limit);
+        sweepAfter_ = sweepWrapped_ ? 0 : cand.back().first;
     }  // the scan transaction ends here (rolled back; it wrote nothing)
     SweepReport& rep = res.value;
     for (auto& c : cand) {
@@ -1738,6 +1752,7 @@ static PaResult<T> RunGrant(PartyAuthorityStoreBase::V15& v, PeerIdentity social
         v.t_ = v.b_.BeginV15();
         if (!v.t_) return io;
         v.t_->trace = v.b_.trace_;
+        v.t_->charLockExclusiveForTests = v.b_.charX_;
         std::set<CharId> ids{ a, b };
         std::set<uint64_t> nodes{ social.node };
         for (CharId c : ids) {

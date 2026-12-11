@@ -58,6 +58,7 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   add_executable(party_authority_v15_store_tests ${MMO_ROOT}/tests/persistence/party_authority_v15_store_tests.cpp
                  ${MMO_ROOT}/Server/Core/PartyAuthorityCore.cpp ${MMO_ROOT}/Server/Core/PartyAuthorityV15Model.cpp)
   target_include_directories(party_authority_v15_store_tests PRIVATE ${MMO_ROOT}/Server/Core)
+  target_compile_definitions(party_authority_v15_store_tests PRIVATE MMO_SOURCE_ROOT="${MMO_ROOT}")
   target_link_libraries(party_authority_v15_store_tests PRIVATE mmo_persistence mmo_sqlite)
   add_test(NAME party_authority_v15_store_tests COMMAND party_authority_v15_store_tests ${CMAKE_CURRENT_BINARY_DIR})
 endif()

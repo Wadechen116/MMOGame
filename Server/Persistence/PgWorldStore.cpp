@@ -280,7 +280,7 @@ const char* const kPgMigrations[] = {
     "  ADD COLUMN party_end_db_ms BIGINT NOT NULL DEFAULT 0,"
     "  ADD CONSTRAINT character_leases_party_marker CHECK (party_end_db_ms >= 0 AND (party_end_db_ms = 0 OR party_epoch <> 0));"
     "ALTER TABLE transfer_tickets ADD COLUMN finalize_by_db_ms BIGINT NOT NULL DEFAULT 0;"
-    "UPDATE transfer_tickets SET finalize_by_db_ms = claimed_db_ms + 30000 WHERE state = 1 OR claimed_db_ms <> 0;"
+    "UPDATE transfer_tickets SET finalize_by_db_ms = CASE WHEN claimed_db_ms > 9223372036854775807 - 30000 THEN 9223372036854775807 ELSE claimed_db_ms + 30000 END WHERE state = 1 OR claimed_db_ms <> 0;"
     "ALTER TABLE transfer_tickets ADD CONSTRAINT transfer_tickets_finalize_by CHECK (state <> 1 OR finalize_by_db_ms <> 0);",
 };
 constexpr int kPgLatest = int(sizeof(kPgMigrations) / sizeof(kPgMigrations[0]));

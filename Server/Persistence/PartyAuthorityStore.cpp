@@ -572,17 +572,24 @@ public:
         q.Bl(1, id.data(), 16).B(2, ended);
         return One(q);
     }
-    bool SweepCandidates(int64_t now, uint32_t limit, std::vector<std::pair<CharId, v15::PresenceRow>>& out) override
+    bool SweepCandidates(int64_t now, int64_t dueOrigin, CharId after, CharId upTo, uint32_t limit,
+                         std::vector<std::pair<CharId, v15::PresenceRow>>& out) override
     {
         out.clear();
         Q q(db_, "SELECT p.character_id, p.state, p.node, p.boot, p.lease_epoch, p.session_gen, p.presence_seq,"
                  " p.offline_since_db_ms, p.logout_intent FROM party_auth_presence p"
                  " LEFT JOIN character_leases l ON l.character_id = p.character_id"
-                 " WHERE p.state IN (2, 3) OR (p.state = 1 AND (p.logout_intent = 1 OR l.character_id IS NULL"
+                 " WHERE p.character_id > ?3 AND p.character_id <= ?4 AND ("
+                 "  (p.state IN (2, 3) AND (p.offline_since_db_ms <= ?5"
+                 "   OR NOT EXISTS (SELECT 1 FROM party_auth_members m WHERE m.character_id = p.character_id)))"
+                 "  OR (p.state = 1 AND (p.logout_intent = 1 OR ((l.character_id IS NULL"
                  "  OR l.owner_node <> p.node OR l.owner_boot <> p.boot OR l.epoch <> p.lease_epoch"
-                 "  OR l.expires_db_ms <= ?1))"
+                 "  OR l.expires_db_ms <= ?1)"
+                 "   AND NOT ((SELECT COUNT(*) FROM transfer_tickets t WHERE t.character_id = p.character_id AND t.source_node = p.node AND t.source_boot = p.boot AND t.source_epoch = p.lease_epoch) = 1"
+                 "    AND EXISTS (SELECT 1 FROM transfer_tickets t WHERE t.character_id = p.character_id AND t.source_node = p.node AND t.source_boot = p.boot AND t.source_epoch = p.lease_epoch"
+                 "     AND t.state IN (0, 1) AND ?1 < CASE WHEN t.state = 1 THEN t.finalize_by_db_ms ELSE t.expires_db_ms END))))))"
                  " ORDER BY p.character_id LIMIT ?2");
-        q.B(1, now).B(2, int64_t(limit));
+        q.B(1, now).B(2, int64_t(limit)).B(3, int64_t(after)).B(4, int64_t(upTo)).B(5, dueOrigin);
         int rc;
         while ((rc = q.Step()) == SQLITE_ROW) {
             v15::PresenceRow p;

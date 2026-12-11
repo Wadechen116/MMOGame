@@ -181,9 +181,13 @@ public:
         Q b(db_, "DELETE FROM region_ready_proof WHERE owner_node=?1 AND owner_boot=?2");
         if (!b.ok() || !b.B(1, S(node)).B(2, S(boot)).Done()) return false;
         // Character leases of the retired boot expire now: another server may take its characters over at once.
+        // Exact count: every target row must be updated (0 rows is fine); a skipped row fails the revoke (Io).
+        Q n(db_, "SELECT COUNT(*) FROM character_leases WHERE owner_node=?1 AND owner_boot=?2");
+        if (!n.ok() || n.B(1, S(node)).B(2, S(boot)).Step() != SQLITE_ROW) return false;
+        const int64_t targets = n.I(0);
         Q c(db_, "UPDATE character_leases SET party_end_db_ms=CASE WHEN party_epoch<>0 AND epoch=party_epoch AND party_end_db_ms=0 AND expires_db_ms>0 THEN MIN(expires_db_ms, CAST(unixepoch('subsec') * 1000 AS INTEGER)) ELSE party_end_db_ms END, expires_db_ms=0"
                  " WHERE owner_node=?1 AND owner_boot=?2");  // v15 W1 per row
-        return c.ok() && c.B(1, S(node)).B(2, S(boot)).Done();
+        return c.ok() && c.B(1, S(node)).B(2, S(boot)).Done() && int64_t(sqlite3_changes(db_)) == targets;
     }
     bool UpdateHeartbeat(uint64_t node, const services::Heartbeat& hb, const std::string& payload, int64_t now) override
     {

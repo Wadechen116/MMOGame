@@ -341,7 +341,8 @@ public:
     }
     bool LockCharacter(CharId c, bool& exists) override
     {
-        static const std::string kSql = "SELECT 1 FROM characters WHERE id = $1 FOR SHARE";  // rule N-X
+        const std::string kSql = charLockExclusiveForTests ? "SELECT 1 FROM characters WHERE id = $1 FOR UPDATE"
+                                                           : "SELECT 1 FROM characters WHERE id = $1 FOR SHARE";  // N-X
         Trace(2, c, kSql);
         auto r = c_.Exec(kSql, {I(c)});
         if (!r.Ok()) return false;
@@ -510,16 +511,23 @@ public:
         return Exact(c_.Exec("UPDATE transfer_tickets SET state = 2, ended_db_ms = $2 WHERE transfer_id = $1 AND state = 1",
                              {B16(id), I(ended)}));
     }
-    bool SweepCandidates(int64_t now, uint32_t limit, std::vector<std::pair<CharId, v15::PresenceRow>>& out) override
+    bool SweepCandidates(int64_t now, int64_t dueOrigin, CharId after, CharId upTo, uint32_t limit,
+                         std::vector<std::pair<CharId, v15::PresenceRow>>& out) override
     {
         out.clear();
         auto r = c_.Exec("SELECT p.character_id, p.state, p.node, p.boot, p.lease_epoch, p.session_gen, p.presence_seq,"
                          " p.offline_since_db_ms, p.logout_intent FROM party_auth_presence p"
                          " LEFT JOIN character_leases l ON l.character_id = p.character_id"
-                         " WHERE p.state IN (2, 3) OR (p.state = 1 AND (p.logout_intent = 1 OR l.character_id IS NULL"
+                         " WHERE p.character_id > $3 AND p.character_id <= $4 AND ("
+                         "  (p.state IN (2, 3) AND (p.offline_since_db_ms <= $5"
+                         "   OR NOT EXISTS (SELECT 1 FROM party_auth_members m WHERE m.character_id = p.character_id)))"
+                         "  OR (p.state = 1 AND (p.logout_intent = 1 OR ((l.character_id IS NULL"
                          "  OR l.owner_node <> p.node OR l.owner_boot <> p.boot OR l.epoch <> p.lease_epoch"
-                         "  OR l.expires_db_ms <= $1))"
-                         " ORDER BY p.character_id LIMIT $2", {I(now), I(int64_t(limit))});
+                         "  OR l.expires_db_ms <= $1)"
+                 "   AND NOT ((SELECT COUNT(*) FROM transfer_tickets t WHERE t.character_id = p.character_id AND t.source_node = p.node AND t.source_boot = p.boot AND t.source_epoch = p.lease_epoch) = 1"
+                 "    AND EXISTS (SELECT 1 FROM transfer_tickets t WHERE t.character_id = p.character_id AND t.source_node = p.node AND t.source_boot = p.boot AND t.source_epoch = p.lease_epoch"
+                 "     AND t.state IN (0, 1) AND $1 < CASE WHEN t.state = 1 THEN t.finalize_by_db_ms ELSE t.expires_db_ms END))))))"
+                         " ORDER BY p.character_id LIMIT $2", {I(now), I(int64_t(limit)), I(int64_t(after)), I(int64_t(upTo)), I(dueOrigin)});
         if (!r.Ok()) return false;
         for (int i = 0; i < r.Rows(); i++) {
             v15::PresenceRow p;
