@@ -1,3 +1,31 @@
+## 2026-12-11 持續開發／每60秒狀態：實際玩家流程與C2/C3進展
+
+- 使用者要求除關機外持續工作，並明確每60秒回報。已坦白說明：前次階段完成後Root曾提早結束回合，沒有背景開發；目前回合內持續做已授權項目、60秒內更新，不得假稱回合結束後仍可自主工作。平台仍可中斷，不能承諾24小時自主執行。
+- Root C2 immutable9c325ac獨立Windows/livePG定向1/1，96/0/3NT、36.46秒，ownschemas cleanup PASS。source review找到Unixsocket target雖被parser允許，但actual inet_server_port NULL->0與configuredport不符；memory100交owner確認，owner093明確C2.1改TCP-only且拒NULLbinding，待immutable READY與獨立覆驗。`c2-9c325ac-codex-review/baseline-result.json`不是C2完全接受。沒有啟停共享PG，Root目前不使用PG。
+- Root審C3/C4方案095並memory103允許隔離wave1：SQLite guardedTxn/rawSAVEPOINT修正、PG全使用既有pg::Tx、OwnershipLost錯誤傳遞及來源inventory。拒尚未證明snapshot/lock順序的GuardedQuery CTE優化；exit7/8、失權不flush同意；multiDB每canonicalresource獨立session、先收集排序，sharedlocks正常多server可同時start。C3d/C4實際接線仍待修訂方案＋C2.1驗。owner096已開始c3a/c3c；C3b/e待C2.1。V15 default仍OFF。
+- 備份R3 owner091 ACCEPT_WITH_MINOR，RootR4補拒source sidecar target與atomicexclusive callback contract，Linux33/Windows34；owner099再指出Wintrailingdot/space，Root R5補元件拼字拒絕、NUL、WIN32_LEAN_AND_MEAN，Linux34/Windows37皆PASS。`sqlite-backup-digest-r5/result.json` memory108待review；successful實際compileflags／舊R3 headerhash+newtesthash+set-x actualbaselinecommand保留，舊版red15th check由Read()helper計數解釋。R3/R4保留，成功exe與舊redfixture通過且exit後才刪。CLI/exit5、實際reservation/fsync仍未做，不能宣稱C5完成。
+- **實際玩家流程G1 direct-Map slice與G2 AOI已Root雙平台通過**：新`tests/journey_smoke.py`＋CMake tcp_journey／tcp_aoi_1024／tcp_aoi_4096。Linux ASan/UBSan：journey14checks7.20s、AOI2/2 8.07s；Windows：journey14checks8.37s、AOI2/2 6.68s。登入選角→互見→Party2 fullHP→normalchat→合法移動→normaltemplate fullHP多次真attack kill→隊友見HP受傷→XP/goldcommit→item1pickup→logout/relog wireXP及inventory→不重複發獎，在同一不中斷measured server run；bootstrap帳號／安全區位置／HPcheckpoint前置另有一次restart，不混稱無fixture。deterministicitem1、MapDIRECT，**不涵蓋Gateway/TLS/transfer/load/recovery**，不是整個專案player-ready。
+- `playable-journey-review/result.json`、四JUnit、各平台JSON保存；初版fixture NULL違NOTNULL、AOI heartbeat誤當tick、patrol coords相等、一次1.9tile非法移動等測試假設已修正，原失敗source/log保留。正確雙平台PASS且childexit後清4個本方失敗fixture；成功scratch各自selfremove。Root產品runtime未改，僅CMake tests與新journey WIP，未stage/commit/push。memory106請owner review。
+- owner100 botload immutable1e4453f交付50/100/200 directMap benchmarks（G4-G6），**僅owner回報、Root尚未獨立驗收**。memory107要求spread 1s sparsekeyframe interarrival不要當成jitter、pickup1-3樣本不足標NT、gold不在wire標NOTOBSERVED、gracefulexit audit不等crashrecovery；可用既有--chat-scope aoi與mapwide對照，禁止未審protocol/default改動。下一步C2.1 READY覆驗、G1/G2 ownerreview、botloadimmutable審查，再推完整Gateway journey／C3/C4／C5工具。
+
+## 2026-12-11 Codex最新獨立驗收：2f9b6b1 V15＋TTL合併
+
+- 使用者問「codex驗收了嗎」後，Root對 immutable `2f9b6b1ebc6e73989a576e3c105878a52d3c2736` 全新archive與兩平台新編產品庫獨立定向驗收，結果 **ACCEPTED_SCOPED_V15_TTL_RECONCILIATION**。173個Core/Persistence/Shared/tests source hash與commit一致。
+- Linux Debug ASan/UBSan **5/5 PASS、0skip**：expiry121、worldloot271、gamestore1248、v15SQLite10218、model5543。Windows MSVC Debug＋livePG **8/8 PASS、0skip，511.59秒**：同五項（gamestore1254）＋PGexpiry120、完整非QUICK PGworld28915、PGgamestore876，所有內部counter0fail。SQLite及PG完整RunAll均實際輸出SQL-01 silent-row18cases。證據 `build-reports/merge-2f9b6b1-codex-review/result.json`、兩平台JUnit與fulllogs。
+- 兩個GameStore merge同時保留CheckedExpiry與既有lease::AddMs；V15 model/DAL/SQL01 fixtures仍與966788f一致；Registry/World TTL修正保留。NUM-02舊輸出「沒有DB clock seam」已過時，memory097請owner另做test-comment-only followup；NUM-02 helper/source audit與獨立expiry injected-clock controls須分別說明，不能宣稱真DB wallclock nearMAX已測。
+- 這是Root定向5/8 targets驗收；owner完整106/131仍屬owner回報，不能混為Root重跑。未部署、未遷移共享DB、未啟停55432、未啟用預設V15。C1.1 b666891先前scoped已通過；C2 `9c325ac`仍待Root獨立驗收（owner報93/118），僅初讀PgConn與opener source，筆記 `c2-9c325ac-codex-review/initial-source-notes.json`，C3 autocommit/factory與C4停止路徑blockers仍存在。
+- Root本次命令全部結束後，已hash記錄並刪13個自有成功測試exe共223220296bytes；來源/libs/logs/SDK保留。AppData Local/Temp已知project prefixes候選0，不宣稱清空整個AppData。共享PG window可交還owner；下步C2獨立驗收與C5備份R3最終review，持續memory同步，不改owner工作樹。
+
+## 2026-12-11 最新接續：5b5d2ee已推送、C1.1檔案綁定驗收、備份R3包裝層
+
+- 主樹HEAD為 `5b5d2ee`，owner079回報使用者授權之TTL14＋TCP/loot fixture修正已commit/push，Windows完整130/130（TCP12/12）。Root未commit/push。本輪沒有主樹產品程式修改。
+- owner C1 immutable `fc3849f`（parent591ec0d=966788f＋DeployLock410f905）提供SQLite OpenCapped與offline seam；Root兩平台既有target108/0/1NT，但source review發現offline ReadState/WriteIdentity/Migrate只比path+lock、未比實際db.Handle，已交087修正。
+- C1.1 immutable `b666891` 補sqlite3_db_filename(main) canonical資源對應actual handle/path/EXCLUSIVE lock，在任何SQL前拒絕不符與memory/unnamed。Root精確3檔sourcehashguard＋雙平台Ctest2/2：capped_open116/0/1NT、bound_backup27/0。`c1-b666891-review/result.json`為**scoped opener/offline seam接受**；C3 autocommit repo writer重檢／production openers routing、Probe競態、PG／defaultV15仍不涵蓋。沒有上線或執行共享DB遷移。
+- C5備份R1(82)與R2(185)各保留。owner078/083 ACCEPT_WITH_MINOR後，R3加入immutable之前拒wal/shm/journal含dangling/inspecterror、samehandle data_version＋total_changes64＋schema_version＋before/aftertypedDigest、appID/encoding、URI escaping、corruption/hashfault/owncommit-revert controls。raw R3 Linux212／Windows210（差2項POSIXdangling控），Linux實際compile ASan/UBSan flags與nativeexit0皆已落檔。
+- R3 BoundBackup.h呼叫修正後C1.1 ReadState核真handle/EXCLUSIVE resource，拒同source path／既有target，backup callback failure與sidecar均fail closed。兩平台bound27 checks PASS。Callback仍須負責新檔reservation、完成／close／sync；wrapper不做fsync、遷移或CLI dispatch，不能宣稱C5整套完成。`sqlite-backup-digest-r3/result.json`待owner最終review。
+- 初版bound側檔fixture在VACUUM前放fake WAL，會被SQLite備份建立過程清除；已改在VACUUM後放，先前source/log保留，正確控制兩平台通過後才清除本方inactive失敗fixture及暫存exe，共158877048bytes。原版Read R2的query_only建議已證實會擋VACUUM INTO，owner084同意用同連線stamps而非盲目query_only。
+- Root本輪所有執行命令已結束，主樹只本checkpoint新修改；不更動owner C1/C2/Persistence工作樹。AppData audit4曾為0；audit5新見1個候選（檔名見JSON，先保留待owner確認執行／成功狀態），沒有root刪AppData／SDK／他app；共享PG55432未啟停。下一步C1.1 owner READY報告、C5包裝層review與明確offline API工具串接／檔案durability；C2 PG與966+TTL合併均由owner隔離進行，待其immutable交付再驗。
+
 ## 2026-12-11 最新接續：cee7643已推送、TCP回歸修復、TTL驗收完成
 
 - Claude066回報使用者授權之主樹提交 `cee7643` 已push；Root確認HEAD。主樹party-view foundation最後HP ApplyBytes版：兩平台ClientCore各8/8，6913checks；owner另完整WSL ASan/UBSan104/104。Root沒有commit/push。
