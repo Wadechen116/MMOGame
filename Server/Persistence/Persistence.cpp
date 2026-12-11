@@ -681,17 +681,21 @@ Result<AccountId> AccountRepo::VerifyLogin(const std::string& username, const st
         if (!crypto::VerifyPassword(password, stored)) return Error::InvalidCredentials;
         if (crypto::NeedsRehash(stored, iterations_)) {
             // S3: best effort (an Io failure does not fail the login), but OwnershipLost DOES fail it.
+            // C3a.1: compare-and-set on the hash read above (the KDF ran outside the read Txn). 0 rows changed means a
+            // concurrent password change won: benign no-op, the login still succeeds and the newer hash is kept.
             const std::string fresh = crypto::HashPassword(password, iterations_);
+            if (beforeRehashForTest_) beforeRehashForTest_();
             Txn t(db_.Handle());
             if (!t.begun()) {
                 if (t.failure() == Error::OwnershipLost) return Error::OwnershipLost;
             } else {
                 bool done = false;
                 {
-                    Stmt u(db_.Handle(), "UPDATE accounts SET password_hash = ?2 WHERE id = ?1");
+                    Stmt u(db_.Handle(), "UPDATE accounts SET password_hash = ?2 WHERE id = ?1 AND password_hash = ?3");
                     if (u.valid()) {
                         u.Bind(1, id);
                         u.Bind(2, fresh);
+                        u.Bind(3, stored);
                         done = u.Step() == SQLITE_DONE;
                     }
                 }

@@ -319,6 +319,26 @@ static void TestRehash()
           "T-c3a/S3-rehash/flip-no-write");
 }
 
+// C3a.1: the rehash UPDATE is a compare-and-set on the hash that was verified; a hash changed concurrently between the
+// read and the rehash Txn must survive, and the login still succeeds (benign no-op).
+static void TestRehashCas()
+{
+    Fixture f = Make(Flip::None, "rehash_cas");
+    if (!f.ok) { Check(false, "T-c3a/S3-rehash/cas-setup"); return; }
+    Raw r(f.path);
+    const std::string h0 = r.Text("SELECT password_hash FROM accounts WHERE username='seeduser'");
+    const std::string concurrent = "concurrent-change-sentinel-hash";
+    AccountRepo stronger(f.Db(), 2000);
+    bool hookRan = false;
+    stronger.SetBeforeRehashHookForTest([&] {
+        hookRan = r.Exec("UPDATE accounts SET password_hash='" + concurrent + "' WHERE username='seeduser'").empty();
+    });
+    auto v = stronger.VerifyLogin("seeduser", "password1");
+    const std::string h1 = r.Text("SELECT password_hash FROM accounts WHERE username='seeduser'");
+    Check(hookRan && v.ok() && h1 == concurrent && h1 != h0 && !f.Db().OwnershipLost(),
+          "T-c3a/S3-rehash/cas-concurrent-change-not-overwritten", "hook=" + std::to_string(hookRan) + " hash=" + h1);
+}
+
 int main(int argc, char** argv)
 {
     const std::string base = argc > 1 ? argv[1] : ".";
@@ -328,6 +348,7 @@ int main(int argc, char** argv)
     TestSites();
     TestSavepoint();
     TestRehash();
+    TestRehashCas();
     std::printf("c3a_autocommit_tests: %d passed, %d failed\n", g_pass, g_fail);
     if (g_fail == 0) fs::remove_all(fs::u8path(g_dir), ec);
     else std::printf("kept fixtures in %s\n", g_dir.c_str());

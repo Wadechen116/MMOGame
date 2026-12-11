@@ -4,6 +4,7 @@
 // Thread model: one Database per thread; repos borrow the Database and must not outlive it.
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <variant>
@@ -113,10 +114,13 @@ public:
     // On success, a hash weaker than kdfIterations is transparently upgraded.
     // Crypto backend failure -> Io (fail closed). Expensive: call from the persistence worker, never the game tick.
     Result<AccountId> VerifyLogin(const std::string& username, const std::string& password);
+    // Test seam only: runs after the password is verified and the new hash computed, before the rehash Txn.
+    void SetBeforeRehashHookForTest(std::function<void()> f) { beforeRehashForTest_ = std::move(f); }
 
 private:
     Database& db_;
     uint32_t iterations_;
+    std::function<void()> beforeRehashForTest_;
     std::string dummyHash_;
 };
 
