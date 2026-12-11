@@ -1065,8 +1065,15 @@ inline void RunAcceptance(const Hooks& h)
     Fc04(h);
     Num01(h);
     Num02Helper();
-    std::printf("  NOT TESTED NUM-02 end-to-end: near-INT64_MAX DbNow for the real GameStore / Registry needs a DB clock seam that"
-                " does not exist (helper bounds above + every lease/ticket expiry site calls lease::AddMs: see RunAddMsSourceAudit)\n");
+    // NUM-02 coverage, three levels: (a) here: the lease::AddMs helper bounds (Num02Helper) and the source audit that
+    // every lease/ticket expiry site calls lease::AddMs (RunAddMsSourceAudit); (b) the backend expiry controls driven
+    // through the injected DB clock seam (persist::expiry::ScopedTestDbClock, synthetic near-INT64_MAX clock):
+    // expiry_overflow_tests (SQLite) and pg_expiry_overflow_tests (PostgreSQL); (c) a real wall-clock near-INT64_MAX
+    // end-to-end run: not tested.
+    std::printf("  NUM-02 coverage: (a) lease::AddMs helper + source audit tested here (Num02Helper, RunAddMsSourceAudit);"
+                " (b) backend expiry controls via the injected DB clock seam (ScopedTestDbClock, synthetic near-INT64_MAX):"
+                " see expiry_overflow_tests / pg_expiry_overflow_tests\n");
+    std::printf("  NOT TESTED NUM-02 (c) end-to-end with a real wall-clock DbNow near INT64_MAX (synthetic clock only, see (b))\n");
     Num03(h);
     DdlMore(h);
     MigrationCases(h);
