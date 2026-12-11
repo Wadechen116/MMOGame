@@ -20,7 +20,7 @@ using namespace mmo::store;
 static int g_fail = 0, g_pass = 0;
 #define CHECK(c) do { if (c) ++g_pass; else { ++g_fail; std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
-#include "party_authority_v15_cases.h"
+#include "party_authority_v15_acceptance_cases.h"
 #include "sqlite3.h"
 
 static int64_t Scalar(sqlite3* h, const std::string& sql)
@@ -43,9 +43,15 @@ static void Clean(const std::string& path) { for (const char* s : {"", "-wal", "
 static int64_t g_faultHits = 0;  // non-transactional: survives the rollback of the faulted op
 
 struct World {
+    std::string path;
     std::unique_ptr<persist::Database> db;  // the store's connection; also used for the fixture SQL
     std::unique_ptr<PartyAuthorityStore> s;
+    std::unique_ptr<persist::SqliteGameStore> game;  // the real GameStore on the same file (own connection)
+    std::unique_ptr<persist::Database> regDb;        // the real Registry's connection
+    std::unique_ptr<RegistryStore> reg;
 };
+static std::string Dump(sqlite3* h, const std::string& table);
+static std::string ReadFile(const std::string& p);
 
 static void RunCases(const std::string& dir)
 {
@@ -53,6 +59,7 @@ static void RunCases(const std::string& dir)
     std::vector<std::unique_ptr<World>> worlds;
     std::vector<std::string> paths;
     sqlite3* h = nullptr;
+    World* cur = nullptr;
     pa15::Hooks hk;
     hk.fresh = [&]() -> IPartyAuthorityV15* {
         if (worlds.size() >= 8) {  // keep the newest worlds only (no test holds more than 2 at once)
@@ -64,6 +71,7 @@ static void RunCases(const std::string& dir)
         auto db = persist::Database::Open(path);
         if (!db.ok()) { std::printf("FAIL: open\n"); std::abort(); }
         auto w = std::make_unique<World>();
+        w->path = path;
         w->db = std::move(db.value());
         CHECK(w->db->SchemaVersion() == 15);
         h = w->db->Handle();
@@ -73,11 +81,64 @@ static void RunCases(const std::string& dir)
         CHECK(Exec(h, "INSERT INTO accounts(id, username, password_hash) VALUES(1, 'v15', 'x')"));
         w->s = std::make_unique<PartyAuthorityStore>(*w->db, partyauth::Config{});
         worlds.push_back(std::move(w));
+        cur = worlds.back().get();
         return worlds.back()->s.get();
     };
     hk.select = [&](IPartyAuthorityV15* st) {
-        for (auto& w : worlds) if (static_cast<IPartyAuthorityV15*>(w->s.get()) == st) h = w->db->Handle();
+        for (auto& w : worlds) if (static_cast<IPartyAuthorityV15*>(w->s.get()) == st) { h = w->db->Handle(); cur = w.get(); }
     };
+    hk.game = [&]() -> persist::IGameStore* {
+        if (!cur) return nullptr;
+        if (!cur->game) {
+            auto g = persist::SqliteGameStore::Open(cur->path, 1000);
+            if (!g.ok()) { std::printf("FAIL: game store open\n"); return nullptr; }
+            cur->game = std::move(g.value());
+        }
+        return cur->game.get();
+    };
+    hk.registry = [&]() -> registry::RegistryEngine* {
+        if (!cur) return nullptr;
+        if (!cur->reg) {
+            auto d = persist::Database::Open(cur->path);
+            if (!d.ok()) return nullptr;
+            cur->regDb = std::move(d.value());
+            cur->reg = std::make_unique<RegistryStore>(*cur->regDb);
+        }
+        return cur->reg.get();
+    };
+    hk.nowSql = "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)";
+    hk.dump = [&](const std::string& t) { return Dump(h, t); };
+    // migration worlds: an own file per call; the fixture connection is the Database at that version
+    hk.freshAt = [&](int version) {
+        if (worlds.size() >= 8) worlds.erase(worlds.begin());
+        const std::string path = dir + "/party_authority_v15_" + std::to_string(paths.size()) + ".db";
+        paths.push_back(path);
+        Clean(path);
+        auto db = persist::Database::OpenAtVersionForTest(path, version);
+        if (!db.ok()) return false;
+        auto w = std::make_unique<World>();
+        w->path = path;
+        w->db = std::move(db.value());
+        h = w->db->Handle();
+        worlds.push_back(std::move(w));
+        cur = worlds.back().get();
+        return true;
+    };
+    hk.openV15 = [&]() -> IPartyAuthorityV15* {
+        if (!cur) return nullptr;
+        cur->s.reset();
+        cur->db.reset();
+        auto db = persist::Database::Open(cur->path);
+        if (!db.ok()) return nullptr;
+        cur->db = std::move(db.value());
+        h = cur->db->Handle();
+        CHECK(sqlite3_create_function(h, "v15_hit", 0, SQLITE_UTF8, nullptr,
+                                      [](sqlite3_context* cx, int, sqlite3_value**) { ++g_faultHits; sqlite3_result_null(cx); },
+                                      nullptr, nullptr) == SQLITE_OK);
+        cur->s = std::make_unique<PartyAuthorityStore>(*cur->db, partyauth::Config{});
+        return cur->s.get();
+    };
+    hk.schemaVersion = [&]() -> int64_t { return Scalar(h, "PRAGMA user_version"); };
     hk.exec = [&](const std::string& sql) { return Exec(h, sql); };
     hk.scalar = [&](const std::string& sql) { return Scalar(h, sql); };
     hk.blobPrefix = "X'";
@@ -99,6 +160,7 @@ static void RunCases(const std::string& dir)
     };
     hk.faultHits = [] { return g_faultHits; };
     pa15::RunAll(hk, 1100);  // 3 seeds x 1100 = 3300 differential ops
+    pa15::RunAcceptance(hk);
     worlds.clear();
     for (const std::string& p : paths) Clean(p);
 }
@@ -255,7 +317,7 @@ static void RunRegistryRevokeSilentZero(const std::string& dir)
         sqlite3* h = db.value()->Handle();
         const std::string boot = mode == 2 ? "12" : "11";  // mode 2: the leases belong to another boot
         CHECK(Exec(h, "INSERT INTO accounts(id, username, password_hash) VALUES(1, 'r', 'x');"
-                      "INSERT INTO characters(id, account_id, name, class_id) VALUES(1, 1, 'r1', 0), (2, 1, 'r2', 0);"
+                      "INSERT INTO characters(id, account_id, name, class_id) VALUES(1, 1, 'r1', 0), (2, 1, 'r2', 0), (3, 1, 'r3', 0);"
                       "INSERT INTO registry_nodes(node_id, active_boot, registration_epoch, role) VALUES(1, 11, 1, 3);"
                       "INSERT INTO registry_node_policy(node_id, authorized_role, enabled) VALUES(1, 3, 1);"
                       "INSERT INTO world_regions(world_id, map_id, region_id, owner_node, owner_boot, epoch, lease_expires_ms)"
@@ -263,7 +325,9 @@ static void RunRegistryRevokeSilentZero(const std::string& dir)
                       "INSERT INTO region_ready_proof(world_id, map_id, region_id, owner_node, owner_boot, owner_epoch,"
                       " registration_epoch, replayed_through, expires_db_ms) VALUES(1, 1, 1, 1, 11, 1, 1, 0, 9000000000000);"
                       "INSERT INTO character_leases(character_id, owner_node, owner_boot, epoch, expires_db_ms, party_epoch,"
-                      " party_end_db_ms) VALUES(1, 1, " + boot + ", 5, 9000000000000, 5, 0), (2, 1, " + boot + ", 7, 9000000000000, 7, 0);"));
+                      " party_end_db_ms) VALUES(1, 1, " + boot + ", 5, 9000000000000, 5, 0), (2, 1, " + boot + ", 7, 9000000000000, 7, 0),"
+                      " (3, 1, 13, 9, 9000000000000, 9, 0);"));  // SQL-02: a third, NON-matching lease (other boot)
+        const std::string third = Dump(h, "character_leases WHERE character_id = 3");
         if (mode == 0)
             CHECK(Exec(h, "CREATE TRIGGER v15_skip_one BEFORE UPDATE ON character_leases WHEN OLD.character_id = 2"
                           " BEGIN SELECT RAISE(IGNORE); END"));
@@ -283,6 +347,9 @@ static void RunRegistryRevokeSilentZero(const std::string& dir)
             } else if (mode == 1) {
                 CHECK(r == WErr::Ok);
                 CHECK(Scalar(h, "SELECT COUNT(*) FROM character_leases WHERE expires_db_ms = 0 AND party_end_db_ms > 0") == 2);
+                CHECK(Scalar(h, "SELECT COUNT(*) FROM character_leases WHERE character_id IN (1, 2) AND expires_db_ms = 0"
+                                " AND party_end_db_ms > 0") == 2);
+                CHECK(Dump(h, "character_leases WHERE character_id = 3") == third);  // non-matching row untouched
             } else {
                 CHECK(r == WErr::Ok);  // empty matching set: success, the other boot's leases untouched
                 CHECK(Dump(h, "character_leases") == before[4]);
@@ -319,6 +386,138 @@ static void RunFutureVersionRefusal(const std::string& dir)
     sqlite3_close(h);
     Clean(path);
     if (refused && same) std::printf("  PASS sqlite future version 16 refused, unchanged\n");
+}
+
+// Hooks bound to one raw handle (scalar / exec / dump), for the oracle helpers of the acceptance header.
+static pa15::Hooks RawHooks(sqlite3*& h)
+{
+    pa15::Hooks k;
+    k.exec = [&h](const std::string& sql) { return Exec(h, sql); };
+    k.scalar = [&h](const std::string& sql) { return Scalar(h, sql); };
+    k.dump = [&h](const std::string& t) { return Dump(h, t); };
+    k.blobPrefix = "X'";
+    k.blobSuffix = "'";
+    return k;
+}
+
+// M01 (non-structural part on SQLite): fresh 0 and supported 13 -> Open -> 15, reopened twice; no party rows appear,
+// a row written after the first open survives both reopens (no rerun / reset of the migration).
+static void RunM01(const std::string& dir)
+{
+    pa15::Case("M01 (sqlite, non-structural)", "fresh 0 and 13 -> 15, reopen twice: no rows invented, no rerun/reset", [&] {
+        for (int v : { 0, 13 }) {
+            const std::string path = dir + "/v15_m01.db";
+            Clean(path);
+            { auto db = persist::Database::OpenAtVersionForTest(path, v); CHECK(db.ok() && db.value()->SchemaVersion() == v); }
+            for (int open = 0; open < 3; ++open) {
+                auto db = persist::Database::Open(path);
+                CHECK(db.ok() && db.value()->SchemaVersion() == 15);
+                if (!db.ok()) break;
+                sqlite3* h = db.value()->Handle();
+                for (const char* t : { "party_auth_parties", "party_auth_members", "party_auth_invites", "party_auth_sessions",
+                                       "party_auth_requests", "transfer_tickets", "character_leases" })
+                    CHECK(Scalar(h, std::string("SELECT COUNT(*) FROM ") + t) == 0);
+                CHECK(Scalar(h, "SELECT next_party_id + next_invite_id + next_epoch FROM party_auth_counters") == 3);
+                if (open == 0)
+                    CHECK(Exec(h, "INSERT INTO party_auth_presence(character_id, state, node, boot, lease_epoch, session_gen,"
+                                  " presence_seq, offline_since_db_ms, logout_intent) VALUES(9, 0, 0, 0, 0, 1, 1, 0, 0)"));
+                CHECK(Scalar(h, "SELECT COUNT(*) FROM party_auth_presence") == 1);
+            }
+            Clean(path);
+        }
+    });
+}
+
+// M16: late migration failure on the SAME owned handle (Database::Migrate) with an authorizer fault: (1) after the
+// presence copy (the pending_election UPDATE is denied), (2) after the ticket copy (the last ticket index is denied).
+// The helper refuses, version stays 14, every old table and row is intact, no half-built table remains; then the
+// fault is removed and the retry migrates once; a reopen keeps 15 and M.
+static int g_denyPoint = 0;
+static int DenyAt(void*, int action, const char* a1, const char* a2, const char*, const char*)
+{
+    if (g_denyPoint == 1 && action == SQLITE_UPDATE && a1 && a2 && std::string(a1) == "party_auth_parties" && std::string(a2) == "pending_election")
+        return SQLITE_DENY;
+    if (g_denyPoint == 2 && action == SQLITE_CREATE_INDEX && a1 && std::string(a1) == "ix_transfer_tickets_character") return SQLITE_DENY;
+    return SQLITE_OK;
+}
+// The fault is installed on every NEW connection (sqlite3_auto_extension), so the PUBLIC Database::Open runs the
+// migration under it; it is removed again before the retry.
+static int AutoDeny(sqlite3* db, const char**, const struct sqlite3_api_routines*)
+{
+    sqlite3_set_authorizer(db, DenyAt, nullptr);
+    return SQLITE_OK;
+}
+static void RunM16(const std::string& dir)
+{
+    const char* what[3] = { "", "after the presence copy", "after the ticket copy" };
+    for (int pt = 1; pt <= 2; ++pt) {
+        pa15::Case("M16 (sqlite)", std::string("late failure ") + what[pt] + ": public Open refused, v14 intact; retry migrates once; reopen keeps 15", [&] {
+            const std::string path = dir + "/v15_m16.db";
+            Clean(path);
+            {
+                auto db = persist::Database::OpenAtVersionForTest(path, 14);
+                CHECK(db.ok());
+                if (!db.ok()) return;
+                sqlite3* h = db.value()->Handle();
+                pa15::Hooks k = RawHooks(h);
+                CHECK(Exec(h, pa15::V14RichSql(k)));
+            }
+            sqlite3* h = nullptr;
+            CHECK(sqlite3_open(path.c_str(), &h) == SQLITE_OK);
+            std::vector<std::string> before;
+            for (const char* t : pa15::kPaTables) before.push_back(Dump(h, t));
+            const std::string schema0 = Dump(h, "sqlite_master");
+            sqlite3_close(h);
+            g_denyPoint = pt;
+            CHECK(sqlite3_auto_extension(reinterpret_cast<void (*)(void)>(AutoDeny)) == SQLITE_OK);
+            { auto db = persist::Database::Open(path); CHECK(!db.ok()); }
+            sqlite3_cancel_auto_extension(reinterpret_cast<void (*)(void)>(AutoDeny));
+            g_denyPoint = 0;
+            h = nullptr;
+            CHECK(sqlite3_open(path.c_str(), &h) == SQLITE_OK);
+            CHECK(Scalar(h, "PRAGMA user_version") == 14);
+            bool same = true;
+            for (std::size_t i = 0; i < before.size(); ++i) same = same && Dump(h, pa15::kPaTables[i]) == before[i];
+            CHECK(same);
+            CHECK(Dump(h, "sqlite_master") == schema0);  // no half-renamed table, no stranded column or index
+            sqlite3_close(h);
+            int64_t M = 0;
+            {
+                auto db = persist::Database::Open(path);  // fault removed: migrates once
+                CHECK(db.ok() && db.value()->SchemaVersion() == 15);
+                if (!db.ok()) return;
+                sqlite3* hh = db.value()->Handle();
+                pa15::Hooks k = RawHooks(hh);
+                M = pa15::CheckMigratedPopulated(k.scalar);
+                pa15::CheckMigratedRich(k, M);
+            }
+            {
+                auto re = persist::Database::Open(path);
+                CHECK(re.ok() && re.value()->SchemaVersion() == 15);
+                if (re.ok())
+                    CHECK(Scalar(re.value()->Handle(), "SELECT MIN(offline_since_db_ms) = " + std::to_string(M) +
+                                                       " AND MAX(offline_since_db_ms) = " + std::to_string(M) +
+                                                       " FROM party_auth_presence WHERE state = 3") == 1);
+            }
+            Clean(path);
+        });
+    }
+}
+
+// NUM-02 source audit: every lease / ticket expiry of the real GameStore writers goes through lease::AddMs (checked,
+// no signed overflow); no unchecked "now +" remains in either GameStore backend.
+static void RunAddMsSourceAudit()
+{
+    pa15::Case("NUM-02 (source audit)", "GameStore lease/ticket/claim/finalize_by expiries use lease::AddMs on both backends", [&] {
+        const std::string root = MMO_SOURCE_ROOT;
+        for (const char* f : { "/Server/Persistence/SqliteGameStore.cpp", "/Server/Persistence/PgGameStore.cpp" }) {
+            const std::string src = ReadFile(root + f);
+            std::size_t n = 0;
+            for (std::size_t p = src.find("AddMs("); p != std::string::npos; p = src.find("AddMs(", p + 1)) ++n;
+            std::printf("  %s: %zu AddMs call sites, unchecked 'now +' %s\n", f, n, src.find("now +") == std::string::npos ? "none" : "PRESENT");
+            CHECK(n >= 5 && src.find("now +") == std::string::npos && src.find("now+") == std::string::npos);
+        }
+    });
 }
 
 static std::string ReadFile(const std::string& p)
@@ -398,9 +597,13 @@ int main(int argc, char** argv)
     RunStaticLockOrder();
     RunCases(dir);
     RunLeaseBounds(dir);
-    RunRegistryRevokeSilentZero(dir);
+    pa15::Case("SQL-02 (sqlite)", "registry RevokeBoot: selective 2->1 skip -> Io + full rollback; no fault -> exactly the 2 matching"
+               " rows; third non-matching row untouched; empty set -> Ok", [&] { RunRegistryRevokeSilentZero(dir); });
     RunMigration(dir);
     RunFutureVersionRefusal(dir);
+    RunM01(dir);
+    RunM16(dir);
+    RunAddMsSourceAudit();
     std::printf("party_authority_v15_store_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

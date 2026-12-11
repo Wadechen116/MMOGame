@@ -8,7 +8,7 @@
 // (40P01) or a lock timeout (55P03) aborts one transaction: its store returns Io / Error::Io. Pass = no Io on either
 // side in every iteration, I-LEAD and the presence CHECK invariants hold, and the server's deadlock counter for the
 // test database (pg_stat_database.deadlocks; database-wide, the DB is shared) is reported.
-#include "party_authority_v15_cases.h"
+#include "party_authority_v15_acceptance_cases.h"
 #include "PgGameStore.h"
 #include "PgRegistryStore.h"
 
@@ -106,7 +106,26 @@ struct Env15 {
     std::string base, info[2];
     std::unique_ptr<pg::Conn> fx[2];
     std::unique_ptr<PgPartyAuthorityStore> st[2];
+    std::unique_ptr<PgGameStore> gs[2];
+    std::unique_ptr<PgRegistryStore> rs[2];
     int slot = 0, cur = 0;
+    // the current migration world (Hooks::freshAt): own schema <schema>_pa15m<N>, dropped when replaced / at the end
+    pg::Conn* admin = nullptr;
+    std::string schema, mInfo, mSchema;
+    int migN = 0;
+    bool mig = false;
+    std::unique_ptr<pg::Conn> mfx;
+    std::unique_ptr<PgPartyAuthorityStore> mst;
+    std::unique_ptr<PgGameStore> mgs;
+    std::unique_ptr<PgRegistryStore> mrs;
+    pg::Conn& Fx() { return mig ? *mfx : *fx[cur]; }
+    void DropMig()
+    {
+        mrs.reset(); mgs.reset(); mst.reset(); mfx.reset();
+        if (!mSchema.empty() && admin) admin->Run("DROP SCHEMA IF EXISTS " + mSchema + " CASCADE");
+        mSchema.clear();
+        mig = false;
+    }
 };
 
 inline bool Reset(pg::Conn& c)
@@ -125,6 +144,9 @@ inline Hooks MakeHooks(Env15& e)
         const int k = e.slot;
         e.slot ^= 1;  // alternate between two schemas: at most two worlds are alive at once (the G1 pairs)
         e.cur = k;
+        e.mig = false;
+        e.gs[k].reset();
+        e.rs[k].reset();
         CHECK(Reset(*e.fx[k]));
         std::string err;
         e.st[k] = PgPartyAuthorityStore::Open(e.info[k], err);
@@ -132,16 +154,59 @@ inline Hooks MakeHooks(Env15& e)
         return e.st[k].get();
     };
     hk.select = [&e](IPartyAuthorityV15* s) {
-        for (int k = 0; k < 2; ++k) if (e.st[k] && static_cast<IPartyAuthorityV15*>(e.st[k].get()) == s) e.cur = k;
+        if (e.mst && static_cast<IPartyAuthorityV15*>(e.mst.get()) == s) { e.mig = true; return; }
+        for (int k = 0; k < 2; ++k) if (e.st[k] && static_cast<IPartyAuthorityV15*>(e.st[k].get()) == s) { e.cur = k; e.mig = false; }
     };
     hk.exec = [&e](const std::string& sql) {
-        const bool ok = e.fx[e.cur]->Run(sql);
-        if (!ok && sql.find("v15") == std::string::npos) std::printf("  sql error: %s\n", e.fx[e.cur]->LastError().c_str());
+        const bool ok = e.Fx().Run(sql);
+        if (!ok && sql.find("v15") == std::string::npos) std::printf("  sql error: %s\n", e.Fx().LastError().c_str());
         return ok;
     };
     hk.scalar = [&e](const std::string& sql) -> int64_t {
-        auto r = e.fx[e.cur]->Exec(sql);
+        auto r = e.Fx().Exec(sql);
         return r.Ok() && r.Rows() == 1 && !r.IsNull(0, 0) ? r.I(0, 0) : INT64_MIN;
+    };
+    hk.game = [&e]() -> mmo::persist::IGameStore* {
+        std::string err;
+        std::unique_ptr<PgGameStore>& g = e.mig ? e.mgs : e.gs[e.cur];
+        if (!g) g = PgGameStore::Open(e.mig ? e.mInfo : e.info[e.cur], 1000, err);
+        return g.get();
+    };
+    hk.registry = [&e]() -> mmo::store::registry::RegistryEngine* {
+        std::string err;
+        std::unique_ptr<PgRegistryStore>& r = e.mig ? e.mrs : e.rs[e.cur];
+        if (!r) r = PgRegistryStore::Open(e.mig ? e.mInfo : e.info[e.cur], err);
+        return r.get();
+    };
+    hk.nowSql = "SELECT (extract(epoch from clock_timestamp()) * 1000)::bigint";
+    hk.dump = [&e](const std::string& t) {
+        auto r = e.Fx().Exec("SELECT t::text FROM " + t + " t ORDER BY 1");
+        if (!r.Ok()) return std::string("ERR");
+        std::string out;
+        for (int i = 0; i < r.Rows(); ++i) out += r.Text(i, 0) + "\n";
+        return out;
+    };
+    hk.freshAt = [&e](int version) {
+        e.DropMig();
+        e.mSchema = e.schema + "_pa15m" + std::to_string(e.migN++);
+        if (!e.admin->Run("CREATE SCHEMA " + e.mSchema)) return false;
+        e.mInfo = e.base + " options='-csearch_path=" + e.mSchema + " -clock_timeout=5000'";
+        std::string err;
+        e.mfx = pg::Conn::Open(e.mInfo, err);
+        if (!e.mfx) return false;
+        e.mig = true;
+        return version == 0 || mmo::store::ApplyPgSchemaUpTo(*e.mfx, version, err);
+    };
+    hk.openV15 = [&e]() -> IPartyAuthorityV15* {
+        std::string err;
+        e.mst = PgPartyAuthorityStore::Open(e.mInfo, err);
+        if (!e.mst) std::printf("  pg openV15: %s\n", err.c_str());
+        e.mig = true;
+        return e.mst.get();
+    };
+    hk.schemaVersion = [&e]() -> int64_t {
+        auto r = e.Fx().Exec("SELECT version FROM mmo_schema_version");
+        return r.Ok() && r.Rows() == 1 ? r.I(0, 0) : -1;
     };
     hk.blobPrefix = "'\\x";
     hk.blobSuffix = "'::bytea";
@@ -280,7 +345,10 @@ inline void Concurrency(Env15& e, Hooks& hk, int kIter)
 // counts iterations where the party backend was seen in pg_stat_activity with wait_event_type 'Lock' AND
 // pg_blocking_pids(party) containing the guild backend; `deadlocks` / `timeouts` count iterations where either
 // worker's own failed statement carried SQLSTATE 40P01 / 55P03. Returns {iterations with any Io, iterations}.
-inline std::pair<int, int> K2(Env15& e, int iterations, bool exclusive, int64_t& deadlocks, int& waits, int* timeouts = nullptr)
+// mode 0: party ReleasePresenceAndLease(A); mode 1: party FinalizeTransferWithPresence(A) of a real issued + claimed
+// ticket; mode 2: party SweepExpiredBindings (A's candidate transaction; party clock past every lease).
+inline std::pair<int, int> K2(Env15& e, int iterations, bool exclusive, int64_t& deadlocks, int& waits, int* timeouts = nullptr,
+                              int mode = 0)
 {
     int io = 0, n = 0, to = 0;
     waits = 0;
@@ -320,6 +388,31 @@ inline std::pair<int, int> K2(Env15& e, int iterations, bool exclusive, int64_t&
         CHECK(gid.ok());
         if (!gid.ok()) return { -1, 0 };
         CHECK(game->AddGuildMember(gid.value(), 11, 10).ok());
+        const auto tid = mmo::store::detail::FixtureId(0x7301), tatt = mmo::store::detail::FixtureId(0x7401);
+        uint64_t claimEpoch = 0;
+        if (mode == 1) {  // real TransferIn (issue, lease released epoch+1) and real claim by the same node
+            auto rec = game->LoadCharacter(11);
+            CHECK(rec.ok());
+            if (!rec.ok()) return { -1, 0 };
+            mmo::persist::TransferTicketIssue t;
+            t.transferId = tid;
+            t.ticketHash.fill(0x33);
+            t.destination = { 7, rec.value().mapId == 2 ? 3u : 2u, 70 };
+            t.ttlMs = 600000;
+            mmo::persist::CharacterOp op;
+            op.opId = 0x16001 + uint64_t(it);
+            op.fingerprint = 0x16001;
+            game->ArmNextOp(op);
+            CHECK(game->IssueTransferTicket(rec.value(), mmo::persist::CharacterFence{ 11, node, la.value().epoch }, t).ok());
+            mmo::persist::TransferClaim cl;
+            cl.ticketHash = t.ticketHash;
+            cl.clientAttempt = tatt;
+            cl.destination = t.destination;
+            auto cr2 = game->ClaimTransferTicket(cl, node, 60000);
+            CHECK(cr2.ok());
+            if (!cr2.ok()) return { -1, 0 };
+            claimEpoch = cr2.value().lease.epoch;
+        }
         CHECK(c.Run("CREATE OR REPLACE FUNCTION v15_k2_sleep() RETURNS trigger LANGUAGE plpgsql AS"
                     " $$BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END$$") &&
               c.Run("CREATE TRIGGER v15_k2_sleep BEFORE UPDATE ON guild_members FOR EACH ROW EXECUTE FUNCTION v15_k2_sleep()"));
@@ -363,8 +456,30 @@ inline std::pair<int, int> K2(Env15& e, int iterations, bool exclusive, int64_t&
                 if (!partyWaited) std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
         });
-        auto rel = pa->ReleasePresenceAndLease(aa, ReleaseMode::Offline);
-        const std::string partyMsg = rel.status != mmo::store::StoreStatus::Ok ? pa->Connection().LastFailure() : std::string();
+        mmo::store::PaResult<mmo::core::partyauth::Outcome> rel;
+        bool partyOk = false;
+        if (mode == 0) {
+            rel = pa->ReleasePresenceAndLease(aa, ReleaseMode::Offline);
+            partyOk = rel.status == mmo::store::StoreStatus::Ok && rel.value.result == Result::Ok;
+        } else if (mode == 1) {
+            auto fr = pa->FinalizeTransferWithPresence(P, tid, tatt, TransferFence{ 11, P, claimEpoch }, 2);
+            rel.status = fr.status;
+            rel.value.result = fr.value.result;
+            partyOk = fr.status == mmo::store::StoreStatus::Ok && fr.value.result == Result::Ok;
+        } else {
+            const int64_t farNow = [&] { auto q = c.Exec("SELECT (extract(epoch from clock_timestamp()) * 1000)::bigint + 100000000"); return q.I(0, 0); }();
+            pa->SetClockForTestsV15([farNow] { return farNow; });
+            auto sw = pa->SweepExpiredBindings(P, 64);
+            rel.status = sw.status;
+            rel.value.result = sw.value.result;
+            // every candidate transaction committed (a failed one is only counted as skipped)
+            partyOk = sw.status == mmo::store::StoreStatus::Ok && sw.value.examined >= 1 && sw.value.skipped == 0 && sw.value.integrity == 0;
+            if (!partyOk && it < 2)
+                std::printf("  K2 sweep report: examined %u marked %u left %u tomb %u skipped %u integrity %u exhausted %u\n", sw.value.examined,
+                            sw.value.markedOffline, sw.value.left, sw.value.tombstoned, sw.value.skipped, sw.value.integrity, sw.value.exhausted);
+            if (sw.status == mmo::store::StoreStatus::Ok && !partyOk) rel.status = mmo::store::StoreStatus::Io;
+        }
+        const std::string partyMsg = !partyOk || mode == 2 ? pa->Connection().LastFailure() : std::string();
         obsT.join();
         if (partyWaited) ++waits;
         tg.join();
@@ -379,7 +494,7 @@ inline std::pair<int, int> K2(Env15& e, int iterations, bool exclusive, int64_t&
                             int(rel.status), int(rel.value.result), partyMsg.c_str(), guildErr,
                             guildIo ? "guild failed" : "guild ok", guildMsg.c_str());
         }
-        if (!exclusive && rel.status == mmo::store::StoreStatus::Ok) CHECK(ILeadAll(*pa));
+        if (!exclusive && rel.status == mmo::store::StoreStatus::Ok) { CHECK(partyOk); CHECK(ILeadAll(*pa)); }
     }
     if (timeouts) *timeouts = to;
     return { io, n };
@@ -425,7 +540,7 @@ inline void RegistryRevokeSilentZero(Env15& e)
     for (int mode = 0; mode < 3; ++mode) {
         CHECK(Reset(c));
         const std::string boot = mode == 2 ? "12" : "11";
-        CHECK(c.Run("INSERT INTO characters(id, account_id, name, class_id) VALUES(1, 1, 'r1', 0), (2, 1, 'r2', 0);"
+        CHECK(c.Run("INSERT INTO characters(id, account_id, name, class_id) VALUES(1, 1, 'r1', 0), (2, 1, 'r2', 0), (3, 1, 'r3', 0);"
                     "INSERT INTO registry_nodes(node_id, active_boot, registration_epoch, role) VALUES(1, 11, 1, 3);"
                     "INSERT INTO registry_node_policy(node_id, authorized_role, enabled) VALUES(1, 3, TRUE);"
                     "INSERT INTO world_regions(world_id, map_id, region_id, owner_node, owner_boot, epoch, lease_expires_ms)"
@@ -433,7 +548,10 @@ inline void RegistryRevokeSilentZero(Env15& e)
                     "INSERT INTO region_ready_proof(world_id, map_id, region_id, owner_node, owner_boot, owner_epoch,"
                     " registration_epoch, replayed_through, expires_db_ms) VALUES(1, 1, 1, 1, 11, 1, 1, 0, 9000000000000);"
                     "INSERT INTO character_leases(character_id, owner_node, owner_boot, epoch, expires_db_ms, party_epoch,"
-                    " party_end_db_ms) VALUES(1, 1, " + boot + ", 5, 9000000000000, 5, 0), (2, 1, " + boot + ", 7, 9000000000000, 7, 0)"));
+                    " party_end_db_ms) VALUES(1, 1, " + boot + ", 5, 9000000000000, 5, 0), (2, 1, " + boot + ", 7, 9000000000000, 7, 0),"
+                    " (3, 1, 13, 9, 9000000000000, 9, 0)"));  // SQL-02: a third, NON-matching lease (other boot)
+        auto third = [&] { auto q = c.Exec("SELECT l::text FROM character_leases l WHERE character_id = 3"); return q.Ok() && q.Rows() == 1 ? q.Text(0, 0) : std::string("ERR"); };
+        const std::string third0 = third();
         if (mode == 0)
             CHECK(c.Run("CREATE OR REPLACE FUNCTION v15_skip_fn() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NULL; END$$") &&
                   c.Run("CREATE TRIGGER v15_skip_one BEFORE UPDATE ON character_leases FOR EACH ROW"
@@ -455,8 +573,9 @@ inline void RegistryRevokeSilentZero(Env15& e)
             CHECK(c.Run("DROP TRIGGER v15_skip_one ON character_leases"));
         } else if (mode == 1) {
             CHECK(r == WErr::Ok);
-            auto q = c.Exec("SELECT COUNT(*) FROM character_leases WHERE expires_db_ms = 0 AND party_end_db_ms > 0");
+            auto q = c.Exec("SELECT COUNT(*) FROM character_leases WHERE character_id IN (1, 2) AND expires_db_ms = 0 AND party_end_db_ms > 0");
             CHECK(q.Ok() && q.I(0, 0) == 2);
+            CHECK(third() == third0);  // the non-matching row is untouched
         } else {
             CHECK(r == WErr::Ok);
             CHECK(Dump(c, "character_leases") == before[4]);
@@ -558,10 +677,627 @@ inline void FutureVersion(const std::string& base, pg::Conn& admin, const std::s
     admin.Run("DROP SCHEMA " + schema + " CASCADE");
 }
 
+// ================================================================== acceptance concurrency (PG-C01..PG-C08)
+// Harness rules: every backend PID is read before any second thread touches a connection (one connection, one
+// thread); a wait counts only as OWN-PID evidence (pg_stat_activity.wait_event_type = 'Lock' AND the expected
+// holder's PID in pg_blocking_pids(waiter)); a worker failure is diagnosed with that worker's pg::Conn::LastFailure
+// SQLSTATE; a barrier that is not reached, or a wait that is not observed, fails the case.
+inline bool WaitsOn(pg::Conn& obs, int64_t pid, int64_t holder, int ms = 4000)
+{
+    for (int t = 0; t < ms; t += 5) {
+        auto r = obs.Exec("SELECT wait_event_type = 'Lock' AND $2 = ANY(pg_blocking_pids(pid)) FROM pg_stat_activity WHERE pid = $1",
+                          { pg::Param::I(pid), pg::Param::I(holder) });
+        if (r.Ok() && r.Rows() == 1 && r.Text(0, 0) == "t") return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+}
+struct RaceR { bool barrier = false, waited = false; };
+// Party first: `first` runs on store A (this thread); at A's pre-final check (all of A's locks held) `second` starts
+// on its own thread and must be observed blocked by A's PID; then A continues.
+template <class F1, class F2>
+RaceR PartyFirst(IPartyAuthorityV15& A, int64_t aPid, F1&& first, F2&& second, int64_t bPid, pg::Conn& obs)
+{
+    std::atomic<bool> inA{ false }, started{ false };
+    RaceR r;
+    A.SetPreFinalCheckHookForTests([&] {
+        if (inA.exchange(true)) return;
+        while (!started) std::this_thread::yield();
+        r.waited = WaitsOn(obs, bPid, aPid);
+    });
+    std::thread tb([&] {
+        while (!inA) std::this_thread::yield();
+        started = true;
+        second();
+    });
+    first();
+    r.barrier = inA.exchange(true);
+    tb.join();
+    A.SetPreFinalCheckHookForTests({});
+    return r;
+}
+// Other path first: an own-schema BEFORE INSERT OR UPDATE trigger on `table` gates the REAL competing transaction
+// (registry / game store) on an advisory lock held by `obs`, i.e. after its earlier row locks; `first` runs on its
+// thread and must be observed waiting on obs's PID (barrier); then the party op `second` starts on another thread
+// and must be observed waiting on first's PID; then the gate opens.
+template <class F1, class F2>
+RaceR GateFirst(pg::Conn& fx, pg::Conn& obs, const std::string& table, F1&& first, int64_t firstPid, F2&& second, int64_t secondPid)
+{
+    RaceR r;
+    const int64_t K = 1515150151;
+    const int64_t obsPid = Pid(obs);
+    CHECK(fx.Run("CREATE OR REPLACE FUNCTION v15_gate() RETURNS trigger LANGUAGE plpgsql AS"
+                 " $$BEGIN PERFORM pg_advisory_xact_lock_shared(" + std::to_string(K) + "); RETURN NEW; END$$") &&
+          fx.Run("CREATE TRIGGER v15_gate BEFORE INSERT OR UPDATE ON " + table + " FOR EACH ROW EXECUTE FUNCTION v15_gate()"));
+    CHECK(obs.Run("SELECT pg_advisory_lock(" + std::to_string(K) + ")"));
+    std::thread t1([&] { first(); });
+    r.barrier = WaitsOn(obs, firstPid, obsPid);
+    std::thread t2;
+    if (r.barrier) {
+        t2 = std::thread([&] { second(); });
+        r.waited = WaitsOn(obs, secondPid, firstPid);
+    }
+    CHECK(obs.Run("SELECT pg_advisory_unlock(" + std::to_string(K) + ")"));
+    t1.join();
+    if (t2.joinable()) t2.join();
+    else second();  // barrier failed: still run it so the iteration ends (the case fails on r.barrier)
+    CHECK(fx.Run("DROP TRIGGER v15_gate ON " + table));
+    return r;
+}
+
+// One concurrency iteration world: the Pair (model + store `cur` on slot k) plus a second party store, the real
+// registry and game store and an observer, each on its own connection, PIDs read up front.
+struct CW {
+    Pair p;
+    Env15& e;
+    int k;
+    PgPartyAuthorityStore* cur = nullptr;
+    std::unique_ptr<PgPartyAuthorityStore> other;
+    std::unique_ptr<PgRegistryStore> reg;
+    std::unique_ptr<PgGameStore> game;
+    std::unique_ptr<pg::Conn> obs;
+    Ent ent2;
+    std::mt19937_64 r2{ 7 };
+    int64_t pidCur = 0, pidOther = 0, pidReg = 0, pidGame = 0;
+    bool ok = false;
+    CW(Hooks& hk, Env15& env, uint64_t seed) : p(hk, seed), e(env), k(env.cur)
+    {
+        cur = e.st[k].get();
+        std::string err;
+        other = PgPartyAuthorityStore::Open(e.info[k], err);
+        reg = PgRegistryStore::Open(e.info[k], err);
+        game = PgGameStore::Open(e.info[k], 1000, err);
+        obs = pg::Conn::Open(e.info[k], err);
+        if (!other || !reg || !game || !obs) { CHECK(!"open concurrency stores"); return; }
+        other->SetClockForTestsV15([this] { return p.mc.now; });
+        ent2.rng = &r2;
+        other->SetElectionEntropy(&ent2);
+        pidCur = Pid(cur->Connection());
+        pidOther = Pid(other->Connection());
+        pidReg = Pid(reg->Connection());
+        pidGame = Pid(game->Connection());
+        ok = pidCur && pidOther && pidReg && pidGame;
+    }
+    pg::Conn& fx() { return *e.fx[k]; }
+    int64_t Q(const std::string& sql) { auto r = fx().Exec(sql); return r.Ok() && r.Rows() == 1 && !r.IsNull(0, 0) ? r.I(0, 0) : INT64_MIN; }
+    int64_t Receipts() { return Q("SELECT COUNT(*) FROM party_auth_requests"); }
+    State Snap() { State s; CHECK(other->SnapshotV15ForTest(s)); return s; }
+    void Diag(const char* what, bool okA, bool okB)
+    {
+        if (!okA) std::printf("  %s: cur [%s]\n", what, cur->Connection().LastFailure().c_str());
+        if (!okB) std::printf("  %s: other [%s] reg [%s] game [%s]\n", what, other->Connection().LastFailure().c_str(),
+                              reg->Connection().LastFailure().c_str(), game->Connection().LastFailure().c_str());
+    }
+};
+inline bool StOk(mmo::store::StoreStatus s) { return s == mmo::store::StoreStatus::Ok; }
+inline void ReportRace(const char* what, int it, const RaceR& r)
+{
+    if (!r.barrier || !r.waited) std::printf("  %s iteration %d: barrier %d, own-PID wait observed %d\n", what, it, int(r.barrier), int(r.waited));
+    CHECK(r.barrier && r.waited);
+}
+
+// PG-C01: current authorization vs Registry SetPolicy(disable) -> RevokeBoot. (a) the mutation holds L1..L6 at its
+// pre-final check, the registry waits, the mutation commits (already authorized); a replay afterwards is refused.
+// (b) the registry holds node A (gated after its node lock), the replay of a committed receipt waits and is then
+// refused PeerUnauthorized before replay; a fresh mutation too; no receipt / state change.
+inline void PgC01(Hooks& hk, Env15& e, int iters)
+{
+    for (int order = 0; order < 2; ++order) {
+        Case("PG-C01", order == 0 ? "(a) mutation first, Registry SetPolicy(disable) observed waiting; commits authorized, replay later refused"
+                                  : "(b) Registry first (gated after its node lock), receipt replay observed waiting; PeerUnauthorized, no receipt",
+             [&] {
+                 for (int it = 0; it < iters; ++it) {
+                     CW w(hk, e, 200 + uint64_t(it));
+                     if (!w.ok) return;
+                     Pair& p = w.p;
+                     CHECK(p.Login(1, A) && p.Login(2, A) && p.Login(3, B));
+                     p.MakeParty({ 1, 2, 3 });
+                     const uint64_t g = p.G(1);
+                     WErr rw = WErr::Io;
+                     if (order == 0) {
+                         auto au = p.Au(1);
+                         mmo::store::PaResult<Outcome> kr;
+                         RaceR r = PartyFirst(*w.cur, w.pidCur, [&] { kr = w.cur->Kick(au, g, 3); },
+                                              [&] { rw = w.reg->SetPolicy(A.node, mmo::services::ControlRole::Map, false); }, w.pidReg, *w.obs);
+                         ReportRace("PG-C01a", it, r);
+                         w.Diag("PG-C01a", StOk(kr.status), rw == WErr::Ok);
+                         CHECK(StOk(kr.status) && kr.value.result == Result::Ok && rw == WErr::Ok);
+                         auto rp = w.cur->Kick(au, g, 3);  // historical result under the revoked peer: refused
+                         CHECK(StOk(rp.status) && rp.value.result == kPeerUnauthorized && !rp.value.replayed);
+                     } else {
+                         // a committed, known receipt: the leader kicks 3 (model and DAL), then its exact replay races
+                         const MutationAuth replay = p.Au(1);
+                         p.Mut("PG-C01 receipt", [&] { return p.m.Kick(replay, g, 3); }, [&] { return p.d->Kick(replay, g, 3); });
+                         const uint64_t g1 = p.G(1);
+                         const int64_t r0 = w.Receipts();
+                         mmo::store::PaResult<Outcome> ir;
+                         RaceR r = GateFirst(w.fx(), *w.obs, "registry_node_policy",
+                                             [&] { rw = w.reg->SetPolicy(A.node, mmo::services::ControlRole::Map, false); }, w.pidReg,
+                                             [&] { ir = w.cur->Kick(replay, g, 3); }, w.pidCur);
+                         ReportRace("PG-C01b", it, r);
+                         w.Diag("PG-C01b", StOk(ir.status), rw == WErr::Ok);
+                         CHECK(rw == WErr::Ok && StOk(ir.status) && ir.value.result == kPeerUnauthorized && !ir.value.replayed);
+                         auto fresh = w.cur->Leave(p.Au(1), g1);
+                         CHECK(StOk(fresh.status) && fresh.value.result == kPeerUnauthorized);
+                         CHECK(w.Receipts() == r0);
+                         State st = w.Snap();
+                         CHECK(st.memberOf.count(3) == 0 && st.memberOf.count(1) == 1 && st.parties.begin()->second.party.generation == g1);
+                     }
+                     CHECK(w.Q("SELECT COUNT(*) FROM character_leases WHERE owner_node = 1 AND expires_db_ms = 0 AND party_end_db_ms > 0") == 2);
+                 }
+             });
+    }
+}
+
+// PG-C02: mutation vs the real takeover (PgGameStore Acquire of 2's lease by node 5; the fixture leases are already
+// expired for the DB clock, live for the party clock). (a) the Leave holds its locks, Acquire waits; the Leave
+// commits; afterwards the old binding cannot replay (LeaseNotOwner). (b) Acquire holds its row locks (gated at its
+// lease UPDATE), the Leave waits, then returns LeaseNotOwner; the replay of the committed Accept receipt also.
+inline void PgC02(Hooks& hk, Env15& e, int iters)
+{
+    for (int order = 0; order < 2; ++order) {
+        Case("PG-C02", order == 0 ? "(a) Leave first, real Acquire takeover observed waiting; Leave commits once, old binding cannot replay"
+                                  : "(b) real Acquire first (gated at its lease write), Leave observed waiting; LeaseNotOwner, no receipt",
+             [&] {
+                 for (int it = 0; it < iters; ++it) {
+                     CW w(hk, e, 300 + uint64_t(it));
+                     if (!w.ok) return;
+                     Pair& p = w.p;
+                     CHECK(p.Login(1, A) && p.Login(2, A));
+                     p.MakeParty({ 1, 2 });
+                     const uint64_t g = p.G(1), e0 = p.s[2].epoch;
+                     const MutationAuth acceptReplay = p.Au(2, true);
+                     const auto au = p.Au(2);
+                     mmo::store::PaResult<Outcome> lr;
+                     bool acq = false;
+                     uint64_t newEpoch = 0;
+                     auto acquire = [&] {
+                         auto r = w.game->AcquireCharacterLease(2, mmo::store::NodeIdentity{ 5, 55 }, 30000);
+                         acq = r.ok();
+                         if (r.ok()) newEpoch = r.value().epoch;
+                     };
+                     const int64_t r0 = w.Receipts();
+                     if (order == 0) {
+                         RaceR r = PartyFirst(*w.cur, w.pidCur, [&] { lr = w.cur->Leave(au, g); }, acquire, w.pidGame, *w.obs);
+                         ReportRace("PG-C02a", it, r);
+                         w.Diag("PG-C02a", StOk(lr.status), acq);
+                         CHECK(StOk(lr.status) && lr.value.result == Result::Ok && acq && newEpoch == e0 + 1);
+                         CHECK(w.Receipts() == r0 + 1);
+                         auto rp = w.cur->Leave(au, g);
+                         CHECK(StOk(rp.status) && rp.value.result == kLeaseNotOwner && !rp.value.replayed);
+                     } else {
+                         RaceR r = GateFirst(w.fx(), *w.obs, "character_leases", acquire, w.pidGame, [&] { lr = w.cur->Leave(au, g); }, w.pidCur);
+                         ReportRace("PG-C02b", it, r);
+                         w.Diag("PG-C02b", StOk(lr.status), acq);
+                         CHECK(acq && newEpoch == e0 + 1 && StOk(lr.status) && lr.value.result == kLeaseNotOwner);
+                         auto rp = w.cur->Accept(acceptReplay, 0, 1);
+                         CHECK(StOk(rp.status) && rp.value.result == kLeaseNotOwner && !rp.value.replayed);
+                         CHECK(w.Receipts() == r0);
+                         State st = w.Snap();
+                         CHECK(st.memberOf.count(2) == 1);
+                     }
+                     // takeover W1: the finalized binding's first end is the old expiry; new owner / epoch
+                     CHECK(w.Q("SELECT owner_node FROM character_leases WHERE character_id = 2") == 5 &&
+                           w.Q("SELECT epoch FROM character_leases WHERE character_id = 2") == int64_t(e0 + 1) &&
+                           w.Q("SELECT party_end_db_ms FROM character_leases WHERE character_id = 2") > 0);
+                 }
+             });
+    }
+}
+
+// PG-C03: election (leader 1 on A releases; candidates 2 on B, 3 on A; entropy draw 0 picks the first eligible)
+// vs Registry SetPolicy(B disable). (a) party first: the election linearizes first, its then-live winner 2 stands
+// (model-checked), the later revocation does not change it. (b) registry first: 2 is excluded, 3 wins.
+inline void PgC03(Hooks& hk, Env15& e, int iters)
+{
+    for (int order = 0; order < 2; ++order) {
+        Case("PG-C03", order == 0 ? "(a) election first, Registry observed waiting; winner on the node being disabled stands"
+                                  : "(b) Registry first (gated), release observed waiting; candidate on the revoked node excluded, other wins",
+             [&] {
+                 for (int it = 0; it < iters; ++it) {
+                     CW w(hk, e, 400 + uint64_t(it));
+                     if (!w.ok) return;
+                     Pair& p = w.p;
+                     CHECK(p.Login(1, A) && p.Login(2, B) && p.Login(3, A));
+                     p.MakeParty({ 1, 2, 3 });
+                     p.de.q = { 0 };
+                     p.me.q = { 0 };
+                     const auto au = p.Au(1);
+                     mmo::store::PaResult<Outcome> rr;
+                     WErr rw = WErr::Io;
+                     auto disable = [&] { rw = w.reg->SetPolicy(B.node, mmo::services::ControlRole::Map, false); };
+                     RaceR r = order == 0
+                                   ? PartyFirst(*w.cur, w.pidCur, [&] { rr = w.cur->ReleasePresenceAndLease(au, ReleaseMode::Offline); }, disable, w.pidReg, *w.obs)
+                                   : GateFirst(w.fx(), *w.obs, "registry_node_policy", disable, w.pidReg,
+                                               [&] { rr = w.cur->ReleasePresenceAndLease(au, ReleaseMode::Offline); }, w.pidCur);
+                     ReportRace(order == 0 ? "PG-C03a" : "PG-C03b", it, r);
+                     w.Diag("PG-C03", StOk(rr.status), rw == WErr::Ok);
+                     CHECK(StOk(rr.status) && rr.value.result == Result::Ok && rw == WErr::Ok);
+                     State st = w.Snap();
+                     CHECK(!st.parties.empty());
+                     if (st.parties.empty()) continue;
+                     const PartyRow& pr = st.parties.begin()->second;
+                     if (order == 0) {
+                         auto mr = p.m.ReleasePresenceAndLease(au, ReleaseMode::Offline);  // same entropy, registry unchanged
+                         CHECK(mr.value == rr.value);
+                         CHECK(!pr.pendingElection && pr.party.members.front().id == p.m.Leader(p.m.PartyOf(2)) && pr.party.members.front().id == 2);
+                     } else {
+                         CHECK(!pr.pendingElection && pr.party.members.front().id == 3);
+                     }
+                     CHECK(w.cur->LastAttemptsForTest() >= 1);
+                 }
+             });
+    }
+}
+
+// PG-C05: AuthorizeBoundDelivery vs Kick of the recipient. (a) Kick first (holds L6 FOR UPDATE at its pre-final
+// check), the delivery is observed waiting, then refused. (b) delivery first (holds L1..L6 SHARE at its FC), the Kick
+// is observed waiting; the delivery is Ok at its FC instant, then the Kick commits. Reads never write: the final
+// state equals the model after the Kick alone.
+inline void PgC05(Hooks& hk, Env15& e, int iters)
+{
+    for (int order = 0; order < 2; ++order) {
+        Case("PG-C05", order == 0 ? "(a) Kick first, delivery observed waiting at L6; old grant refused"
+                                  : "(b) delivery first (FC barrier), Kick observed waiting at L6; delivery Ok, then Kick; no writes by reads",
+             [&] {
+                 for (int it = 0; it < iters; ++it) {
+                     CW w(hk, e, 500 + uint64_t(it));
+                     if (!w.ok) return;
+                     Pair& p = w.p;
+                     CHECK(p.Login(1, A) && p.Login(2, A) && p.Login(3, B));
+                     p.MakeParty({ 1, 2, 3 });
+                     auto gr = w.cur->AuthorizeGrant(S, 2, 3);
+                     CHECK(StOk(gr.status) && gr.value.result == Result::Ok);
+                     const uint64_t g = p.G(1);
+                     const auto au = p.Au(1);
+                     mmo::store::PaResult<Outcome> kr;
+                     mmo::store::PaResult<Result> dr;
+                     auto kick = [&] { kr = w.cur->Kick(au, g, 3); };
+                     auto deliver = [&] { dr = w.other->AuthorizeBoundDelivery(S, gr.value.grant); };
+                     RaceR r = order == 0 ? PartyFirst(*w.cur, w.pidCur, kick, deliver, w.pidOther, *w.obs)
+                                          : PartyFirst(*w.other, w.pidOther, deliver, kick, w.pidCur, *w.obs);
+                     ReportRace(order == 0 ? "PG-C05a" : "PG-C05b", it, r);
+                     w.Diag("PG-C05", StOk(kr.status), StOk(dr.status));
+                     CHECK(StOk(kr.status) && kr.value.result == Result::Ok && StOk(dr.status));
+                     if (order == 0) CHECK(dr.value != Result::Ok);
+                     else CHECK(dr.value == Result::Ok);
+                     auto mk = p.m.Kick(au, g, 3);
+                     CHECK(mk.value == kr.value);
+                     p.Same("PG-C05 after");  // the delivery wrote nothing (dedupe, presence unchanged)
+                 }
+             });
+    }
+}
+
+// PG-C06: Release vs reconnect. (a) release first (FR barrier), the same-epoch finalize waits and is refused (the
+// lease was revoked); W1 and offline_since = now_f; a real Acquire (new epoch) + finalize then consumes the origin.
+// (b) finalize first (new SG, same epoch), the release with the old binding waits and is refused, inert.
+inline void PgC06(Hooks& hk, Env15& e, int iters)
+{
+    for (int order = 0; order < 2; ++order) {
+        Case("PG-C06", order == 0 ? "(a) release first, reconnect observed waiting and refused; FR timestamp in W1 + origin; real re-acquire consumes it"
+                                  : "(b) reconnect first, stale release observed waiting; refused, inert",
+             [&] {
+                 for (int it = 0; it < iters; ++it) {
+                     CW w(hk, e, 600 + uint64_t(it));
+                     if (!w.ok) return;
+                     Pair& p = w.p;
+                     CHECK(p.Login(1, A) && p.Login(2, A));
+                     p.MakeParty({ 1, 2 });
+                     const auto au = p.Au(2);
+                     const uint64_t e0 = p.s[2].epoch;
+                     mmo::store::PaResult<Outcome> rr;
+                     mmo::store::PaResult<PresenceReceipt> fr;
+                     auto release = [&] { rr = w.cur->ReleasePresenceAndLease(au, ReleaseMode::Offline); };
+                     auto finalize = [&] { fr = w.other->FinalizeLoginPresence({ A, 2, e0, 999 }); };
+                     RaceR r = order == 0 ? PartyFirst(*w.cur, w.pidCur, release, finalize, w.pidOther, *w.obs)
+                                          : PartyFirst(*w.other, w.pidOther, finalize, release, w.pidCur, *w.obs);
+                     ReportRace(order == 0 ? "PG-C06a" : "PG-C06b", it, r);
+                     w.Diag("PG-C06", StOk(rr.status), StOk(fr.status));
+                     CHECK(StOk(rr.status) && StOk(fr.status));
+                     State st = w.Snap();
+                     if (order == 0) {
+                         CHECK(rr.value.result == Result::Ok && fr.value.result != Result::Ok);
+                         CHECK(st.presence[2].state == PresenceState::Offline && st.presence[2].offlineSinceDbMs == p.mc.now);
+                         CHECK(st.leases[2].partyEndDbMs == p.mc.now && st.leases[2].expiresDbMs == 0 && st.memberOf.count(2));
+                         auto a2 = w.game->AcquireCharacterLease(2, Nid(A), 30000);
+                         CHECK(a2.ok() && a2.value().epoch == e0 + 1);
+                         auto f2 = w.other->FinalizeLoginPresence({ A, 2, e0 + 1, 1000 });
+                         CHECK(StOk(f2.status) && f2.value.result == Result::Ok && !f2.value.graceExpiredLeave);
+                         State s2 = w.Snap();
+                         CHECK(s2.presence[2].state == PresenceState::Online && s2.presence[2].offlineSinceDbMs == 0 &&
+                               s2.leases[2].partyEpoch == e0 + 1 && s2.leases[2].partyEndDbMs == 0 && s2.memberOf.count(2));
+                     } else {
+                         CHECK(fr.value.result == Result::Ok && rr.value.result != Result::Ok);
+                         CHECK(st.presence[2].state == PresenceState::Online && st.presence[2].presenceSeq == fr.value.presenceSeq &&
+                               st.leases[2].expiresDbMs > 0 && st.leases[2].partyEndDbMs == 0 && st.memberOf.count(2));
+                     }
+                 }
+             });
+    }
+}
+
+// PG-C07: sweep vs finalize CAS. 1 (map A) crashed, leader 2 (map B) renewed; 1 re-acquires on A. (b) sweep first
+// (its candidate transaction holds at FC), the finalize waits; equals the model's sweep-then-finalize. (c) sweep
+// paused by the plan hook (after its unlocked plan, before any lock), the finalize commits, the sweep resumes: CAS
+// skip, never overwrites the new binding; equals the model's finalize alone. ((a) finalize-first is the existing
+// "Sweep vs reconnect" scenario.)
+inline void PgC07(Hooks& hk, Env15& e, int iters)
+{
+    for (int order = 1; order < 3; ++order) {
+        Case("PG-C07", order == 1 ? "(b) sweep first (FC barrier), finalize observed waiting; == model sweep then finalize"
+                                  : "(c) sweep paused after its plan, finalize commits; stale sweep CAS-skips, new binding kept; == model finalize",
+             [&] {
+                 for (int it = 0; it < iters; ++it) {
+                     CW w(hk, e, 700 + uint64_t(it));
+                     if (!w.ok) return;
+                     Pair& p = w.p;
+                     CHECK(p.Login(1, A) && p.Login(2, B));
+                     p.MakeParty({ 2, 1 });
+                     const int64_t X = p.m.LeaseOf(1)->expiresDbMs;
+                     for (int64_t t = p.mc.now + 20000; t <= X + 100000; t += 20000) { p.mc.now = t; p.Renew(2); }
+                     uint64_t ep = 0;
+                     CHECK(p.m.AcquireLease(1, A, &ep) == EnvResult::Ok);
+                     p.Env();
+                     const PresenceClaim pc{ A, 1, ep, 999 };
+                     mmo::store::PaResult<PresenceReceipt> fr;
+                     mmo::store::PaResult<SweepReport> sr;
+                     if (order == 1) {
+                         RaceR r = PartyFirst(*w.other, w.pidOther, [&] { sr = w.other->SweepExpiredBindings(A, 64); },
+                                              [&] { fr = w.cur->FinalizeLoginPresence(pc); }, w.pidCur, *w.obs);
+                         ReportRace("PG-C07b", it, r);
+                         auto ms = p.m.SweepExpiredBindings(A, 64);
+                         auto mf = p.m.FinalizeLoginPresence(pc);
+                         CHECK(StOk(sr.status) && sr.value.markedOffline == 1 && StOk(fr.status) && fr.value == mf.value);
+                     } else {
+                         bool fired = false;
+                         w.other->SetPlanHookForTests([&](int a) {
+                             if (a != 0 || fired) return;
+                             fired = true;
+                             fr = w.cur->FinalizeLoginPresence(pc);  // another connection; the sweep holds no lock yet
+                         });
+                         sr = w.other->SweepExpiredBindings(A, 64);
+                         w.other->SetPlanHookForTests({});
+                         CHECK(fired);
+                         auto mf = p.m.FinalizeLoginPresence(pc);
+                         CHECK(StOk(sr.status) && sr.value.examined == 1 && sr.value.skipped == 1 && sr.value.markedOffline == 0);
+                         CHECK(StOk(fr.status) && fr.value == mf.value && fr.value.result == Result::Ok);
+                     }
+                     w.Diag("PG-C07", StOk(fr.status), StOk(sr.status));
+                     p.Same("PG-C07 final");
+                 }
+             });
+    }
+}
+
+// PG-C08: grant lock-set replanning. At the first L1 lock trace of an attempt (after the unlocked G1 plan, before
+// any lock SQL) the recipient moves to the other map through the REAL path (GameStore Release + Acquire on another
+// connection, then FinalizeLogin on the second party store). One move: the attempt's re-read finds a node outside
+// its locked L1 set, rolls back, replans and authorizes on the NEW binding (2 attempts). A move at every attempt:
+// Io after exactly 3 attempts, no write.
+inline void PgC08(Hooks& hk, Env15& e, int iters)
+{
+    for (int moves = 1; moves <= 3; moves += 2) {
+        Case("PG-C08", moves == 1 ? "recipient moved A->B after the grant's plan: rollback + replan, grant binds the new node"
+                                  : "recipient moved at every attempt: Io after exactly 3 attempts, nothing written",
+             [&] {
+                 for (int it = 0; it < iters; ++it) {
+                     CW w(hk, e, 800 + uint64_t(it));
+                     if (!w.ok) return;
+                     Pair& p = w.p;
+                     p.m.RegisterNode(3, 31, kRoleMap);
+                     p.Env();
+                     CHECK(p.Login(1, A) && p.Login(2, A));
+                     p.MakeParty({ 1, 2 });
+                     int attempts = 0, done = 0, lastLv = 0;
+                     uint64_t sg = 5000;
+                     State afterMove;
+                     PeerIdentity at = A;
+                     w.cur->SetLockTraceForTests([&](int lv, int64_t, const std::string&) {
+                         if (lv == 1 && lastLv != 1) {
+                             ++attempts;
+                             if (done < moves) {
+                                 ++done;
+                                 // the sender stays on A (always in the L1 set): the recipient alternates B / C
+                                 const PeerIdentity to = at == B ? PeerIdentity{ 3, 31 } : B;
+                                 const int64_t node = w.Q("SELECT owner_node FROM character_leases WHERE character_id = 2"),
+                                               boot = w.Q("SELECT owner_boot FROM character_leases WHERE character_id = 2"),
+                                               ep = w.Q("SELECT epoch FROM character_leases WHERE character_id = 2"),
+                                               exp = w.Q("SELECT expires_db_ms FROM character_leases WHERE character_id = 2");
+                                 if (exp > w.Q("SELECT (extract(epoch from clock_timestamp()) * 1000)::bigint"))
+                                     CHECK(w.game->ReleaseCharacterLease(mmo::persist::CharacterFence{ 2, { uint64_t(node), uint64_t(boot) }, uint64_t(ep) }).ok());
+                                 auto a2 = w.game->AcquireCharacterLease(2, Nid(to), 600000);
+                                 CHECK(a2.ok());
+                                 auto f2 = w.other->FinalizeLoginPresence({ to, 2, a2.ok() ? a2.value().epoch : 0, ++sg });
+                                 CHECK(StOk(f2.status) && f2.value.result == Result::Ok);
+                                 at = to;
+                                 afterMove = w.Snap();
+                             }
+                         }
+                         lastLv = lv;
+                     });
+                     auto gr = w.cur->AuthorizeGrant(S, 1, 2);
+                     w.cur->SetLockTraceForTests(nullptr);
+                     State after = w.Snap();
+                     CHECK(StateDiff(afterMove, after) == nullptr);  // the grant wrote nothing
+                     if (moves == 1) {
+                         if (!(StOk(gr.status) && gr.value.result == Result::Ok && attempts == 2))
+                             std::printf("  PG-C08 replan: status %d result %d attempts %d [%s]\n", int(gr.status), int(gr.value.result),
+                                         attempts, w.cur->Connection().LastFailure().c_str());
+                         CHECK(StOk(gr.status) && gr.value.result == Result::Ok && attempts == 2);
+                         CHECK(gr.value.grant.recipient.node == B.node && gr.value.grant.recipient.leaseEpoch == after.presence[2].leaseEpoch);
+                     } else {
+                         if (!(!StOk(gr.status) && attempts == 3)) std::printf("  PG-C08 exhaustion: status %d attempts %d\n", int(gr.status), attempts);
+                         CHECK(!StOk(gr.status) && attempts == 3 && done == 3);
+                     }
+                 }
+             });
+    }
+}
+
+// PG M01 / M18 structure: columns, constraints and indexes of the v15 tables (schema-qualified names stripped).
+inline std::string Structure(pg::Conn& c)
+{
+    const char* q[3] = {
+        "SELECT string_agg(table_name || '.' || column_name || ':' || data_type || ':' || is_nullable || ':' || coalesce(column_default, ''), '|'"
+        " ORDER BY table_name, ordinal_position) FROM information_schema.columns WHERE table_schema = current_schema()"
+        " AND (table_name LIKE 'party_auth_%' OR table_name IN ('character_leases', 'transfer_tickets', 'characters'))",
+        "SELECT string_agg(conrelid::regclass::text || '.' || conname || ':' || pg_get_constraintdef(oid), '|' ORDER BY conrelid::regclass::text, conname)"
+        " FROM pg_constraint WHERE connamespace = current_schema()::regnamespace",
+        "SELECT string_agg(tablename || '.' || indexname || ':' || replace(indexdef, current_schema() || '.', ''), '|' ORDER BY tablename, indexname)"
+        " FROM pg_indexes WHERE schemaname = current_schema()" };
+    std::string out;
+    for (const char* s : q) {
+        auto r = c.Exec(s);
+        out += (r.Ok() && r.Rows() == 1 ? r.Text(0, 0) : std::string("ERR")) + "\n";
+    }
+    return out;
+}
+inline Hooks ConnHooks(pg::Conn& c)
+{
+    Hooks k;
+    k.exec = [&c](const std::string& sql) { return c.Run(sql); };
+    k.scalar = [&c](const std::string& sql) -> int64_t { auto r = c.Exec(sql); return r.Ok() && r.Rows() == 1 && !r.IsNull(0, 0) ? r.I(0, 0) : INT64_MIN; };
+    k.dump = [&c](const std::string& t) { return Dump(c, t); };
+    k.blobPrefix = "'\\x";
+    k.blobSuffix = "'::bytea";
+    k.boolTrue = "TRUE";
+    k.boolFalse = "FALSE";
+    return k;
+}
+inline void PgMigrationStructure(const std::string& base, pg::Conn& admin, const std::string& schema)
+{
+    std::string err;
+    int n = 0;
+    auto world = [&](int version, bool rich, std::string& structure, bool reopen) -> bool {
+        const std::string sch = schema + "_pa15s" + std::to_string(n++);
+        if (!admin.Run("CREATE SCHEMA " + sch)) return false;
+        const std::string info = base + " options='-csearch_path=" + sch + "'";
+        bool ok = true;
+        {
+            auto c = pg::Conn::Open(info, err);
+            ok = c && (version == 0 || mmo::store::ApplyPgSchemaUpTo(*c, version, err));
+            if (ok && rich) { Hooks k = ConnHooks(*c); ok = c->Run(V14RichSql(k)); }
+        }
+        for (int open = 0; ok && open < (reopen ? 3 : 1); ++open) {
+            auto s = PgPartyAuthorityStore::Open(info, err);
+            ok = s != nullptr;
+            auto c = pg::Conn::Open(info, err);
+            Hooks k = ConnHooks(*c);
+            CHECK(k.scalar("SELECT version FROM mmo_schema_version") == 15);
+            if (!rich) {
+                for (const char* t : { "party_auth_parties", "party_auth_members", "party_auth_invites", "party_auth_sessions",
+                                       "party_auth_requests", "transfer_tickets", "character_leases" })
+                    CHECK(k.scalar(std::string("SELECT COUNT(*) FROM ") + t) == 0);
+                CHECK(k.scalar("SELECT next_party_id + next_invite_id + next_epoch FROM party_auth_counters") == 3);
+                if (open == 0)
+                    CHECK(c->Run("INSERT INTO party_auth_presence(character_id, state, node, boot, lease_epoch, session_gen,"
+                                 " presence_seq, offline_since_db_ms, logout_intent) VALUES(9, 0, 0, 0, 0, 1, 1, 0, 0)"));
+                CHECK(k.scalar("SELECT COUNT(*) FROM party_auth_presence") == 1);
+            }
+            if (open == 0) structure = Structure(*c);
+            else CHECK(Structure(*c) == structure);
+        }
+        admin.Run("DROP SCHEMA " + sch + " CASCADE");
+        return ok;
+    };
+    std::string s0, s13, s14;
+    Case("M01 (pg)", "fresh 0 and 13 -> 15, reopened twice: version 15, no rows invented, no rerun/reset, identical structure", [&] {
+        CHECK(world(0, false, s0, true));
+        CHECK(world(13, false, s13, true));
+        CHECK(!s0.empty() && s0 == s13);
+    });
+    Case("M18 (pg structural) + M03/M07/M08/M19 PG side", "populated 14 -> 15: columns / constraints / indexes == fresh 15; requests->sessions FK;"
+         " no party FK to characters / leases / tickets", [&] {
+        CHECK(world(14, true, s14, true));
+        if (s14 != s0) std::printf("  M18 structure differs:\n--- fresh\n%s--- migrated\n%s", s0.c_str(), s14.c_str());
+        CHECK(s14 == s0);
+        CHECK(s0.find("party_auth_requests.party_auth_requests_actor_id_presence_seq_fkey:FOREIGN KEY (actor_id, presence_seq) REFERENCES party_auth_sessions(actor_id, presence_seq)") != std::string::npos);
+        std::size_t fk = 0;
+        for (std::size_t p = s0.find("FOREIGN KEY"); p != std::string::npos; p = s0.find("FOREIGN KEY", p + 1)) {
+            const std::size_t ls = s0.rfind('|', p), le = s0.find('|', p);
+            const std::string item = s0.substr(ls == std::string::npos ? 0 : ls + 1, (le == std::string::npos ? s0.size() : le) - (ls == std::string::npos ? 0 : ls + 1));
+            if (item.rfind("party_auth_", 0) == 0) {
+                ++fk;
+                CHECK(item.find("REFERENCES characters") == std::string::npos && item.find("REFERENCES character_leases") == std::string::npos &&
+                      item.find("REFERENCES transfer_tickets") == std::string::npos);
+            }
+        }
+        std::printf("  M18 party_auth FKs: %zu\n", fk);
+    });
+}
+
+// PG M16: late v15 migration failure through the public open: (1) after the presence copy (a fixture trigger on
+// party_auth_parties fails the pending_election UPDATE), (2) after the ticket update (a pre-existing CHECK named
+// transfer_tickets_finalize_by makes the final ADD CONSTRAINT fail). Version 14, data and structure unchanged; the
+// fault removed, the retry migrates once; a reopen keeps 15 and M.
+inline void PgM16(const std::string& base, pg::Conn& admin, const std::string& schema)
+{
+    const char* what[3] = { "", "after the presence copy", "after the ticket update" };
+    for (int pt = 1; pt <= 2; ++pt) {
+        Case("M16 (pg)", std::string("late failure ") + what[pt] + ": public open refused, v14 intact; retry migrates once; reopen keeps 15", [&] {
+            const std::string sch = schema + "_pa15f16" + std::to_string(pt);
+            if (!admin.Run("CREATE SCHEMA " + sch)) { CHECK(!"schema"); return; }
+            const std::string info = base + " options='-csearch_path=" + sch + "'";
+            std::string err;
+            auto c = pg::Conn::Open(info, err);
+            CHECK(c && mmo::store::ApplyPgSchemaUpTo(*c, 14, err));
+            if (!c) return;
+            Hooks k = ConnHooks(*c);
+            CHECK(c->Run(V14RichSql(k)));
+            if (pt == 1)
+                CHECK(c->Run("CREATE FUNCTION v15_m16_fail() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'v15 m16'; END$$") &&
+                      c->Run("CREATE TRIGGER v15_m16 BEFORE UPDATE ON party_auth_parties FOR EACH ROW EXECUTE FUNCTION v15_m16_fail()"));
+            else
+                CHECK(c->Run("ALTER TABLE transfer_tickets ADD CONSTRAINT transfer_tickets_finalize_by CHECK (true)"));
+            std::vector<std::string> before;
+            for (const char* t : kPaTables) before.push_back(Dump(*c, t));
+            const std::string st0 = Structure(*c);
+            { auto s = PgPartyAuthorityStore::Open(info, err); CHECK(s == nullptr); }
+            CHECK(k.scalar("SELECT version FROM mmo_schema_version") == 14);
+            bool same = true;
+            for (std::size_t i = 0; i < before.size(); ++i) same = same && Dump(*c, kPaTables[i]) == before[i];
+            CHECK(same && Structure(*c) == st0);
+            if (pt == 1) CHECK(c->Run("DROP TRIGGER v15_m16 ON party_auth_parties"));
+            else CHECK(c->Run("ALTER TABLE transfer_tickets DROP CONSTRAINT transfer_tickets_finalize_by"));
+            { auto s = PgPartyAuthorityStore::Open(info, err); CHECK(s != nullptr); }
+            CHECK(k.scalar("SELECT version FROM mmo_schema_version") == 15);
+            const int64_t M = CheckMigratedPopulated(k.scalar);
+            CheckMigratedRich(k, M);
+            { auto s = PgPartyAuthorityStore::Open(info, err); CHECK(s != nullptr); }
+            CHECK(k.scalar("SELECT COUNT(*) FROM party_auth_presence WHERE state = 3 AND offline_since_db_ms <> " + std::to_string(M)) == 0);
+            c.reset();
+            admin.Run("DROP SCHEMA " + sch + " CASCADE");
+        });
+    }
+}
+
 inline void RunPgV15(const std::string& base, pg::Conn& admin, const std::string& schema)
 {
     Env15 e;
     e.base = base;
+    e.admin = &admin;
+    e.schema = schema;
     const std::string sch[2] = { schema + "_pa15", schema + "_pa15b" };
     bool ok = true;
     std::string err;
@@ -575,8 +1311,41 @@ inline void RunPgV15(const std::string& base, pg::Conn& admin, const std::string
     if (!ok) { std::printf("FAIL: v15 schemas: %s\n", err.c_str()); g_fail++; }
     else {
         Hooks hk = MakeHooks(e);
-        RunAll(hk, 1000);  // 3 seeds x 1000
-        Concurrency(e, hk, 60);
+        const bool quick = std::getenv("MMO_V15_QUICK") != nullptr;  // debugging aid: only the acceptance concurrency
+        if (!quick) {
+            RunAll(hk, 1000);  // 3 seeds x 1000
+            RunAcceptance(hk);
+            e.DropMig();
+        }
+        hk.fresh();
+        if (!quick) Concurrency(e, hk, 60);
+        const int kAccIter = 10;
+        PgC01(hk, e, kAccIter);
+        PgC02(hk, e, kAccIter);
+        PgC03(hk, e, kAccIter);
+        PgC05(hk, e, kAccIter);
+        PgC06(hk, e, kAccIter);
+        PgC07(hk, e, kAccIter);
+        PgC08(hk, e, kAccIter);
+        for (int mode = 1; mode <= 2; ++mode) {
+            const char* nm = mode == 1 ? "FinalizeTransferWithPresence(A) (real issued + claimed ticket)" : "SweepExpiredBindings (A's candidate tx)";
+            Case("PG-C04", std::string("K2 ") + nm + " vs fenced TransferGuildLeader(B->A), N-X: 20/20 real own-PID waits, no Io, no 40P01/55P03", [&] {
+                int64_t dlm = 0;
+                int wm = 0, tom = 0;
+                auto r = K2(e, 20, false, dlm, wm, &tom, mode);
+                std::printf("  K2 mode %d N-X: %d iterations, own-PID waits %d, Io %d, own 40P01 %lld, own 55P03 %d\n", mode, r.second, wm,
+                            r.first, (long long)dlm, tom);
+                CHECK(r.second == 20 && r.first == 0 && wm == 20 && dlm == 0 && tom == 0);
+            });
+            Case("PG-C04", std::string("K2 ") + nm + " NEGATIVE CONTROL (characters FOR UPDATE): deadlock or lock timeout reproduced", [&] {
+                int64_t dlm = 0;
+                int wm = 0, tom = 0;
+                auto r = K2(e, 3, true, dlm, wm, &tom, mode);
+                std::printf("  K2 mode %d NEGATIVE: %d iterations, own-PID waits %d, Io %d, own 40P01 %lld, own 55P03 %d\n", mode, r.second,
+                            wm, r.first, (long long)dlm, tom);
+                CHECK(r.second == 3 && r.first > 0 && dlm + tom > 0);
+            });
+        }
         int64_t dl = 0;
         int w = 0;
         int kto = 0;
@@ -594,12 +1363,15 @@ inline void RunPgV15(const std::string& base, pg::Conn& admin, const std::string
         CHECK(neg.second == 5 && neg.first > 0 && dlx + tox > 0);
         if (neg.second == 5 && neg.first > 0 && dlx + tox > 0) std::printf("  PASS K2 negative control (deadlock/timeout reproduced)\n");
         Section("pg lease epoch MAX/MAX-1 takeover + AddMs bounds", [&] { LeaseBounds(e); });
-        Section("pg registry RevokeBoot selective skip -> full rollback; no-fault and empty-set controls",
-                [&] { RegistryRevokeSilentZero(e); });
+        Case("SQL-02 (pg)", "registry RevokeBoot: selective 2->1 skip -> Io + full rollback; no fault -> exactly the 2 matching rows;"
+             " third non-matching row untouched; empty set -> Ok", [&] { RegistryRevokeSilentZero(e); });
     }
-    for (int k = 0; k < 2; ++k) { e.st[k].reset(); e.fx[k].reset(); }
+    e.DropMig();
+    for (int k = 0; k < 2; ++k) { e.gs[k].reset(); e.rs[k].reset(); e.st[k].reset(); e.fx[k].reset(); }
     for (int k = 0; k < 2; ++k) admin.Run("DROP SCHEMA IF EXISTS " + sch[k] + " CASCADE");
     Section("pg populated v14->v15 migration + late-failure rollback", [&] { Migration(base, admin, schema + "_pa15m"); });
     Section("pg future version 16 refused (new binary), unchanged", [&] { FutureVersion(base, admin, schema + "_pa15f"); });
+    PgMigrationStructure(base, admin, schema);
+    PgM16(base, admin, schema);
 }
 }  // namespace pa15pg

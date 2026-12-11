@@ -10,6 +10,8 @@
 #include "PartyAuthorityV15Model.h"
 #include "IPartyAuthorityStore.h"
 #include "PartyAuthorityStoreCommon.h"
+#include "GameStore.h"
+#include "RegistryStoreCommon.h"
 
 #include <cinttypes>
 #include <deque>
@@ -37,6 +39,17 @@ struct Hooks {
     // silent zero-row fault: the statement succeeds but changes no row (SQLite RAISE(IGNORE), PG trigger RETURN NULL)
     std::function<bool(const std::string& table, const std::string& event, bool on)> silentWrite;
     std::function<int64_t()> faultHits;  // non-transactional count of silentWrite trigger firings (proves the fault was hit)
+    // ---- acceptance fixtures (party_authority_v15_acceptance_cases.h)
+    // the REAL GameStore / Registry on the database of the selected store (same file / schema), owned by the runner
+    std::function<mmo::persist::IGameStore*()> game;
+    std::function<mmo::store::registry::RegistryEngine*()> registry;
+    std::string nowSql;  // the DB clock in ms (the clock the real GameStore / Registry writers use)
+    std::function<std::string(const std::string& table)> dump;  // every row of a table, canonical text
+    // migration fixtures: a NEW database / schema at `version` (0 = nothing applied) becomes the exec/scalar target;
+    // openV15 opens the v15 party store on it (this applies the migration) or returns nullptr; schemaVersion reads it
+    std::function<bool(int version)> freshAt;
+    std::function<IPartyAuthorityV15*()> openV15;
+    std::function<int64_t()> schemaVersion;
 };
 
 struct Clock : IDbClock {
@@ -215,6 +228,18 @@ struct Pair {
         m.RegisterNode(B.node, B.boot, kRoleMap);
         m.RegisterNode(S.node, S.boot, kRoleSocial);
         Env();
+    }
+    // Adopts an already opened store (e.g. a migrated database) and starts the model from `pre` at clock `now`.
+    Pair(const Hooks& hk, IPartyAuthorityV15* store, const State& pre, int64_t now, uint64_t seed = 77)
+        : h(hk), mrng(seed), drng(seed), m(mc, me, ModelConfig{ Config{}, kDefaultGraceMs, kDefaultLeaseTtlMs })
+    {
+        me.rng = &mrng;
+        de.rng = &drng;
+        mc.now = now;
+        m.MutableStateForTest() = pre;
+        d = store;
+        d->SetElectionEntropy(&de);
+        d->SetClockForTestsV15([this] { return mc.now; });
     }
     void Use() { if (h.select) h.select(d); }
     void Env() { Use(); CHECK(SyncEnv(h, m.GetState())); }
