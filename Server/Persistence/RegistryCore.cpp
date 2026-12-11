@@ -2,6 +2,7 @@
 // Every rule from docs/design/registry-storage.md is enforced here, inside ONE backend transaction per call.
 #include "RegistryStoreCommon.h"
 #include "WorldStoreCommon.h"
+#include "ExpiryClock.h"
 
 #include <algorithm>
 #include <limits>
@@ -352,9 +353,12 @@ WErr RegistryEngine::IssueAdmission(uint64_t node, uint64_t boot, uint64_t grant
     std::vector<NodeRow> nodes;
     if (!t.LockNodes({node}, true, nodes)) return WErr::Io;
     if (!nodes[0].exists) return WErr::NotFound;
-    int64_t now = 0;
+    int64_t now = 0, expires = 0;
+    if (!t.Now(now)) return WErr::Io;
+    // Fail closed before the write: no zero/negative clock, no signed overflow, never a saturated grant.
+    if (!persist::expiry::CheckedExpiry(now, ttlMs, kMaxAdmissionTtlMs, expires)) return WErr::Io;
     bool duplicate = false;
-    if (!t.Now(now) || !t.InsertAdmission(node, boot, grantId, RoleOf(role), expectedRegistrationEpoch, now + ttlMs, duplicate))
+    if (!t.InsertAdmission(node, boot, grantId, RoleOf(role), expectedRegistrationEpoch, expires, duplicate))
         return duplicate ? WErr::Conflict : WErr::Io;
     return g.Commit() ? WErr::Ok : WErr::Io;
 }
@@ -381,8 +385,10 @@ WErr RegistryEngine::PublishReadyProof(const Fence& f, uint64_t registrationEpoc
     if (!t.ReadLease(f.region, true, lease)) return WErr::Io;
     if (!lease.exists || lease.node != f.owner.node || lease.boot != f.owner.boot) return WErr::NotOwner;
     if (lease.epoch != f.epoch) return WErr::StaleEpoch;
-    int64_t now = 0;
+    int64_t now = 0, proofExpires = 0;
     if (!t.Now(now)) return WErr::Io;
+    // Fail closed before the write: no zero/negative clock, no signed overflow, never a saturated proof.
+    if (!persist::expiry::CheckedExpiry(now, ttlMs, detail::kMaxTtlMs, proofExpires)) return WErr::Io;
     if (lease.expiresDbMs <= now) return WErr::ExpiredLease;
     if (replayedThrough > lease.committedSeq) return WErr::InvalidInput;  // cannot have replayed the future
     bool foreign = false;
@@ -392,7 +398,7 @@ WErr RegistryEngine::PublishReadyProof(const Fence& f, uint64_t registrationEpoc
     p.exists = true;
     p.ownerNode = f.owner.node; p.ownerBoot = f.owner.boot; p.ownerEpoch = f.epoch;
     p.registrationEpoch = registrationEpoch; p.replayedThrough = replayedThrough;
-    p.expiresDbMs = std::min<int64_t>(now + ttlMs, lease.expiresDbMs);
+    p.expiresDbMs = std::min<int64_t>(proofExpires, lease.expiresDbMs);
     if (!t.UpsertProof(f.region, p)) return WErr::Io;
     // The proof row (or its INSERT/UPDATE trigger) may have blocked after the earlier clock read.
     // Never commit a successful publication whose lease or newly written proof already expired.

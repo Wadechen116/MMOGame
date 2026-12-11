@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <algorithm>
 #include <cmath>
 #include <string>
@@ -72,6 +73,14 @@ inline WErr CheckActorLease(const ActorFence& a, const persist::lease::Row& r, i
     if (!r.exists || r.node != a.node || r.boot != a.boot || r.epoch != a.epoch) return WErr::ActorNotOwner;
     if (r.expiresDbMs <= nowMs) return WErr::ActorLeaseExpired;
     return WErr::Ok;
+}
+
+// Loot window deadlines created + lootOwnerMs / + lootPublicMs (KillFp already checked 0 <= owner <= public <=
+// kMaxLootWindowMs). Fails closed, before any write of the kill, on a zero/negative clock or when created + public
+// would pass INT64_MAX; never saturates.
+inline bool LootWindowsFit(int64_t created, int64_t lootPublicMs)
+{
+    return created > 0 && lootPublicMs >= 0 && created <= std::numeric_limits<int64_t>::max() - lootPublicMs;
 }
 
 inline WErr KillFp(const Fence& f, const KillRequest& k, std::string& out)

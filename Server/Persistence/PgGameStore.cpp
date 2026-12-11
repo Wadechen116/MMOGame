@@ -1,3 +1,4 @@
+#include "ExpiryClock.h"
 #include "PgGameStore.h"
 
 #include "CharacterLeaseRules.h"
@@ -93,7 +94,7 @@ bool DbNow(pg::Conn& c, int64_t& out)
 {
     auto n = c.Exec(kNowSql);
     if (!n.Ok() || n.Rows() != 1) return false;
-    out = n.I(0, 0);
+    out = persist::expiry::ObserveDbClock(n.I(0, 0));
     return true;
 }
 
@@ -520,7 +521,10 @@ PResult<Unit> PgGameStore::TransferIn(const CharacterRecord& rec, const persist:
     if (ticket) {
         // Ticket row in the same transaction: resulting data_version, DB-clock expiry, hash only (never the secret).
         int64_t now = 0;
+        int64_t expires = 0;
         if (!DbNow(*conn_, now)) return Error::Io;
+        // Fail closed before the ticket INSERT (whole transaction rolls back): valid clock, no overflow.
+        if (!persist::expiry::CheckedExpiry(now, ticket->ttlMs, persist::kMaxTransferTicketTtlMs, expires)) return Error::Io;
         auto ins = conn_->Exec(
             "INSERT INTO transfer_tickets(transfer_id, character_id, account_id, op_id, fingerprint, source_node,"
             " source_boot, source_epoch, dest_world, dest_map, dest_region, result_data_version, ticket_hash,"
@@ -528,7 +532,7 @@ PResult<Unit> PgGameStore::TransferIn(const CharacterRecord& rec, const persist:
             " data_version, $11, $12, $13, 0 FROM characters WHERE id=$2",
             {Bytes(ticket->transferId), Param::I(f.characterId), PU(curOp_.opId), PU(curOp_.fingerprint), PU(f.owner.node),
              PU(f.owner.boot), PU(f.epoch), PU(ticket->destination.world), Param::I(int64_t(ticket->destination.map)),
-             PU(ticket->destination.region), Bytes(ticket->ticketHash), Param::I(now), Param::I(now + int64_t(ticket->ttlMs))});
+             PU(ticket->destination.region), Bytes(ticket->ticketHash), Param::I(now), Param::I(expires)});
         if (!ins.Ok() || ins.Affected() != 1) return Error::Io;
     }
     // Final fresh-clock recheck BEFORE the release: the release clears the owner, so the fence cannot match after
@@ -564,7 +568,8 @@ PResult<persist::CharacterLease> PgGameStore::AcquireCharacterLease(CharacterId 
     l.characterId = id;
     l.owner = owner;
     l.dbNowMs = now;
-    l.expiresAtMs = now + int64_t(ttlMs);
+    // Fail closed before any lease write: valid clock, no overflow, never a saturated lease.
+    if (!persist::expiry::CheckedExpiry(now, ttlMs, persist::kMaxCharacterLeaseTtlMs, l.expiresAtMs)) return Error::Io;
     L::Acquire d = L::DecideAcquire(row, owner, now);
     if (d == L::Acquire::Held) {
         // A claimed transfer that was never finalized within the window does not block a normal login.
@@ -622,7 +627,8 @@ PResult<persist::CharacterLease> PgGameStore::RenewCharacterLease(const persist:
     l.owner = f.owner;
     l.epoch = f.epoch;
     l.dbNowMs = now;
-    l.expiresAtMs = now + int64_t(ttlMs);
+    // Fail closed before any lease write: valid clock, no overflow, never a saturated lease.
+    if (!persist::expiry::CheckedExpiry(now, ttlMs, persist::kMaxCharacterLeaseTtlMs, l.expiresAtMs)) return Error::Io;
     auto w = conn_->Exec("UPDATE character_leases SET expires_db_ms=$2 WHERE character_id=$1",
                          {Param::I(f.characterId), Param::I(l.expiresAtMs)});
     if (!w.Ok() || w.Affected() != 1) return Error::Io;
@@ -1072,7 +1078,9 @@ PResult<persist::TransferClaimResult> PgGameStore::ClaimTransferTicket(const per
     out.lease.characterId = out.characterId;
     out.lease.owner = owner;
     out.lease.epoch = row.exists ? row.epoch + 1 : 1;
-    out.lease.expiresAtMs = now + int64_t(leaseTtlMs);
+    // Fail closed before the claim's lease write: valid clock, no overflow, never a saturated lease.
+    if (!persist::expiry::CheckedExpiry(now, leaseTtlMs, persist::kMaxCharacterLeaseTtlMs, out.lease.expiresAtMs))
+        return Error::Io;
     auto w = row.exists
         ? conn_->Exec("UPDATE character_leases SET owner_node=$2, owner_boot=$3, epoch=$4, expires_db_ms=$5 WHERE character_id=$1",
                       {Param::I(out.characterId), PU(owner.node), PU(owner.boot), PU(out.lease.epoch), Param::I(out.lease.expiresAtMs)})

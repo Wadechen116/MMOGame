@@ -1,3 +1,13 @@
+## 2026-12-11 最新接續：cee7643已推送、TCP回歸修復、TTL驗收完成
+
+- Claude066回報使用者授權之主樹提交 `cee7643` 已push；Root確認HEAD。主樹party-view foundation最後HP ApplyBytes版：兩平台ClientCore各8/8，6913checks；owner另完整WSL ASan/UBSan104/104。Root沒有commit/push。
+- immutable966788f SQL01缺口已獨立關閉：SQLite10218/0與18case、PG專用入口437/0與相同18case，完整回滾／移除fault重試與mutation replay／partial k-of-n及0hit控制。PG QUICK14611/0只涵蓋既有競態／migration，會略過RunAll，不能算新SQL01；初始scope誤判與修正保留在v15-966788f-accept/result.json。
+- Windows tcp_party舊fixture要求Party1，與正式精確profile Party2衝突；實測baseline CHECKmissingPartyReady。更新Party2並檢HP/shield/Full roster/cap隔離、拒1/3，原membership/chat/handover全保留。loot_process_smoke同樣改Party2並加tcp_party_loot CTest，真kill／永久owner／immutable eligibility／拒pickup／重播均驗。當前main native rebuilt CTest **2/2 PASS8.46s0skip**，tcp-party-profile-review/result.json。產品Hello／release未改。
+- immutable a87128f TTL修正已Root定向驗收：Linux ASan/UBSan2/2（expiry121、loot271）；Windows4/4（expiry121、loot271、PGexpiry120、PGworld10005），全部0fail0skip，ttl-a87128f-review/result.json。只是synthetic clock在真backend前注入；不宣稱realDB clock nearMAX。Root已請owner整合schema14產品patch並保留root測試WIP；尚未Root自行套產品檔。
+- OpenCapped R1發現PG dedicated session loss fencing與RR早snapshot等缺口；owner已R2修訂。Root允許隔離SQLite C1/types/identityDDL+DeployLock與capped-opener開始，PG §3.4仍須在ApplyPgSchemaUpTo前先cap/identity檢查，避免錯identity的old13被遷移後才拒絕；PgTarget需明列search_path設定。review-r2.json為當前範圍判定。PG migration延後明確exit9，SQLite備份須verify typed content。PG憑證澄清：不經shell，可繼承libpq環境/pgpass，絕不argv/log。
+- 共用PG55432由Claude控制，Root未啟停；自有PG schema清理有成功證據。成功inactive /tmp helper持續清除；前批71467896bytes與本批TTL兩exe另有cleanup JSON。AppData durability目錄前次短暫出現後已不在，owner未量bytes，不能宣稱其刪除容量；不刪active或未知歸屬。
+- 當前Root主樹WIP是兩個process tests、rootCMake與本checkpoint；無Root背景命令。下一步owner TTL14整合、新OpenCapped PG flow修訂、C1交付與toolsC5介面協作。預設V15與party-view runtime仍未啟用。
+
 ## 2026-12-11 最新接續：R3視圖原型／部署鎖驗收／SQL補測
 
 - 主樹目前 `0bc737f`：Claude052回報使用者另已授權 commit＋push，本方確認 HEAD；Root未執行 commit／push。預設V15仍未開啟，Persistence schema14產品未納入自動15遷移。

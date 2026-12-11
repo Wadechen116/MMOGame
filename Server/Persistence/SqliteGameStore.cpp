@@ -1,3 +1,4 @@
+#include "ExpiryClock.h"
 #include "SqliteGameStore.h"
 
 #include "CharacterLeaseRules.h"
@@ -75,7 +76,7 @@ bool DbNow(sqlite3* h, int64_t& out)
 {
     Q q(h, kDbNowSql);
     if (!q.ok() || q.Step() != SQLITE_ROW) return false;
-    out = q.I(0);
+    out = persist::expiry::ObserveDbClock(q.I(0));
     return true;
 }
 
@@ -277,7 +278,8 @@ Result<CharacterLease> SqliteGameStore::AcquireCharacterLease(CharacterId id, co
     l.characterId = id;
     l.owner = owner;
     l.dbNowMs = now;
-    l.expiresAtMs = now + int64_t(ttlMs);
+    // Fail closed before any lease write: valid clock, no overflow, never a saturated lease.
+    if (!persist::expiry::CheckedExpiry(now, ttlMs, persist::kMaxCharacterLeaseTtlMs, l.expiresAtMs)) return Error::Io;
     lease::Acquire d = lease::DecideAcquire(row, owner, now);
     if (d == lease::Acquire::Held) {
         // A claimed transfer that was never finalized within the window does not block a normal login.
@@ -345,7 +347,8 @@ Result<CharacterLease> SqliteGameStore::RenewCharacterLease(const CharacterFence
     l.owner = f.owner;
     l.epoch = f.epoch;
     l.dbNowMs = now;
-    l.expiresAtMs = now + int64_t(ttlMs);
+    // Fail closed before any lease write: valid clock, no overflow, never a saturated lease.
+    if (!persist::expiry::CheckedExpiry(now, ttlMs, persist::kMaxCharacterLeaseTtlMs, l.expiresAtMs)) return Error::Io;
     Q q(h, "UPDATE character_leases SET expires_db_ms=?2 WHERE character_id=?1");
     if (!q.ok() || !q.B(1, f.characterId).B(2, l.expiresAtMs).Done() || sqlite3_changes(h) != 1) return Error::Io;
     int64_t fresh = 0;  // final check: the renewed lease must still be unexpired now (never revive)
@@ -447,7 +450,10 @@ Result<Unit> SqliteGameStore::TransferIn(const CharacterRecord& rec, const Chara
     if (ticket) {
         // Ticket row in the same transaction: resulting data_version, DB-clock expiry, hash only (never the secret).
         int64_t now = 0;
+        int64_t expires = 0;
         if (!DbNow(h, now)) return Error::Io;
+        // Fail closed before the ticket INSERT (whole transaction rolls back): valid clock, no overflow.
+        if (!persist::expiry::CheckedExpiry(now, ticket->ttlMs, kMaxTransferTicketTtlMs, expires)) return Error::Io;
         Q ins(h, "INSERT INTO transfer_tickets(transfer_id, character_id, account_id, op_id, fingerprint, source_node,"
                  " source_boot, source_epoch, dest_world, dest_map, dest_region, result_data_version, ticket_hash,"
                  " issued_db_ms, expires_db_ms, state) SELECT ?1, id, account_id, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,"
@@ -456,7 +462,7 @@ Result<Unit> SqliteGameStore::TransferIn(const CharacterRecord& rec, const Chara
         ins.Bl(1, ticket->transferId.data(), kTransferIdBytes).B(2, f.characterId).B(3, S(curOp_.opId))
             .B(4, S(curOp_.fingerprint)).B(5, S(f.owner.node)).B(6, S(f.owner.boot)).B(7, S(f.epoch))
             .B(8, S(ticket->destination.world)).B(9, int64_t(ticket->destination.map)).B(10, S(ticket->destination.region))
-            .Bl(11, ticket->ticketHash.data(), kTransferHashBytes).B(12, now).B(13, now + int64_t(ticket->ttlMs));
+            .Bl(11, ticket->ticketHash.data(), kTransferHashBytes).B(12, now).B(13, expires);
         if (!ins.Done() || sqlite3_changes(h) != 1) return Error::Io;
     }
     // Final fresh-clock recheck BEFORE the release (the release clears the owner, so the fence cannot match after
@@ -759,7 +765,9 @@ Result<TransferClaimResult> SqliteGameStore::ClaimTransferTicket(const TransferC
     out.lease.characterId = out.characterId;
     out.lease.owner = owner;
     out.lease.epoch = row.exists ? row.epoch + 1 : 1;
-    out.lease.expiresAtMs = now + int64_t(leaseTtlMs);
+    // Fail closed before the claim's lease write: valid clock, no overflow, never a saturated lease.
+    if (!persist::expiry::CheckedExpiry(now, leaseTtlMs, persist::kMaxCharacterLeaseTtlMs, out.lease.expiresAtMs))
+        return Error::Io;
     {
         Q w(h, row.exists ? "UPDATE character_leases SET owner_node=?2, owner_boot=?3, epoch=?4, expires_db_ms=?5 WHERE character_id=?1"
                           : "INSERT INTO character_leases(character_id, owner_node, owner_boot, epoch, expires_db_ms) VALUES(?1,?2,?3,?4,?5)");

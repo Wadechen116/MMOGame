@@ -871,6 +871,10 @@ if(BUILD_TESTING)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/party_process_smoke.py
                 --spawn $<TARGET_FILE:MMOGameServer> --timeout 15 --work ${CMAKE_CURRENT_BINARY_DIR})
         set_tests_properties(tcp_party PROPERTIES TIMEOUT 120)
+        add_test(NAME tcp_party_loot
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/loot_process_smoke.py
+                --spawn $<TARGET_FILE:MMOGameServer> --timeout 15 --work ${CMAKE_CURRENT_BINARY_DIR})
+        set_tests_properties(tcp_party_loot PROPERTIES TIMEOUT 120)
     endif()
     if(MMO_ENABLE_PG_TCP_TESTS)
         if(NOT MMO_BUILD_SERVER OR NOT TARGET mmo_pg)
