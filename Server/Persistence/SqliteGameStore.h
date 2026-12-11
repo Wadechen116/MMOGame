@@ -11,6 +11,9 @@ class SqliteGameStore final : public IGameStore {
 public:
     // Opens (creates/migrates) the database file. kdfIterations: PBKDF2 work factor for new/rehashed passwords.
     static Result<std::unique_ptr<SqliteGameStore>> Open(const std::string& path, uint32_t kdfIterations = 600000);
+    // v15 phase 3 C3a: wraps a handle from OpenCapped/OpenCappedAcquire (every transaction runs the cap guard).
+    // nullptr in -> nullptr out.
+    static std::unique_ptr<SqliteGameStore> FromCapped(std::unique_ptr<Database> db, uint32_t kdfIterations = 600000);
 
     int SchemaVersion() const override { return db_->SchemaVersion(); }
     Result<AccountId> CreateAccount(const std::string& u, const std::string& p) override { return accounts_.Create(u, p); }

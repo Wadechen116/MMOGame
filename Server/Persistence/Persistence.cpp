@@ -627,12 +627,19 @@ Result<AccountId> AccountRepo::Create(const std::string& username, const std::st
     if (!ValidIdent(username, 3, 31) || password.size() < 6 || password.size() > 63) return Error::InvalidInput;
     std::string hash;
     try { hash = crypto::HashPassword(password, iterations_); } catch (const crypto::CryptoError&) { return Error::Io; }
-    Stmt s(db_.Handle(), "INSERT INTO accounts(username, password_hash) VALUES(?1, ?2)");
-    if (!s.valid()) return Error::Io;
-    s.Bind(1, username);
-    s.Bind(2, hash);
-    if (s.Step() != SQLITE_DONE) return MapConstraint(db_.Handle(), Error::UsernameTaken);
-    return AccountId(sqlite3_last_insert_rowid(db_.Handle()));
+    Txn t(db_.Handle());  // v15 phase 3 C3a (S1): top-level guarded scope, never a bare autocommit write
+    if (!t.begun()) return t.failure();
+    AccountId id = 0;
+    {
+        Stmt s(db_.Handle(), "INSERT INTO accounts(username, password_hash) VALUES(?1, ?2)");
+        if (!s.valid()) return Error::Io;
+        s.Bind(1, username);
+        s.Bind(2, hash);
+        if (s.Step() != SQLITE_DONE) return MapConstraint(db_.Handle(), Error::UsernameTaken);
+        id = AccountId(sqlite3_last_insert_rowid(db_.Handle()));
+    }
+    if (!t.Commit()) return Error::Io;
+    return id;
 }
 
 Result<AccountId> AccountRepo::VerifyLogin(const std::string& username, const std::string& password)
@@ -648,24 +655,47 @@ Result<AccountId> AccountRepo::VerifyLogin(const std::string& username, const st
             crypto::VerifyPassword(password, dummy());
             return Error::InvalidCredentials;
         }
-        Stmt s(db_.Handle(), "SELECT id, password_hash FROM accounts WHERE username = ?1");
-        if (!s.valid()) return Error::Io;
-        s.Bind(1, username);
-        int rc = s.Step();
-        if (rc == SQLITE_DONE) {
+        // v15 phase 3 C3a (S2): the lookup runs in a top-level guarded read scope. The scope ends before the
+        // (slow) password KDF, so no read lock is held across it.
+        AccountId id = 0;
+        std::string stored;
+        bool found = false;
+        {
+            Txn t(db_.Handle());
+            if (!t.begun()) return t.failure();
+            Stmt s(db_.Handle(), "SELECT id, password_hash FROM accounts WHERE username = ?1");
+            if (!s.valid()) return Error::Io;
+            s.Bind(1, username);
+            int rc = s.Step();
+            if (rc != SQLITE_DONE && rc != SQLITE_ROW) return Error::Io;
+            if (rc == SQLITE_ROW) {
+                found = true;
+                id = s.Int(0);
+                stored = s.Text(1);
+            }
+        }
+        if (!found) {
             crypto::VerifyPassword(password, dummy());
             return Error::InvalidCredentials;
         }
-        if (rc != SQLITE_ROW) return Error::Io;
-        AccountId id = s.Int(0);
-        std::string stored = s.Text(1);
         if (!crypto::VerifyPassword(password, stored)) return Error::InvalidCredentials;
         if (crypto::NeedsRehash(stored, iterations_)) {
-            Stmt u(db_.Handle(), "UPDATE accounts SET password_hash = ?2 WHERE id = ?1");
-            if (u.valid()) {
-                u.Bind(1, id);
-                u.Bind(2, crypto::HashPassword(password, iterations_));
-                u.Step();  // best effort: login still succeeds if the upgrade write fails
+            // S3: best effort (an Io failure does not fail the login), but OwnershipLost DOES fail it.
+            const std::string fresh = crypto::HashPassword(password, iterations_);
+            Txn t(db_.Handle());
+            if (!t.begun()) {
+                if (t.failure() == Error::OwnershipLost) return Error::OwnershipLost;
+            } else {
+                bool done = false;
+                {
+                    Stmt u(db_.Handle(), "UPDATE accounts SET password_hash = ?2 WHERE id = ?1");
+                    if (u.valid()) {
+                        u.Bind(1, id);
+                        u.Bind(2, fresh);
+                        done = u.Step() == SQLITE_DONE;
+                    }
+                }
+                if (done) t.Commit();  // best effort; an uncommitted scope rolls back in the destructor
             }
         }
         return id;
@@ -695,25 +725,37 @@ CharacterRecord ReadCharRow(const Stmt& s)
 Result<CharacterId> CharacterRepo::Create(AccountId account, const std::string& name, int32_t classId)
 {
     if (!ValidIdent(name, 2, 15) || classId < 0 || classId > 15) return Error::InvalidInput;
-    Stmt s(db_.Handle(), "INSERT INTO characters(account_id, name, class_id) VALUES(?1, ?2, ?3)");
-    if (!s.valid()) return Error::Io;
-    s.Bind(1, account);
-    s.Bind(2, name);
-    s.Bind(3, int64_t(classId));
-    if (s.Step() != SQLITE_DONE) return MapConstraint(db_.Handle(), Error::NameTaken);
-    return CharacterId(sqlite3_last_insert_rowid(db_.Handle()));
+    Txn t(db_.Handle());  // v15 phase 3 C3a (S4)
+    if (!t.begun()) return t.failure();
+    CharacterId id = 0;
+    {
+        Stmt s(db_.Handle(), "INSERT INTO characters(account_id, name, class_id) VALUES(?1, ?2, ?3)");
+        if (!s.valid()) return Error::Io;
+        s.Bind(1, account);
+        s.Bind(2, name);
+        s.Bind(3, int64_t(classId));
+        if (s.Step() != SQLITE_DONE) return MapConstraint(db_.Handle(), Error::NameTaken);
+        id = CharacterId(sqlite3_last_insert_rowid(db_.Handle()));
+    }
+    if (!t.Commit()) return Error::Io;
+    return id;
 }
 
 Result<std::vector<CharacterRecord>> CharacterRepo::ListByAccount(AccountId account)
 {
-    std::string sql = std::string("SELECT ") + kCharCols + " FROM characters WHERE account_id = ?1 ORDER BY id";
-    Stmt s(db_.Handle(), sql.c_str());
-    if (!s.valid()) return Error::Io;
-    s.Bind(1, account);
+    Txn t(db_.Handle());  // v15 phase 3 C3a (S5): guarded read scope
+    if (!t.begun()) return t.failure();
     std::vector<CharacterRecord> out;
-    int rc;
-    while ((rc = s.Step()) == SQLITE_ROW) out.push_back(ReadCharRow(s));
-    if (rc != SQLITE_DONE) return Error::Io;
+    {
+        std::string sql = std::string("SELECT ") + kCharCols + " FROM characters WHERE account_id = ?1 ORDER BY id";
+        Stmt s(db_.Handle(), sql.c_str());
+        if (!s.valid()) return Error::Io;
+        s.Bind(1, account);
+        int rc;
+        while ((rc = s.Step()) == SQLITE_ROW) out.push_back(ReadCharRow(s));
+        if (rc != SQLITE_DONE) return Error::Io;
+    }
+    if (!t.Commit()) return Error::Io;
     return out;
 }
 
@@ -995,8 +1037,11 @@ Result<GuildRecord> GuildRepo::Load(GuildId g)
 
 Result<GuildId> GuildRepo::FindByCharacter(CharacterId c)
 {
+    Txn t(db_.Handle());  // v15 phase 3 C3a (S6): guarded read scope around the GuildOf helper
+    if (!t.begun()) return t.failure();
     int64_t g = GuildOf(db_.Handle(), c);
     if (g < 0) return Error::Io;
+    if (!t.Commit()) return Error::Io;
     if (g == 0) return Error::NotInGuild;
     return GuildId(g);
 }
