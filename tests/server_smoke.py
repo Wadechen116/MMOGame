@@ -15,6 +15,8 @@ import tempfile
 import time
 import uuid
 
+from client_release import hello_body, check_result
+
 from pg_smoke_support import PostgresFixture, PostgresNotConfigured, add_postgres_arguments
 
 
@@ -46,11 +48,25 @@ def check(condition, message):
 
 
 class Peer:
-    def __init__(self, host, port, timeout):
+    def __init__(self, host, port, timeout, *, release_handshake=True):
         self.socket = socket.create_connection((host, port), timeout=timeout)
         self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.timeout = timeout
         self.buffer = bytearray()
+        if release_handshake:
+            try:
+                self.release_hello()
+            except BaseException:
+                self.close()
+                raise
+
+    def release_hello(self):
+        self.send(packet(44, hello_body()))
+        # No ignored game packets before acceptance, including in subclasses
+        # whose gameplay bookkeeping is initialized only after super().__init__.
+        opcode, body = Peer.receive(self, time.monotonic() + self.timeout)
+        check(opcode == 1048, "expected release HelloResult before authentication")
+        check_result(body)
 
     def close(self):
         self.socket.close()

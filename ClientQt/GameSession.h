@@ -7,6 +7,7 @@
 #include "SnapshotTiming.h"
 #include "Transfer.h"
 #include "Follow.h"
+#include "ReleaseHandshake.h"
 #include <QElapsedTimer>
 #include <QHash>
 #include <QPointF>
@@ -75,6 +76,8 @@ public:
     bool kickParty(uint32_t target);
     bool delegateParty(uint32_t target);
     bool syncParty();
+    bool canSetPartyLootMode() const;
+    bool setPartyLootMode(uint8_t mode);
     bool canFollowParty(uint32_t target) const;
     bool followParty(uint32_t target);
     void stopFollowing();
@@ -118,6 +121,8 @@ public:
     Guild guild;
     bool partyReady = false;
     bool partyVitalsReady = false;
+    bool partyLootKnown = false,partyLootPending = false;
+    uint8_t partyLootMode = uint8_t(PartyLootMode::Basic);
     uint16_t partyVersion = 0;
     bool partyResponding = false;
     uint8_t partyMaximum = 0;
@@ -132,6 +137,10 @@ private:
     void notify(unsigned flags);
     void setStatus(const QString&);
     void sendLogin();
+    void beginReleaseHandshake();
+    void afterReleaseHandshake();
+    void resetReleaseHandshake();
+    void rejectReleaseHandshake(const QString& message);
     void clearRespawnState();
     bool securePortalProfile() const;
     void beginTransfer(S2C_MapTransfer&);
@@ -155,10 +164,14 @@ private:
     QSet<uint32_t> visibleFollowPlayers_;
     uint32_t partyRequestSequence_ = 0;
     QHash<uint32_t,uint8_t> partyRequests_;
+    uint32_t partyLootRequest_ = 0;
+    uint8_t partyLootRequestedMode_ = uint8_t(PartyLootMode::Basic);
     QTimer partyInviteTimeout_;
     uint32_t partyInviteTtlMs_ = 0;
     bool partyNegotiated_ = false;
     bool partySnapshotSeen_ = false;
+    mmo::client::ReleaseHandshake releaseHello_;
+    QTimer releaseHelloTimeout_;
     mmo::client::Transfer transfer_;
     QTimer transferDeadline_,transferRetry_;
     bool authenticated_ = false,characterRequested_ = false,portalNegotiated_ = false;

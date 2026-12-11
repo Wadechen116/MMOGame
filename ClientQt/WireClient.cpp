@@ -29,7 +29,7 @@ WireClient::WireClient(QObject* parent) : QObject(parent),socket_(prepareBackend
     connectTimeout_.setSingleShot(true); connectTimeout_.setInterval(5000);
     heartbeat_.setInterval(5000);
     connect(&connectTimeout_,&QTimer::timeout,this,[this] { fail(tr("Connection timed out.")); });
-    connect(&heartbeat_,&QTimer::timeout,this,[this] { send(PacketType::C2S_Heartbeat,QByteArray(1,'\1')); });
+    connect(&heartbeat_,&QTimer::timeout,this,[this] { if (heartbeatEnabled_) send(PacketType::C2S_Heartbeat,QByteArray(1,'\1')); });
     connect(&socket_,&QTcpSocket::connected,this,[this] {
         if (!tls_) transportReady();
     });
@@ -122,7 +122,7 @@ void WireClient::ready()
         fail(tr("Connection timed out.")); return;
     }
     if (socket_.state() != QAbstractSocket::ConnectedState || (tls_ && !socket_.isEncrypted())) return;
-    ready_ = true; connectTimeout_.stop(); heartbeat_.start();
+    ready_ = true; connectTimeout_.stop(); if (heartbeatEnabled_) heartbeat_.start();
     if (connected) connected();
 }
 void WireClient::close()
@@ -135,6 +135,11 @@ void WireClient::close()
 }
 bool WireClient::isConnected() const
 { return ready_ && !closing_ && socket_.state() == QAbstractSocket::ConnectedState && (!tls_ || socket_.isEncrypted()); }
+void WireClient::setHeartbeatEnabled(bool enabled)
+{
+    heartbeatEnabled_ = enabled;
+    if (enabled && isConnected()) heartbeat_.start(); else heartbeat_.stop();
+}
 void WireClient::fail(const QString& message)
 {
     const auto attempt = ++generation_;

@@ -18,6 +18,7 @@ public:
     void open(const QString& host, quint16 port,const TransportProfile& profile = {});
     void close();
     bool isConnected() const;
+    void setHeartbeatEnabled(bool enabled);
     quint32 gatewayRetryAfterMs() const { return gatewayRetryAfterMs_; }
     bool send(PacketType type,const QByteArray& payload = {});
     template<class T> bool send(PacketType type,const T& payload)
@@ -45,5 +46,6 @@ private:
     bool awaitingRoute_ = false;
     QByteArray routeRequest_,routeInput_;
     bool closing_ = false;
+    bool heartbeatEnabled_ = true;
 };
 } // namespace mmo::qtclient

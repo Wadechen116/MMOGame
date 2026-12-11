@@ -48,6 +48,8 @@ enum class PacketType : uint16_t
     C2S_PartySync = 40,
     C2S_PartyCreate = 41,
     C2S_PartyDelegate = 42,
+    C2S_PartyLootMode = 43,
+    C2S_ClientHello = 44,
 
     S2C_LoginResult = 1001,
     S2C_RegisterResult,
@@ -94,13 +96,23 @@ enum class PacketType : uint16_t
     S2C_PartyInvite = 1043,
     S2C_PartySnapshot = 1044,
     S2C_PartyInviteClosed = 1045,
-    S2C_PartyMemberVitals = 1046
+    S2C_PartyMemberVitals = 1046,
+    S2C_PartyLootMode = 1047,
+    S2C_HelloResult = 1048
 };
+
+enum class ClientHelloResultCode : uint8_t { Ok = 0, UpdateRequired = 1, Malformed = 2 };
+// Pre-login bodies use the explicit little-endian codec in ClientReleaseRules.h.
+struct C2S_ClientHello { uint32_t magic, releaseProtocolVersion, clientBuild; };
+struct S2C_HelloResult { uint8_t result; uint32_t serverReleaseProtocolVersion, requiredClientBuild; };
+static_assert(sizeof(C2S_ClientHello) == 12, "client release hello wire size");
+static_assert(sizeof(S2C_HelloResult) == 9, "server release hello result wire size");
 
 // Party v1: same-Map online aliases on the wire; database character ids stay in Core.
 enum class PartyOperation : uint8_t {
-    Invite = 1, Respond = 2, Leave = 3, Kick = 4, Sync = 5, Create = 6, Delegate = 7
+    Invite = 1, Respond = 2, Leave = 3, Kick = 4, Sync = 5, Create = 6, Delegate = 7, LootMode = 8
 };
+enum class PartyLootMode : uint8_t { Basic = 0, Sequential = 1, Random = 2 };
 enum class PartyResultCode : uint8_t {
     Ok = 0, InvalidTarget = 1, SelfTarget = 2, NotLeader = 3, NotMember = 4,
     TargetInParty = 5, PartyFull = 6, InvitePending = 7, NoInvite = 8, Expired = 9,
@@ -123,6 +135,9 @@ struct C2S_PartyKick { uint32_t requestId, expectedPartyId, targetAlias; };
 struct C2S_PartySync { uint32_t requestId; };
 struct C2S_PartyCreate { uint32_t requestId, expectedPartyId; };
 struct C2S_PartyDelegate { uint32_t requestId, expectedPartyId, targetAlias; };
+// Party v3 only. Mode is authoritative only after S2C_PartyLootMode, never a local request.
+struct C2S_PartyLootMode { uint32_t requestId, expectedPartyId; uint8_t mode; };
+struct S2C_PartyLootMode { uint32_t partyId; uint8_t mode; }; // party 0 => Basic (cleared state)
 struct S2C_PartyReady { uint16_t version; uint8_t maxMembers; uint32_t inviteTtlMs; };
 struct S2C_PartyResult {
     uint32_t requestId; uint8_t operation, result; uint32_t partyId, inviteId;
@@ -156,6 +171,8 @@ static_assert(sizeof(C2S_PartyKick) == 12, "party kick wire size");
 static_assert(sizeof(C2S_PartySync) == 4, "party sync wire size");
 static_assert(sizeof(C2S_PartyCreate) == 8, "party create wire size");
 static_assert(sizeof(C2S_PartyDelegate) == 12, "party delegate wire size");
+static_assert(sizeof(C2S_PartyLootMode) == 9, "party loot mode request wire size");
+static_assert(sizeof(S2C_PartyLootMode) == 5, "party loot mode state wire size");
 static_assert(sizeof(S2C_PartyReady) == 7, "party ready wire size");
 static_assert(sizeof(S2C_PartyResult) == 14, "party result wire size");
 static_assert(sizeof(S2C_PartyInvite) == 48, "party invitation wire size");

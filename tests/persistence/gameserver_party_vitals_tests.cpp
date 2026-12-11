@@ -13,6 +13,7 @@
 #endif
 
 #include <Protocol.h>
+#include <ClientReleaseRules.h>
 #include "../../Server/Network/GatewayIngress.h"
 #include "../../Server/Platform/Platform.h"
 
@@ -162,6 +163,10 @@ public:
         s->lastHeartbeat = mmo::platform::NowMs();
         sessions_[id] = s;
         inputs_.push_back({ Input::Kind::Connect, id, {}, {} });
+        // Release gate: every connection handshakes first (a valid C2S_ClientHello, exact release and build).
+        ClientReleaseRules::HelloBytes hello{};
+        ClientReleaseRules::EncodeHello(ClientReleaseRules::Hello(), hello);
+        inputs_.push_back({ Input::Kind::Packet, id, PacketType::C2S_ClientHello, std::vector<char>(hello.begin(), hello.end()) });
         return id;
     }
     template <typename T>
@@ -209,6 +214,7 @@ struct GameServerTestPeer {
     static bool Start(const std::string& db)
     {
         GameServer::Options o;
+        o.allowUnpinnedCapsForTest = true;  // suites exercise non-release capability versions
         o.dbPath = db;
         o.kdfIterations = 1000;
         o.monsters = 0;
@@ -421,9 +427,9 @@ static void Run()
     uint32_t s[11];
     int64_t id[11];
     for (int i = 0; i < 11; i++) { s[i] = Join(users[i], names[i]); id[i] = CharOf(s[i]); CHECK(id[i] > 0); }
-    // Negotiation: 3 refused (nothing else); v2 -> Ready 2 + Snapshot + empty Full (no party); 2 then 1 refused.
+    // Negotiation: 4 refused (nothing else); v2 -> Ready 2 + Snapshot + empty Full (no party); 2 then 1 refused.
     {
-        const auto ev = Hs(s[0], 3);
+        const auto ev = Hs(s[0], 4);
         CHECK(ev.size() == 1 && ev[0].type == PacketType::S2C_Error);
         CHECK(!P::Peer(s[0]));
     }
@@ -449,7 +455,7 @@ static void Run()
         CHECK(ev.size() == 1 && ev[0].type == PacketType::S2C_Error);
         CHECK(P::Peer(s[0]) && P::Peer(s[0])->version == 2);
         CHECK(Tick(100).empty());
-        const auto ev3 = Hs(s[0], 3);
+        const auto ev3 = Hs(s[0], 4);
         CHECK(ev3.size() == 1 && ev3[0].type == PacketType::S2C_Error && P::Peer(s[0])->version == 2);
     }
     const uint32_t a = s[0], b = s[1], c = s[2], d = s[3], e = s[4];

@@ -52,6 +52,8 @@ static bool AdvertisedEndpoint(const std::string& text, uint16_t port, mmo::serv
 //   --port            TCP port (default: SERVER_PORT)
 //   --motion-snapshot-interval N  Motion v1 WorldSnapshot every N ticks (1..4, default 1; out of range / malformed:
 //                     exit 2). Phased per observer; SelfAck and MotionReady.tickHz stay at the simulation rate.
+//   --required-client-build N  exact latest client build accepted by the C2S_ClientHello gate (1..2^32-1, default
+//                     ClientReleaseRules::kClientBuildId). 0 / malformed: exit 2. Any other build gets UpdateRequired.
 //   --chat-scope legacy|aoi  legacy C2S_Chat say delivery: legacy = server-wide (default), aoi = sender + AOI
 //                     observers on this map. Any other value: exit 2 (the value is not echoed).
 //   --auto-respawn-ms N  server-side respawn of a dead player after N ms (0..600000, default 0 = off: C2S_Respawn only)
@@ -207,6 +209,7 @@ int main(int argc, char** argv)
     unsigned long long bootId = 0;  // 0 = random (standalone)
     unsigned long fixtureDropItem = 0;
     unsigned long motionSnapshotInterval = 1;
+    unsigned long requiredClientBuild = ClientReleaseRules::kClientBuildId;
     GameServer::Options::ChatScope chatScope = GameServer::Options::ChatScope::Legacy;
     unsigned long autoRespawnMs = 0, respawnMinDeadMs = 3000;
     // Registered mode (all of --registry, --registry-node-id, TLS files, --boot-id, --advertise-ip).
@@ -270,12 +273,21 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--fixture-drop-item") && hasValue && ParseUint(argv[i + 1], 1, 4294967295ul, fixtureDropItem)) i++;
         else if (!strcmp(argv[i], "--auto-respawn-ms") && hasValue && isdigit((unsigned char)argv[i + 1][0]) && ParseUint(argv[i + 1], 0, 600000, autoRespawnMs)) i++;
         else if (!strcmp(argv[i], "--respawn-min-dead-ms") && hasValue && isdigit((unsigned char)argv[i + 1][0]) && ParseUint(argv[i + 1], 0, 600000, respawnMinDeadMs)) i++;
+        else if (!strcmp(argv[i], "--required-client-build") && hasValue && isdigit((unsigned char)argv[i + 1][0]) && ParseUint(argv[i + 1], 0, 4294967295ul, requiredClientBuild))
+        {
+            i++;
+            if (requiredClientBuild == 0)
+            {
+                printf("[HELLO] --required-client-build must be nonzero (1-4294967295)\n");
+                return 2;
+            }
+        }
         else if (!strcmp(argv[i], "--motion-snapshot-interval") && hasValue && isdigit((unsigned char)argv[i + 1][0]) && ParseUint(argv[i + 1], 1, 4, motionSnapshotInterval)) i++;
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "legacy")) { chatScope = GameServer::Options::ChatScope::Legacy; i++; }
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "aoi")) { chatScope = GameServer::Options::ChatScope::Aoi; i++; }
         else
         {
-            printf("Usage: %s [--db PATH] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--motion-snapshot-interval 1-4] [--chat-scope legacy|aoi] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
+            printf("Usage: %s [--db PATH] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
             return 2;
         }
     }
@@ -390,6 +402,7 @@ int main(int argc, char** argv)
     }
     opt.fixtureDropItem = (uint32_t)fixtureDropItem;
     opt.motionSnapshotInterval = (uint32_t)motionSnapshotInterval;
+    opt.requiredClientBuild = (uint32_t)requiredClientBuild;  // Initialize also refuses 0 (exit 2)
     opt.chatScope = chatScope;
     opt.autoRespawnMs = autoRespawnMs;
     opt.minDeadMs = respawnMinDeadMs;

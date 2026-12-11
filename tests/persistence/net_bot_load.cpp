@@ -74,6 +74,8 @@ typedef pollfd pollfd_t;
 #endif
 
 #include <Protocol.h>
+#include <ClientReleaseRules.h>
+#include "../../ClientCore/ReleaseHandshake.h"
 #include <MotionRules.h>
 #include "../../ClientCore/PacketStream.h"
 #include "../../ClientCore/Motion.h"
@@ -243,7 +245,7 @@ struct ThreadStats
 
 // ------------------------------------------------------------------------------------------------ bot
 
-enum class BotState { Connecting, Registering, LoggingIn, Creating, MotionWait, Active, Dead };
+enum class BotState { Connecting, HelloWait, Registering, LoggingIn, Creating, MotionWait, Active, Dead };
 
 struct Bot
 {
@@ -251,6 +253,7 @@ struct Bot
     sock_t fd = kBadSock;
     BotState st = BotState::Connecting;
     mmo::client::PacketStream in;
+    mmo::client::ReleaseHandshake releaseHello;
     std::string out;
     int64_t connectStartUs = 0, retryAtUs = 0;
     int retries = 0;
@@ -434,17 +437,26 @@ private:
 
     void SendRegister(Bot& b)
     {
+        if (!b.releaseHello.CanAuthenticate()) { Kill(b, "Register before release Hello"); return; }
         C2S_Register r{}; CopyStr(r.username, BotName(b.idx)); CopyStr(r.password, rs_.password); CopyStr(r.email, "bot@load.invalid");
         Send(b, PacketType::C2S_Register, &r, sizeof r);
         b.st = BotState::Registering; b.retryAtUs = 0;
     }
     void SendLogin(Bot& b)
     {
+        if (!b.releaseHello.CanAuthenticate()) { Kill(b, "Login before release Hello"); return; }
         C2S_Login l{}; CopyStr(l.username, BotName(b.idx)); CopyStr(l.password, rs_.password);
         Send(b, PacketType::C2S_Login, &l, sizeof l);
         b.st = BotState::LoggingIn; b.retryAtUs = 0;
     }
-    void StartSetup(Bot& b) { SendRegister(b); }
+    void StartSetup(Bot& b)
+    {
+        b.releaseHello.Reset();
+        ClientReleaseRules::HelloBytes bytes{};
+        if (!b.releaseHello.Begin(uint64_t(NowUs()/1000),bytes)) { Kill(b, "cannot start release Hello"); return; }
+        b.st = BotState::HelloWait;
+        Send(b,PacketType::C2S_ClientHello,bytes.data(),bytes.size());
+    }
 
     void Retry(Bot& b, int64_t now, const char* what)
     {
@@ -468,6 +480,9 @@ private:
         switch (b.st)
         {
         case BotState::Connecting: if (b.fd == kBadSock && now >= b.connectStartUs) Connect(b); return;
+        case BotState::HelloWait:
+            if (b.releaseHello.Expire(uint64_t(now/1000))) Kill(b, "release Hello timed out");
+            break;
         case BotState::Registering: if (b.retryAtUs && now >= b.retryAtUs) SendRegister(b); break;
         case BotState::LoggingIn: if (b.retryAtUs && now >= b.retryAtUs) SendLogin(b); break;
         case BotState::Active: Tick(b, now); break;
@@ -633,6 +648,14 @@ private:
 
     void OnFrame(Bot& b, const mmo::client::ServerFrame& f, int64_t now)
     {
+        if (f.type==PacketType::S2C_HelloResult) {
+            const auto result=b.releaseHello.Receive(f.payload.data(),f.payload.size(),uint64_t(now/1000));
+            if (b.st!=BotState::HelloWait || result!=mmo::client::ReleaseHandshake::Reply::Accepted) {
+                Kill(b, "release Hello refused or invalid"); return;
+            }
+            SendRegister(b); return;
+        }
+        if (!b.releaseHello.CanAuthenticate()) { Kill(b, "game packet before release Hello acceptance"); return; }
         const bool measuring = rs_.phase.load() == PhMeasure;
         const int t = (int)f.type;
         if (measuring)

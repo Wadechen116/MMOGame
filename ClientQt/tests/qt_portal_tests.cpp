@@ -1,3 +1,4 @@
+#include "ReleaseHelloFixture.h"
 #include "GameSession.h"
 #include "RoutePrefaceCodec.h"
 #include <PortalRules.h>
@@ -117,6 +118,11 @@ private:
         }
     }
     void Packet(const std::shared_ptr<Connection>& c,PacketType type,const QByteArray& bytes) {
+        // This mode already sent an unsolicited LoginResult before Hello.
+        // The client must close; writing another TLS frame after that close
+        // would exercise the backend's shutdown race instead of admission.
+        if(c->target&&mode==UnexpectedLogin&&type==PacketType::C2S_ClientHello) return;
+        if(test::ReplyReleaseHello(c->socket,type,bytes)) return;
         if(type==PacketType::C2S_Register) { ++registrations; return; }
         if(type==PacketType::C2S_Login) {
             if(c->target) { ++targetLogins; return; }
@@ -247,7 +253,8 @@ private slots:
         const auto profile=session.transportProfile(); QCOMPARE(profile.map,quint64(2)); QCOMPARE(profile.world,quint64(1));
         QCOMPARE(profile.region,quint64(3)); QCOMPARE(profile.caFile,request.transport.caFile); QCOMPARE(profile.peerName,request.transport.peerName);
         QVERIFY(server.sourceOrder.indexOf(int(PacketType::C2S_PortalCapabilities))<server.sourceOrder.indexOf(int(PacketType::C2S_CreateCharacter)));
-        QCOMPARE(server.targetOrder.front(),int(PacketType::C2S_ClaimTransfer));
+        QCOMPARE(server.targetOrder.front(),int(PacketType::C2S_ClientHello));
+        QCOMPARE(server.targetOrder.at(1),int(PacketType::C2S_ClaimTransfer));
         if(mode==Gateway::RetryClaim) { QCOMPARE(server.claims,2); QVERIFY(server.claimTimes[1]-server.claimTimes[0]>=450); }
         else QCOMPARE(server.claims,1);
         QCOMPARE(server.finalizes,mode==Gateway::RetryFinalize?2:1);

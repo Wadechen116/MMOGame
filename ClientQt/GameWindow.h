@@ -71,6 +71,9 @@ private:
     QPushButton *partyAccept_ = nullptr,*partyDecline_ = nullptr,*partySync_ = nullptr;
     QPushButton *partyFollow_ = nullptr,*partyFollowStop_ = nullptr;
     QLabel* partyFollowStatus_ = nullptr;
+    QLabel* partyLootInfo_ = nullptr;
+    QComboBox* partyLootMode_ = nullptr;
+    QPushButton* partyLootApply_ = nullptr;
     uint32_t shownPartyInvite_ = 0;
     QWidget* deathPanel_ = nullptr;
     QLabel* deathStatus_ = nullptr;

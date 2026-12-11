@@ -20,6 +20,7 @@ def main():
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--log", type=Path, required=True)
     parser.add_argument("--configuration")
+    parser.add_argument("--tests-regex", help="Run only suites matching this CTest regular expression")
     parser.add_argument("--scratch-root", type=Path,
                         default=Path(__file__).resolve().parents[1] / "build-reports")
     args = parser.parse_args()
@@ -34,6 +35,8 @@ def main():
             environment = os.environ.copy()
             environment["MMO_QT_TLS_FIXTURE_DIR"] = str(fixture)
             command = [args.ctest, "--test-dir", str(build), "--output-on-failure", "--verbose", "--timeout", "90"]
+            if args.tests_regex:
+                command += ["-R", args.tests_regex]
             if args.configuration:
                 command += ["-C", args.configuration]
             with args.log.open("w", encoding="utf-8") as output:

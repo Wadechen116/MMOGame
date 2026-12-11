@@ -11,6 +11,7 @@
 namespace PartyRules {
 inline constexpr uint16_t LegacyVersion = 1;
 inline constexpr uint16_t Version = 2;
+inline constexpr uint16_t LootVersion = 3;
 inline constexpr uint8_t VitalsFull = 1;
 inline constexpr uint8_t ShieldAvailable = 1;
 inline constexpr uint8_t MaxMembers = 7;
@@ -26,7 +27,9 @@ template<std::size_t N> inline bool Name(const char (&value)[N])
     return true;
 }
 
-inline bool SupportedVersion(uint16_t version) { return version == LegacyVersion || version == Version; }
+inline bool SupportedVersion(uint16_t version) { return version == LegacyVersion || version == Version || version == LootVersion; }
+inline bool SupportsVitals(uint16_t version) { return version == Version || version == LootVersion; }
+inline bool SupportsLoot(uint16_t version) { return version == LootVersion; }
 inline bool Valid(const C2S_PartyCapabilities& p) { return SupportedVersion(p.version); }
 inline bool Valid(const C2S_PartyInvite& p) { return p.requestId && p.targetAlias; }
 inline bool Valid(const C2S_PartyRespond& p) { return p.requestId && p.inviteId && p.accept <= 1; }
@@ -35,6 +38,12 @@ inline bool Valid(const C2S_PartyKick& p) { return p.requestId && p.expectedPart
 inline bool Valid(const C2S_PartySync& p) { return p.requestId != 0; }
 inline bool Valid(const C2S_PartyCreate& p) { return p.requestId && p.expectedPartyId == 0; }
 inline bool Valid(const C2S_PartyDelegate& p) { return p.requestId && p.expectedPartyId && p.targetAlias; }
+inline bool Valid(const C2S_PartyLootMode& p)
+{ return p.requestId && p.expectedPartyId && p.mode <= uint8_t(PartyLootMode::Random); }
+inline bool Valid(const S2C_PartyLootMode& p)
+{ return p.mode <= uint8_t(PartyLootMode::Random) && (p.partyId || p.mode == uint8_t(PartyLootMode::Basic)); }
+inline bool Valid(const S2C_PartyLootMode& p, uint16_t version)
+{ return SupportsLoot(version) && Valid(p); }
 
 inline bool Valid(const S2C_PartyReady& p)
 {
@@ -44,13 +53,18 @@ inline bool Valid(const S2C_PartyReady& p)
 inline bool Valid(const S2C_PartyResult& p)
 {
     if (!p.requestId || p.operation < uint8_t(PartyOperation::Invite) ||
-        p.operation > uint8_t(PartyOperation::Delegate) ||
+        p.operation > uint8_t(PartyOperation::LootMode) ||
         p.result > uint8_t(PartyResultCode::AlreadyInParty)) return false;
     const auto op = static_cast<PartyOperation>(p.operation);
     if (op == PartyOperation::Respond) return p.inviteId != 0;
     if (op == PartyOperation::Invite && p.result == uint8_t(PartyResultCode::Ok))
         return p.inviteId && p.partyId;
     return p.inviteId == 0;
+}
+inline bool Valid(const S2C_PartyResult& p, uint16_t version)
+{
+    return SupportedVersion(version) && Valid(p) &&
+        (p.operation != uint8_t(PartyOperation::LootMode) || SupportsLoot(version));
 }
 inline bool Valid(const S2C_PartyInvite& p)
 {

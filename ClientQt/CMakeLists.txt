@@ -41,7 +41,7 @@ if(BUILD_TESTING)
     add_test(NAME qt_client_tls_profiles COMMAND qt_tls_tests
         -o "${CMAKE_CURRENT_BINARY_DIR}/qt-tls-results.xml,junitxml" -o "-,txt")
     set_tests_properties(qt_client_tls_profiles PROPERTIES TIMEOUT 45)
-    foreach(suite IN ITEMS portal portal_ui party party_process follow follow_process)
+    foreach(suite IN ITEMS release_hello portal portal_ui party party_loot party_process follow follow_process)
         add_executable(qt_${suite}_tests tests/qt_${suite}_tests.cpp)
         target_link_libraries(qt_${suite}_tests PRIVATE mmo_qt_client Qt6::Test)
         if(MSVC)
@@ -50,6 +50,9 @@ if(BUILD_TESTING)
             target_compile_options(qt_${suite}_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
         endif()
     endforeach()
+    add_test(NAME qt_client_release_hello COMMAND qt_release_hello_tests
+        -o "${CMAKE_CURRENT_BINARY_DIR}/qt-release-hello-results.xml,junitxml" -o "-,txt")
+    set_tests_properties(qt_client_release_hello PROPERTIES TIMEOUT 30)
     add_test(NAME qt_client_portal_transfer COMMAND qt_portal_tests
         -o "${CMAKE_CURRENT_BINARY_DIR}/qt-portal-results.xml,junitxml" -o "-,txt")
     add_test(NAME qt_client_portal_ui COMMAND qt_portal_ui_tests -platform offscreen
@@ -59,6 +62,9 @@ if(BUILD_TESTING)
     set_tests_properties(qt_client_portal_transfer PROPERTIES TIMEOUT 60)
     set_tests_properties(qt_client_portal_ui PROPERTIES TIMEOUT 30)
     set_tests_properties(qt_client_party PROPERTIES TIMEOUT 40)
+    add_test(NAME qt_client_party_loot COMMAND qt_party_loot_tests -platform offscreen
+        -o "${CMAKE_CURRENT_BINARY_DIR}/qt-party-loot-results.xml,junitxml" -o "-,txt")
+    set_tests_properties(qt_client_party_loot PROPERTIES TIMEOUT 45)
     add_test(NAME qt_client_follow COMMAND qt_follow_tests -platform offscreen
         -o "${CMAKE_CURRENT_BINARY_DIR}/qt-follow-results.xml,junitxml" -o "-,txt")
     set_tests_properties(qt_client_follow PROPERTIES TIMEOUT 60)
@@ -86,7 +92,7 @@ if(BUILD_TESTING)
         get_filename_component(_qt_bin "${_qt_core_dll}" DIRECTORY)
         set_tests_properties(qt_client_network_and_state PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin}")
         set_tests_properties(qt_client_tls_profiles PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin}")
-        set_tests_properties(qt_client_portal_transfer qt_client_portal_ui qt_client_party qt_client_follow PROPERTIES
+        set_tests_properties(qt_client_release_hello qt_client_portal_transfer qt_client_portal_ui qt_client_party qt_client_party_loot qt_client_follow PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin}")
         if(TEST qt_client_party_process)
             set_tests_properties(qt_client_party_process qt_client_follow_process PROPERTIES

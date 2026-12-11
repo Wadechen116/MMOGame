@@ -104,7 +104,7 @@ void Requests()
 {
     Request(PacketType::C2S_PartyCapabilities,C2S_PartyCapabilities{1});
     Request(PacketType::C2S_PartyCapabilities,C2S_PartyCapabilities{2});
-    for (uint16_t version : {uint16_t(0),uint16_t(3),uint16_t(65535)}) {
+    for (uint16_t version : {uint16_t(0),uint16_t(4),uint16_t(65535)}) {
         const C2S_PartyCapabilities unsupported{version};
         CHECK(!PartyRules::Valid(unsupported));
         CHECK(!mmo::client::EncodeClientFrame(PacketType::C2S_PartyCapabilities,
@@ -192,7 +192,8 @@ void Replies()
     for (uint32_t ttl : {uint32_t(0),uint32_t(600001),UINT32_MAX}) { ready.inviteTtlMs = ttl; CHECK(!PartyRules::Valid(ready)); }
     ready = {1,6,30000}; CHECK(!PartyRules::Valid(ready));
     ready = {2,7,30000}; CHECK(PartyRules::Valid(ready));
-    ready = {3,7,30000}; CHECK(!PartyRules::Valid(ready));
+    ready = {3,7,30000}; CHECK(PartyRules::Valid(ready));
+    ready = {4,7,30000}; CHECK(!PartyRules::Valid(ready));
     S2C_PartyInvite invite{}; invite.inviteId = 3; invite.inviterAlias = 10; invite.partyId = 5; invite.expiresInMs = 30000;
     std::memcpy(invite.inviterName,"Leader",7); Reply(PacketType::S2C_PartyInvite,invite);
     CHECK(PartyRules::Valid(invite,30000));
@@ -213,7 +214,7 @@ void Replies()
     for (uint8_t code = 0; code <= 19; ++code) { result = {1,5,code,5,0}; CHECK(PartyRules::Valid(result)); }
     result = {0,5,0,0,0}; CHECK(!PartyRules::Valid(result));
     result = {1,0,0,0,0}; CHECK(!PartyRules::Valid(result));
-    result = {1,8,0,0,0}; CHECK(!PartyRules::Valid(result));
+    result = {1,9,0,0,0}; CHECK(!PartyRules::Valid(result));
     result = {1,5,20,0,0}; CHECK(!PartyRules::Valid(result));
     result = {1,1,0,5,0}; CHECK(!PartyRules::Valid(result)); // Invite success names the created invite.
     result = {1,1,0,0,3}; CHECK(!PartyRules::Valid(result));
@@ -227,7 +228,7 @@ void Replies()
     closed = {3,5}; CHECK(!PartyRules::Valid(closed));
     // Adjacent unknown IDs must remain invalid even though the accepted range grew.
     mmo::client::PacketStream stream;
-    const PacketHeader unknown{static_cast<PacketType>(1047),0};
+    const PacketHeader unknown{static_cast<PacketType>(1049),0};
     CHECK(!stream.Append(reinterpret_cast<const char*>(&unknown),sizeof unknown));
     mmo::client::ServerFrame output;
     CHECK(stream.Next(output) == mmo::client::PacketStream::Result::Invalid);
@@ -282,7 +283,7 @@ void Vitals()
     full.partyId = 0; CHECK(PartyRules::Valid(full));
     full.flags = 0; CHECK(!PartyRules::Valid(full)); // Empty deltas are not meaningful.
     S2C_PartyReady ready{2,7,30000}; Reply(PacketType::S2C_PartyReady,ready);
-    ready.version = 3; CHECK(!PartyRules::Valid(ready));
+    ready.version = 4; CHECK(!PartyRules::Valid(ready));
 }
 } // namespace
 int main()
