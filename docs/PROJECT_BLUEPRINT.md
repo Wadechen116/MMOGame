@@ -673,7 +673,7 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
 | R-06 | SQLite 重新雜湊密碼未比對舊值（C3a S3） | 併發改密碼可能被覆蓋 | ✅ C3a.1 `a45d1ba` 改為比對舊雜湊（compare-and-set）；新增「同時改密碼不被覆蓋」測試；整合分支 WSL 110/110、Windows 140/140（實測，2026-12-11，待 Codex 驗收） | Claude |
 | R-07 | 社交資料庫 FromCapped 未確認連線已裝檢查 | 可能接受未檢查的連線 | 🔴 C3d 接線前必修：實際檢查連線上的檢查標記並拒絕未檢查連線，附反例測試 | Claude |
 | R-08 | `wan_relay_integrity` 在 ctest 下偶發逾時 | 完整測試無法宣稱全綠 | 🟡 直接執行兩版皆通過；疑為主機負載下的逾時，原因未證實；低負載下 ctest 連跑 3 次：Windows、WSL 各 3/3 通過（實測 2026-12-11），未重現；根因仍未證實，保持開啟 | 雙方 |
-| R-09 | C3 防護已進 main（`a45d1ba`），但正式伺服器的開啟流程（C3d／C4）尚未改接：正式啟動仍走 C3 前的開啟方式，新防護未在正式流程啟用；Codex 擔心舊的自動升級路徑 | 不能宣稱正式環境已受保護；若有舊升級路徑可能誤升 v15 | 🔴 已請 Codex 指出相較 91a6850 是否有新啟用的路徑（file:line）；有則立即向使用者提出還原或修正。不設預設 v15、不部署 | 雙方 |
+| R-09 | **已證實（VERIFIED）**：main `a45d1ba` 的正式開啟流程會把資料庫自動從 v14 升到 v15。`Database::Open` 未指定版本時升到 kLatestVersion（Persistence.cpp:608），而 v15 遷移已加入陣列（91a6850 為 14，a45d1ba 為 15，Persistence.cpp:555）；PG 的 ApplyPgSchema 同樣。正式路徑 StoreFactory.cpp:200、PersistenceService.cpp:468、PgGameStore.cpp:342 等皆走此流程。此自動升級沒有部署鎖、沒有驗證過的備份、沒有明確身分 | 舊資料庫被新伺服器開啟即永久升到 v15，無法回到舊伺服器 | 🔴 固定在 v14 的修正不可行（2026-12-11 實測）：main 的資料庫程式已直接使用 v15 欄位（SqliteGameStore.cpp:399/460/560/872/880 等），固定 v14 後 111 項測試有 20 項真實失敗。待使用者在三案中選擇：(a) 程式同時支援 v14／v15、(b) 正式版關閉 v15 資料庫程式、(c) 正式採用 v15，但舊 v14 資料庫須先以明確升級指令（先做驗證過的備份）才能啟動 | 雙方 |
 
 ---
 
