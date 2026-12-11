@@ -2,6 +2,7 @@
 // Minimal libpq wrapper (owner: Claude lane). One connection, one thread. No password handling here:
 // conninfo must not contain a password; libpq reads PGPASSWORD / PGPASSFILE / pgpass by itself.
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -51,6 +52,32 @@ private:
     pg_result* r_;
 };
 
+// v15 phase 3 C2 (plan R2 §3, R3/R3.1 PG): per-connection deployment fence of a CAPPED store connection.
+// Installed only by store::OpenCappedPg (PgCappedOpen.h) after a successful capped open; never set otherwise.
+constexpr int64_t kSchemaSerializerKey = 7469382910;  // S: the existing schema serializer (ApplyPgSchemaUpTo)
+struct CapFence {
+    int64_t deployKey = 0;   // K = PgDeployLockKey(id or "legacy"); held SHARED at session level for the conn lifetime
+    std::string schema;      // the ONE authoritative schema (validated identifier); guard reads are qualified with it
+    int minVersion = 0;      // accepted schema version range of the per-transaction guard (V1: 14..14, V15: 15..15)
+    int maxVersion = 0;
+    bool legacy = true;      // expected identity: legacy == no identity row
+    std::string id;
+};
+
+enum class Iso : uint8_t {
+    Default,                 // unfenced: plain BEGIN (server default); fenced: explicit READ COMMITTED (RC protocol)
+    RepeatableReadReadOnly,  // RR protocol on a fenced conn: session S + session K recheck BEFORE BEGIN, S released after
+};
+
+namespace testing {
+// TEST SEAM ONLY (negative control of T-pg-lost-fence): when true, fenced connections skip every K acquisition/check
+// (session K in the OnConnect hook / open, xact K and the session-K recheck in Tx). Never set in production.
+void SetDeployKeyFenceDisabled(bool off);
+bool DeployKeyFenceDisabled();
+// Number of PQconnectdb calls made by Conn::Open / Conn::Reset in this process (T-oc2-01j, T-pg-migrate-refused).
+int64_t ConnectAttempts();
+}  // namespace testing
+
 class Conn {
 public:
     // Returns nullptr on failure; `error` gets a message WITHOUT the conninfo (no secrets in logs).
@@ -69,12 +96,30 @@ public:
     // "SQLSTATE message" of the most recent failed statement on this connection; unlike LastError() it survives the
     // ROLLBACK a Tx issues afterwards ("" if none failed yet). Diagnostics only (tests).
     const std::string& LastFailure() const { return lastFailure_; }
+
+    // ---- v15 phase 3 C2: capped connections ----
+    // Runs after every successful reconnect in Reset() (after the fixed SETs). Returning false POISONS the connection.
+    using ConnectHook = std::function<bool(Conn&, std::string& error)>;
+    void SetOnConnect(ConnectHook hook) { onConnect_ = std::move(hook); }
+    void InstallFence(const CapFence& f) { fence_ = std::make_unique<CapFence>(f); }
+    const CapFence* Fence() const { return fence_.get(); }
+    // Poisoned: closed for good. Healthy()/Idle() are false forever, Reset() does nothing; implies OwnershipLost().
+    void Poison();
+    bool Poisoned() const { return poisoned_; }
+    // Sticky: the deployment fence or the per-transaction guard of a capped connection refused (never a domain error).
+    bool OwnershipLost() const { return lost_; }
+    void MarkOwnershipLost() { lost_ = true; }
+    int BackendPid() const;
 private:
     Conn(pg_conn* c, std::string conninfo) : c_(c), conninfo_(std::move(conninfo)) {}
     void NoteFailure(const Result& r);
     pg_conn* c_;
     std::string conninfo_;
     std::string lastFailure_;
+    ConnectHook onConnect_;
+    std::unique_ptr<CapFence> fence_;
+    bool poisoned_ = false;
+    bool lost_ = false;
 };
 
 // Explicit transaction: BEGIN on construction; ROLLBACK in the destructor whenever the connection is still in a
@@ -85,27 +130,21 @@ public:
     // Only a Tx that started from an idle connection owns a transaction. A Tx created inside a caller's
     // transaction does not begin (begun() == false, the operation must fail) and never touches the caller's
     // transaction in its destructor.
-    explicit Tx(Conn& c) : c_(c), owner_(c.Idle()), begun_(owner_ && c.Run("BEGIN")) {}
-    ~Tx()
-    {
-        if (!owner_) return;  // caller's transaction (or broken state before us): not ours to end
-        if (!c_.Healthy()) { c_.Reset(); return; }
-        if (!c_.Idle()) {
-            c_.Run("ROLLBACK");
-            if (!c_.Idle()) c_.Reset();  // never reuse a connection in an unknown transaction state
-        }
-    }
+    // Fenced (capped) connection: Iso::Default runs the RC protocol (BEGIN READ COMMITTED, xact shared K, xact shared
+    // S, guard reads); Iso::RepeatableReadReadOnly runs the RR protocol (session shared S + session K recheck in
+    // autocommit BEFORE BEGIN RR, guard reads, S released after the end). A fence/guard refusal sets the sticky
+    // Conn::OwnershipLost(); begun() is false.
+    explicit Tx(Conn& c, Iso iso = Iso::Default) : c_(c) { Begin(iso); }
+    ~Tx();
     bool begun() const { return begun_; }
-    bool Commit()
-    {
-        if (!begun_ || c_.InFailedTx()) return false;  // aborted transaction: COMMIT would silently roll back
-        Result r = c_.Exec("COMMIT");
-        return r.Ok() && r.CmdStatus() == "COMMIT" && c_.Idle();
-    }
+    bool Commit();
 private:
+    void Begin(Iso iso);
+    void ReleaseS();
     Conn& c_;
-    bool owner_;
-    bool begun_;
+    bool owner_ = false;
+    bool begun_ = false;
+    bool sHeld_ = false;  // RR protocol: session shared S held since before BEGIN
 };
 
 } // namespace mmo::pg

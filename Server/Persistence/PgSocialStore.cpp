@@ -340,6 +340,12 @@ PgSocialStore::PgSocialStore(std::unique_ptr<pg::Conn> c, const SocialConfig& co
 
 PgSocialStore::~PgSocialStore() { tx_.reset(); }
 
+std::unique_ptr<PgSocialStore> PgSocialStore::AdoptCapped(std::unique_ptr<pg::Conn> c, const SocialConfig& config)
+{
+    if (!c || !c->Fence() || !Validate(config)) return nullptr;
+    return std::unique_ptr<PgSocialStore>(new PgSocialStore(std::move(c), config));
+}
+
 SocialTx& PgSocialStore::Tx() { return *tx_; }
 
 std::unique_ptr<PgSocialStore> PgSocialStore::Open(const std::string& conninfo, const SocialConfig& config, std::string& error)

@@ -2,10 +2,22 @@
 
 #include <libpq-fe.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <cctype>
 
 namespace mmo::pg {
+
+namespace {
+std::atomic<bool> g_fenceDisabled{false};
+std::atomic<int64_t> g_connects{0};
+}  // namespace
+
+namespace testing {
+void SetDeployKeyFenceDisabled(bool off) { g_fenceDisabled = off; }
+bool DeployKeyFenceDisabled() { return g_fenceDisabled; }
+int64_t ConnectAttempts() { return g_connects; }
+}  // namespace testing
 
 bool PrepareBoundedConninfo(const std::string& target, std::string& bounded, std::string& error)
 {
@@ -111,6 +123,7 @@ std::string Result::Bytea(int row, int col) const
 
 std::unique_ptr<Conn> Conn::Open(const std::string& conninfo, std::string& error)
 {
+    ++g_connects;
     pg_conn* c = PQconnectdb(conninfo.c_str());
     if (!c || PQstatus(c) != CONNECTION_OK) {
         error = c ? PQerrorMessage(c) : "out of memory";
@@ -152,15 +165,155 @@ void Conn::NoteFailure(const Result& r)
 
 std::string Result::CmdStatus() const { return r_ ? PQcmdStatus(r_) : ""; }
 bool Conn::Idle() const { return Healthy() && PQtransactionStatus(c_) == PQTRANS_IDLE; }
-bool Conn::InFailedTx() const { return PQtransactionStatus(c_) == PQTRANS_INERROR; }
+bool Conn::InFailedTx() const { return c_ && PQtransactionStatus(c_) == PQTRANS_INERROR; }
 void Conn::Reset()
 {
+    if (poisoned_) return;  // a poisoned capped connection never reconnects
     if (c_) PQfinish(c_);
+    ++g_connects;
     c_ = PQconnectdb(conninfo_.c_str());
     if (PQstatus(c_) == CONNECTION_OK) {
-        Exec("SET client_min_messages = warning");
-        Exec("SET TIME ZONE 'UTC'");
+        const bool sets = Run("SET client_min_messages = warning") && Run("SET TIME ZONE 'UTC'");
+        if (onConnect_) {
+            // Capped connection: re-verify the binding and re-acquire the session shared K before ANY use.
+            std::string err;
+            if (!sets || !onConnect_(*this, err)) Poison();
+        }
     }
+}
+
+void Conn::Poison()
+{
+    if (c_) PQfinish(c_);  // disconnect releases every session advisory lock of this backend
+    c_ = nullptr;
+    poisoned_ = true;
+    lost_ = true;
+}
+
+int Conn::BackendPid() const { return Healthy() ? PQbackendPID(c_) : 0; }
+
+// ---------------- Tx ----------------
+
+namespace {
+
+// Session-level shared K of THIS backend (same predicate as PgDeployLock::CheckHealthy).
+bool SessionKHeld(Conn& c, int64_t key)
+{
+    Result r = c.Exec("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() "
+                      "AND granted AND objsubid = 1 AND classid::int8 = (($1::int8 >> 32) & 4294967295) "
+                      "AND objid::int8 = ($1::int8 & 4294967295) AND mode = 'ShareLock')",
+                      {Param::I(key)});
+    return r.Ok() && r.Rows() == 1 && r.Text(0, 0) == "t";
+}
+
+enum class Guard { Ok, Mismatch, Io };
+// Guard reads inside the caller's transaction, qualified with the authoritative schema.
+Guard GuardReads(Conn& c, const CapFence& f)
+{
+    const std::string& s = f.schema;  // validated [a-z_][a-z0-9_]* identifier: inlining is unambiguous
+    Result v = c.Exec("SELECT version FROM " + s + ".mmo_schema_version");
+    if (!v.Ok()) return c.Healthy() ? Guard::Mismatch : Guard::Io;
+    if (v.Rows() != 1) return Guard::Mismatch;
+    const int64_t ver = v.I(0, 0);
+    if (ver < f.minVersion || ver > f.maxVersion) return Guard::Mismatch;
+    Result t = c.Exec("SELECT to_regclass('" + s + ".mmo_db_identity') IS NOT NULL");
+    if (!t.Ok() || t.Rows() != 1) return c.Healthy() ? Guard::Mismatch : Guard::Io;
+    int rows = 0;
+    std::string id;
+    bool rowOk = false;
+    if (t.Text(0, 0) == "t") {
+        Result r = c.Exec("SELECT k, db_instance_id FROM " + s + ".mmo_db_identity");
+        if (!r.Ok()) return c.Healthy() ? Guard::Mismatch : Guard::Io;
+        rows = r.Rows();
+        if (rows == 1) { rowOk = r.I(0, 0) == 1 && !r.IsNull(0, 1); id = r.Text(0, 1); }
+    }
+    if (f.legacy) return rows == 0 ? Guard::Ok : Guard::Mismatch;
+    return rows == 1 && rowOk && id == f.id ? Guard::Ok : Guard::Mismatch;
+}
+}  // namespace
+
+void Tx::Begin(Iso iso)
+{
+    const CapFence* f = c_.Fence();
+    if (f && !c_.Poisoned() && !c_.Healthy()) c_.Reset();  // capped: the OnConnect hook re-verifies or poisons
+    owner_ = c_.Idle();
+    if (!owner_) return;
+    if (!f) {
+        begun_ = c_.Run(iso == Iso::RepeatableReadReadOnly ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN");
+        return;
+    }
+    if (c_.OwnershipLost()) return;
+    const bool keyFence = !testing::DeployKeyFenceDisabled();
+    auto lost = [&] {
+        if (c_.Healthy()) c_.MarkOwnershipLost();  // a transport failure is Io, not a fence verdict
+        if (!c_.Idle() && c_.Healthy()) c_.Run("ROLLBACK");
+    };
+    // The first statement may discover a connection the server already dropped: reconnect ONCE through Reset() (the
+    // OnConnect hook re-verifies the binding and re-acquires K, or poisons) and retry. Nothing was done before it.
+    auto first = [&](const std::string& sql, const std::vector<Param>& p) {
+        if (c_.Exec(sql, p).Ok()) return true;
+        if (c_.Healthy() || c_.Poisoned()) return false;
+        c_.Reset();
+        return c_.Idle() && c_.Exec(sql, p).Ok();
+    };
+    if (iso == Iso::RepeatableReadReadOnly) {
+        // Autocommit, BEFORE BEGIN: the RR snapshot (first statement after BEGIN) is taken after both grants.
+        if (!first("SELECT pg_advisory_lock_shared($1::int8)", {Param::I(kSchemaSerializerKey)})) return;  // Io
+        sHeld_ = true;
+        if (keyFence && !SessionKHeld(c_, f->deployKey)) { lost(); ReleaseS(); return; }
+        if (!c_.Run("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")) { ReleaseS(); return; }
+    } else {
+        if (!first("BEGIN ISOLATION LEVEL READ COMMITTED", {})) return;
+        if (keyFence) {
+            Result k = c_.Exec("SELECT pg_try_advisory_xact_lock_shared($1::int8)", {Param::I(f->deployKey)});
+            if (!k.Ok() || k.Rows() != 1 || k.Text(0, 0) != "t") {
+                if (k.Ok()) lost(); else if (c_.Healthy()) c_.Run("ROLLBACK");
+                return;
+            }
+        }
+        if (!c_.Exec("SELECT pg_advisory_xact_lock_shared($1::int8)", {Param::I(kSchemaSerializerKey)}).Ok()) {
+            if (c_.Healthy()) c_.Run("ROLLBACK");
+            return;
+        }
+    }
+    const Guard g = GuardReads(c_, *f);
+    if (g != Guard::Ok) {
+        if (g == Guard::Mismatch) lost();
+        else if (c_.Healthy() && !c_.Idle()) c_.Run("ROLLBACK");
+        ReleaseS();
+        return;
+    }
+    begun_ = true;
+}
+
+void Tx::ReleaseS()
+{
+    if (!sHeld_) return;
+    sHeld_ = false;
+    if (!c_.Healthy()) return;  // disconnect released it
+    if (!c_.Idle()) { c_.Poison(); return; }
+    Result r = c_.Exec("SELECT pg_advisory_unlock_shared($1::int8)", {Param::I(kSchemaSerializerKey)});
+    if (!r.Ok() || r.Rows() != 1 || r.Text(0, 0) != "t") c_.Poison();  // never keep a conn with an unknown S state
+}
+
+Tx::~Tx()
+{
+    if (!owner_) return;  // caller's transaction (or broken state before us): not ours to end
+    if (!c_.Healthy()) { sHeld_ = false; c_.Reset(); return; }
+    if (!c_.Idle()) {
+        c_.Run("ROLLBACK");
+        if (!c_.Idle()) { sHeld_ = false; c_.Reset(); return; }  // never reuse a conn in an unknown state
+    }
+    ReleaseS();
+}
+
+bool Tx::Commit()
+{
+    if (!begun_ || c_.InFailedTx()) return false;  // aborted transaction: COMMIT would silently roll back
+    Result r = c_.Exec("COMMIT");
+    const bool ok = r.Ok() && r.CmdStatus() == "COMMIT" && c_.Idle();
+    if (ok) ReleaseS();
+    return ok;
 }
 
 bool Conn::Run(const std::string& sql)  // simple protocol: may hold several statements

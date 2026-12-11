@@ -22,6 +22,9 @@ class PgGameStore final : public persist::IGameStore {
 public:
     // conninfo without password (libpq takes it from PGPASSWORD / PGPASSFILE). Applies the PG schema if needed.
     static std::unique_ptr<PgGameStore> Open(const std::string& conninfo, uint32_t kdfIterations, std::string& error);
+    // v15 phase 3 C2: wraps a store::OpenCappedPg connection (must carry the cap fence and `version` must be inside
+    // its range; else nullptr). No schema work. Not wired into any server yet.
+    static std::unique_ptr<PgGameStore> AdoptCapped(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, int version);
 
     int SchemaVersion() const override { return schemaVersion_; }
     persist::Result<persist::AccountId> CreateAccount(const std::string& username, const std::string& password) override;

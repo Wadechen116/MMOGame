@@ -29,16 +29,11 @@ Param U(uint64_t v) { return Param::I(S64(v)); }
 
 class PgTx final : public detail::PartyTx {
 public:
-    PgTx(pg::Conn& c, bool write) : c_(c), t_(c)
+    // v15 (R5.1 s8.2): the constructor takes NO row lock. Writers take party_auth_counters (L6) explicitly through
+    // LockCounters, after their L1-L4 rows. Readers run REPEATABLE READ READ ONLY (the RR fence protocol when capped).
+    PgTx(pg::Conn& c, bool write) : c_(c), t_(c, write ? pg::Iso::Default : pg::Iso::RepeatableReadReadOnly)
     {
-        if (!t_.begun()) return;
-        if (write) {
-            // v15 (R5.1 s8.2): the constructor takes NO lock. Writers take party_auth_counters (L6) explicitly
-            // through LockCounters, after their L1-L4 rows (the v14 fixture paths take it first and then only L7).
-            ok_ = true;
-        } else {
-            ok_ = c_.Run("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
-        }
+        ok_ = t_.begun();
     }
     bool begun() const { return ok_; }
     bool Commit() override { return t_.Commit(); }
@@ -609,6 +604,14 @@ std::unique_ptr<PgPartyAuthorityStore> PgPartyAuthorityStore::Open(const std::st
     if (!ApplyPgSchema(*c, error)) return nullptr;
     return std::unique_ptr<PgPartyAuthorityStore>(new PgPartyAuthorityStore(std::move(c), cfg));
 }
+
+std::unique_ptr<PgPartyAuthorityStore> PgPartyAuthorityStore::AdoptCapped(std::unique_ptr<pg::Conn> c, Config cfg)
+{
+    if (!c || !c->Fence()) return nullptr;
+    return std::unique_ptr<PgPartyAuthorityStore>(new PgPartyAuthorityStore(std::move(c), cfg));
+}
+
+bool PgPartyAuthorityStore::TxOwnershipLost() const { return conn_->OwnershipLost(); }
 
 std::unique_ptr<detail::PartyTx> PgPartyAuthorityStore::BeginTx(bool write)
 {

@@ -468,15 +468,29 @@ bool ApplyPgSchemaUpTo(pg::Conn& c, int target, std::string& error)
         version = int(v.I(0, 0));
     }
     if (version > kPgLatest) { error = "database schema is newer than this server build"; return false; }
-    for (; version < target; ++version) {
-        if (!c.Run(kPgMigrations[version]) ||
-            !c.Exec("UPDATE mmo_schema_version SET version=$1", {Param::I(version + 1)}).Ok()) {
-            error = c.LastError();
-            return false;
-        }
-    }
+    for (; version < target; ++version)
+        if (!ApplyPgMigrationStepInTx(c, version, error)) return false;
     if (!t.Commit()) { error = c.LastError(); return false; }
     return true;
+}
+
+bool ApplyPgMigrationStepInTx(pg::Conn& c, int from, std::string& error)
+{
+    // The caller owns the transaction boundary (ApplyPgSchemaUpTo's Tx, or OpenCappedPg's MigrationTx).
+    if (c.Idle() || !c.Healthy() || c.InFailedTx()) { error = "migration step requires the caller's open transaction"; return false; }
+    if (from < 0 || from >= kPgLatest) { error = "invalid migration step"; return false; }
+    if (!c.Run(kPgMigrations[from])) { error = c.LastError(); return false; }
+    auto u = c.Exec("UPDATE mmo_schema_version SET version=$1 WHERE version=$2", {Param::I(from + 1), Param::I(from)});
+    if (!u.Ok() || u.Affected() != 1) { error = u.Ok() ? "schema version row changed" : c.LastError(); return false; }
+    return true;
+}
+
+int PgLatestSchemaVersion() { return kPgLatest; }
+
+std::unique_ptr<PgWorldStore> PgWorldStore::AdoptCapped(std::unique_ptr<pg::Conn> c)
+{
+    if (!c || !c->Fence()) return nullptr;
+    return std::unique_ptr<PgWorldStore>(new PgWorldStore(std::move(c)));
 }
 
 std::unique_ptr<PgWorldStore> PgWorldStore::Open(const std::string& conninfo, std::string& error)
@@ -492,7 +506,7 @@ WResult<Lease> PgWorldStore::Acquire(const RegionKey& r, const NodeIdentity& who
     if (who.node == 0 || who.boot == 0 || ttlMs == 0 || ttlMs > kMaxTtlMs) return WErr::InvalidInput;
     pg::Conn& c = *conn_;
     pg::Tx t(c);
-    if (!t.begun()) return WErr::Io;
+    if (!t.begun()) return c.OwnershipLost() ? WErr::OwnershipLost : WErr::Io;
     if (requireRegistration_)
         if (WErr e = CheckRegistration(c, who); e != WErr::Ok) return e;
     // Make sure the row exists so FOR UPDATE can serialize competing acquirers.
@@ -533,7 +547,7 @@ WResult<Lease> PgWorldStore::Renew(const Fence& f, uint32_t ttlMs)
     if (ttlMs == 0 || ttlMs > kMaxTtlMs) return WErr::InvalidInput;
     pg::Conn& c = *conn_;
     pg::Tx t(c);
-    if (!t.begun()) return WErr::Io;
+    if (!t.begun()) return c.OwnershipLost() ? WErr::OwnershipLost : WErr::Io;
     if (requireRegistration_)
         if (WErr e = CheckRegistration(c, f.owner); e != WErr::Ok) return e;
     RegionRow row;
@@ -560,7 +574,7 @@ WResult<persist::Unit> PgWorldStore::Release(const Fence& f)
 {
     pg::Conn& c = *conn_;
     pg::Tx t(c);
-    if (!t.begun()) return WErr::Io;
+    if (!t.begun()) return c.OwnershipLost() ? WErr::OwnershipLost : WErr::Io;
     RegionRow row;
     if (WErr e = LockRegion(c, f.region, row); e != WErr::Ok) return e;
     if (!row.exists || row.node != f.owner.node || row.boot != f.owner.boot) return WErr::NotOwner;
@@ -579,7 +593,7 @@ WResult<uint64_t> PgWorldStore::Append(const Fence& f, const RequestId& request,
     if (WErr e = AppendFp(f, expectedSeq, events, upserts, fpb); e != WErr::Ok) return e;
     pg::Conn& c = *conn_;
     pg::Tx t(c);
-    if (!t.begun()) return WErr::Io;
+    if (!t.begun()) return c.OwnershipLost() ? WErr::OwnershipLost : WErr::Io;
     uint64_t prevSeq = 0;
     int unused = 0;
     // Lock the region first so the request lookup and the write are serialized with other writers.
@@ -632,7 +646,7 @@ WResult<KillOutcome> PgWorldStore::CommitKill(const Fence& f, uint64_t expectedS
     if (WErr e = ValidateActor(k.actor, k.killerCharacterId, allowUnfencedActors_); e != WErr::Ok) return e;
     pg::Conn& c = *conn_;
     pg::Tx t(c);
-    if (!t.begun()) return WErr::Io;
+    if (!t.begun()) return c.OwnershipLost() ? WErr::OwnershipLost : WErr::Io;
     RegionRow row;
     if (WErr e = LockRegion(c, f.region, row); e != WErr::Ok) return e;
     uint64_t prevSeq = 0;
@@ -712,7 +726,7 @@ WResult<PickupOutcome> PgWorldStore::CommitPickup(const Fence& f, uint64_t expec
     if (WErr e = ValidateActor(p.actor, p.characterId, allowUnfencedActors_); e != WErr::Ok) return e;
     pg::Conn& c = *conn_;
     pg::Tx t(c);
-    if (!t.begun()) return WErr::Io;
+    if (!t.begun()) return c.OwnershipLost() ? WErr::OwnershipLost : WErr::Io;
     RegionRow row;
     if (WErr e = LockRegion(c, f.region, row); e != WErr::Ok) return e;
     uint64_t prevSeq = 0;
@@ -803,7 +817,7 @@ WResult<uint64_t> PgWorldStore::ExpireGroundItems(const Fence& f, const RequestI
     if (WErr e = ExpireFp(f, items, sorted, fpb); e != WErr::Ok) return e;
     pg::Conn& c = *conn_;
     pg::Tx t(c);
-    if (!t.begun()) return WErr::Io;
+    if (!t.begun()) return c.OwnershipLost() ? WErr::OwnershipLost : WErr::Io;
     // Region row FOR UPDATE first (serializes with every other writer of the region), then the request lookup.
     RegionRow row;
     if (WErr e = LockRegion(c, f.region, row); e != WErr::Ok) return e;
@@ -847,7 +861,7 @@ WResult<uint32_t> PgWorldStore::CheckpointMonsterHp(const Fence& f, const std::v
     if (WErr e = ValidateHpBatch(batch); e != WErr::Ok) return e;
     pg::Conn& c = *conn_;
     pg::Tx t(c);
-    if (!t.begun()) return WErr::Io;
+    if (!t.begun()) return c.OwnershipLost() ? WErr::OwnershipLost : WErr::Io;
     // Region row FOR UPDATE first (same lock order as every other world write), lease fence without a sequence
     // precondition (a checkpoint neither reads nor advances the event sequence).
     RegionRow row;
@@ -891,8 +905,9 @@ WResult<RegionSnapshot> PgWorldStore::LoadRegion(const RegionKey& r)
 {
     pg::Conn& c = *conn_;
     // REPEATABLE READ: lease, entities and items form one consistent cut.
-    if (!c.Idle() || !c.Run("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")) return WErr::Io;
-    struct End { pg::Conn& c; ~End() { if (!c.Idle()) c.Run("ROLLBACK"); if (c.Healthy() && !c.Idle()) c.Reset(); } } end{c};
+    // pg::Tx RR: plain BEGIN RR READ ONLY unfenced; the RR fence protocol (S + K before BEGIN) on a capped conn.
+    pg::Tx t(c, pg::Iso::RepeatableReadReadOnly);
+    if (!t.begun()) return c.OwnershipLost() ? WErr::OwnershipLost : WErr::Io;
     RegionSnapshot snap;
     auto reg = c.Exec(std::string("SELECT owner_node, owner_boot, epoch, lease_expires_ms, committed_seq, ") + kNow +
                           " FROM world_regions WHERE world_id=$1 AND map_id=$2 AND region_id=$3",

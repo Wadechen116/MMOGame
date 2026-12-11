@@ -66,8 +66,8 @@ CharacterRecord ReadCharRow(const pg::Result& s, int row)
     return r;
 }
 
-// Starts a consistent read snapshot inside an open transaction (must be its first statement).
-bool ReadSnapshot(pg::Conn& c) { return c.Run("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"); }
+// Failure of a transaction start: the capped fence/guard refusal is OwnershipLost, anything else Io.
+Error TxFail(const pg::Conn& c) { return c.OwnershipLost() ? Error::OwnershipLost : Error::Io; }
 
 Error LoadCharacterIn(pg::Conn& c, CharacterId id, CharacterRecord& out)
 {
@@ -328,6 +328,12 @@ Error CreateGuildIn(pg::Conn& c, CharacterId leader, const std::string& name, Gu
 
 } // namespace
 
+std::unique_ptr<PgGameStore> PgGameStore::AdoptCapped(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, int version)
+{
+    if (!c || !c->Fence() || version < c->Fence()->minVersion || version > c->Fence()->maxVersion) return nullptr;
+    return std::unique_ptr<PgGameStore>(new PgGameStore(std::move(c), kdfIterations, version));
+}
+
 std::unique_ptr<PgGameStore> PgGameStore::Open(const std::string& conninfo, uint32_t kdfIterations, std::string& error)
 {
     auto c = pg::Conn::Open(conninfo, error);
@@ -406,7 +412,7 @@ PResult<CharacterId> PgGameStore::CreateCharacterAs(AccountId account, const std
     if (!persist::rules::ValidIdent(name, 2, 15) || classId < 0 || classId > 15 || !persist::lease::ValidOwner(creator))
         return Error::InvalidInput;
     pg::Tx t(*conn_);  // registration check and insert in ONE transaction: an unregistered node writes nothing
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return TxFail(*conn_);
     if (Error e = CheckRegistered(*conn_, creator); e != Error::Ok) return e;
     auto r = conn_->Exec("INSERT INTO characters(account_id, name, class_id) VALUES($1,$2,$3) RETURNING id",
                          {Param::I(account), Param::T(name), Param::I(classId)});
@@ -428,8 +434,8 @@ PResult<std::vector<CharacterRecord>> PgGameStore::ListCharacters(AccountId acco
 
 PResult<CharacterRecord> PgGameStore::LoadCharacter(CharacterId id)
 {
-    pg::Tx t(*conn_);
-    if (!t.begun() || !ReadSnapshot(*conn_)) return Error::Io;
+    pg::Tx t(*conn_, pg::Iso::RepeatableReadReadOnly);  // consistent read snapshot (RR fence protocol when capped)
+    if (!t.begun()) return TxFail(*conn_);
     CharacterRecord r;
     if (Error e = LoadCharacterIn(*conn_, id, r); e != Error::Ok) return e;
     if (!t.Commit()) return Error::Io;
@@ -440,7 +446,7 @@ PResult<Unit> PgGameStore::SaveCharacter(const CharacterRecord& rec)
 {
     if (!persist::rules::ValidRecord(rec)) return Error::InvalidInput;
     pg::Tx t(*conn_);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return TxFail(*conn_);
     if (Error e = SaveCharacterIn(*conn_, rec); e != Error::Ok) return e;
     if (!t.Commit()) return Error::Io;
     return Unit{};
@@ -451,7 +457,7 @@ PResult<Unit> PgGameStore::SaveCharacter(const CharacterRecord& rec, const persi
     TakeOp();
     if (!persist::rules::ValidRecord(rec) || !persist::lease::ValidFence(f) || rec.id != f.characterId) return Error::InvalidInput;
     pg::Tx t(*conn_);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return TxFail(*conn_);
     if (!curOp_.Empty()) {
         // characters -> character_leases locked and fenced FIRST: a lost lease wins over a replay.
         if (Error e = FenceIn(*conn_, f); e != Error::Ok) return e;
@@ -495,7 +501,7 @@ PResult<Unit> PgGameStore::TransferIn(const CharacterRecord& rec, const persist:
                    AllZero(ticket->ticketHash)))
         return Error::InvalidInput;
     pg::Tx t(*conn_);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return TxFail(*conn_);
     // characters -> character_leases locked and fenced FIRST: a lost lease wins over a replay.
     if (Error e = FenceIn(*conn_, f); e != Error::Ok) return e;
     persist::OpApplied op;
@@ -553,7 +559,7 @@ PResult<persist::CharacterLease> PgGameStore::AcquireCharacterLease(CharacterId 
     namespace L = persist::lease;
     if (id <= 0 || !L::ValidOwner(owner) || !L::ValidTtl(ttlMs)) return Error::InvalidInput;
     pg::Tx t(*conn_);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return TxFail(*conn_);
     if (requireRegistration_)
         if (Error e = CheckRegistered(*conn_, owner); e != Error::Ok) return e;
     // Lock order: (registry_nodes,) characters row first (also serializes two acquires of a character without a lease row yet).
@@ -617,7 +623,7 @@ PResult<persist::CharacterLease> PgGameStore::RenewCharacterLease(const persist:
     namespace L = persist::lease;
     if (!L::ValidFence(f) || !L::ValidTtl(ttlMs)) return Error::InvalidInput;
     pg::Tx t(*conn_);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return TxFail(*conn_);
     if (requireRegistration_)
         if (Error e = CheckRegistered(*conn_, f.owner); e != Error::Ok) return e;
     L::Row row;
@@ -647,7 +653,7 @@ PResult<Unit> PgGameStore::ReleaseCharacterLease(const persist::CharacterFence& 
     namespace L = persist::lease;
     if (!L::ValidFence(f)) return Error::InvalidInput;
     pg::Tx t(*conn_);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return TxFail(*conn_);
     L::Row row;
     if (!LockLease(*conn_, f.characterId, row)) return Error::Io;
     if (Error e = L::CheckRelease(row, f); e != Error::Ok) return e;
@@ -728,7 +734,7 @@ PResult<GuildId> PgGameStore::CreateGuild(CharacterId leader, const std::string&
 {
     if (!persist::rules::ValidIdent(name, 2, 15)) return Error::InvalidInput;
     pg::Tx t(*conn_);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return TxFail(*conn_);
     GuildId g = 0;
     if (Error e = CreateGuildIn(*conn_, leader, name, g); e != Error::Ok) return e;
     if (!t.Commit()) return Error::Io;
@@ -754,7 +760,7 @@ PResult<GuildId> PgGameStore::SaveAndCreateGuild(const CharacterRecord& rec, con
     // Same check order as the SQLite path: the save (and its validation) first, then the guild.
     if (!persist::rules::ValidRecord(rec)) return Error::InvalidInput;
     pg::Tx t(*conn_);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return TxFail(*conn_);
     persist::OpApplied op;
     if (fence && !curOp_.Empty()) {
         // characters -> character_leases locked and fenced FIRST: a lost lease wins over a replay.
@@ -797,7 +803,7 @@ PResult<Unit> PgGameStore::RemoveGuildMember(GuildId g, CharacterId member, cons
 PResult<Unit> PgGameStore::AddMember(GuildId g, CharacterId member, size_t maxMembers, const persist::CharacterFence* fence)
 {
     pg::Tx t(*conn_);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return TxFail(*conn_);
     // Fenced: characters -> character_leases -> guild row (same order as the fenced save / guild create).
     if (fence) if (Error e = FenceIn(*conn_, *fence); e != Error::Ok) return e == Error::NotFound ? Error::ForeignKey : e;
     persist::OpApplied op;
@@ -836,7 +842,7 @@ PResult<Unit> PgGameStore::RemoveGuildMember(GuildId g, CharacterId member)
 PResult<Unit> PgGameStore::RemoveMember(GuildId g, CharacterId member, const persist::CharacterFence* fence)
 {
     pg::Tx t(*conn_);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return TxFail(*conn_);
     if (fence) if (Error e = FenceIn(*conn_, *fence); e != Error::Ok) return e == Error::NotFound ? Error::NotInGuild : e;
     persist::OpApplied op;
     bool replay = false;
@@ -892,7 +898,7 @@ PResult<Unit> PgGameStore::SetRank(GuildId g, CharacterId member, GuildRank rank
 {
     if (rank != GuildRank::Member && rank != GuildRank::Officer) return Error::InvalidInput;
     pg::Tx t(*conn_);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return TxFail(*conn_);
     // Fenced: actor characters -> character_leases -> guild row.
     if (fence) if (Error e = FenceIn(*conn_, *fence); e != Error::Ok) return e == Error::NotFound ? Error::ForeignKey : e;
     persist::OpApplied op;
@@ -934,7 +940,7 @@ PResult<Unit> PgGameStore::TransferGuildLeader(GuildId g, CharacterId newLeader,
 PResult<Unit> PgGameStore::TransferLeader(GuildId g, CharacterId newLeader, const persist::CharacterFence* fence)
 {
     pg::Tx t(*conn_);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return TxFail(*conn_);
     if (fence) if (Error e = FenceIn(*conn_, *fence); e != Error::Ok) return e == Error::NotFound ? Error::ForeignKey : e;
     persist::OpApplied op;
     bool replay = false;
@@ -966,8 +972,8 @@ PResult<Unit> PgGameStore::TransferLeader(GuildId g, CharacterId newLeader, cons
 
 PResult<GuildRecord> PgGameStore::LoadGuild(GuildId g)
 {
-    pg::Tx t(*conn_);
-    if (!t.begun() || !ReadSnapshot(*conn_)) return Error::Io;
+    pg::Tx t(*conn_, pg::Iso::RepeatableReadReadOnly);  // consistent read snapshot (RR fence protocol when capped)
+    if (!t.begun()) return TxFail(*conn_);
     auto s = conn_->Exec("SELECT id, name, leader_id FROM guilds WHERE id=$1", {Param::I(g)});
     if (!s.Ok()) return Error::Io;
     if (s.Rows() == 0) return Error::NotFound;
@@ -1023,7 +1029,7 @@ PResult<persist::TransferClaimResult> PgGameStore::ClaimTransferTicket(const per
     if (!L::ValidOwner(owner) || !L::ValidTtl(leaseTtlMs) || !ValidDestination(c.destination) || AllZero(c.clientAttempt))
         return Error::InvalidInput;
     pg::Tx t(*conn_);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return TxFail(*conn_);
     if (requireRegistration_)
         if (Error e = CheckRegistered(*conn_, owner); e != Error::Ok) return e;
     // Find the character of the ticket without a lock, then lock in the global order characters -> character_leases
@@ -1108,7 +1114,7 @@ PResult<Unit> PgGameStore::FinalizeTransferClaim(const persist::TransferId& tran
     using persist::TransferState;
     if (!persist::lease::ValidFence(f) || AllZero(transferId) || AllZero(clientAttempt)) return Error::InvalidInput;
     pg::Tx t(*conn_);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return TxFail(*conn_);
     if (Error e = FenceIn(*conn_, f); e != Error::Ok) return e == Error::NotFound ? Error::TicketInvalid : e;
     auto q = conn_->Exec("SELECT character_id, state, claim_attempt, claim_node, claim_boot, claim_epoch FROM transfer_tickets"
                          " WHERE transfer_id=$1 FOR UPDATE", {Bytes(transferId)});
@@ -1136,7 +1142,7 @@ PResult<size_t> PgGameStore::PurgeTransferTickets(size_t limit)
 {
     if (limit < 1 || limit > persist::kMaxTransferPurgeBatch) return Error::InvalidInput;
     pg::Tx t(*conn_);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return TxFail(*conn_);
     int64_t now = 0;
     if (!DbNow(*conn_, now)) return Error::Io;
     // SKIP LOCKED: a row being claimed/finalized right now is left for a later batch (it is not expired anyway).

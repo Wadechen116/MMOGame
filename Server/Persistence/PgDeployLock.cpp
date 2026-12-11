@@ -94,6 +94,19 @@ bool PgDeployLock::CheckHealthy(std::string& error)
     return ok;
 }
 
+bool PgDeployLock::ServerBinding(std::string& db, std::string& addr, int& port)
+{
+    PGconn* c = static_cast<PGconn*>(conn_);
+    if (lost_ || PQstatus(c) != CONNECTION_OK) return false;
+    ResultGuard g{PQexec(c, "SELECT current_database(), coalesce(host(inet_server_addr()), 'unix'), "
+                            "coalesce(inet_server_port(), 0)")};
+    if (!g.r || PQresultStatus(g.r) != PGRES_TUPLES_OK || PQntuples(g.r) != 1) return false;
+    db = PQgetvalue(g.r, 0, 0);
+    addr = PQgetvalue(g.r, 0, 1);
+    port = std::atoi(PQgetvalue(g.r, 0, 2));
+    return true;
+}
+
 PgDeployLock::~PgDeployLock()
 {
     PGconn* c = static_cast<PGconn*>(conn_);

@@ -17,6 +17,9 @@ class PgWorldStore final : public IWorldStore {
 public:
     // conninfo without password (libpq takes it from PGPASSWORD / PGPASSFILE). Applies the PG schema if needed.
     static std::unique_ptr<PgWorldStore> Open(const std::string& conninfo, std::string& error);
+    // v15 phase 3 C2: wraps a connection returned by store::OpenCappedPg (must carry the cap fence; else nullptr).
+    // No schema work. Not wired into any server yet.
+    static std::unique_ptr<PgWorldStore> AdoptCapped(std::unique_ptr<pg::Conn> c);
 
     WResult<Lease> Acquire(const RegionKey& r, const NodeIdentity& who, uint32_t ttlMs) override;
     WResult<Lease> Renew(const Fence& f, uint32_t ttlMs) override;
@@ -55,5 +58,10 @@ private:
 bool ApplyPgSchema(pg::Conn& c, std::string& error);
 // Tests only: applies migrations up to `target` (upgrade tests build an old schema first). Same locking.
 bool ApplyPgSchemaUpTo(pg::Conn& c, int target, std::string& error);
+// v15 phase 3 C2 (R3 §2.3, R3.1 T1): ONE migration step from -> from+1 (same SQL as ApplyPgSchemaUpTo) inside the
+// CALLER's transaction. Requires !c.Idle(); never BEGINs, COMMITs, rolls back or resets. The version bump is
+// `WHERE version = from` and must affect exactly one row.
+bool ApplyPgMigrationStepInTx(pg::Conn& c, int from, std::string& error);
+int PgLatestSchemaVersion();
 
 } // namespace mmo::store

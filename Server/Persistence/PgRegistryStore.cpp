@@ -283,6 +283,12 @@ std::unique_ptr<PgRegistryStore> PgRegistryStore::Open(const std::string& connin
     return std::unique_ptr<PgRegistryStore>(new PgRegistryStore(std::move(c), options));
 }
 
+std::unique_ptr<PgRegistryStore> PgRegistryStore::AdoptCapped(std::unique_ptr<pg::Conn> c, RegistryOptions options)
+{
+    if (!c || !c->Fence()) return nullptr;
+    return std::unique_ptr<PgRegistryStore>(new PgRegistryStore(std::move(c), options));
+}
+
 registry::RegistryTx& PgRegistryStore::Tx() { return *tx_; }
 
 } // namespace mmo::store

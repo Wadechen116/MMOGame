@@ -121,6 +121,9 @@ public:
     // Round-trips to the server and verifies this session still owns the lock. Any failure (connection lost,
     // backend changed, lock not granted) marks ownership LOST permanently: every later call returns false too.
     bool CheckHealthy(std::string& error);
+    // v15 phase 3 C2: the lock session's own binding B0 (current_database(), coalesce(host(inet_server_addr()),
+    // 'unix'), inet_server_port()). One round trip on this session; false on any failure (no state change).
+    bool ServerBinding(std::string& db, std::string& addr, int& port);
     bool Lost() const { return lost_; }
     int BackendPid() const { return pid_; }
     int64_t Key() const { return key_; }

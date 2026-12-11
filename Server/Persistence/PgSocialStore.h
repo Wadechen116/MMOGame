@@ -18,6 +18,8 @@ public:
     // conninfo without password (libpq reads PGPASSWORD / PGPASSFILE). Applies the PG schema (v7) if needed.
     static std::unique_ptr<PgSocialStore> Open(const std::string& conninfo, const social::SocialConfig& config,
                                                std::string& error);
+    // v15 phase 3 C2: wraps a store::OpenCappedPg connection (must carry the cap fence and a valid config; else nullptr).
+    static std::unique_ptr<PgSocialStore> AdoptCapped(std::unique_ptr<pg::Conn> c, const social::SocialConfig& config);
     ~PgSocialStore() override;
 
     pg::Conn& Connection() { return *conn_; }  // tests only

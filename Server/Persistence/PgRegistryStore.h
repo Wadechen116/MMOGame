@@ -16,6 +16,8 @@ public:
     // conninfo without password (libpq reads PGPASSWORD / PGPASSFILE). Applies the PG schema (v4+) if needed.
     static std::unique_ptr<PgRegistryStore> Open(const std::string& conninfo, std::string& error,
                                                  registry::RegistryOptions options = {});
+    // v15 phase 3 C2: wraps a store::OpenCappedPg connection (must carry the cap fence; else nullptr).
+    static std::unique_ptr<PgRegistryStore> AdoptCapped(std::unique_ptr<pg::Conn> c, registry::RegistryOptions options = {});
     ~PgRegistryStore() override;
 
     pg::Conn& Connection() { return *conn_; }  // tests only
