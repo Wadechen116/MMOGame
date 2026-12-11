@@ -708,7 +708,13 @@ WResult<RegionSnapshot> WorldStore::LoadRegion(const RegionKey& r)
 WResult<std::vector<Event>> WorldStore::ReadEvents(const RegionKey& r, uint64_t afterSeq, uint32_t max)
 {
     if (max == 0 || max > 4096) return WErr::InvalidInput;
-    Q q(db_.Handle(), "SELECT seq, epoch, type, payload FROM world_events WHERE world_id=?1 AND map_id=?2 AND region_id=?3"
+    sqlite3* db = db_.Handle();
+    // v15 phase 3 C3a (S12): one guarded read transaction, like LoadRegion. Never inside a caller transaction.
+    if (!sqlite3_get_autocommit(db) || sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr) != SQLITE_OK)
+        return persist::detail::CapOwnershipLost(db) ? WErr::OwnershipLost : WErr::Io;
+    struct End { sqlite3* db; ~End() { sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr); } } end{db};
+    if (!persist::detail::CapGuardCheck(db)) return WErr::OwnershipLost;
+    Q q(db, "SELECT seq, epoch, type, payload FROM world_events WHERE world_id=?1 AND map_id=?2 AND region_id=?3"
                       " AND seq > ?4 ORDER BY seq LIMIT ?5");
     if (!q.ok()) return WErr::Io;
     q.B(1, S(r.world)).B(2, S(r.map)).B(3, S(r.region)).B(4, S(afterSeq)).B(5, max);
@@ -721,10 +727,14 @@ WResult<std::vector<Event>> WorldStore::ReadEvents(const RegionKey& r, uint64_t 
 
 WResult<RegionHead> WorldStore::ReadRegionHead(const RegionKey& r)
 {
-    // One autocommit SELECT (ReadRegion: region row, or the DB clock alone when the row is missing). Never inside a
-    // caller transaction: refuse to piggy-back on someone else's open transaction.
+    // ReadRegion: region row, or the DB clock alone when the row is missing. Never inside a caller transaction:
+    // refuse to piggy-back on someone else's open transaction.
     sqlite3* db = db_.Handle();
-    if (!sqlite3_get_autocommit(db)) return WErr::Io;
+    // v15 phase 3 C3a (S13): the SELECT runs in one guarded read transaction (deferred BEGIN + cap guard).
+    if (!sqlite3_get_autocommit(db) || sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr) != SQLITE_OK)
+        return persist::detail::CapOwnershipLost(db) ? WErr::OwnershipLost : WErr::Io;
+    struct End { sqlite3* db; ~End() { sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr); } } end{db};
+    if (!persist::detail::CapGuardCheck(db)) return WErr::OwnershipLost;
     RegionRow row;
     if (!ReadRegion(db, r, row)) return WErr::Io;
     RegionHead h;

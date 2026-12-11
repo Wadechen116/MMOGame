@@ -81,6 +81,69 @@ private:
     bool lost_ = false;
 };
 
+// v15 phase 3 C3a: top-level read scope for the directory/lookup reads (S8..S11). Deferred BEGIN (SHARED lock only)
+// + the cap guard, the same shape as WorldStore::LoadRegion. Refuses to nest: a read must not piggy-back on a
+// caller's open transaction, whose guard (if any) this scope cannot see.
+class ReadTx {
+public:
+    explicit ReadTx(sqlite3* db)
+        : db_(db), active_(sqlite3_get_autocommit(db) && sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr) == SQLITE_OK)
+    {
+        if (active_ && !detail::CapGuardCheck(db)) {
+            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+            active_ = false;
+        }
+        lost_ = !active_ && detail::CapOwnershipLost(db);
+    }
+    ~ReadTx() { if (active_) sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr); }
+    ReadTx(const ReadTx&) = delete;
+    ReadTx& operator=(const ReadTx&) = delete;
+    bool begun() const { return active_; }
+    Error failure() const { return lost_ ? Error::OwnershipLost : Error::Io; }
+private:
+    sqlite3* db_;
+    bool active_;
+    bool lost_ = false;
+};
+
+// v15 phase 3 C3a: SAVEPOINT scope that nests inside a caller's transaction (the fenced SaveCharacterAndCreateGuild
+// calls the legacy one inside its guarded BEGIN IMMEDIATE). At the OUTERMOST level it runs the cap guard right after
+// the SAVEPOINT (same rule as persist::Txn); nested, the enclosing top-level scope already ran it.
+class GuardedSavepoint {
+public:
+    explicit GuardedSavepoint(sqlite3* db) : db_(db)
+    {
+        const bool top = sqlite3_get_autocommit(db) != 0;
+        active_ = sqlite3_exec(db, "SAVEPOINT mmo_gs_sp", nullptr, nullptr, nullptr) == SQLITE_OK;
+        if (active_ && top && !detail::CapGuardCheck(db)) {
+            Undo();
+            active_ = false;
+        }
+        lost_ = !active_ && detail::CapOwnershipLost(db);
+    }
+    ~GuardedSavepoint() { if (active_) Undo(); }
+    GuardedSavepoint(const GuardedSavepoint&) = delete;
+    GuardedSavepoint& operator=(const GuardedSavepoint&) = delete;
+    bool begun() const { return active_; }
+    Error failure() const { return lost_ ? Error::OwnershipLost : Error::Io; }
+    bool Commit()
+    {
+        if (!active_) return false;
+        if (sqlite3_exec(db_, "RELEASE mmo_gs_sp", nullptr, nullptr, nullptr) != SQLITE_OK) return false;  // dtor undoes
+        active_ = false;
+        return true;
+    }
+private:
+    void Undo()
+    {
+        sqlite3_exec(db_, "ROLLBACK TO mmo_gs_sp", nullptr, nullptr, nullptr);
+        sqlite3_exec(db_, "RELEASE mmo_gs_sp", nullptr, nullptr, nullptr);
+    }
+    sqlite3* db_;
+    bool active_ = false;
+    bool lost_ = false;
+};
+
 bool DbNow(sqlite3* h, int64_t& out)
 {
     Q q(h, kDbNowSql);
@@ -242,17 +305,26 @@ Result<std::unique_ptr<SqliteGameStore>> SqliteGameStore::Open(const std::string
     return std::unique_ptr<SqliteGameStore>(new SqliteGameStore(std::move(db.value()), kdfIterations));
 }
 
+std::unique_ptr<SqliteGameStore> SqliteGameStore::FromCapped(std::unique_ptr<Database> db, uint32_t kdfIterations)
+{
+    if (!db) return nullptr;
+    return std::unique_ptr<SqliteGameStore>(new SqliteGameStore(std::move(db), kdfIterations));
+}
+
 Result<GuildId> SqliteGameStore::SaveCharacterAndCreateGuild(const CharacterRecord& rec, const std::string& guildName)
 {
-    // The repos nest their own SAVEPOINTs inside this one; any failure rolls back both writes.
-    sqlite3* h = db_->Handle();
-    if (sqlite3_exec(h, "SAVEPOINT guild_create", nullptr, nullptr, nullptr) != SQLITE_OK) return Error::Io;
+    // v15 phase 3 C3a (S7): ONE guarded scope. Called at top level it is the outermost SAVEPOINT and runs the cap
+    // guard; called from the fenced overload it nests inside that guarded BEGIN IMMEDIATE. The repos nest their own
+    // SAVEPOINTs inside it; any failure rolls back both writes. The former raw SAVEPOINT made the inner scopes non-top
+    // and skipped the guard for both writes.
+    GuardedSavepoint t(db_->Handle());
+    if (!t.begun()) return t.failure();
     auto saved = chars_.Save(rec);
-    Result<GuildId> created = saved ? guilds_.Create(rec.id, guildName) : Result<GuildId>(saved.error());
-    if (created && sqlite3_exec(h, "RELEASE guild_create", nullptr, nullptr, nullptr) == SQLITE_OK) return created;
-    sqlite3_exec(h, "ROLLBACK TO guild_create", nullptr, nullptr, nullptr);
-    sqlite3_exec(h, "RELEASE guild_create", nullptr, nullptr, nullptr);
-    return created ? Error::Io : created.error();
+    if (!saved) return saved.error();  // dtor rolls back
+    auto created = guilds_.Create(rec.id, guildName);
+    if (!created) return created.error();  // dtor rolls back the character save too
+    if (!t.Commit()) return Error::Io;
+    return created;
 }
 
 Result<CharacterId> SqliteGameStore::CreateCharacterAs(AccountId a, const std::string& n, int32_t c, const store::NodeIdentity& creator)
@@ -629,6 +701,8 @@ Result<CharacterIdLookup> SqliteGameStore::LookupCharacterIdByName(const std::st
     if (!rules::ValidCharacterName(name)) return Error::InvalidInput;
     // characters.name is UNIQUE COLLATE NOCASE: '=' uses the column collation (and its index), the same
     // case-insensitive rule that makes CreateCharacter report NameTaken.
+    ReadTx t(db_->Handle());  // v15 phase 3 C3a (S8): guarded read scope
+    if (!t.begun()) return t.failure();
     Q q(db_->Handle(), "SELECT id FROM characters WHERE name = ?1");
     if (!q.ok()) return Error::Io;
     q.T(1, name);
@@ -653,6 +727,8 @@ Result<std::vector<CharacterNameEntry>> SqliteGameStore::LookupCharacterNames(co
     std::string sql = "SELECT id, name FROM characters WHERE id IN (";
     for (size_t i = 0; i < ids.size(); i++) sql += i ? ",?" : "?";
     sql += ") ORDER BY id";
+    ReadTx t(db_->Handle());  // v15 phase 3 C3a (S9): guarded read scope
+    if (!t.begun()) return t.failure();
     Q q(db_->Handle(), sql.c_str());
     if (!q.ok()) return Error::Io;
     for (size_t i = 0; i < ids.size(); i++) q.B(int(i + 1), ids[i]);  // IN() ignores duplicates
@@ -666,6 +742,8 @@ Result<std::vector<CharacterNameEntry>> SqliteGameStore::LookupCharacterNames(co
 Result<AppliedOpLookup> SqliteGameStore::LookupAppliedOp(CharacterId characterId, uint64_t opId)
 {
     if (characterId <= 0 || opId == 0) return Error::InvalidInput;
+    ReadTx t(db_->Handle());  // v15 phase 3 C3a (S10): guarded read scope
+    if (!t.begun()) return t.failure();
     Q q(db_->Handle(), "SELECT COUNT(*), COALESCE(SUM(CASE WHEN op_id=?2 THEN 1 ELSE 0 END), 0), COALESCE(MAX(CASE WHEN op_id=?2 THEN fingerprint END), 0) FROM character_applied_ops WHERE character_id=?1");
     if (!q.ok()) return Error::Io;
     q.B(1, characterId).B(2, S(opId));
@@ -682,6 +760,8 @@ Result<AppliedOpLookup> SqliteGameStore::LookupAppliedOp(CharacterId characterId
 Result<TransferReceipt> SqliteGameStore::LookupTransferReceipt(const TransferId& transferId)
 {
     if (AllZero(transferId)) return Error::InvalidInput;
+    ReadTx t(db_->Handle());  // v15 phase 3 C3a (S11): guarded read scope
+    if (!t.begun()) return t.failure();
     Q q(db_->Handle(), "SELECT character_id, account_id, op_id, fingerprint, dest_world, dest_map, dest_region,"
                        " result_data_version, expires_db_ms, state FROM transfer_tickets WHERE transfer_id=?1");
     if (!q.ok()) return Error::Io;
