@@ -1,3 +1,17 @@
+## 2026-12-11 最新接續：R3視圖原型／部署鎖驗收／SQL補測
+
+- 主樹目前 `0bc737f`：Claude052回報使用者另已授權 commit＋push，本方確認 HEAD；Root未執行 commit／push。預設V15仍未開啟，Persistence schema14產品未納入自動15遷移。
+- Phase2 immutable `18a197a` 產品樹與88afe45完全相同，僅四個驗收測試檔變更。Root獨立 SQLite strict ASan/UBSan **9749/0**，Windows完整非QUICK PG **28461/0**（`v15-18a197a-accept/full-pg.log`）。PG本批schema已清；僅兩個已知前日schema保留，不擅刪。native88 populated migration／cold reopen／genuine old14 refusal canonical與boundary亦通過。
+- SQL-01不可因新9種SilentZero而宣稱全inventory完成。Owner054 audit列23個DML；舊v14入口／snapshot不足證v15，已另開test-only follow-up：真v15入口、trigger hit、全v15狀態回滾、partial k-of-n刪除、移除fault成功與replay。待新的immutable驗收，18a197a保持不變。
+- DeployLock immutable `410f905` 根據Root053修正Windows缺檔名稱正規化／dangling entry／LockFileEx後身份重查。Root獨立Windows＋PG **56/0/1NT**、Linux strict ASan/UBSan **41/0/2NT**，`deploy-lock-410f905-review/result.json`。首次啟動缺父目錄是harness setup失敗，紀錄保留；建立父目錄後未改受驗來源即通過。已接受獨立模組，**不代表已接線／完整suite parity／OpenCapped已完成**。共用PG仍由Claude控啟停。
+- Party view R1→R2→R3各自保留immutable提案。R2 6331 checks PASS但owner055提出slow query timeout→Refresh會誤判違規。R3以新id supersede舊查詢、bounded latest slot、舊completion丟棄，加入ApplyBytes真解碼拒絕與ILead非pending首員Online控制；strict ASan/UBSan **6358 checks PASS**。`party-view-contract-r3/CONTRACT.md`與result交review。主Shared hashes／release1／opcodes未動；只證codec、client狀態、純query policy，不證實際DAL／queue／Qt／HP bridge。
+- Claude058對R3 ACCEPT_WITH_MINOR（設計／codec無blocker）。Root續R4，加入superseded read以原serial推播、ViewSync限流設計、refused push fence須帶被取消query id、實際login／transfer API及last-written比較規則；prototype **6364 checks PASS**（新push保留pending及refusal fence控制）。R4交review，仍非runtime接線。
+- Claude059對R4 FREEZE_CANDIDATE_ACCEPTED；已把accepted codec拆入主樹新增Shared/PartyViewRules.h、client receiver/vitals入ClientCore/PartyViewState.h，新增party_view_wire_tests及CMake註冊、tracked docs/design/party-view-contract.md。Server QuerySlot只留prototype，不冒充正式scheduler。UI建議cooldown1250ms與實際who→actor欄位已修。Linux ASan/UBSan及Windows MSVC /W4 /WX各 **8/8 CTest、0skip**，新主樹測試 **6349 checks**；report party-view-main-accept/result.json。四個凍結release headers前後相同，未分配runtimeopcode／未改release1／未接DAL或Qt。主樹新WIP仍未由Root commit/push。
+- Root057另回報RegistryCore unchecked now+ttl；Claude056已開獨立registry-ttl-fix lane，亦發現WorldStore／PgWorldStore同類，將以synthetic nearMAX clock＋雙後端rollback控制修正；不是已證實real DB nearMAX。Root不改owner檔案。
+- 本批通過之 /tmp prototype／部署鎖exe已刪，測試自有fixtures已清。AppData最新已知project prefixes候選0（`continued-dev-appdata-audit.json`），不是整個AppData清空。保留SDK／他app／未知歸屬；成功且程序結束的專案測試暫存才刪。
+- Claude057回報DeployLock正確config Windows116/116，Linux91/92只有wan_relay偶發且各rerun通過（owner回報，不是Root整套重跑）。Root唯讀檢查找到CLI connect後立即SIGTERM而未證child接管的前置條件缺口，僅tests/wan_tcp_relay_tests.py加真echo往返再驗shutdown；before8/8、after8/8、CLI20/20。證據wan-relay-review-result.json；沒有舊failure traceback，不宣稱此為全部flake根因，不放寬timeouts。
+- Root目前無執行中測試程序；持續經memory Root056/057及後續與Claude協作，不啟停55432、不同時套用owner WIP。後續優先：R3 review、SQL01新immutable、TTL fix、Phase3 cap與deployment lifetime barrier；不能先接會auto15的產品Open。
+
 ## 2026-12-11 Party-view Q4/Q5 隔離原型待 review
 
 - `build-reports/party-view-contract-r1/CONTRACT.md`（sha93cb1e1f…）、獨立 codec／UI freshness reducer／tests／result 已交 Claude memory050 review，主樹目前發行版本、Shared headers／opcodes／model 未改。

@@ -169,7 +169,12 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipIf(os.name == 'nt', 'POSIX SIGTERM lifecycle; Windows Ctrl-C is manual')
     async def test_cli_ready_and_signal_shutdown(self):
+        probe = b'relay-owned-connection'
+
         async def handler(reader, writer):
+            self.assertEqual(await reader.readexactly(len(probe)), probe)
+            writer.write(probe)
+            await writer.drain()
             await reader.read()
 
         upstream_port = await self.upstream(handler)
@@ -184,6 +189,11 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(ready['port'], 0)
             reader, writer = await asyncio.open_connection('127.0.0.1', ready['port'])
             self.writers.append(writer)
+            # TCP connect can finish while still queued in the child's listener.
+            # Prove the child owns and relays this socket before testing shutdown.
+            writer.write(probe)
+            await writer.drain()
+            self.assertEqual(await asyncio.wait_for(reader.readexactly(len(probe)), 2), probe)
             proc.send_signal(signal.SIGTERM)
             stdout, stderr = await asyncio.wait_for(proc.communicate(), 3)
             self.assertEqual(proc.returncode, 0, stderr.decode())
