@@ -214,6 +214,25 @@ static std::unique_ptr<FileDeployLock> Take(const std::string& db, LockMode m, L
     return FileDeployLock::Acquire(db, m, s, e);
 }
 
+// ---------------------------------------------------------------- after-lock swap seam
+static std::string g_swapLock;     // lock path the hook acts on (once)
+static bool g_swapReplace = false; // true: move away + recreate; false: move away only
+static bool g_swapDone = false;
+static void SwapHook(const std::string& lockPath)
+{
+    if (g_swapDone || g_swapLock.empty()) return;
+    g_swapDone = true;
+    const std::string moved = g_swapLock + ".moved";
+#ifdef _WIN32
+    (void)lockPath;
+    if (!MoveFileExW(W(g_swapLock).c_str(), W(moved).c_str(), MOVEFILE_REPLACE_EXISTING)) { std::printf("hook: move failed %lu\n", GetLastError()); return; }
+#else
+    (void)lockPath;
+    if (std::rename(g_swapLock.c_str(), moved.c_str()) != 0) { std::printf("hook: rename failed\n"); return; }
+#endif
+    if (g_swapReplace) WriteText(g_swapLock, "replacement");
+}
+
 // ---------------------------------------------------------------- child modes
 static int ChildMain(int argc, char** argv)
 {
@@ -344,6 +363,81 @@ int main(int argc, char** argv)
         std::string c;
         CanonicalLockPath(root + "/notyet.db", c, e);
         Check(!c.empty() && !Exists(root + "/notyet.db"), "canonical_path_for_missing_db");
+    }
+    // Missing-file names: an ordinary one is accepted; Win32-normalized / device names are refused on Windows.
+    {
+        std::string lp;
+        const LockStatus r = CanonicalLockPath(root + "/missing_ok.db", lp, e);
+        Check(r == LockStatus::Acquired && lp.size() > 12 && lp.find("missing_ok.db.deploy.lock") != std::string::npos &&
+                  !Exists(root + "/missing_ok.db"),
+              "missing_ordinary_name_accepted", std::string(ToString(r)) + " " + lp + " " + e);
+#ifdef _WIN32
+        const struct { const char* name; const char* tag; } bad[] = {
+            {"missing.db.", "missing_trailing_dot_refused"},
+            {"missing.db ", "missing_trailing_space_refused"},
+            {"NUL", "missing_reserved_nul_refused"},
+            {"con.db", "missing_reserved_con_with_ext_refused"},
+            {"COM1 .txt", "missing_reserved_com1_space_ext_refused"},
+            {"lpt9", "missing_reserved_lpt9_refused"},
+            {"a:stream.db", "missing_ads_colon_refused"},
+            {"a?b.db", "missing_invalid_char_refused"},
+        };
+        for (const auto& b : bad) {
+            std::string l2, e2;
+            const LockStatus r2 = CanonicalLockPath(root + "/" + b.name, l2, e2);
+            LockStatus s3 = LockStatus::Acquired;
+            auto lk = Take(root + "/" + b.name, LockMode::Exclusive, s3);
+            Check(r2 == LockStatus::Unsupported && l2.empty() && !lk && s3 == LockStatus::Unsupported, b.tag,
+                  std::string(ToString(r2)) + " " + l2 + " " + e2);
+        }
+        {
+            std::string l2, e2;
+            Check(CanonicalLockPath("\\\\?\\" + root + "\\x.db", l2, e2) == LockStatus::Unsupported,
+                  "win_namespace_prefix_refused", e2);
+        }
+        // Dangling symlink as the final component: fail closed, no lock file created.
+        {
+            const std::string dang = mk(root + "/dangling.db");
+            mk(dang + ".deploy.lock");
+            const std::string target = root + "/dangling_target_missing.db";
+            if (CreateSymbolicLinkW(W(dang).c_str(), W(target).c_str(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
+                std::string l2, e2;
+                const LockStatus r2 = CanonicalLockPath(dang, l2, e2);
+                LockStatus s3 = LockStatus::Acquired;
+                auto lk = Take(dang, LockMode::Shared, s3);
+                Check((r2 == LockStatus::Error || r2 == LockStatus::Unsupported) && l2.empty() && !lk &&
+                          !Exists(dang + ".deploy.lock") && !Exists(target),
+                      "win_dangling_symlink_refused", std::string(ToString(r2)) + " " + e2);
+            } else {
+                NotTested("win_dangling_symlink_refused", "symlink creation failed without admin, error " + std::to_string(GetLastError()));
+            }
+        }
+#else
+        NotTested("missing_win32_name_normalization_refused", "Windows-only (Linux names are literal)");
+#endif
+    }
+    // Path identity re-check after the OS lock is granted: the file is swapped in the window via the test seam.
+    {
+        const std::string sdb = mk(root + "/swap.db");
+        const std::string slock = mk(sdb + ".deploy.lock");
+        mk(slock + ".moved");
+        WriteText(sdb, "s");
+        testing::SetAfterLockHook(&SwapHook);
+        for (bool replace : {true, false}) {
+            g_swapLock = slock; g_swapReplace = replace; g_swapDone = false;
+            std::string e2;
+            LockStatus s3 = LockStatus::Acquired;
+            auto lk = FileDeployLock::Acquire(sdb, LockMode::Exclusive, s3, e2);
+            Check(g_swapDone && !lk && s3 == LockStatus::Error,
+                  replace ? "identity_recheck_replaced_file_refused" : "identity_recheck_removed_file_refused",
+                  std::string(ToString(s3)) + " " + e2);
+            if (Exists(slock + ".moved")) RemoveFile(slock + ".moved");
+        }
+        g_swapLock.clear();
+        testing::SetAfterLockHook(nullptr);
+        LockStatus s3 = LockStatus::Error;
+        auto ok = Take(sdb, LockMode::Exclusive, s3);
+        Check(ok != nullptr && Probe(sdb, "S") == 3, "identity_recheck_positive_control", ToString(s3));
     }
     {
         auto a = Take(db, LockMode::Shared, s);

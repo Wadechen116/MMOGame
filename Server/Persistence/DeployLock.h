@@ -13,7 +13,11 @@
 //
 // SQLite: the one resource is the file `<canonical db path>.deploy.lock`. It is created when missing and is NEVER
 // deleted; its existence and contents mean nothing, only the OS lock on it does. Deleting it while held is operator
-// error (two processes could then lock different files); Acquire re-checks the path still names the locked file.
+// error (two processes could then lock different files). After the OS lock is granted, Acquire re-checks that the
+// path still names the locked file (Linux: lstat st_dev+st_ino vs fstat; Windows: reopen without following reparse
+// points, compare volume serial number + 128-bit FILE_ID_INFO file id) and fails with Error, releasing the lock, on
+// a mismatch or if the path is gone. This narrows the replace race during Acquire only; a delete or replace AFTER
+// Acquire returns is not detected and remains unsupported operator error.
 //   Windows: CreateFileW(OPEN_ALWAYS, share read|write|delete) + LockFileEx(byte 0, length 1, LOCKFILE_FAIL_IMMEDIATELY
 //            [| LOCKFILE_EXCLUSIVE_LOCK]). Linux/POSIX: open(O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW) + flock(LOCK_SH|LOCK_EX
 //            | LOCK_NB). flock, NOT fcntl: fcntl record locks are per process and are dropped when the process closes
@@ -29,6 +33,13 @@
 //     and UNC paths. A Linux process and a Windows process using one database at the same time is unsupported, and
 //     no claim is made that drvfs or a network share carries these locks across the OS boundary.
 //   Undetectable aliases (e.g. bind mounts, the same share mounted under two names) are equally unsupported.
+//   Windows file names whose Win32 normalization differs from the literal text are refused (Unsupported) rather
+//   than guessed: a final component with a trailing dot or space, a DOS device name (CON, PRN, AUX, NUL, COM0-9,
+//   LPT0-9, CONIN$, CONOUT$, CLOCK$, also with an extension), invalid characters (<>:"|?* , controls; ':' would be
+//   an alternate data stream), and \\?\ / \\.\ namespace prefixes. A missing DB whose final entry exists as a
+//   dangling symlink / reparse point is refused with Error on both OSes. Case differences in a missing name map to
+//   the same lock file through the case-insensitive open (per-directory case-sensitive NTFS treats them as distinct
+//   names, exactly as SQLite's open does).
 //
 // PostgreSQL: a dedicated, non-pooled libpq session holds pg_try_advisory_lock_shared(K) / pg_try_advisory_lock(K),
 // K = a fixed 64-bit "MMOGame deployment" constant mixed with db_instance_id. The lock lives exactly as long as that
@@ -84,6 +95,13 @@ inline std::unique_ptr<FileDeployLock> AcquireShared(const std::string& dbPath, 
 inline std::unique_ptr<FileDeployLock> AcquireExclusive(const std::string& dbPath, LockStatus& s, std::string& e)
 {
     return FileDeployLock::Acquire(dbPath, LockMode::Exclusive, s, e);
+}
+
+namespace testing {
+// TEST SEAM ONLY: called by FileDeployLock::Acquire with the lock path after the OS lock is granted and before the
+// path-identity re-check (lets a test swap the file in that window). Null by default; never set in production.
+using AfterLockHook = void (*)(const std::string& lockPath);
+void SetAfterLockHook(AfterLockHook hook);
 }
 
 // Advisory key for a PostgreSQL database identity (fixed constant mixed with db_instance_id; deterministic).

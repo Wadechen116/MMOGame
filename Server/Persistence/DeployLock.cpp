@@ -5,6 +5,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <cstring>
+#include <cwctype>
 #else
 #include <cerrno>
 #include <climits>
@@ -46,6 +48,15 @@ int64_t PgDeployLockKey(const std::string& dbInstanceId)
 
 static const char kSuffix[] = ".deploy.lock";
 
+namespace testing {
+static AfterLockHook g_afterLockHook = nullptr;
+void SetAfterLockHook(AfterLockHook hook) { g_afterLockHook = hook; }
+}
+static void RunAfterLockHook(const std::string& lockPath)
+{
+    if (testing::g_afterLockHook) testing::g_afterLockHook(lockPath);
+}
+
 #ifdef _WIN32
 
 static std::wstring Widen(const std::string& s)
@@ -82,10 +93,52 @@ static bool FinalPath(HANDLE h, std::wstring& out)
     return true;
 }
 
+// Final path component of the caller's path, exactly as given (before any Win32 normalization).
+static std::wstring RawFinalComponent(const std::wstring& w)
+{
+    const size_t sep = w.find_last_of(L"\\/");
+    return sep == std::wstring::npos ? w : w.substr(sep + 1);
+}
+
+// Rejects final names whose Win32 normalization would differ from the literal text, so the lock resource can never
+// silently diverge from the file SQLite (sqlite3_open_v2, UTF-8 path -> CreateFileW) actually opens or creates:
+// trailing dots / spaces (stripped by Win32), DOS device names (CON, NUL, COM1, ... even with an extension, which
+// name a device rather than a file), characters invalid in names (incl. ':' = alternate data stream) and controls.
+static bool NameIsUnambiguous(const std::wstring& name, std::string& why)
+{
+    if (name.empty() || name == L"." || name == L"..") { why = "empty or relative final path component"; return false; }
+    if (name.back() == L'.' || name.back() == L' ') { why = "final path component ends with a dot or space"; return false; }
+    for (wchar_t c : name) {
+        if (c < 32 || std::wstring(L"<>:\"|?*").find(c) != std::wstring::npos) {
+            why = "final path component contains a character invalid in Windows file names"; return false;
+        }
+    }
+    // Device-name check on the base name: text before the first dot, trailing spaces removed, case-insensitive.
+    std::wstring base = name.substr(0, name.find(L'.'));
+    while (!base.empty() && base.back() == L' ') base.pop_back();
+    for (auto& c : base) c = static_cast<wchar_t>(towupper(c));
+    static const wchar_t* const kDevices[] = {L"CON", L"PRN", L"AUX", L"NUL", L"CONIN$", L"CONOUT$", L"CLOCK$"};
+    for (const wchar_t* d : kDevices)
+        if (base == d) { why = "final path component is a reserved device name"; return false; }
+    if (base.size() == 4 && (base.compare(0, 3, L"COM") == 0 || base.compare(0, 3, L"LPT") == 0) &&
+        ((base[3] >= L'0' && base[3] <= L'9') || base[3] == L'\u00B9' || base[3] == L'\u00B2' || base[3] == L'\u00B3')) {
+        why = "final path component is a reserved device name"; return false;
+    }
+    return true;
+}
+
 static LockStatus CanonicalW(const std::string& dbPath, std::wstring& lockW, std::string& error)
 {
     const std::wstring w = Widen(dbPath);
     if (w.empty()) { error = "invalid database path"; return LockStatus::Error; }
+    // Win32 file / device namespace prefixes bypass normalization; refuse them rather than guess the identity.
+    if (w.rfind(L"\\\\?\\", 0) == 0 || w.rfind(L"\\\\.\\", 0) == 0 || w.rfind(L"\\??\\", 0) == 0) {
+        error = "database path uses a \\\\?\\ or \\\\.\\ namespace prefix (unsupported)"; return LockStatus::Unsupported;
+    }
+    {
+        std::string why;
+        if (!NameIsUnambiguous(RawFinalComponent(w), why)) { error = "ambiguous database file name: " + why + " (unsupported)"; return LockStatus::Unsupported; }
+    }
     std::wstring canon;
     HANDLE h = CreateFileW(w.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -101,6 +154,14 @@ static LockStatus CanonicalW(const std::string& dbPath, std::wstring& lockW, std
     } else {
         const DWORD e = GetLastError();
         if (e != ERROR_FILE_NOT_FOUND) { error = WinErr("open database path", e); return LockStatus::Error; }
+        // The entry itself may still exist: a symlink / junction / other reparse point whose target is missing.
+        // GetFileAttributesW does not follow the final reparse point. Fail closed (same as the POSIX lstat check).
+        const DWORD attr = GetFileAttributesW(w.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES) {
+            error = (attr & FILE_ATTRIBUTE_REPARSE_POINT) ? "database path is a dangling symlink or reparse point"
+                                                          : "database path exists but cannot be opened";
+            return LockStatus::Error;
+        }
         // Not created yet: canonicalize the directory, keep the file name.
         DWORD fn = GetFullPathNameW(w.c_str(), 0, nullptr, nullptr);
         std::wstring full(fn, L'\0');
@@ -108,6 +169,7 @@ static LockStatus CanonicalW(const std::string& dbPath, std::wstring& lockW, std
         fn = GetFullPathNameW(w.c_str(), fn, full.data(), &namePart);
         if (fn == 0 || !namePart) { error = "invalid database path"; return LockStatus::Error; }
         const std::wstring name = namePart;
+        if (name != RawFinalComponent(w)) { error = "database file name changes under Win32 normalization (unsupported)"; return LockStatus::Unsupported; }
         const std::wstring dir(full.data(), namePart);
         HANDLE d = CreateFileW(dir.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -127,6 +189,28 @@ static LockStatus CanonicalW(const std::string& dbPath, std::wstring& lockW, std
     if (GetDriveTypeW(volume) == DRIVE_REMOTE) { error = "database on a remote drive (unsupported)"; return LockStatus::Unsupported; }
     lockW = canon + Widen(kSuffix);
     return LockStatus::Acquired;
+}
+
+static bool FileId(HANDLE h, FILE_ID_INFO& id)
+{
+    return GetFileInformationByHandleEx(h, FileIdInfo, &id, sizeof id) != 0;
+}
+
+static bool SamePathIdentity(HANDLE locked, const std::wstring& path, std::string& why)
+{
+    FILE_ID_INFO a{}, b{};
+    if (!FileId(locked, a)) { why = WinErr("query locked handle id", GetLastError()); return false; }
+    HANDLE p = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (p == INVALID_HANDLE_VALUE) { why = WinErr("reopen lock path", GetLastError()); return false; }
+    const bool ok = FileId(p, b);
+    const DWORD e = GetLastError();
+    CloseHandle(p);
+    if (!ok) { why = WinErr("query lock path id", e); return false; }
+    if (a.VolumeSerialNumber != b.VolumeSerialNumber || std::memcmp(&a.FileId, &b.FileId, sizeof a.FileId) != 0) {
+        why = "path now names a different file"; return false;
+    }
+    return true;
 }
 
 LockStatus CanonicalLockPath(const std::string& dbPath, std::string& lockPath, std::string& error)
@@ -165,6 +249,18 @@ std::unique_ptr<FileDeployLock> FileDeployLock::Acquire(const std::string& dbPat
         CloseHandle(h);
         if (e == ERROR_LOCK_VIOLATION || e == ERROR_IO_PENDING) { status = LockStatus::Busy; error = "deployment lock busy"; }
         else { status = LockStatus::Error; error = WinErr("LockFileEx", e); }
+        return nullptr;
+    }
+    RunAfterLockHook(Narrow(lockW));
+    // The path must still name the file we locked (guards against a concurrent delete/replace, operator error):
+    // reopen the path without following reparse points and compare volume serial number + 128-bit file id.
+    std::string why;
+    if (!SamePathIdentity(h, lockW, why)) {
+        OVERLAPPED un{};
+        UnlockFileEx(h, 0, 1, 0, &un);
+        CloseHandle(h);
+        status = LockStatus::Error;
+        error = "lock file was replaced while acquiring (" + why + ")";
         return nullptr;
     }
     return std::unique_ptr<FileDeployLock>(
@@ -248,6 +344,7 @@ std::unique_ptr<FileDeployLock> FileDeployLock::Acquire(const std::string& dbPat
         if (errno == EWOULDBLOCK) return fail(LockStatus::Busy, "deployment lock busy");
         return fail(LockStatus::Error, Errno("flock"));
     }
+    RunAfterLockHook(lockPath);
     // The path must still name the inode we locked (guards against a concurrent delete/replace, operator error).
     struct stat now{};
     if (lstat(lockPath.c_str(), &now) != 0 || now.st_dev != st.st_dev || now.st_ino != st.st_ino)
