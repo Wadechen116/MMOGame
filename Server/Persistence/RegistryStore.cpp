@@ -45,6 +45,8 @@ public:
     {
         // Top-level only: refuse to nest inside someone else's transaction.
         active_ = sqlite3_get_autocommit(db_) && sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK;
+        // v15 phase 3 cap guard: refuse (sticky persist::Database::OwnershipLost()) when version/identity changed.
+        if (active_ && !persist::detail::CapGuardCheck(db_)) Rollback();
         return active_;
     }
     bool Commit() override

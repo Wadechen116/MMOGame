@@ -38,9 +38,30 @@ const char* ToString(Error e)
     case Error::TicketInvalid: return "TicketInvalid";
     case Error::TicketExpired: return "TicketExpired";
     case Error::TicketConsumed: return "TicketConsumed";
+    case Error::OwnershipLost: return "OwnershipLost";
     }
     return "Unknown";
 }
+
+// Identity DDL (plan R2 §5). IF NOT EXISTS: a v14 DB made by offline local-init may already carry the table when the
+// 14->15 migration runs. STRICT needs SQLite >= 3.37 (checked below at compile time and in CappedOpen at run time).
+// no_insert covers INSERT OR REPLACE / REPLACE / UPSERT / INSERT OR IGNORE (BEFORE INSERT fires before conflict
+// resolution; the delete REPLACE performs does not fire DELETE triggers). Scope: cooperative writers only; DROP
+// TABLE / DROP TRIGGER by the DB owner is detected by the per-transaction guard, not prevented.
+#define MMO_DB_IDENTITY_DDL \
+    "CREATE TABLE IF NOT EXISTS mmo_db_identity (" \
+    "  k INTEGER PRIMARY KEY CHECK (k = 1)," \
+    "  db_instance_id TEXT NOT NULL CHECK (length(db_instance_id) BETWEEN 8 AND 64" \
+    "                                      AND db_instance_id NOT GLOB '*[^A-Za-z0-9_-]*')," \
+    "  created_by TEXT NOT NULL) STRICT;" \
+    "CREATE TRIGGER IF NOT EXISTS mmo_db_identity_no_insert BEFORE INSERT ON mmo_db_identity" \
+    "  WHEN (SELECT count(*) FROM mmo_db_identity) > 0 BEGIN SELECT RAISE(ABORT, 'identity immutable'); END;" \
+    "CREATE TRIGGER IF NOT EXISTS mmo_db_identity_no_update BEFORE UPDATE ON mmo_db_identity" \
+    "  BEGIN SELECT RAISE(ABORT, 'identity immutable'); END;" \
+    "CREATE TRIGGER IF NOT EXISTS mmo_db_identity_no_delete BEFORE DELETE ON mmo_db_identity" \
+    "  BEGIN SELECT RAISE(ABORT, 'identity immutable'); END;"
+
+static_assert(SQLITE_VERSION_NUMBER >= 3037000, "mmo_db_identity uses STRICT (SQLite >= 3.37)");
 
 namespace {
 
@@ -77,9 +98,23 @@ bool Exec(sqlite3* db, const char* sql) { return sqlite3_exec(db, sql, nullptr, 
 // Scoped transaction built on SAVEPOINT so it nests safely inside a caller's transaction:
 // Commit() releases only this level (outermost level commits); destruction without Commit()
 // rolls back only the work done inside this scope and never commits the caller's pending writes.
+// The OUTERMOST level runs the cap guard (detail::CapGuardCheck) right after its SAVEPOINT; on a mismatch it rolls
+// back and begun() is false with failure() == OwnershipLost.
 class Txn {
 public:
-    explicit Txn(sqlite3* db) : db_(db), active_(Exec(db, "SAVEPOINT mmo_txn")) {}
+    explicit Txn(sqlite3* db) : db_(db)
+    {
+        const bool top = sqlite3_get_autocommit(db) != 0;
+        active_ = Exec(db, "SAVEPOINT mmo_txn");
+        if (active_ && top && !detail::CapGuardCheck(db)) {
+            Exec(db_, "ROLLBACK TO mmo_txn");
+            Exec(db_, "RELEASE mmo_txn");
+            active_ = false;
+            lost_ = true;
+        } else if (!active_ && detail::CapOwnershipLost(db)) {
+            lost_ = true;
+        }
+    }
     ~Txn()
     {
         if (active_) {
@@ -88,6 +123,7 @@ public:
         }
     }
     bool begun() const { return active_; }
+    Error failure() const { return lost_ ? Error::OwnershipLost : Error::Io; }
     bool Commit()
     {
         if (!active_) return false;
@@ -98,7 +134,8 @@ public:
 
 private:
     sqlite3* db_;
-    bool active_;
+    bool active_ = false;
+    bool lost_ = false;
 };
 
 Error MapConstraint(sqlite3* db, Error uniqueErr)
@@ -510,11 +547,23 @@ const char* const kMigrations[] = {
     "ALTER TABLE transfer_tickets_v15 RENAME TO transfer_tickets;"
     "CREATE INDEX ix_transfer_tickets_expires ON transfer_tickets(expires_db_ms);"
     "CREATE INDEX ix_transfer_tickets_character ON transfer_tickets(character_id, state);"
-    "DROP TABLE pa_v15_m;",
+    "DROP TABLE pa_v15_m;"
+    // v15 phase 3 C1 (plan R2 §5): the database identity table, created EMPTY. Only the offline migrator / local
+    // init (CappedOpen.h, under the EXCLUSIVE deployment lock) inserts its single row.
+    MMO_DB_IDENTITY_DDL,
 };
 constexpr int kLatestVersion = int(sizeof(kMigrations) / sizeof(kMigrations[0]));
 
 } // namespace
+
+namespace detail {
+const char* MigrationSql(int fromVersion)
+{
+    return (fromVersion >= 0 && fromVersion < kLatestVersion) ? kMigrations[fromVersion] : nullptr;
+}
+int LatestSchemaVersion() { return kLatestVersion; }
+const char* IdentityDdl() { return MMO_DB_IDENTITY_DDL; }
+}  // namespace detail
 
 // ---------------- Database ----------------
 
@@ -559,7 +608,7 @@ Error Database::Migrate(int target)
     if (target < 0) target = kLatestVersion;
     for (;;) {
         Txn t(db_);
-        if (!t.begun()) return Error::Io;
+        if (!t.begun()) return t.failure();
         int v = SchemaVersion();
         if (v < 0) return Error::Io;
         if (v > kLatestVersion) return Error::Io;  // database from a newer server build: refuse
@@ -672,7 +721,7 @@ Result<CharacterRecord> CharacterRepo::Load(CharacterId id)
 {
     sqlite3* h = db_.Handle();
     Txn snapshot(h);  // consistent snapshot across the three reads; nests inside a caller's txn
-    if (!snapshot.begun()) return Error::Io;
+    if (!snapshot.begun()) return snapshot.failure();
 
     std::string sql = std::string("SELECT ") + kCharCols + " FROM characters WHERE id = ?1";
     Stmt s(h, sql.c_str());
@@ -702,7 +751,7 @@ Result<Unit> CharacterRepo::Save(const CharacterRecord& r)
     if (!ValidRecord(r)) return Error::InvalidInput;
     sqlite3* h = db_.Handle();
     Txn t(h);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
 
     {
         // Fencing against DB-side grants: a snapshot older than the stored data_version would erase them.
@@ -755,7 +804,7 @@ Result<Unit> CharacterRepo::AddGold(CharacterId id, int64_t delta)
     if (delta < -kMaxGold || delta > kMaxGold) return Error::InvalidInput;
     sqlite3* h = db_.Handle();
     Txn t(h);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     Stmt s(h, "UPDATE characters SET gold = gold + ?2, data_version = data_version + 1"
               " WHERE id = ?1 AND gold + ?2 BETWEEN 0 AND ?3");
     if (!s.valid()) return Error::Io;
@@ -826,7 +875,7 @@ Result<GuildId> GuildRepo::Create(CharacterId leader, const std::string& name)
     if (!ValidIdent(name, 2, 15)) return Error::InvalidInput;
     sqlite3* h = db_.Handle();
     Txn t(h);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     bool exists = false;
     if (!CharacterExists(h, leader, exists)) return Error::Io;
     if (!exists) return Error::ForeignKey;
@@ -848,7 +897,7 @@ Result<Unit> GuildRepo::AddMember(GuildId g, CharacterId member, size_t maxMembe
 {
     sqlite3* h = db_.Handle();
     Txn t(h);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     bool exists = false;
     {
         Stmt s(h, "SELECT 1 FROM guilds WHERE id = ?1");
@@ -880,7 +929,7 @@ Result<Unit> GuildRepo::RemoveMember(GuildId g, CharacterId member)
 {
     sqlite3* h = db_.Handle();
     Txn t(h);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     int rank = RankIn(h, g, member);
     if (rank == -2) return Error::Io;
     if (rank == -1) return Error::NotInGuild;
@@ -896,7 +945,7 @@ Result<Unit> GuildRepo::SetRank(GuildId g, CharacterId member, GuildRank rank)
     if (rank != GuildRank::Member && rank != GuildRank::Officer) return Error::InvalidInput;
     sqlite3* h = db_.Handle();
     Txn t(h);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     int cur = RankIn(h, g, member);
     if (cur == -2) return Error::Io;
     if (cur == -1) return Error::NotInGuild;
@@ -910,7 +959,7 @@ Result<Unit> GuildRepo::TransferLeader(GuildId g, CharacterId newLeader)
 {
     sqlite3* h = db_.Handle();
     Txn t(h);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     int cur = RankIn(h, g, newLeader);
     if (cur == -2) return Error::Io;
     if (cur == -1) return Error::NotInGuild;
@@ -926,7 +975,7 @@ Result<GuildRecord> GuildRepo::Load(GuildId g)
 {
     sqlite3* h = db_.Handle();
     Txn snapshot(h);
-    if (!snapshot.begun()) return Error::Io;
+    if (!snapshot.begun()) return snapshot.failure();
     Stmt s(h, "SELECT id, name, leader_id FROM guilds WHERE id = ?1");
     if (!s.valid()) return Error::Io;
     s.Bind(1, g);

@@ -213,6 +213,14 @@ protected:
     // write = true: the authority writer lock is held when this returns (see IPartyAuthorityStore.h).
     // nullptr = could not begin (Io).
     virtual std::unique_ptr<PartyTx> BeginTx(bool write) = 0;
+    // v15 phase 3 C1: true when BeginTx returned nullptr because the backend's per-transaction cap guard refused
+    // (sticky). The engine then reports StoreStatus::OwnershipLost instead of Io. Default: never (PG until C2).
+    virtual bool TxOwnershipLost() const { return false; }
+    template <typename T> PaResult<T>& NoTx(PaResult<T>& r) const
+    {
+        if (TxOwnershipLost()) r.status = StoreStatus::OwnershipLost;
+        return r;
+    }
 
 public:
     // Internal engine classes (defined in PartyAuthorityStoreCommon.cpp; incomplete everywhere else).

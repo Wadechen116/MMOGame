@@ -54,11 +54,20 @@ private:
 class ImmediateTx {
 public:
     explicit ImmediateTx(sqlite3* db)
-        : db_(db), active_(sqlite3_get_autocommit(db) && sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK) {}
+        : db_(db), active_(sqlite3_get_autocommit(db) && sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK)
+    {
+        // v15 phase 3 cap guard: a capped handle whose version/identity changed refuses (OwnershipLost, sticky).
+        if (active_ && !detail::CapGuardCheck(db)) {
+            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+            active_ = false;
+        }
+        lost_ = !active_ && detail::CapOwnershipLost(db);
+    }
     ~ImmediateTx() { if (active_) sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr); }
     ImmediateTx(const ImmediateTx&) = delete;
     ImmediateTx& operator=(const ImmediateTx&) = delete;
     bool begun() const { return active_; }
+    Error failure() const { return lost_ ? Error::OwnershipLost : Error::Io; }
     bool Commit()
     {
         if (!active_) return false;
@@ -69,6 +78,7 @@ public:
 private:
     sqlite3* db_;
     bool active_;
+    bool lost_ = false;
 };
 
 bool DbNow(sqlite3* h, int64_t& out)
@@ -251,7 +261,7 @@ Result<CharacterId> SqliteGameStore::CreateCharacterAs(AccountId a, const std::s
     if (!lease::ValidOwner(creator)) return Error::InvalidInput;
     sqlite3* h = db_->Handle();
     ImmediateTx t(h);  // registration check and insert in ONE transaction: an unregistered node writes nothing
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     if (Error e = CheckRegistered(h, creator); e != Error::Ok) return e;
     auto created = chars_.Create(a, n, c);
     if (!created) return created.error();
@@ -264,7 +274,7 @@ Result<CharacterLease> SqliteGameStore::AcquireCharacterLease(CharacterId id, co
     if (id <= 0 || !lease::ValidOwner(owner) || !lease::ValidTtl(ttlMs)) return Error::InvalidInput;
     sqlite3* h = db_->Handle();
     ImmediateTx t(h);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     if (requireRegistration_)
         if (Error e = CheckRegistered(h, owner); e != Error::Ok) return e;
     const int exists = CharacterExists(h, id);
@@ -337,7 +347,7 @@ Result<CharacterLease> SqliteGameStore::RenewCharacterLease(const CharacterFence
     if (!lease::ValidFence(f) || !lease::ValidTtl(ttlMs)) return Error::InvalidInput;
     sqlite3* h = db_->Handle();
     ImmediateTx t(h);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     if (requireRegistration_)
         if (Error e = CheckRegistered(h, f.owner); e != Error::Ok) return e;
     lease::Row row;
@@ -365,7 +375,7 @@ Result<Unit> SqliteGameStore::ReleaseCharacterLease(const CharacterFence& f)
     if (!lease::ValidFence(f)) return Error::InvalidInput;
     sqlite3* h = db_->Handle();
     ImmediateTx t(h);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     lease::Row row;
     if (!ReadLease(h, f.characterId, row)) return Error::Io;
     if (Error e = lease::CheckRelease(row, f); e != Error::Ok) return e;
@@ -382,7 +392,7 @@ Result<Unit> SqliteGameStore::SaveCharacter(const CharacterRecord& rec, const Ch
     if (!rules::ValidRecord(rec) || !lease::ValidFence(f) || rec.id != f.characterId) return Error::InvalidInput;
     sqlite3* h = db_->Handle();
     ImmediateTx t(h);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     if (Error e = CheckFenceIn(h, f); e != Error::Ok) return e;
     OpApplied op;
     bool replay = false;
@@ -420,7 +430,7 @@ Result<Unit> SqliteGameStore::TransferIn(const CharacterRecord& rec, const Chara
         return Error::InvalidInput;
     sqlite3* h = db_->Handle();
     ImmediateTx t(h);  // BEGIN IMMEDIATE: the write lock covers the character and lease rows until COMMIT
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     if (Error e = CheckFenceIn(h, f); e != Error::Ok) return e;
     OpApplied op;
     bool replay = false;
@@ -485,7 +495,7 @@ Result<GuildId> SqliteGameStore::SaveCharacterAndCreateGuild(const CharacterReco
     if (!rules::ValidRecord(rec) || !lease::ValidFence(f) || rec.id != f.characterId) return Error::InvalidInput;
     sqlite3* h = db_->Handle();
     ImmediateTx t(h);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     if (Error e = CheckFenceIn(h, f); e != Error::Ok) return e;
     OpApplied op;
     bool replay = false;
@@ -507,7 +517,7 @@ Result<Unit> SqliteGameStore::AddGuildMember(GuildId g, CharacterId m, size_t ma
     if (!lease::ValidFence(f) || m != f.characterId) return Error::InvalidInput;
     sqlite3* h = db_->Handle();
     ImmediateTx t(h);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     if (Error e = CheckFenceIn(h, f); e != Error::Ok) return e == Error::NotFound ? Error::ForeignKey : e;
     OpApplied op;
     bool replay = false;
@@ -529,7 +539,7 @@ Result<Unit> SqliteGameStore::RemoveGuildMember(GuildId g, CharacterId m, const 
     if (!lease::ValidFence(f) || m != f.characterId) return Error::InvalidInput;
     sqlite3* h = db_->Handle();
     ImmediateTx t(h);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     if (Error e = CheckFenceIn(h, f); e != Error::Ok) return e == Error::NotFound ? Error::NotInGuild : e;
     OpApplied op;
     bool replay = false;
@@ -571,7 +581,7 @@ Result<Unit> SqliteGameStore::SetGuildRank(GuildId g, CharacterId m, GuildRank r
     if (r != GuildRank::Member && r != GuildRank::Officer) return Error::InvalidInput;
     sqlite3* h = db_->Handle();
     ImmediateTx t(h);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     // Actor: characters -> character_leases, then the guild rows (nested SAVEPOINT). BEGIN IMMEDIATE holds the write
     // lock, so the actor authorization below and the rank write are serialized with every other guild change.
     if (Error e = CheckFenceIn(h, f); e != Error::Ok) return e == Error::NotFound ? Error::ForeignKey : e;
@@ -597,7 +607,7 @@ Result<Unit> SqliteGameStore::TransferGuildLeader(GuildId g, CharacterId m, cons
     if (!lease::ValidFence(f)) return Error::InvalidInput;
     sqlite3* h = db_->Handle();
     ImmediateTx t(h);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     if (Error e = CheckFenceIn(h, f); e != Error::Ok) return e == Error::NotFound ? Error::ForeignKey : e;
     OpApplied op;
     bool replay = false;
@@ -700,7 +710,7 @@ Result<TransferClaimResult> SqliteGameStore::ClaimTransferTicket(const TransferC
         return Error::InvalidInput;
     sqlite3* h = db_->Handle();
     ImmediateTx t(h);  // one writer: character, lease and ticket rows are judged and changed together
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     if (requireRegistration_)
         if (Error e = CheckRegistered(h, owner); e != Error::Ok) return e;
     TransferClaimResult out;
@@ -797,7 +807,7 @@ Result<Unit> SqliteGameStore::FinalizeTransferClaim(const TransferId& transferId
     if (!lease::ValidFence(f) || AllZero(transferId) || AllZero(clientAttempt)) return Error::InvalidInput;
     sqlite3* h = db_->Handle();
     ImmediateTx t(h);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     if (Error e = CheckFenceIn(h, f); e != Error::Ok) return e == Error::NotFound ? Error::TicketInvalid : e;
     Q q(h, "SELECT character_id, state, claim_attempt, claim_node, claim_boot, claim_epoch FROM transfer_tickets"
            " WHERE transfer_id=?1");
@@ -830,7 +840,7 @@ Result<size_t> SqliteGameStore::PurgeTransferTickets(size_t limit)
     if (limit < 1 || limit > kMaxTransferPurgeBatch) return Error::InvalidInput;
     sqlite3* h = db_->Handle();
     ImmediateTx t(h);
-    if (!t.begun()) return Error::Io;
+    if (!t.begun()) return t.failure();
     int64_t now = 0;
     if (!DbNow(h, now)) return Error::Io;
     Q d(h, "DELETE FROM transfer_tickets WHERE transfer_id IN (SELECT transfer_id FROM transfer_tickets"

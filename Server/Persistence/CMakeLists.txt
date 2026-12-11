@@ -14,10 +14,12 @@ if(UNIX)
 endif()
 
 add_library(mmo_persistence STATIC Crypto.cpp Persistence.cpp PersistenceService.cpp SqliteGameStore.cpp WorldStore.cpp
-            SocialCore.cpp SqliteSocialStore.cpp PartyAuthorityStoreCommon.cpp PartyAuthorityStore.cpp)
+            SocialCore.cpp SqliteSocialStore.cpp PartyAuthorityStoreCommon.cpp PartyAuthorityStore.cpp CappedOpen.cpp)
 target_compile_features(mmo_persistence PUBLIC cxx_std_17)
 target_include_directories(mmo_persistence PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(mmo_persistence PRIVATE mmo_sqlite)
+# v15 phase 3 C1: CappedOpen (OpenCapped + offline seam) takes a held FileDeployLock.
+target_link_libraries(mmo_persistence PUBLIC mmo_deploy_lock)
 if(UNIX)
   target_link_libraries(mmo_persistence PUBLIC Threads::Threads)
 endif()
@@ -263,6 +265,14 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   endif()
   add_test(NAME deploy_lock_tests COMMAND deploy_lock_tests ${CMAKE_CURRENT_BINARY_DIR})
   set_tests_properties(deploy_lock_tests PROPERTIES TIMEOUT 120)
+  # v15 phase 3 C1: SQLite capped opener, identity immutability, per-transaction guard, offline seam, source inventory.
+  add_executable(capped_open_tests ${MMO_ROOT}/tests/persistence/capped_open_tests.cpp
+                 ${MMO_ROOT}/Server/Core/PartyAuthorityCore.cpp ${MMO_ROOT}/Server/Core/PartyAuthorityV15Model.cpp)
+  target_include_directories(capped_open_tests PRIVATE ${MMO_ROOT}/Server/Core)
+  target_compile_definitions(capped_open_tests PRIVATE MMO_SOURCE_ROOT="${MMO_ROOT}")
+  target_link_libraries(capped_open_tests PRIVATE mmo_persistence mmo_sqlite)
+  add_test(NAME capped_open_tests COMMAND capped_open_tests ${CMAKE_CURRENT_BINARY_DIR})
+  set_tests_properties(capped_open_tests PROPERTIES TIMEOUT 300)
   if(WIN32 AND MMO_HAVE_POSTGRES)
     set_tests_properties(deploy_lock_tests PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_mmo_pq_root}/bin")
   endif()

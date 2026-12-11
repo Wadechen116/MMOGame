@@ -30,6 +30,7 @@ const char* ToString(WErr e)
     case WErr::ActorLeaseExpired: return "ActorLeaseExpired";
     case WErr::ActorVersionMismatch: return "ActorVersionMismatch";
     case WErr::NotLootEligible: return "NotLootEligible";
+    case WErr::OwnershipLost: return "OwnershipLost";
     }
     return "Unknown";
 }
@@ -68,9 +69,15 @@ public:
     explicit WriteTxn(sqlite3* db) : db_(db)
     {
         active_ = sqlite3_get_autocommit(db) && sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK;
+        if (active_ && !persist::detail::CapGuardCheck(db)) {  // v15 phase 3 cap guard (sticky OwnershipLost)
+            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+            active_ = false;
+        }
+        lost_ = !active_ && persist::detail::CapOwnershipLost(db);
     }
     ~WriteTxn() { if (active_) sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr); }
     bool begun() const { return active_; }
+    WErr failure() const { return lost_ ? WErr::OwnershipLost : WErr::Io; }
     bool Commit()
     {
         if (!active_) return false;
@@ -81,6 +88,7 @@ public:
 private:
     sqlite3* db_;
     bool active_ = false;
+    bool lost_ = false;
 };
 
 struct RegionRow {
@@ -262,7 +270,7 @@ WResult<Lease> WorldStore::Acquire(const RegionKey& r, const NodeIdentity& who, 
     if (who.node == 0 || who.boot == 0 || ttlMs == 0 || ttlMs > detail::kMaxTtlMs) return WErr::InvalidInput;
     sqlite3* db = db_.Handle();
     WriteTxn t(db);
-    if (!t.begun()) return WErr::Io;
+    if (!t.begun()) return t.failure();
     if (requireRegistration_)
         if (WErr e = CheckRegistration(db, who); e != WErr::Ok) return e;
     RegionRow row;
@@ -298,7 +306,7 @@ WResult<Lease> WorldStore::Renew(const Fence& f, uint32_t ttlMs)
     if (ttlMs == 0 || ttlMs > detail::kMaxTtlMs) return WErr::InvalidInput;
     sqlite3* db = db_.Handle();
     WriteTxn t(db);
-    if (!t.begun()) return WErr::Io;
+    if (!t.begun()) return t.failure();
     if (requireRegistration_)
         if (WErr e = CheckRegistration(db, f.owner); e != WErr::Ok) return e;
     RegionRow row;
@@ -324,7 +332,7 @@ WResult<persist::Unit> WorldStore::Release(const Fence& f)
 {
     sqlite3* db = db_.Handle();
     WriteTxn t(db);
-    if (!t.begun()) return WErr::Io;
+    if (!t.begun()) return t.failure();
     RegionRow row;
     if (!ReadRegion(db, f.region, row)) return WErr::Io;
     if (!row.exists || row.node != f.owner.node || row.boot != f.owner.boot) return WErr::NotOwner;
@@ -343,7 +351,7 @@ WResult<uint64_t> WorldStore::Append(const Fence& f, const RequestId& request, u
     if (WErr e = detail::AppendFp(f, expectedSeq, events, upserts, fpb); e != WErr::Ok) return e;
     sqlite3* db = db_.Handle();
     WriteTxn t(db);
-    if (!t.begun()) return WErr::Io;
+    if (!t.begun()) return t.failure();
     uint64_t prevSeq = 0;
     int unused = 0;
     WErr r = LookupRequest(db, request, kReqAppend, f.region.region, fpb, prevSeq, unused);
@@ -397,7 +405,7 @@ WResult<KillOutcome> WorldStore::CommitKill(const Fence& f, uint64_t expectedSeq
     if (WErr e = ValidateActor(k.actor, k.killerCharacterId, allowUnfencedActors_); e != WErr::Ok) return e;
     sqlite3* db = db_.Handle();
     WriteTxn t(db);
-    if (!t.begun()) return WErr::Io;
+    if (!t.begun()) return t.failure();
     // Replay first: a committed request answers with its original outcome even after the lease moved on.
     uint64_t prevSeq = 0;
     int unusedSlot = 0;
@@ -485,7 +493,7 @@ WResult<PickupOutcome> WorldStore::CommitPickup(const Fence& f, uint64_t expecte
     if (WErr e = ValidateActor(p.actor, p.characterId, allowUnfencedActors_); e != WErr::Ok) return e;
     sqlite3* db = db_.Handle();
     WriteTxn t(db);
-    if (!t.begun()) return WErr::Io;
+    if (!t.begun()) return t.failure();
     uint64_t prevSeq = 0;
     int prevSlot = -1;
     WErr r = LookupRequest(db, p.request, kReqPickup, p.entityId, fpb, prevSeq, prevSlot);
@@ -592,7 +600,7 @@ WResult<uint64_t> WorldStore::ExpireGroundItems(const Fence& f, const RequestId&
     if (WErr e = detail::ExpireFp(f, items, sorted, fpb); e != WErr::Ok) return e;
     sqlite3* db = db_.Handle();
     WriteTxn t(db);
-    if (!t.begun()) return WErr::Io;
+    if (!t.begun()) return t.failure();
     uint64_t prevSeq = 0;
     int unused = 0;
     WErr r = LookupRequest(db, request, kReqExpire, f.region.region, fpb, prevSeq, unused);
@@ -633,7 +641,7 @@ WResult<uint32_t> WorldStore::CheckpointMonsterHp(const Fence& f, const std::vec
     if (WErr e = detail::ValidateHpBatch(batch); e != WErr::Ok) return e;
     sqlite3* db = db_.Handle();
     WriteTxn t(db);
-    if (!t.begun()) return WErr::Io;
+    if (!t.begun()) return t.failure();
     RegionRow row;
     if (!ReadRegion(db, f.region, row)) return WErr::Io;
     // Lease fence without a sequence precondition (a checkpoint neither reads nor advances the event sequence).
@@ -660,8 +668,10 @@ WResult<RegionSnapshot> WorldStore::LoadRegion(const RegionKey& r)
 {
     sqlite3* db = db_.Handle();
     // One read transaction so lease, sequence, entities and items are a consistent cut.
-    if (sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr) != SQLITE_OK) return WErr::Io;
+    if (!sqlite3_get_autocommit(db) || sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr) != SQLITE_OK)
+        return persist::detail::CapOwnershipLost(db) ? WErr::OwnershipLost : WErr::Io;
     struct End { sqlite3* db; ~End() { sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr); } } end{db};
+    if (!persist::detail::CapGuardCheck(db)) return WErr::OwnershipLost;  // v15 phase 3 cap guard (read-only tx)
     RegionSnapshot snap;
     RegionRow row;
     if (!ReadRegion(db, r, row)) return WErr::Io;

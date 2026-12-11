@@ -42,6 +42,10 @@ enum class Error {
     TicketInvalid,  // unknown / wrong / invalidated ticket, or not valid for this destination or character state
     TicketExpired,  // the ticket's DB-clock expiry has passed
     TicketConsumed, // the ticket was already claimed by another client attempt (or finalized)
+    // Capped open (v15 phase 3 C1). Appended: existing values keep their numbering. NOT a domain refusal: the
+    // per-transaction guard of a capped handle saw a schema version or db identity that no longer matches the
+    // CapToken (or the handle is already poisoned). Nothing was written; the process must stop using the DB.
+    OwnershipLost,
 };
 const char* ToString(Error e);
 
@@ -78,13 +82,26 @@ public:
     int SchemaVersion() const;
     sqlite3* Handle() const { return db_; }
     std::string LastErrorMessage() const;
+    // True once the per-transaction cap guard of this handle failed (sticky). Always false for uncapped handles.
+    bool OwnershipLost() const;
 
 private:
+    friend class CapOpenAccess;  // CappedOpen.cpp: OpenCapped + offline seam construct handles directly
     explicit Database(sqlite3* db) : db_(db) {}
     Error Migrate(int target = -1);  // -1 = latest
     static Result<std::unique_ptr<Database>> OpenImpl(const std::string& path, int target);
     sqlite3* db_;
 };
+
+namespace detail {
+// Per-transaction cap guard (v15 phase 3 R1 §3.1). Call right after a TOP-LEVEL BEGIN / outermost SAVEPOINT on h.
+// Uncapped handle (no CapToken installed): true, no query. Capped handle: reads PRAGMA user_version and the
+// mmo_db_identity row inside that transaction and compares them with the CapToken; any mismatch or read error marks
+// the handle lost (sticky) and returns false. A lost handle returns false without querying. The caller must then
+// roll back and report OwnershipLost (never a domain error, never a retry on the same handle).
+bool CapGuardCheck(sqlite3* h);
+bool CapOwnershipLost(sqlite3* h);  // sticky flag only, no query
+}  // namespace detail
 
 class AccountRepo {
 public:

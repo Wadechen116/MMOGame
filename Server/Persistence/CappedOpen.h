@@ -1,0 +1,132 @@
+#pragma once
+// v15 phase 3, commit C1 (plan .claude/proposals/v15-phase3-opencapped-plan-R2.md + R1): SQLite capped opener,
+// database identity and the OFFLINE migrator / init seam. SQLite ONLY: the PostgreSQL route (C2) is not here.
+// NOT wired into any server, factory or tool yet (C3/C4/C5). The default schema target is unchanged.
+//
+// Production rule (enforced by the source-inventory test capped_open_tests T-inv): a server opens a persist::Database
+// only through Database-returning OpenCapped / OpenCappedAcquire below. Offline tools (mmoctl migrate-v15 / local-init)
+// use only the offline:: seam, which REQUIRES an already-held EXCLUSIVE FileDeployLock on the same canonical DB.
+// Neither path ever needs Database::OpenAtVersionForTest or the default-latest Database::Open.
+#include "DeployLock.h"
+#include "Persistence.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace mmo::persist {
+
+constexpr int kV1SchemaCap = 14;  // V1 server: schema <= 14 (migrates older DBs up to 14, never to 15)
+constexpr int kV15Schema = 15;    // V15 server: schema exactly 15, never migrates
+
+enum class DbMode : uint8_t { V1, V15 };
+
+// Expected identity, from TRUSTED CONFIG only (never learned from the DB). legacy == "expect NO identity row"
+// (plan R2 §7, Q-I1): valid only in V1 mode; an identified DB needs the exact id.
+struct DbIdentity {
+    bool legacy = true;
+    std::string id;
+    static DbIdentity Legacy() { return DbIdentity{}; }
+    static DbIdentity Exact(std::string v) { return DbIdentity{false, std::move(v)}; }
+};
+// 8..64 chars of [A-Za-z0-9_-] (same rule as the table CHECK).
+bool ValidDbInstanceId(const std::string& id);
+
+struct CapPolicy {
+    DbMode mode = DbMode::V1;
+    DbIdentity expected;       // default: legacy (V1 option omitted == legacy)
+    bool allowCreate = false;  // V1 + legacy only: create a missing file (fresh dev DB) and migrate it to 14
+};
+
+enum class OpenRefusal : uint8_t {
+    None,
+    AboveCap,          // V1: schema > 14 (and <= build latest); V15: schema > 15
+    BelowRequired,     // V15: schema < 15 (never auto-migrated)
+    NewerThanBuild,    // schema > the latest this build knows
+    IdentityMissing,   // an exact id is configured but the DB has no identity table/row; or a missing file
+    IdentityMismatch,  // identity row differs / malformed, or `legacy` configured on an identified DB
+    LockBusy,          // OpenCappedAcquire: the deployment lock is held in a conflicting mode
+    LockUnsupported,   // OpenCappedAcquire: lock path unsupported (hardlink, 9p/network FS, ...)
+    LockLost,          // PG only (C2); never returned by the SQLite opener
+    OwnershipLost,     // per-transaction guard mismatch after open (see Error::OwnershipLost)
+    Io,
+    Config,            // bad policy (V15+legacy, malformed id, allowCreate outside V1+legacy), lock for another DB
+};
+const char* ToString(OpenRefusal r);
+
+// What the per-transaction guard compares against. Deliberately no version snapshot: V1 accepts <= 14, V15 == 15.
+struct CapToken {
+    DbMode mode = DbMode::V1;
+    DbIdentity identity;
+};
+
+// Capped open on the ACTUALLY opened handle (plan R1 §3 SQLite algorithm, R2 §5/§7):
+//  - `lock` must be a held FileDeployLock (Shared or Exclusive) whose LockPath() == CanonicalLockPath(path), else
+//    Config. The caller keeps it alive until the returned Database (and every repo/store on it) is destroyed.
+//  - never creates a missing file unless policy.allowCreate (V1 + legacy only); missing -> IdentityMissing.
+//  - in ONE BEGIN IMMEDIATE transaction reads PRAGMA user_version and mmo_db_identity, refuses with rollback (no
+//    mutation: journal mode / WAL are not touched before the check), V1 migrates up to 14 inside that transaction.
+//  - installs the CapToken: every later top-level transaction re-checks (detail::CapGuardCheck).
+// On refusal returns nullptr and sets `why` (!= None). `detail` gets a human-readable reason (no secrets).
+std::unique_ptr<Database> OpenCapped(const std::string& path, const CapPolicy& policy,
+                                     const deploy::FileDeployLock& lock, OpenRefusal& why, std::string& detail);
+
+// Convenience for a server process: AcquireShared(path) (Busy -> LockBusy, Unsupported -> LockUnsupported,
+// Error -> Io) then OpenCapped. On success `lockOut` holds the lifetime lock; on refusal it is released.
+std::unique_ptr<Database> OpenCappedAcquire(const std::string& path, const CapPolicy& policy,
+                                            std::unique_ptr<deploy::FileDeployLock>& lockOut, OpenRefusal& why,
+                                            std::string& detail);
+
+namespace offline {
+
+// OFFLINE seam for mmoctl migrate-v15 / local-init (reviewer-owned tools/, C5). Every function REQUIRES `lock` to be
+// a held EXCLUSIVE FileDeployLock on the same canonical DB (LockPath() == CanonicalLockPath(path)); otherwise it
+// refuses with NotExclusive / WrongLock and touches nothing. Handles returned here are uncapped (no per-tx guard):
+// they exist only while the exclusive lock excludes every server.
+enum class OfflineStatus : uint8_t {
+    Ok,
+    NotExclusive,      // lock is Shared
+    WrongLock,         // lock is for another canonical DB path (or the path cannot be canonicalized)
+    Missing,           // OpenOffline: file does not exist (never created here)
+    Exists,            // InitFresh: file already exists
+    WrongVersion,      // MigrateV14ToV15: schema is not 14 (15 with the same id -> AlreadyMigrated)
+    AlreadyMigrated,   // MigrateV14ToV15: schema 15 and identity == id; nothing changed
+    IdentityPresent,   // WriteIdentity: a row already exists (equal or not); nothing changed
+    IdentityMismatch,  // MigrateV14ToV15: an identity row exists and differs from id
+    InvalidId,         // id fails ValidDbInstanceId, or legacy where an id is required
+    NewerThanBuild,    // schema > build latest
+    Io,
+};
+const char* ToString(OfflineStatus s);
+
+struct DbState {
+    int version = -1;
+    bool identityTable = false;
+    bool identityRow = false;
+    std::string identity;   // valid when identityRow
+    std::string createdBy;  // valid when identityRow
+};
+
+// 1. Raw open: no create, no migration, no journal-mode change. On Ok `out` is set.
+OfflineStatus OpenOffline(const std::string& path, const deploy::FileDeployLock& lock, std::unique_ptr<Database>& out);
+// 2. Read schema version + identity in one read transaction.
+OfflineStatus ReadState(Database& db, const std::string& path, const deploy::FileDeployLock& lock, DbState& out);
+// 3. Atomic 14 -> 15: ONE BEGIN IMMEDIATE transaction runs the 14->15 migration (creates mmo_db_identity), inserts
+//    the identity row (unless an equal row already exists from local-init), sets user_version = 15, commits, then
+//    wal_checkpoint(TRUNCATE). Any failure rolls back completely (schema stays 14, no identity row).
+OfflineStatus MigrateV14ToV15(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
+                              const std::string& id, const std::string& createdBy);
+// 4. Fresh init: the file must NOT exist. Creates it, migrates 0 -> version (14 or 15) in ONE transaction, sets WAL.
+//    version 15: identity must be Exact (row written in the same transaction). version 14: Exact writes the table +
+//    row in the same transaction; Legacy leaves no identity table (a legacy dev DB). On Ok `out` is set.
+OfflineStatus InitFresh(const std::string& path, const deploy::FileDeployLock& lock, int version,
+                        const DbIdentity& identity, const std::string& createdBy, std::unique_ptr<Database>& out);
+// Internal: write the identity row (creating the table + triggers if absent) on an existing DB at schema 14 or 15
+// that has NO row yet, in one BEGIN IMMEDIATE transaction. Used by InitFresh / MigrateV14ToV15 and for an operator
+// assigning an id to a legacy 14 DB.
+OfflineStatus WriteIdentity(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
+                            const std::string& id, const std::string& createdBy);
+
+}  // namespace offline
+
+}  // namespace mmo::persist

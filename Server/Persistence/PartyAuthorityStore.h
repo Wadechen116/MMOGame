@@ -16,6 +16,7 @@ public:
 
 protected:
     std::unique_ptr<detail::PartyTx> BeginTx(bool write) override;
+    bool TxOwnershipLost() const override;
 
 private:
     persist::Database& db_;

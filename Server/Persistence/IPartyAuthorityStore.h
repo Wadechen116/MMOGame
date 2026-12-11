@@ -57,6 +57,9 @@ enum class StoreStatus : uint8_t {
     Ok,  // the value is the committed answer
     Io,  // not confirmed: rolled back on a statement/row-count error or refused COMMIT; possibly applied if the COMMIT
          // outcome is unknown. Always retry with the SAME RequestIdentity (the durable receipt converges it).
+    // v15 phase 3 C1 (appended): the per-transaction cap guard of the store's handle refused (schema version or db
+    // identity changed behind it). NOT a domain result and not retryable on this handle: nothing was written.
+    OwnershipLost,
 };
 
 template <typename T> struct PaResult {

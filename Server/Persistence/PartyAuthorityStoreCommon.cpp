@@ -347,7 +347,7 @@ PaResult<Outcome> PartyAuthorityStoreBase::Mutate(RequestIdentity rq, const Requ
         return out;
     }
     std::unique_ptr<PartyTx> t = BeginTx(true);
-    if (!t) return out;
+    if (!t) return NoTx(out);
     Engine e(*t, cfg_, testClock_);
     if (!t->LockCounters(true, e.c_)) return out;  // v14 fixture path: the writer lock (L6) first, then only L7
     e.loaded_ = e.c_;
@@ -453,7 +453,7 @@ PaResult<Result> PartyAuthorityStoreBase::FinalizePresence(CharId who, uint32_t 
     PaResult<Result> out;
     if (who <= 0) { out.status = StoreStatus::Ok; out.value = Result::InvalidId; return out; }
     std::unique_ptr<PartyTx> t = BeginTx(true);
-    if (!t) return out;
+    if (!t) return NoTx(out);
     PaCounters lockOnly;  // PG: takes the writer lock row; SQLite: already locked by BEGIN IMMEDIATE
     if (!t->LockCounters(true, lockOnly)) return out;
     bool has = false;
@@ -487,7 +487,7 @@ PaResult<Result> PartyAuthorityStoreBase::AuthorizeDelivery(const Grant& g)
     auto done = [&](Result r) { out.status = StoreStatus::Ok; out.value = r; return out; };
     if (g.sender.id <= 0 || g.recipient.id <= 0 || g.party <= 0) return done(Result::InvalidId);
     std::unique_ptr<PartyTx> t = BeginTx(false);
-    if (!t) return out;
+    if (!t) return NoTx(out);
     bool f = false;
     Party x;
     if (!t->LoadParty(g.party, f, x)) return out;
@@ -515,7 +515,7 @@ PaResult<Grant> PartyAuthorityStoreBase::CurrentGrant(CharId sender, CharId reci
 {
     PaResult<Grant> out;
     std::unique_ptr<PartyTx> t = BeginTx(false);
-    if (!t) return out;
+    if (!t) return NoTx(out);
     Grant g;
     if (!t->PartyOf(sender, g.party)) return out;
     bool f = false;
@@ -546,7 +546,8 @@ PaResult<PartyId> PartyAuthorityStoreBase::PartyOf(CharId id)
 {
     PaResult<PartyId> out;
     std::unique_ptr<PartyTx> t = BeginTx(false);
-    if (!t || !t->PartyOf(id, out.value)) return out;
+    if (!t) return NoTx(out);
+    if (!t->PartyOf(id, out.value)) return out;
     out.status = StoreStatus::Ok;
     return out;
 }
@@ -555,7 +556,7 @@ PaResult<std::optional<Party>> PartyAuthorityStoreBase::FindParty(PartyId p)
 {
     PaResult<std::optional<Party>> out;
     std::unique_ptr<PartyTx> t = BeginTx(false);
-    if (!t) return out;
+    if (!t) return NoTx(out);
     bool f = false;
     Party x;
     if (!t->LoadParty(p, f, x)) return out;
@@ -568,7 +569,7 @@ PaResult<std::optional<Presence>> PartyAuthorityStoreBase::PresenceOf(CharId id)
 {
     PaResult<std::optional<Presence>> out;
     std::unique_ptr<PartyTx> t = BeginTx(false);
-    if (!t) return out;
+    if (!t) return NoTx(out);
     bool f = false;
     Presence x;
     if (!t->LoadPresence(id, f, x)) return out;
@@ -581,7 +582,7 @@ PaResult<std::optional<PendingInvite>> PartyAuthorityStoreBase::InviteFor(CharId
 {
     PaResult<std::optional<PendingInvite>> out;
     std::unique_ptr<PartyTx> t = BeginTx(false);
-    if (!t) return out;
+    if (!t) return NoTx(out);
     bool f = false;
     PendingInvite x{};
     if (!t->InviteFor(target, f, x)) return out;
@@ -594,7 +595,7 @@ PaResult<PartyAuthoritySnapshot> PartyAuthorityStoreBase::Snapshot()
 {
     PaResult<PartyAuthoritySnapshot> out;
     std::unique_ptr<PartyTx> t = BeginTx(false);
-    if (!t) return out;
+    if (!t) return NoTx(out);
     PaCounters c;
     PartyAuthoritySnapshot& s = out.value;
     if (!t->LoadCounters(c) || !t->AllParties(s.parties) || !t->AllInvites(s.invites) || !t->AllPresences(s.presences))
@@ -610,7 +611,8 @@ PaResult<DedupeStats> PartyAuthorityStoreBase::Dedupe(CharId actor)
 {
     PaResult<DedupeStats> out;
     std::unique_ptr<PartyTx> t = BeginTx(false);
-    if (!t || !t->DedupeCounts(actor, out.value)) return out;
+    if (!t) return NoTx(out);
+    if (!t->DedupeCounts(actor, out.value)) return out;
     out.status = StoreStatus::Ok;
     return out;
 }

@@ -37,6 +37,9 @@ enum class WErr {
     // Loot windows of CommitPickup (schema v13; appended): the picker may not take this ground item YET (owner
     // window or party window still running). Definitive refusal: nothing changed, the item stays on the ground.
     NotLootEligible,
+    // v15 phase 3 C1 (appended): the per-transaction cap guard of a capped SQLite handle refused (schema/identity
+    // changed behind the store). Not a domain refusal: nothing was written; stop using the database.
+    OwnershipLost,
 };
 const char* ToString(WErr e);
 

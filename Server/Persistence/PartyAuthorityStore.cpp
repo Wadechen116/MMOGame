@@ -55,6 +55,11 @@ public:
     {
         active_ = sqlite3_get_autocommit(db) &&
                   sqlite3_exec(db, write ? "BEGIN IMMEDIATE" : "BEGIN", nullptr, nullptr, nullptr) == SQLITE_OK;
+        // v15 phase 3 cap guard: version/identity of a capped handle re-read inside this transaction.
+        if (active_ && !persist::detail::CapGuardCheck(db)) {
+            sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+            active_ = false;
+        }
     }
     ~SqlTx() override { if (active_) sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr); }
     bool begun() const { return active_; }
@@ -669,8 +674,10 @@ private:
 std::unique_ptr<detail::PartyTx> PartyAuthorityStore::BeginTx(bool write)
 {
     auto t = std::make_unique<SqlTx>(db_.Handle(), write);
-    if (!t->begun()) return nullptr;
+    if (!t->begun()) return nullptr;  // TxOwnershipLost() tells the engine whether this is OwnershipLost
     return t;
 }
+
+bool PartyAuthorityStore::TxOwnershipLost() const { return db_.OwnershipLost(); }
 
 }  // namespace mmo::store
