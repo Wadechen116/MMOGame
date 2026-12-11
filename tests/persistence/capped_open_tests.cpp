@@ -440,6 +440,42 @@ static void TestTxRecheck()
 
 // ---------------------------------------------------------------- offline seam (reviewer C5 API)
 
+// C1.1: the offline entry points verify the ACTUAL handle's main file (sqlite3_db_filename) before any statement.
+static void TestOfflineHandle()
+{
+    const std::string a = MakeAt("off_h_a", 14), b = MakeAt("off_h_b", 14);
+    std::unique_ptr<Database> dbB;
+    { auto xb = Excl(b); offline::OpenOffline(b, *xb, dbB); }
+    const std::string sa = Snapshot(a), sb = Bytes(b);  // b is open: compare its main file bytes
+    auto xa = Excl(a);
+    offline::DbState st;
+    Check(dbB && offline::ReadState(*dbB, a, *xa, st) == OfflineStatus::HandleMismatch && st.version == -1,
+          "T-off-handle/readstate-other-file-refused");
+    Check(dbB && offline::WriteIdentity(*dbB, a, *xa, kId, "t") == OfflineStatus::HandleMismatch,
+          "T-off-handle/writeidentity-other-file-refused");
+    Check(dbB && offline::MigrateV14ToV15(*dbB, a, *xa, kId, "t") == OfflineStatus::HandleMismatch,
+          "T-off-handle/migrate-other-file-refused");
+    dbB.reset();
+    Check(Snapshot(a) == sa && Bytes(b) == sb, "T-off-handle/both-files-unchanged");
+    {
+        auto memR = Database::OpenAtVersionForTest(":memory:", 14);
+        Database* mem = memR ? memR.value().get() : nullptr;
+        Check(mem && offline::ReadState(*mem, a, *xa, st) == OfflineStatus::HandleMismatch &&
+                  offline::MigrateV14ToV15(*mem, a, *xa, kId, "t") == OfflineStatus::HandleMismatch &&
+                  offline::WriteIdentity(*mem, a, *xa, kId, "t") == OfflineStatus::HandleMismatch,
+              "T-off-handle/in-memory-refused");
+    }
+    Check(Snapshot(a) == sa, "T-off-handle/in-memory-a-unchanged");
+    // Positive control: the exact handle still works.
+    std::unique_ptr<Database> dbA;
+    Check(offline::OpenOffline(a, *xa, dbA) == OfflineStatus::Ok && dbA &&
+              offline::ReadState(*dbA, a, *xa, st) == OfflineStatus::Ok && st.version == 14,
+          "T-off-handle/exact-handle-readstate-ok");
+    Check(offline::MigrateV14ToV15(*dbA, a, *xa, kId, "t") == OfflineStatus::Ok &&
+              offline::ReadState(*dbA, a, *xa, st) == OfflineStatus::Ok && st.version == 15 && st.identity == kId,
+          "T-off-handle/exact-handle-migrate-ok");
+}
+
 static void TestOffline()
 {
     // OpenOffline
@@ -703,6 +739,7 @@ int main(int argc, char** argv)
     TestOpenCapped();
     TestTxRecheck();
     TestOffline();
+    TestOfflineHandle();
 #ifdef MMO_SOURCE_ROOT
     TestInventory();
 #else

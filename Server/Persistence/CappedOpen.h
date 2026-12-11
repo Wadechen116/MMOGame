@@ -96,6 +96,10 @@ enum class OfflineStatus : uint8_t {
     InvalidId,         // id fails ValidDbInstanceId, or legacy where an id is required
     NewerThanBuild,    // schema > build latest
     Io,
+    // C1.1 (appended): ReadState / WriteIdentity / MigrateV14ToV15 were given a Database whose ACTUAL main file
+    // (sqlite3_db_filename "main", canonicalized like the deploy lock) is not the supplied path's resource AND the
+    // held lock's resource, or is in-memory / unnamed. Checked before any statement: nothing was read or changed.
+    HandleMismatch,
 };
 const char* ToString(OfflineStatus s);
 

@@ -343,6 +343,7 @@ const char* ToString(OfflineStatus s)
     case OfflineStatus::InvalidId: return "InvalidId";
     case OfflineStatus::NewerThanBuild: return "NewerThanBuild";
     case OfflineStatus::Io: return "Io";
+    case OfflineStatus::HandleMismatch: return "HandleMismatch";
     }
     return "Unknown";
 }
@@ -353,6 +354,23 @@ OfflineStatus CheckLock(const std::string& path, const deploy::FileDeployLock& l
     if (lock.Mode() != deploy::LockMode::Exclusive) return OfflineStatus::NotExclusive;
     std::string err;
     if (!LockFor(path, lock, err)) return OfflineStatus::WrongLock;
+    return OfflineStatus::Ok;
+}
+
+// C1.1: the ACTUAL handle's main file must be the locked resource. Checked before any statement on the handle.
+OfflineStatus CheckLockAndHandle(Database& db, const std::string& path, const deploy::FileDeployLock& lock)
+{
+    OfflineStatus c = CheckLock(path, lock);
+    if (c != OfflineStatus::Ok) return c;
+    sqlite3* h = db.Handle();
+    const char* fn = h ? sqlite3_db_filename(h, "main") : nullptr;
+    if (!fn || !*fn) return OfflineStatus::HandleMismatch;  // in-memory / temporary / unnamed database
+    const std::string file(fn);
+    if (file == ":memory:" || file.rfind("file:", 0) == 0) return OfflineStatus::HandleMismatch;
+    std::string handleRes, pathRes, err;
+    if (deploy::CanonicalLockPath(file, handleRes, err) != deploy::LockStatus::Acquired) return OfflineStatus::HandleMismatch;
+    if (deploy::CanonicalLockPath(path, pathRes, err) != deploy::LockStatus::Acquired) return OfflineStatus::WrongLock;
+    if (handleRes != pathRes || handleRes != lock.LockPath()) return OfflineStatus::HandleMismatch;
     return OfflineStatus::Ok;
 }
 }  // namespace
@@ -372,7 +390,7 @@ OfflineStatus OpenOffline(const std::string& path, const deploy::FileDeployLock&
 OfflineStatus ReadState(Database& db, const std::string& path, const deploy::FileDeployLock& lock, DbState& out)
 {
     out = DbState{};
-    OfflineStatus c = CheckLock(path, lock);
+    OfflineStatus c = CheckLockAndHandle(db, path, lock);
     if (c != OfflineStatus::Ok) return c;
     sqlite3* h = db.Handle();
     if (!sqlite3_get_autocommit(h) || !Exec(h, "BEGIN")) return OfflineStatus::Io;
@@ -390,7 +408,7 @@ OfflineStatus ReadState(Database& db, const std::string& path, const deploy::Fil
 OfflineStatus WriteIdentity(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
                             const std::string& id, const std::string& createdBy)
 {
-    OfflineStatus c = CheckLock(path, lock);
+    OfflineStatus c = CheckLockAndHandle(db, path, lock);
     if (c != OfflineStatus::Ok) return c;
     if (!ValidDbInstanceId(id) || createdBy.empty()) return OfflineStatus::InvalidId;
     sqlite3* h = db.Handle();
@@ -408,7 +426,7 @@ OfflineStatus WriteIdentity(Database& db, const std::string& path, const deploy:
 OfflineStatus MigrateV14ToV15(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
                               const std::string& id, const std::string& createdBy)
 {
-    OfflineStatus c = CheckLock(path, lock);
+    OfflineStatus c = CheckLockAndHandle(db, path, lock);
     if (c != OfflineStatus::Ok) return c;
     if (!ValidDbInstanceId(id) || createdBy.empty()) return OfflineStatus::InvalidId;
     sqlite3* h = db.Handle();
