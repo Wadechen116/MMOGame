@@ -875,6 +875,19 @@ if(BUILD_TESTING)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/loot_process_smoke.py
                 --spawn $<TARGET_FILE:MMOGameServer> --timeout 15 --work ${CMAKE_CURRENT_BINARY_DIR})
         set_tests_properties(tcp_party_loot PROPERTIES TIMEOUT 120)
+        add_test(NAME tcp_journey
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/journey_smoke.py
+                --spawn $<TARGET_FILE:MMOGameServer> --timeout 15 --work ${CMAKE_CURRENT_BINARY_DIR}
+                --report ${CMAKE_CURRENT_BINARY_DIR}/tcp_journey.json)
+        set_tests_properties(tcp_journey PROPERTIES TIMEOUT 120 LABELS "gameplay;process;sqlite;journey")
+        foreach(aoi_size IN ITEMS 1024 4096)
+            add_test(NAME tcp_aoi_${aoi_size}
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/aoi_smoke.py
+                    --spawn $<TARGET_FILE:MMOGameServer> --map-size ${aoi_size} --timeout 10
+                    --output ${CMAKE_CURRENT_BINARY_DIR}/tcp_aoi_${aoi_size}.json)
+            set_tests_properties(tcp_aoi_${aoi_size} PROPERTIES TIMEOUT 120 RESOURCE_LOCK mmogame_aoi
+                LABELS "gameplay;process;sqlite;aoi")
+        endforeach()
     endif()
     if(MMO_ENABLE_PG_TCP_TESTS)
         if(NOT MMO_BUILD_SERVER OR NOT TARGET mmo_pg)
