@@ -67,6 +67,7 @@ class SqliteSocialTx final : public SocialTx {
 public:
     explicit SqliteSocialTx(sqlite3* db) : db_(db) {}
     ~SqliteSocialTx() override { Rollback(); }
+    bool OwnershipLost() const override { return persist::detail::CapOwnershipLost(db_); }  // v15 phase 3 C3c (sticky)
 
     bool Begin() override
     {
@@ -392,6 +393,14 @@ std::unique_ptr<SqliteSocialStore> SqliteSocialStore::Open(const std::string& pa
     auto db = persist::Database::Open(path);
     if (!db) { error = std::string("cannot open SQLite database: ") + persist::ToString(db.error()); return nullptr; }
     return std::unique_ptr<SqliteSocialStore>(new SqliteSocialStore(std::move(db.value()), config));
+}
+
+std::unique_ptr<SqliteSocialStore> SqliteSocialStore::FromCapped(std::unique_ptr<persist::Database> db,
+                                                                 const SocialConfig& config, std::string& error)
+{
+    if (!Validate(config)) { error = "invalid social store configuration"; return nullptr; }
+    if (!db) { error = "null capped database handle"; return nullptr; }
+    return std::unique_ptr<SqliteSocialStore>(new SqliteSocialStore(std::move(db), config));
 }
 
 } // namespace mmo::store

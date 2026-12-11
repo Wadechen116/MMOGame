@@ -1,6 +1,7 @@
 #pragma once
 // Minimal libpq wrapper (owner: Claude lane). One connection, one thread. No password handling here:
 // conninfo must not contain a password; libpq reads PGPASSWORD / PGPASSFILE / pgpass by itself.
+#include "OwnershipLatch.h"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -108,7 +109,11 @@ public:
     bool Poisoned() const { return poisoned_; }
     // Sticky: the deployment fence or the per-transaction guard of a capped connection refused (never a domain error).
     bool OwnershipLost() const { return lost_; }
-    void MarkOwnershipLost() { lost_ = true; }
+    void MarkOwnershipLost()
+    {
+        lost_ = true;
+        persist::ownership::Trip("pg.Conn.MarkOwnershipLost");  // C3c process latch
+    }
     int BackendPid() const;
 private:
     Conn(pg_conn* c, std::string conninfo) : c_(c), conninfo_(std::move(conninfo)) {}

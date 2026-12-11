@@ -330,7 +330,7 @@ WErr RegistryEngine::SetPolicy(uint64_t node, ControlRole role, bool enabled)
     if (node == 0 || !cd::ValidRole(role)) return WErr::InvalidInput;
     RegistryTx& t = Tx();
     Guard g(t);
-    if (!g.Begin()) return WErr::Io;
+    if (!g.Begin()) return t.OwnershipLost() ? WErr::OwnershipLost : WErr::Io;
     std::vector<NodeRow> nodes;
     if (!t.EnsureNode(node) || !t.LockNodes({node}, true, nodes) || !nodes[0].exists) return WErr::Io;
     if (!t.WritePolicy(node, RoleOf(role), enabled)) return WErr::Io;
@@ -348,7 +348,7 @@ WErr RegistryEngine::IssueAdmission(uint64_t node, uint64_t boot, uint64_t grant
         return WErr::InvalidInput;
     RegistryTx& t = Tx();
     Guard g(t);
-    if (!g.Begin()) return WErr::Io;
+    if (!g.Begin()) return t.OwnershipLost() ? WErr::OwnershipLost : WErr::Io;
     std::vector<NodeRow> nodes;
     if (!t.LockNodes({node}, true, nodes)) return WErr::Io;
     if (!nodes[0].exists) return WErr::NotFound;
@@ -367,7 +367,7 @@ WErr RegistryEngine::PublishReadyProof(const Fence& f, uint64_t registrationEpoc
         return WErr::InvalidInput;
     RegistryTx& t = Tx();
     Guard g(t);
-    if (!g.Begin()) return WErr::Io;
+    if (!g.Begin()) return t.OwnershipLost() ? WErr::OwnershipLost : WErr::Io;
     // Lock order: registry_nodes (SHARE) -> world_regions (SHARE) -> region_ready_proof.
     std::vector<NodeRow> nodes;
     if (!t.LockNodes({f.owner.node}, false, nodes)) return WErr::Io;

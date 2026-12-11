@@ -39,6 +39,7 @@ class PgSocialTx final : public SocialTx {
 public:
     explicit PgSocialTx(pg::Conn& c) : c_(c) {}
     ~PgSocialTx() override { Rollback(); }
+    bool OwnershipLost() const override { return c_.OwnershipLost(); }  // v15 phase 3 C3c (sticky)
 
     bool Begin() override
     {

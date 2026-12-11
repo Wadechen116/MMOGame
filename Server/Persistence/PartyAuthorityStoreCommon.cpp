@@ -725,6 +725,8 @@ public:
     explicit V15(PartyAuthorityStoreBase& b) : b_(b) {}
     PartyAuthorityStoreBase& b_;
     std::unique_ptr<PartyTx> t_;
+    // v15 phase 3 C3c: a refused BeginV15 -> StoreStatus::OwnershipLost (for the free RunGrant; NoTx is protected).
+    template <typename T> PaResult<T>& NoTx(PaResult<T>& r) const { return b_.NoTx(r); }
 
     // ---- working set of the locked rows
     std::map<uint64_t, PaNodeRow> nodes;
@@ -1113,7 +1115,7 @@ public:
             b_.lastAttempts_ = a + 1;
             Clear();
             t_ = b_.BeginV15();
-            if (!t_) return io;
+            if (!t_) return b_.NoTx(io);
             t_->trace = b_.trace_;
             t_->charLockExclusiveForTests = b_.charX_;
             Plan pl;
@@ -1629,7 +1631,7 @@ PaResult<SweepReport> PartyAuthorityStoreBase::SweepExpiredBindings(PeerIdentity
     {
         V15 v(*this);
         v.t_ = BeginV15();
-        if (!v.t_) return res;
+        if (!v.t_) return NoTx(res);
         v.t_->trace = trace_;
         v.t_->charLockExclusiveForTests = charX_;
         if (!v.t_->LockNode(map.node, v.nodes[map.node])) return res;
@@ -1752,7 +1754,7 @@ static PaResult<T> RunGrant(PartyAuthorityStoreBase::V15& v, PeerIdentity social
     for (int attempt = 0; attempt < v15::kMaxAttempts; ++attempt) {
         v.Clear();
         v.t_ = v.b_.BeginV15();
-        if (!v.t_) return io;
+        if (!v.t_) return v.NoTx(io);
         v.t_->trace = v.b_.trace_;
         v.t_->charLockExclusiveForTests = v.b_.charX_;
         std::set<CharId> ids{ a, b };
