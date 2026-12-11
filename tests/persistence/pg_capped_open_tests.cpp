@@ -76,6 +76,24 @@ static void UnitTests()
 {
     PgTarget t;
     std::string e;
+    // T-oc2-sock Unix-socket hosts refused at parse (V1 is TCP only); NULL server endpoint fails closed.
+    {
+        const char* socks[] = {"/tmp", "/var/run/postgresql", "@abstract"};
+        bool all = true;
+        for (const char* h : socks) {
+            const bool ok = ParsePgTarget(std::string("host=") + h + " port=55432 dbname=db schema=a", t, e);
+            if (ok || e != kPgUnixSocketRefused) { all = false; std::printf("  not refused as socket: %s\n", h); }
+        }
+        Check(all, "T-oc2-sock/parse-refused");
+        Check(ParsePgTarget("host=127.0.0.1 port=55432 dbname=db schema=a", t, e) && t.host == "127.0.0.1" &&
+                  ParsePgTarget("host=db.example port=5432 dbname=db schema=a", t, e) && t.host == "db.example",
+              "T-oc2-sock/control-tcp-host-ok", e);
+        std::string w1, w2, w3, w4;
+        Check(!CheckServerEndpoint(true, false, w1) && w1 == kPgNullServerEndpoint &&
+                  !CheckServerEndpoint(false, true, w2) && w2 == kPgNullServerEndpoint &&
+                  !CheckServerEndpoint(true, true, w3) && w3 == kPgNullServerEndpoint && CheckServerEndpoint(false, false, w4),
+              "T-oc2-sock/null-server-endpoint-refused");
+    }
     // T-oc2-02d options injection in the schema value.
     {
         const char* bad[] = {"schema=a -cdefault_transaction_read_only=on", "schema=a,b", "schema=A", "schema=a'",

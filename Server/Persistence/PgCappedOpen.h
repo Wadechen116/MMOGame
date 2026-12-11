@@ -32,8 +32,10 @@ namespace mmo::persist {
 
 // ---------------------------------------------------------------- target
 struct PgTarget {
-    std::string host;                  // canonical: lowercase DNS name (no trailing dot), canonical IP literal, or an
-                                       // absolute Unix socket directory (exact bytes)
+    std::string host;                  // canonical: lowercase DNS name (no trailing dot) or canonical IP literal.
+                                       // TCP only: Unix-socket hosts ('/...', '@...', any path) are refused at parse
+                                       // (kPgUnixSocketRefused). Socket support is deferred: it would need its own
+                                       // verified binding rule (inet_server_addr()/inet_server_port() are NULL there).
     uint16_t port = 0;                 // explicit 1..65535
     std::string dbname;                // exact bytes [A-Za-z0-9_.-]{1,63}
     std::optional<std::string> user;   // exact bytes [A-Za-z0-9_.-]{1,63}; absent -> libpq default
@@ -50,6 +52,11 @@ bool ValidPgSchemaName(const std::string& s);
 // identity (optional; omitted == legacy). Values are bare tokens (no quotes). Refused (false, fixed message): any
 // other key (options, service, hostaddr, password, sslmode ...), URIs, duplicates, a multi-schema list
 // ("schema=a,b": TargetInvalid until every MMO relation is schema-qualified), invalid charset.
+inline constexpr const char* kPgUnixSocketRefused = "PostgreSQL target: unix-socket targets are not supported (TCP only)";
+inline constexpr const char* kPgNullServerEndpoint = "server address/port is NULL (non-TCP connection refused)";
+// True for any host libpq would treat as a Unix-domain socket: leading '/' or '@', or containing '/' or '\\'.
+bool IsUnixSocketHost(const std::string& host);
+
 bool ParsePgTarget(const std::string& spec, PgTarget& out, std::string& error);
 
 // The ONLY conninfo builder for capped connections (lock session and stores): host, port, dbname, user?,
@@ -62,7 +69,7 @@ bool ParseSearchPath(const std::string& setting, std::vector<std::string>& out);
 
 struct PgBinding {
     std::string db;
-    std::string addr;  // host(inet_server_addr()) or "unix"
+    std::string addr;  // host(inet_server_addr()); "unix" (NULL) is refused
     int port = 0;
 };
 bool operator==(const PgBinding& a, const PgBinding& b);
@@ -71,6 +78,9 @@ bool operator==(const PgBinding& a, const PgBinding& b);
 // (db, addr, port) == b0 and port == target.port, current_user == user (if set), current_schemas(false) as an
 // ordered list == target.schemas, ParseSearchPath(search_path) == target.schemas, statement_timeout = 5s,
 // lock_timeout = 3s, default_transaction_read_only = off. `why` gets a fixed reason (no secrets).
+// Fail-closed endpoint check used by VerifyBinding (exposed for tests): a NULL inet_server_addr() or
+// inet_server_port() (Unix socket or unknown transport) is refused with kPgNullServerEndpoint.
+bool CheckServerEndpoint(bool addrNull, bool portNull, std::string& why);
 bool VerifyBinding(pg::Conn& c, const PgTarget& t, const PgBinding& b0, std::string& why);
 
 // ---------------------------------------------------------------- deployment session

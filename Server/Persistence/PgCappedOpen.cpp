@@ -21,6 +21,13 @@
 
 namespace mmo::persist {
 
+bool IsUnixSocketHost(const std::string& in)
+{
+    // libpq treats an absolute path (or, on Linux, '@abstract') as a Unix-domain socket; any '/' or '\\' is a path.
+    return !in.empty() && (in[0] == '/' || in[0] == '@' || in.find('/') != std::string::npos ||
+                           in.find('\\') != std::string::npos);
+}
+
 namespace {
 
 std::mutex g_seamMu;
@@ -50,16 +57,7 @@ std::string Quote(const std::string& value)
 bool CanonicalHost(const std::string& in, std::string& out)
 {
     if (in.empty() || in.size() > 253) return false;
-    if (in[0] == '/') {  // Unix socket directory: absolute, no trailing slash, no "..", no "//"
-        if (in.size() > 1 && in.back() == '/') return false;
-        if (in.find("//") != std::string::npos || in.find("/../") != std::string::npos ||
-            (in.size() >= 3 && in.compare(in.size() - 3, 3, "/..") == 0))
-            return false;
-        for (unsigned char ch : in)
-            if (ch < 0x21 || ch == '\'' || ch == '\\' || ch == 0x7f) return false;
-        out = in;
-        return true;
-    }
+    if (IsUnixSocketHost(in)) return false;  // V1: TCP only (see PgTarget)
     if (in.find(':') != std::string::npos) {  // IPv6 literal
         unsigned char buf[16];
         char txt[64];
@@ -243,6 +241,7 @@ bool ParsePgTarget(const std::string& spec, PgTarget& out, std::string& error)
         if (!seen.insert(key).second) { error = "PostgreSQL target: duplicate key"; return false; }
         if (val.empty() || val.find_first_of("'\"\\") != std::string::npos) { error = "PostgreSQL target: invalid value"; return false; }
         if (key == "host") {
+            if (IsUnixSocketHost(val)) { error = kPgUnixSocketRefused; return false; }
             if (!CanonicalHost(val, out.host)) { error = "PostgreSQL target: invalid host"; return false; }
             haveHost = true;
         } else if (key == "port") {
@@ -318,13 +317,20 @@ bool ParseSearchPath(const std::string& setting, std::vector<std::string>& out)
     }
 }
 
+bool CheckServerEndpoint(bool addrNull, bool portNull, std::string& why)
+{
+    if (addrNull || portNull) { why = kPgNullServerEndpoint; return false; }
+    return true;
+}
+
 bool VerifyBinding(pg::Conn& c, const PgTarget& t, const PgBinding& b0, std::string& why)
 {
     pg::Result r = c.Exec(
-        "SELECT current_database(), coalesce(host(inet_server_addr()), 'unix'), coalesce(inet_server_port(), 0), "
+        "SELECT current_database(), host(inet_server_addr()), inet_server_port(), "
         "current_user, current_setting('search_path'), current_setting('statement_timeout'), "
         "current_setting('lock_timeout'), current_setting('default_transaction_read_only')");
     if (!r.Ok() || r.Rows() != 1) { why = "binding query failed"; return false; }
+    if (!CheckServerEndpoint(r.IsNull(0, 1), r.IsNull(0, 2), why)) return false;
     const PgBinding b{r.Text(0, 0), r.Text(0, 1), int(r.I(0, 2))};
     if (b.db != t.dbname) { why = "wrong database"; return false; }
     if (b.port != int(t.port)) { why = "wrong server port"; return false; }
@@ -356,7 +362,8 @@ std::unique_ptr<DeploymentSession> DeploymentSession::Acquire(const PgTarget& ta
     auto lock = deploy::PgDeployLock::Acquire(BuildConninfo(target), key, mode, status, error);
     if (!lock) return nullptr;
     PgBinding b;
-    if (!lock->ServerBinding(b.db, b.addr, b.port) || b.db != target.dbname || b.port != int(target.port)) {
+    if (!lock->ServerBinding(b.db, b.addr, b.port) || b.db != target.dbname || b.port != int(target.port) ||
+        b.addr == "unix") {
         status = deploy::LockStatus::Error;
         error = "deployment lock session is not on the configured database/port";
         return nullptr;
