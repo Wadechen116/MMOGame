@@ -15,6 +15,10 @@ public:
     // Opens (creates / migrates to v7) the database file. config must pass social::Validate (else nullptr + error).
     static std::unique_ptr<SqliteSocialStore> Open(const std::string& path, const social::SocialConfig& config,
                                                    std::string& error);
+    // v15 phase 3 C3c: adopts an already capped handle (persist::OpenCapped*; the caller keeps the deployment lock
+    // alive longer than the store). No open, no migration. nullptr + error on a null handle or a bad config.
+    static std::unique_ptr<SqliteSocialStore> FromCapped(std::unique_ptr<persist::Database> db,
+                                                         const social::SocialConfig& config, std::string& error);
     ~SqliteSocialStore() override;
 
     persist::Database& Db() { return *db_; }  // tests only

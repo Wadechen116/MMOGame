@@ -23,6 +23,7 @@ class PgRegistryTx final : public RegistryTx {
 public:
     explicit PgRegistryTx(pg::Conn& c) : c_(c) {}
     ~PgRegistryTx() override { Rollback(); }
+    bool OwnershipLost() const override { return c_.OwnershipLost(); }  // v15 phase 3 C3c (sticky)
 
     bool Begin() override
     {

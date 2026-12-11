@@ -103,6 +103,9 @@ public:
     // any = an event with seq > afterSeq written by an epoch other than `epoch` exists (recovery barrier not reached).
     virtual bool ForeignEventsAfter(const RegionKey& r, uint64_t afterSeq, uint64_t epoch, bool& any) = 0;
     virtual bool UpsertProof(const RegionKey& r, const ProofRow& p) = 0;
+    // v15 phase 3 C3c: true when the backend's sticky ownership flag is set (the per-transaction cap guard or the
+    // deployment fence refused). Lets a failed Begin report WErr::OwnershipLost instead of Io. Default: never.
+    virtual bool OwnershipLost() const { return false; }
 };
 
 struct RegistryOptions {
@@ -133,6 +136,10 @@ public:
     // recovery barrier reached (no event after replayedThrough was written by an older epoch). Proof expiry =
     // min(now + ttlMs, lease expiry); lease Renew never extends it.
     WErr PublishReadyProof(const Fence& f, uint64_t registrationEpoch, uint64_t replayedThrough, uint32_t ttlMs);
+
+    // v15 phase 3 C3c: sticky; true once this engine's connection lost database ownership. Wire answers stay
+    // RetryLater (no protocol change); the service layer reads this flag (and the process OwnershipLatch).
+    bool OwnershipLost() { return Tx().OwnershipLost(); }
 
 protected:
     explicit RegistryEngine(RegistryOptions options) : options_(options) {}

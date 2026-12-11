@@ -1,5 +1,6 @@
 // v15 phase 3 C1: SQLite capped opener, per-transaction cap guard, offline migrator/init seam. See CappedOpen.h.
 #include "CappedOpen.h"
+#include "OwnershipLatch.h"
 
 #include "sqlite3.h"
 
@@ -237,6 +238,7 @@ bool CapGuardCheck(sqlite3* h)
         (st->token.mode == DbMode::V1 && g.version != kV1SchemaCap) ||
         IdentityVerdict(st->token.identity, g) != OpenRefusal::None) {
         st->lost = true;
+        ownership::Trip("sqlite.CapGuardCheck");  // C3c process latch
         return false;
     }
     return true;

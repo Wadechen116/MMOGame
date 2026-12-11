@@ -40,6 +40,7 @@ class SqliteRegistryTx final : public RegistryTx {
 public:
     explicit SqliteRegistryTx(sqlite3* db) : db_(db) {}
     ~SqliteRegistryTx() override { Rollback(); }
+    bool OwnershipLost() const override { return persist::detail::CapOwnershipLost(db_); }  // v15 phase 3 C3c (sticky)
 
     bool Begin() override
     {

@@ -1,4 +1,5 @@
 #include "PgConn.h"
+#include "OwnershipLatch.h"
 
 #include <libpq-fe.h>
 
@@ -188,6 +189,7 @@ void Conn::Poison()
     c_ = nullptr;
     poisoned_ = true;
     lost_ = true;
+    persist::ownership::Trip("pg.Conn.Poison");  // C3c process latch
 }
 
 int Conn::BackendPid() const { return Healthy() ? PQbackendPID(c_) : 0; }

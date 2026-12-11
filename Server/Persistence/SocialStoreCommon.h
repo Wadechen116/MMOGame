@@ -118,6 +118,9 @@ public:
     // Re-checks and deletes one candidate (PG: FOR UPDATE SKIP LOCKED) with its non-pending outbox rows and the
     // inbox rows of those entries. 1 deleted, 0 skipped (locked elsewhere / no longer purgeable), -1 error.
     virtual int PurgeTombstone(int64_t id, int64_t nowMs) = 0;
+    // v15 phase 3 C3c: true when the backend's sticky ownership flag is set (the per-transaction cap guard or the
+    // deployment fence refused). Wire statuses stay RetryLater (no protocol change). Default: never.
+    virtual bool OwnershipLost() const { return false; }
 };
 
 // Lock order of (world, id) keys (mailboxes, guild members, sender floors): lexicographic, unsigned. Every id the
@@ -150,6 +153,9 @@ public:
     // Tests only (fault injection): runs inside every fenced operation after all writes, right before the final
     // fresh-clock fence recheck and COMMIT (lets a test make the transaction outlive the actor's lease).
     void SetPreCommitHookForTest(std::function<void()> hook) { preCommitHook_ = std::move(hook); }
+
+    // v15 phase 3 C3c: sticky; true once this engine's connection lost database ownership (see SocialTx).
+    bool OwnershipLost() { return Tx().OwnershipLost(); }
 
 protected:
     virtual SocialTx& Tx() = 0;
