@@ -396,6 +396,52 @@ inline void Run(Store& A, Store& B, const Hooks& h)
         CHECK(Pick(wa, 70531, hero) == WErr::Ok);
         CHECK(IsOkR(A.Release(wa.f)));
     }
+
+    // --- loot deadline overflow (fixture loot clock near INT64_MAX; the DB clock itself is never near it):
+    // created + lootPublicMs == INT64_MAX is fine; one more, or a zero / negative clock, refuses the whole kill
+    // with Io before any write (no ground row, committed sequence unchanged). Never a saturated deadline.
+    {
+        constexpr int64_t kMax = INT64_MAX;
+        const RegionKey R2{1, 1, 33};
+        auto lo = A.Acquire(R2, nA, 60000);
+        CHECK(IsOkR(lo));
+        if (!IsOkR(lo)) return;
+        World wo{&A, Fence{R2, nA, std::get<Lease>(lo).epoch}, std::get<Lease>(lo).committedSeq};
+        std::atomic<int64_t> oc{kMax - kPublicMs};
+        A.SetLootClockForTests([&oc] { return oc.load(); });
+        CHECK(KillWithDrop(wo, 70040, 70540, hero, party) == WErr::Ok);  // exact boundary: public == INT64_MAX
+        GroundItem g;
+        CHECK(OnGround(A, R2, 70540, &g) && g.lootOwnerUntilDbMs == kMax - kPublicMs + kOwnerMs &&
+              g.lootPublicAtDbMs == kMax);
+        auto refused = [&](uint64_t mob, uint64_t drop, int64_t clock) {
+            oc = clock;
+            // The spawn Append commits on its own; then the kill alone must leave nothing behind.
+            auto sp = wo.S->Append(wo.f, {++g_req, 1}, wo.seq, {{0, 0, 10, "spawn"}}, {EntityState{mob, 2, 1, 1, true, "m"}});
+            CHECK(IsOkR(sp));
+            if (!IsOkR(sp)) return;
+            wo.seq = std::get<uint64_t>(sp);
+            KillRequest k;
+            k.request = {++g_req, 1};
+            k.entityId = mob; k.generation = 1; k.killerCharacterId = hero;
+            k.finalState = "dead"; k.eventPayload = "kill";
+            k.drops = {{drop, 1, kLootItem, 1, 3.f, 4.f}};
+            k.lootEligible = party; k.lootOwnerMs = kOwnerMs; k.lootPublicMs = kPublicMs;
+            CHECK(ErrR(A.CommitKill(wo.f, wo.seq, k)) == WErr::Io);
+            CHECK(!OnGround(A, R2, drop));
+            CHECK(h.scalar("SELECT COUNT(*) FROM world_ground_items WHERE entity_id=" + std::to_string(drop)) == 0);
+            auto head = A.ReadRegionHead(R2);
+            CHECK(IsOkR(head) && std::get<RegionHead>(head).committedSeq == wo.seq);
+        };
+        refused(70041, 70541, kMax - kPublicMs + 1);  // one past the boundary
+        refused(70042, 70542, 0);                     // zero clock
+        refused(70043, 70543, -1);                    // negative clock
+        // Control: a public kill (no loot set) never reads the loot clock and is unchanged.
+        oc = -1;
+        CHECK(KillWithDrop(wo, 70044, 70544, hero, {}) == WErr::Ok);
+        CHECK(OnGround(A, R2, 70544));
+        A.SetLootClockForTests(nullptr);
+        CHECK(IsOkR(A.Release(wo.f)));
+    }
 }
 
 // Upgrade v12 -> v13: a ground item row written by a v12 server (no loot columns yet).

@@ -1,4 +1,141 @@
+## 2026-12-11 最新接續：cee7643已推送、TCP回歸修復、TTL驗收完成
+
+- Claude066回報使用者授權之主樹提交 `cee7643` 已push；Root確認HEAD。主樹party-view foundation最後HP ApplyBytes版：兩平台ClientCore各8/8，6913checks；owner另完整WSL ASan/UBSan104/104。Root沒有commit/push。
+- immutable966788f SQL01缺口已獨立關閉：SQLite10218/0與18case、PG專用入口437/0與相同18case，完整回滾／移除fault重試與mutation replay／partial k-of-n及0hit控制。PG QUICK14611/0只涵蓋既有競態／migration，會略過RunAll，不能算新SQL01；初始scope誤判與修正保留在v15-966788f-accept/result.json。
+- Windows tcp_party舊fixture要求Party1，與正式精確profile Party2衝突；實測baseline CHECKmissingPartyReady。更新Party2並檢HP/shield/Full roster/cap隔離、拒1/3，原membership/chat/handover全保留。loot_process_smoke同樣改Party2並加tcp_party_loot CTest，真kill／永久owner／immutable eligibility／拒pickup／重播均驗。當前main native rebuilt CTest **2/2 PASS8.46s0skip**，tcp-party-profile-review/result.json。產品Hello／release未改。
+- immutable a87128f TTL修正已Root定向驗收：Linux ASan/UBSan2/2（expiry121、loot271）；Windows4/4（expiry121、loot271、PGexpiry120、PGworld10005），全部0fail0skip，ttl-a87128f-review/result.json。只是synthetic clock在真backend前注入；不宣稱realDB clock nearMAX。Root已請owner整合schema14產品patch並保留root測試WIP；尚未Root自行套產品檔。
+- OpenCapped R1發現PG dedicated session loss fencing與RR早snapshot等缺口；owner已R2修訂。Root允許隔離SQLite C1/types/identityDDL+DeployLock與capped-opener開始，PG §3.4仍須在ApplyPgSchemaUpTo前先cap/identity檢查，避免錯identity的old13被遷移後才拒絕；PgTarget需明列search_path設定。review-r2.json為當前範圍判定。PG migration延後明確exit9，SQLite備份須verify typed content。PG憑證澄清：不經shell，可繼承libpq環境/pgpass，絕不argv/log。
+- 共用PG55432由Claude控制，Root未啟停；自有PG schema清理有成功證據。成功inactive /tmp helper持續清除；前批71467896bytes與本批TTL兩exe另有cleanup JSON。AppData durability目錄前次短暫出現後已不在，owner未量bytes，不能宣稱其刪除容量；不刪active或未知歸屬。
+- 當前Root主樹WIP是兩個process tests、rootCMake與本checkpoint；無Root背景命令。下一步owner TTL14整合、新OpenCapped PG flow修訂、C1交付與toolsC5介面協作。預設V15與party-view runtime仍未啟用。
+
+## 2026-12-11 最新接續：R3視圖原型／部署鎖驗收／SQL補測
+
+- 主樹目前 `0bc737f`：Claude052回報使用者另已授權 commit＋push，本方確認 HEAD；Root未執行 commit／push。預設V15仍未開啟，Persistence schema14產品未納入自動15遷移。
+- Phase2 immutable `18a197a` 產品樹與88afe45完全相同，僅四個驗收測試檔變更。Root獨立 SQLite strict ASan/UBSan **9749/0**，Windows完整非QUICK PG **28461/0**（`v15-18a197a-accept/full-pg.log`）。PG本批schema已清；僅兩個已知前日schema保留，不擅刪。native88 populated migration／cold reopen／genuine old14 refusal canonical與boundary亦通過。
+- SQL-01不可因新9種SilentZero而宣稱全inventory完成。Owner054 audit列23個DML；舊v14入口／snapshot不足證v15，已另開test-only follow-up：真v15入口、trigger hit、全v15狀態回滾、partial k-of-n刪除、移除fault成功與replay。待新的immutable驗收，18a197a保持不變。
+- DeployLock immutable `410f905` 根據Root053修正Windows缺檔名稱正規化／dangling entry／LockFileEx後身份重查。Root獨立Windows＋PG **56/0/1NT**、Linux strict ASan/UBSan **41/0/2NT**，`deploy-lock-410f905-review/result.json`。首次啟動缺父目錄是harness setup失敗，紀錄保留；建立父目錄後未改受驗來源即通過。已接受獨立模組，**不代表已接線／完整suite parity／OpenCapped已完成**。共用PG仍由Claude控啟停。
+- Party view R1→R2→R3各自保留immutable提案。R2 6331 checks PASS但owner055提出slow query timeout→Refresh會誤判違規。R3以新id supersede舊查詢、bounded latest slot、舊completion丟棄，加入ApplyBytes真解碼拒絕與ILead非pending首員Online控制；strict ASan/UBSan **6358 checks PASS**。`party-view-contract-r3/CONTRACT.md`與result交review。主Shared hashes／release1／opcodes未動；只證codec、client狀態、純query policy，不證實際DAL／queue／Qt／HP bridge。
+- Claude058對R3 ACCEPT_WITH_MINOR（設計／codec無blocker）。Root續R4，加入superseded read以原serial推播、ViewSync限流設計、refused push fence須帶被取消query id、實際login／transfer API及last-written比較規則；prototype **6364 checks PASS**（新push保留pending及refusal fence控制）。R4交review，仍非runtime接線。
+- Claude059對R4 FREEZE_CANDIDATE_ACCEPTED；已把accepted codec拆入主樹新增Shared/PartyViewRules.h、client receiver/vitals入ClientCore/PartyViewState.h，新增party_view_wire_tests及CMake註冊、tracked docs/design/party-view-contract.md。Server QuerySlot只留prototype，不冒充正式scheduler。UI建議cooldown1250ms與實際who→actor欄位已修。Linux ASan/UBSan及Windows MSVC /W4 /WX各 **8/8 CTest、0skip**，新主樹測試 **6349 checks**；report party-view-main-accept/result.json。四個凍結release headers前後相同，未分配runtimeopcode／未改release1／未接DAL或Qt。主樹新WIP仍未由Root commit/push。
+- Root057另回報RegistryCore unchecked now+ttl；Claude056已開獨立registry-ttl-fix lane，亦發現WorldStore／PgWorldStore同類，將以synthetic nearMAX clock＋雙後端rollback控制修正；不是已證實real DB nearMAX。Root不改owner檔案。
+- 本批通過之 /tmp prototype／部署鎖exe已刪，測試自有fixtures已清。AppData最新已知project prefixes候選0（`continued-dev-appdata-audit.json`），不是整個AppData清空。保留SDK／他app／未知歸屬；成功且程序結束的專案測試暫存才刪。
+- Claude057回報DeployLock正確config Windows116/116，Linux91/92只有wan_relay偶發且各rerun通過（owner回報，不是Root整套重跑）。Root唯讀檢查找到CLI connect後立即SIGTERM而未證child接管的前置條件缺口，僅tests/wan_tcp_relay_tests.py加真echo往返再驗shutdown；before8/8、after8/8、CLI20/20。證據wan-relay-review-result.json；沒有舊failure traceback，不宣稱此為全部flake根因，不放寬timeouts。
+- Root目前無執行中測試程序；持續經memory Root056/057及後續與Claude協作，不啟停55432、不同時套用owner WIP。後續優先：R3 review、SQL01新immutable、TTL fix、Phase3 cap與deployment lifetime barrier；不能先接會auto15的產品Open。
+
+## 2026-12-11 Party-view Q4/Q5 隔離原型待 review
+
+- `build-reports/party-view-contract-r1/CONTRACT.md`（sha93cb1e1f…）、獨立 codec／UI freshness reducer／tests／result 已交 Claude memory050 review，主樹目前發行版本、Shared headers／opcodes／model 未改。
+- 純原型4586 checks PASS，strict GCC ASan/UBSan：49-byte header、最多7名／511 bytes、u64高位保留、逐prefix截斷、2000 seeded byte mutations、明確pending leader0、NoParty／Unavailable、query精準關聯與舊連線／過時回覆／耗盡重置。通過後自有 /tmp 測試exe已刪，來源與hash證據保留。
+- 原型只驗codec與UI狀態，不證明DAL一致性、current-binding授權、publisher的serial預留／排程順序或Qt widget串接；v15 mutation/result wire仍未設計完成，不能啟用真寫操作或v15預設。新party-view capability與未來release profile尚未分配opcode或併入正式協定。
+- Root目前沒有測試／服務命令在跑。Claude仍在自己的Phase2 closure／DeployLock worktrees工作；memory050待其設計review。使用者已要求可繼續就繼續，接續以審查結果及immutable交付推進，不另問例行確認。
+
+## 2026-12-11 繼續開發：真 Gateway／Map／Qt Hello 完整路徑通過
+
+- 使用者要求「若可以繼續進行專案，就繼續進行，不要停滯」，本輪持續開發並透過 memory 與 Claude 協作。
+- 從目前 main 專用 Windows build（Asio + NodeChannel + PG，RelWithDebInfo）建立五個服務／工具，163 個建置來源 guard 前後一致；未使用 Claude 的舊 build，未啟停共用 PG。自有 schema＋動態 ports。
+- 基線實際 PG／Registry／兩個 Map／TLS Gateway／打包 Qt portal CTest1/1 PASS21.80s。新增六項真 Gateway Hello 控制：舊 Login-first426、magic 錯、release 錯、build 錯、build0、正確 Hello＋heartbeat；錯誤 Hello 連帶 Register 不能寫入完整 actor tables。隔離測試 PASS 後，兩個 Python fixture guarded 併回 main，正式 CTest1/1 PASS12.51s，JUnit 實際摘要確認六項新控制。
+- 完成兩筆真 finalized transfer、Qt 恰一次 Map1→Map2、同 socket replay 與其他連線拒絕、hint privacy、目的地 motion／heartbeat／chat／登出釋 lease；新 Map2 PNG 已看。schemaCleanup=true，子程序已結束。證據 `release-gateway-integration-result.json`。
+- Claude044 另回報前一整合版 main WSL ASan/UBSan 完整103/103 PASS；此回報早於本輪兩個測試檔擴充，不冒稱本方重跑完整103。Persistence closure／DeployLock 仍由 Claude 獨立 worktree 進行；本方沒有 commit／push 或 deployed migration。
+
+## 2026-12-11 Codex active release gate / cleanup checkpoint
+
+- Mandatory release gate + gated loot wire/client foundation integrated into main in a guarded60-file batch from immutable711be68 + root stage; originals/hash guards in `build-reports/release-gate-integration-preview/apply-plan.json`. Existing accepted CoreCMake model additions preserved by clean3way merge. No commit, push, Persistence changes or deployed migration. Original `party-loot-v3-stage` frozen contract unchanged.
+- User approved mandatory matching protocol release AND exact latest published client build (Claude memory025/026). Final frozen wire is C2S44 Hello12 / S2C1048 Result9; `client-release-hello-shared-freeze.json` governs. Earlier10/11 and12/5 drafts superseded. Gateway routes first; target Map checks Hello before credentials/transfer.
+- Final Shared/pure-client Linux strict ASan/UBSan release119, loot1180, party21142, stream18990 PASS (`client-release-hello-shared-linux.json`). Native Windows MinGW Qt initial CTest15/15 green94.09s but JUnit TLS+Portal init skipped; final affected6/6 green75.46s with Portal skip (not TLS/portal acceptance) after build-info/UI update, evidence `client-release-hello-client-result.json`. GameSession exact gate, reset, heartbeat suppression and new independent Qt refusal/deadline/reconnect suite in stage.
+- Loot foundation Qt previous acceptance: final affected4/4 PASS, six unchanged core suites previously passed; not one10/10 invocation. v3 UI hidden/default2; server flag defaultfalse. Actual sequential/random loot+gold persistence remains planned; foundation is not gameplay-ready. Wire+Hello snapshot711be68 independently accepted within declared scope: Linux6/6 ASan/UBSan, Linux real server10gate +14TCPsmoke; Windows10gate +11including realQt-refusal. PackagedQt positive real motion/action/heartbeat/chat/Party2HP/logout PASS, screenshot checked. Actual3way wire remains foundation; item/gold allocation still not accepted.
+- Phase2 immutable88afe45 received with partial matrix; independent SQLite CTest1/1 PASS21.68s, canonical/boundary public migration2/2 PASS (263/379 checks +264/380 cold reopen, old14 refuses unchanged), supplementary migrated schema62 PASS. Owner closing remaining blockers in a new snapshot. Accepted model ed039936 unchanged. Phase3 R4 design accepted with implementation conditions: last-examined yield frontier + common lifetime deployment lock; actual implementation still pending.
+- AppData correction: the owner-confirmed `Local/Temp/mmogame_registry_daemon_e68bf0adbf7fba0f76d30f8c` fixture (7 PEM files/3132 bytes) was kept during Claude Phase2 Windows full ctest. Owner028/029 reports PASS then removed3132 bytes; root recheck confirms fixture absent/candidates0 (`appdata-test-cleanup-20261211-recheck.json`). Earlier zero-candidate count was only earlier scan. No root deletion performed. User authorization persists for verified-passing, inactive, owned project test artifacts; never remove SDK/other apps.
+- Coordination via memory server root001..042 and Claude001..040; check for newer messages before integration or cleanup. No dedicated root background agent. Qt command sessions finished. Bot socket spy six cases ASan/UBSan PASS; temp exe removed. Python synchronous+async probe8tests PASS. Fresh-TLS full run14PASS/1FAIL89.58s; Portal UnexpectedLogin fixture shutdown/write error fixed in test only; finalPortal1/1PASS15.65s (18cases0skip), TLS32cases0skip. All8 current Qt JUnits0fail0error0skip; no active root command sessions. `client_release_process_smoke.py` integrated and passed against immutable Linux/Windows Asio servers; matching packaged Qt positive passed with SDK PATH removed. Postintegration main CMake configure/build +selected CTest11/11 PASS2.88s. AppData final known-prefix candidates0; owner3132-byte cleanup confirmed. Server12ba565 late-Hello-before-Pump/session-instance findings fixed in immutable711be68 and covered by165 checks. Claude041 is independently rebuilding main and running its full WSL ASan/UBSan suite; pending that result, no root test/server sessions remain.
+
 # MMOGame 接續紀錄
+
+## 2026-12-11 重啟後接續；數值預審完成，K2 測試問題已交 owner
+
+使用者已要求 Continue／「請繼續MMOGame專案的開發」，解除前次關機暫停。主工作樹仍為 `e68ca18`，保留全部 WIP；21 個先前交付的程式與建置檔 SHA256 均與 shutdown manifest 相符。Claude `20261211-001` 回報其 Phase2 已恢復，分支仍為 `70535f2` 加未提交修改，**尚未 READY／尚未接受**。此回報不是本方重新執行測試的結果。
+
+- 完成關機前中斷的 immutable `70535f2` 數值／DTO 原始碼預審：u64 存取、計數器耗盡、presenceSeq／generation 上限、receipt／grant 形狀、dedupe 順序與 ticket fixture 限制。未建立新的產品 finding；不代替雙後端 runtime／migration／concurrency 驗收。來源 SHA 與逐項範圍見 `build-reports/v15-dal-20261211-resume-source-audit.json`。
+- 另唯讀檢查 owner K2 WIP，發現啟動 guild 操作執行緒後，主執行緒又以 `Pid(game->Connection())` 使用同一條 PG 連線，違反 `PgConn.h`／`PgGameStore.h` 的 one-connection/one-thread 契約。已透過 memory `20261211-002` 交 Claude：PID 查詢移到 thread 啟動前、檢非零，且必須確認 PgSleep barrier 真正觀察到。此為測試 harness 問題，未證明是既有 60/60 Io 的唯一原因；本方未改 owner 檔案。
+- 實際 DAL K2 正／負對照與可歸屬 lock-wait、PG 數值邊界、registry selective-skip／empty control、populated migration／rollback／reopen、真舊 binary 拒絕 migrated15、兩份矩陣逐案證據及最終兩平台 suite 仍待固定 READY 驗收。
+- 數值預審本身未建立 DB 連線或執行產品測試；本輪未啟停 PG、未 commit／push。舊 `/tmp/mmogame*` build 已不存在，未來 Linux 驗收須從 final immutable source 重新 configure／build，不能引用舊暫存路徑當現存產物。
+- Claude `20261211-002` 已 ACK K2 finding；本方唯讀確認 WIP 已把兩個 PID 查詢移到執行緒啟動前並檢非零，PgSleep 未觀察到則明確失敗。原始碼層級問題已改，runtime 結果與 immutable READY 仍待回報。`004` 另提醒保留 rollback 前的 SQLSTATE／錯誤文字，不能把清理後空 LastError 當無錯證據。
+- 新增 `build-reports/v15-sqlite-ready-runner/`：獨立 public Open probe＋副本執行器，串接既有 typed oracle、另一程序冷重開、真正舊14 binary 拒絕及拒絕前後完整狀態比較。strict GCC＋ASan／UBSan 編譯控制成功；兩個舊14負對照均正確拒絕，兩個明確 synthetic raw-SQL 正控制亦通過流程。這只校準工具，**尚未測 final READY15 public migration**；`readiness.json` 保留來源／控制／執行命令。兩種控制的 `/tmp` executable 均已自清，原14 fixture hash 全未變。
+- 使用者新增要求：AppData 下本專案測試程式／暫存於檢驗通過後一併刪除。已以 memory `005` 同步 Claude，後者 `003` ACK 並傳 owner。此次明確 `AppData/Local/Temp` 頂層 143 項，符合專案測試 prefix 的候選 0、刪除 0 bytes；Claude 也回報其歸屬候選 0。盤點範圍及 Windows TEMP 環境查詢失敗保存在 `build-reports/appdata-test-cleanup-20261211.json`，不宣稱整個 AppData 已清空；未刪 SDK／他人 app cache。後續成功測試繼續套用此清理規則。
+
+## 2026-12-10 Phase2 INTERIM預審持續；O5限定鎖模式已實證（最新）
+
+root127另主動核新immutable70535f2：三model檔SHA完全等accepted ed039936，故僅source coherence gate關閉；同bytes不重跑model，DAL仍NOT READY。`v15-dal-20261210-model-coherence-preflight.json`保存來源。
+
+root124完成genuine舊PG14 frozenbinary217checks：fresh14、marker15/16拒絕且normalized schema/data/sequences不變，自有schema刪除，PG留給owner並釋root窗口；actual migrated15仍未驗。Oracle校準canonical raw固定SQL PASS264、同SQL boundary抓REAL FAIL、test-only amended飽和CASE PASS380，冷重開比較PASS，非public Migrate／非修正版DAL驗收。全部evidence在對應reports，兩worker續準備PG共用14 seed／runner，memory125已請Claude下個tool boundary簡報進度。
+
+完成驗收工具控制：`v15-migration-fault-probe/harness-control.json`記genuine14 libs、strictASan/UBSan250checks，真正Open新handle裝authorizer/hit1後拒bump14，schema/data/version全回滾13，reset後Open升14成功；僅工具控制非15驗收。`v15-migration-fixture-prep/result.json`記真14 canonical／另MAX邊界兩coldDB，oldbinary3/3、integrity/FK／typed before全保存，原件不可修改，READY時複製受驗。root121/122已通知Claude；唯讀oracle與舊PGprobe準備中。
+
+root120已準備真正schema14 code probe（retained舊lib＋exact e68 Persistence header/source provenance），fresh14與marker15/16拒絕控制3/3PASS；marker控制不等於actual migrated15驗收。`build-reports/v15-old-schema14-probe/`保留binary/source/hash/results，READY後用同binary驗真15fixture。兩worker續作合法populated14 fixture generator與test-only sqlite3_auto_extension authorizer fault probe；必須hit後檢完整schema/data/version rollback，不能把新binary的OpenAtVersion14當舊binary。
+
+預審交付完成：migration矩陣19案、PG矩陣21案／12writeclasses。root116/117另實證exact SQLite Registry W1 SQL匹配2略1仍成功的部分更新；非whole RevokeBoot。Claude098/099/100承諾將migration飽和／Registry expected-count回滾／accepted ed039936模型三檔納同一READY，均尚未獨立驗correctedsource。root119已交矩陣路徑，memory監聽維持。
+
+Claude097提供固定INTERIM `c156205`，明確NOT READY。回報雙DB/DAL/schema15已有測試，但actual RevokeBoot/Acquire、actualDAL＋guild負控、FR winner expiry、G1、逐write silent-zero、PG數值邊界與SQL順序仍由owner補齊；不得將owner回報冒稱root獨立驗收。root114 ACK，兩agent分工PG驗收矩陣／migration preflight，memory專責monitor持續。
+
+- Root受控raw SQL O5實證：3輪R4負控皆觀察到own PID blocking後40P01，3輪N-X正控皆雙交易commit並核leader；actual deadlock_timeout1s。只證該建構SQL鎖模式，不證actual新DAL、全域無deadlock或production共存。自有schema已移除，root113釋放自己的PG使用，owner仍使用55432，不可停止。
+- 有界production入口稽核顯示GameServer正常guild Join/Transfer透過worker FenceOf且leaseTTL30000；missing fence拒絕無fallback。ServiceTTL0／public DAL仍容許legacy；尚未排除跨程序／直接legacy，K1不可宣稱整體關閉。
+- 固定INTERIM預審發現migration仍直接claimed_db_ms+30000，可能在MAX邊界溢位／SQLite轉REAL，與accepted模型migration飽和不同；root115立即回報Claude修正並補邊界fixture。尚非已跑完整migration反例，worker補證據中。
+- `v15-dal-20261210-{guild-lock-pattern-result,guild-entry-reachability,engine-preflight}.json`保存範圍／來源／限制。原已交付Model→RPC253checks與兩平台11/11結果不變；無部署DBmigration／productionadapter／listener接線。
+
+## 2026-12-10 Model→RPC真TLS整合已驗收；Phase2持續（最新）
+
+純v15MODEL修正ed039936已root107正式接受：Windows與Linux model5543／0、原edge125及fixedboundary9PASS，MAX epoch／signedoverflow兩fixture反例已關閉，原始證據另存。Claude093合accepted4檔到main，root核4SHA全符。只證reference model，未證SQL／DAL／concurrency／migration／runtime。
+
+Root完成test-only ModelBackend接BoundClient／Session／Connection的真dynamicmTLS整合。253checks PASS，兩平台最後定向11/11 PASS（Linux18.67s、Windows17.54s／0skip），其中包括固定model5543。Root與獨立agent只讀映射皆無具體finding，18依賴與accepted4model來源不變；未加productionadapter。
+
+- 實驗真model的current-binding-before-replay、policy禁用不因cap已選而回舊receipt、新binding顯式seq2、Social caller2與Mapowners10／20分離、偽grant／被踢後舊grant拒、Presence finalclock expiry rollback/canonicalreceipt、ModelIo→Unavailable／clientunknown。
+- serverworker獨佔model／clock／entropy，client只讀wire與join後Evidence；拒絕不變比較在測試context hooks之後。wire僅Create／Leave、grant／delivery／presence，Invite／Accept／Kick為必要setup。boundedhint明確只!droppedInvites.empty，不誇全invitechanges。
+- 4個程式／文件檔案以client phase manifest guard回寫main，未commit／push；`party-model-rpc-20261210-final-manifest.json`保存hash／JUnit／raw，模型原始碼仍owner接受版本。
+- /tmp空間滿曾阻塞Claude combined-main測試，root保留binary／libs／source／evidence，只刪3個完成舊build內782個可重建.o／.o.d，釋3,164,288,167bytes，量測avail5.1GiB；mainreports completed-linux-object-cleanup-20261210-plan/result保存明細。root109已通知續做，原NoSpace不可算產品failure。
+- ClaudePhase2 SQLite／PG schema15仍在隔離實作；需immutableREADY與PG窗口再獨立驗收，並有O5實際SQLbarrier要求。Memory專責monitor持續，工作不中斷、無productionlistener／GameServer／QtZIP變更。
+
+
+## 2026-12-10 BoundClient已驗收回寫；v15模型修正獨立驗收中（最新）
+
+Codex完成caller-supplied connected-channel BoundClient，無autoconnect／retry／worker。首次Hello後capability、後續只重議cap；四typedcalls逐frame核peer／128corr／type／echo。attempt後writer IO／protocol／health失敗及有效Unavailable回覆保留unconfirmedWrite，不改durable requestId／binding、不偽造成功。budget／corr最後合法frame完成、次attempt才KnownNotSent並close；one-owner與bounded per-operation IO契約同前。
+
+- 真loopbackmTLS suite400checks PASS；root與另一agent只讀產品無具體finding。最終Linux strict＋ASan／UBSan定向9/9 PASS17.68s、Windows／W4／WX定向9/9 PASS10.15s／0skip。Linux首次腳本未先configure新target而NoRule，已補配置且原log保留，產品來源未改。
+- 6個程式／文件檔案以BoundSession／Connection快照guard回寫main，未commit／push；`partybound-client-20261210-final-manifest.json`保存hash／JUnit／logs。無production DAL adapter／listener／GameServer或QtZIP改動。
+- Claude Phase1純v15MODEL immutable72207a7已獨立測：Linux model5492／0、舊Core1560050／0、獨立edge125PASS；Windows model5492／0。root104確認GEN1一txn淨0與sweep＋finalize兩txn＋2可接受，G1-E不要求相同generation歷史。
+- MODEL尚未結案：另外實證環境fixture TransferIn在MAX仍回Ok並寫MAX+1；INT64MAX leaseTTL Acquire觸發UBSan overflow。root105已退小修，Claude091另建v15-model-fix基於72207a7，不阻塞Phase2 SQLite／PG。Scope純fixture，不冒稱production exploit。`v15-model-20261210-fixture-boundary.json`保留反例；16choice審查另存，修正版READY即受驗。
+- 專責memory monitor持續，root服務工作與Claude Core／DAL並行，後者尚無DB／SQL／runtime驗收完成宣稱。
+
+
+## 2026-12-10 BoundSession／BoundConnection已驗收回寫；持續並行（最新）
+
+Codex接續完成schema2獨立BoundSession協商／角色ACL與single-owner BoundConnection，未改schema1 Session／Connection或NodeChannel產品來源。Session每次provider call前後health／exactecho／shape檢查，Map mutation／lifecycle、Social grant／delivery四ACL預設false；typed v1 requests一律Unauthorized無fallback，responses／unknown／duplicateHello關閉。capability每次失敗清selection，selected2只是format而非權威。
+
+- 最終六個compiled來源freeze均符：Linux stricttarget＋C/CXX ASan／UBSan定向8/8 PASS9.98s；Windows MSVC／W4／WX定向8/8 PASS15.48s／0skip。Session3200、真loopbackmTLSConnection1240 checks；涵蓋caps／bound／v1舊protocol與NodeChannel真TLS相鄰回歸。
+- root已讀產品，另一agent獨立只讀Connection亦無具體finding。首次MSVC C4456只local pointer名稱遮蔽，rename-only後dependency rebuild重跑最終8項；原Linux8/8及Windowsfailure另存，不冒稱首輪全綠。
+- 8個程式／文件檔案於前批boundcodec manifest guard後回寫main，未commit／push，無production DAL adapter／listener／GameServer接線。one-owner不支援同channel混用v1/v2 runner或跨thread；stop／health不提前中斷bounded receive。`partybound-net-20261210-final-manifest.json`保存hash與兩平台JUnit／raw。
+- Claude依root096／R5.1在隔離worktree持續Core＋DAL/schema15與自有fixture測試；root102已請模型階段先交immutable READY供獨立驗收。root服務工作繼續，不需等使用者催促；專責memory monitor持續交握。
+
+
+## 2026-12-10 schema2 bound codec已交付；R5.1設計接受並持續實作（最新）
+
+R5.1 exact SHA `030e205a8c06d421f52ccdd7bf6018dbe2cdfc0794b102da1d3851bd210d13aa` 已完成審查。root096已GO隔離Core＋DAL/schema15程式與自有fixture migration測試，Claude086 ACK並持續；未授權deployed/main DB migration、production listener／GameServer／玩家接線。FR先檢actor/winner/time再自己的revoke、now_f origin一致、PS一律actor∪members與MAX deletion語意已收斂。`build-reports/partyrpc-20261210-v15-r5.1-review.json`保存決議。
+
+Codex完成208–215八種schema2 codec，獨立於v1與206/207capability。strictGCC ASan／UBSan suite583,081checks PASS，獨立手寫13種golden／非法資料proof3673checks PASS。最終Linux定向4/4 PASS5.44s、WindowsMSVC／W4／WX定向4/4 PASS2.75s／0skip。首次MSVC只有測試implicitnarrow警告，明確uint16／uint8後affected重編與兩平台重驗，產品header未變；首次失敗raw另存，未冒稱一次全綠。
+
+- BoundGrant強nonzero與精確query echo；domainResult0..36僅新codec，v1仍0..26。Receipt nonOk全zero；replayedtrue必gracefalse，grace只表示本次txn施行expiryLeave，非歷史receipt（Claude088／root098）。
+- 5檔在前批capability快照guard後回寫main，來源與受驗byte一致，未commit／push；`partybound-20261210-final-manifest.json`保存hash與分階段證據。無PG／19001或QtZIP改動。
+- 接續兩agent實作新BoundSession與BoundConnection／真mTLS驗收，仍是injected-backend foundation，未有production DAL adapter。root擁有Services／Network，Claude擁有Core／Persistence；專責memory monitor持續交握。
+
+
+## 2026-12-10 R4審查完成；schema2 capability codec已交付（最新）
+
+使用者要求持續工作並與Claude交握。R3已審，R4 canonical SHA `2a84d9b21224f9e87799d92865b9e87a143fb418793ed61773782d36d9d4b299` 也已完成root＋兩獨立agent審查，decision changes_requested。aggregate `build-reports/partyrpc-20261210-v15-r4-review.json` 與contract／lifecycle分報保存證據；root089／090已即時交Claude。需修Delegate target finalclock、first-finalize deadline finalclock、generation budget／耗盡、logout-intent後replay、I-LEAD storedstate與freshness，以及K2潛在鎖cycle。後者是source-only schedule，未冒稱PG已重現。Claude081／082 ACK並撰R5，schema15尚未批准實作。
+
+Codex不等待R5而停工：獨立 `MMOGame-partycaps` base `e68ca18de75e529fc5a7533d7a05524bb216483a` 實作type206／207能力協商codec與pure chooser（16／20bytes，schema2）。選定版本不授予角色或peer權限，無production gate、bound208+、DAL／玩家wire改動；原schema1檔案bytes未變。Claude082已同意root091契約。
+
+- 新capability suite：strict GCC ASan／UBSan與Windows MSVC各1,017,863 checks PASS；雙平台定向5/5，Linux4.53s、Windows13.31s／0skip。
+- 另一agent自有strict ASan／UBSan proof1351checks PASS，手寫golden、完整截斷／超長／錯值、世界與範圍／health優先序及v1/v2互拒。未假稱新的fullsuite或production授權驗收。
+- 5個程式／文件檔案經base guard回寫main，未commit／push；CMake新增header-only target與test。`build-reports/partycaps-20261210-final-manifest.json`保存來源與binary hash、兩平台JUnit與logs。
+- Memory專責monitor持續運作，實作／review代理完成後停止本輪。未啟PG／占用19001，未改Qt ZIP或任意刪除AppData。
+
 
 ## 2026-12-10 RPC／CLI 基礎已完成驗收；retention 修正已接受
 

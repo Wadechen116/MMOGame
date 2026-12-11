@@ -35,6 +35,7 @@
 #include "GuildCache.h"
 #include "MapSocialCore.h"
 #include "PartyCore.h"
+#include "PartyLootCore.h"
 #include "PartyVitalsCore.h"
 #include <random>
 #include "Aoi.h"
@@ -51,6 +52,7 @@
 #include <map>
 #include <set>
 #include <PartyRules.h>
+#include <ClientReleaseRules.h>
 #include <tuple>
 #include "TickMetrics.h"
 #include "BenchProfile.h"
@@ -69,6 +71,32 @@
 #include <cstdio>
 #include <deque>
 #include <variant>
+
+// Party loot decision of one kill (PartyLootCore.h), taken once at kill time from the killer's party as it is then.
+// eligible = the killer's party members ONLINE ON THIS MAP SERVER at kill time, in PartyCore Members() order
+// (DESIGN CHOICE, conservative: same map is the only test; alive or dead does not matter; no range test; an
+// offline or other-map member is excluded). Partyless killer: eligible = {killer}. Immutable afterwards: a member
+// leaving between the kill and the drop's appearance keeps the decision taken at kill time.
+struct PartyLootPlan {
+    uint32_t party = 0;                                 // Map-local PartyId at kill time (0 = solo)
+    mmo::core::partyloot::Mode mode = mmo::core::partyloot::Mode::Basic;
+    uint64_t dropId = 0;
+    std::vector<int64_t> eligible;                      // sanitized, Members() order
+    mmo::core::partyloot::Assignment item;              // item owner (Basic: the killer)
+    std::vector<std::pair<int64_t, uint64_t>> money;    // equal split, remainder by eligible order, sum == gold
+};
+constexpr size_t kGameServerMaxLootPlans = 64;
+// Outcome of GameServer::ChangePartyLootMode (stable names; a future wire reply maps them 1:1).
+enum class PartyLootModeChange : uint8_t {
+    Ok,           // mode changed; a state emission (reason ModeChanged) went to every online member
+    Unchanged,    // same mode as now: no-op, NOT a change, Sequential cursor kept, nothing emitted
+    NotInParty,   // actor id <= 0 or partyless
+    StaleParty,   // expectedPartyId != 0 and != the actor's current party (request raced a leave/rejoin)
+    NotLeader,    // actor is not PartyCore::Leader of its party (PartyLootCore NotLeader)
+    InvalidMode,  // mode value outside Basic/Sequential/Random (raw wire byte)
+    CapReached,   // PartyLootCore state cap (Config::maxParties) reached for a new entry
+};
+enum class PartyLootEmitReason : uint8_t { Snapshot, ModeChanged };
 
 class GameServer
 {
@@ -133,6 +161,12 @@ public:
         // Clamped to 0 <= lootOwnerMs <= lootPublicMs <= mmo::store::kMaxLootWindowMs.
         int64_t lootOwnerMs = 30000;
         int64_t lootPublicMs = 60000;
+        // Party loot modes (PartyLootCore.h): seed of the Random mode (reproducible; tests inject their own).
+        uint64_t partyLootSeed = 0x5EED5EEDull;
+        // Party v3 loot-mode wire (C2S 43 / S2C 1047). OFF by default: Sequential/Random owners and the money split
+        // are not yet applied in the database (it still credits the killer). Off: offering v3 gets the unsupported-version 400,
+        // C2S 43 is ignored, no 1047 is sent. No CLI flag; only this option (or a test seam) turns it on.
+        bool enablePartyLootV3 = false;
         // Party HP push decisions (PartyVitalsCore.h, S2C 1046 to Party v2 sessions): min/max push interval
         // and HP change threshold in permille of MaxHP (the core sanitizes: min >= 1, max >= min, permille 1..1000).
         int64_t partyVitalsMinMs = 250;
@@ -147,7 +181,26 @@ public:
         // N = a dead player is respawned server-side after max(N, minDeadMs). minDeadMs gates C2S_Respawn too.
         uint64_t autoRespawnMs = 0;
         uint64_t minDeadMs = 3000;
+        // Client release gate (Shared/ClientReleaseRules.h). Every connection must send exactly one C2S_ClientHello
+        // as its first frame; Ok requires release == kReleaseProtocolVersion AND clientBuild == requiredClientBuild
+        // (exact latest build, no minimum-build policy). 0 is an invalid configuration: Initialize fails (exit 2).
+        // main.cpp: --required-client-build N.
+        uint32_t requiredClientBuild = ClientReleaseRules::kClientBuildId;
+        // Pre-Hello limits. helloDeadlineMs: a connection without a Hello by then gets S2C_Error 408 + drained close
+        // (5000 = the frozen contract's default). Heartbeats before the Hello are not acknowledged but are counted in
+        // the pre-Hello budget (preHelloMaxFrames / preHelloMaxBytes, header included); over budget: Error 429 + close.
+        // helloCloseDrainMs bounds how long a refused connection waits for its queued reply before the hard close.
+        uint32_t helloDeadlineMs = 5000;
+        uint32_t preHelloMaxFrames = 4;
+        uint32_t preHelloMaxBytes = 256;
+        uint32_t helloCloseDrainMs = 2000;
 #ifdef MMO_GAMESERVER_TEST_SEAM
+        // Test seam only (no CLI flag, not compiled into production): capability requests are not pinned to the
+        // release profile, so in-process suites can still exercise Party v1/v3 and other non-release versions.
+        // The Hello gate itself stays on; loot v3 still needs enablePartyLootV3.
+        bool allowUnpinnedCapsForTest = false;
+        // Test seam only: fixed clock for the Hello gate (0 = mmo::platform::NowMs()).
+        uint64_t testHelloNowMs = 0;
         // Test seam: called by the default OnTransferTicketReady (the secret must not be retained by the callee).
         std::function<void(uint32_t sessionId, const mmo::core::transfer::TransferHandoff&)> testOnTransferTicketReady;
         mmo::core::transfer::Timeouts testPortalTimeouts;
@@ -175,6 +228,12 @@ public:
             pc.inviteTtlMs = opt.partyInviteTtlMs;
             pc.inviteTtlMs = partyInviteTtlMs = (std::min)((std::max)(opt.partyInviteTtlMs, (int64_t)1), (int64_t)PartyRules::MaxInviteTtlMs);
             parties = mmo::core::party::PartyCore(pc);
+            mmo::core::partyloot::Config lc;
+            lc.ownerWindowMs = (uint64_t)lootOwnerMs;
+            lc.publicAfterMs = (uint64_t)lootPublicMs;
+            lc.seed = opt.partyLootSeed;
+            partyLoot = mmo::core::partyloot::PartyLootCore(lc);
+            partyLootV3Enabled = opt.enablePartyLootV3;
             mmo::core::partyvitals::Config vc;
             vc.minIntervalMs = opt.partyVitalsMinMs;
             vc.maxIntervalMs = opt.partyVitalsMaxMs;
@@ -190,6 +249,24 @@ public:
         mapContext.instanceId = opt.instanceId;
         printf("[MAP] map_id=%u instance_id=%s\n", mapContext.mapId, mapContext.instanceId.c_str());
         if (!LoadPortals(opt)) { startupFailureCode = 2; return false; }
+        if (opt.requiredClientBuild == 0)
+        {
+            printf("[HELLO] invalid configuration: required client build must be nonzero\n");
+            startupFailureCode = 2;
+            return false;
+        }
+        requiredClientBuild = opt.requiredClientBuild;
+        helloDeadlineMs = (std::max)(opt.helloDeadlineMs, 1u);
+        preHelloMaxFrames = opt.preHelloMaxFrames;
+        preHelloMaxBytes = opt.preHelloMaxBytes;
+        helloCloseDrainMs = opt.helloCloseDrainMs;
+        helloStates.clear();
+#ifdef MMO_GAMESERVER_TEST_SEAM
+        capsPinned = !opt.allowUnpinnedCapsForTest;
+        testHelloNowMs = opt.testHelloNowMs;
+#else
+        capsPinned = true;
+#endif
         respawnCfg = mmo::core::vitals::RespawnConfig{};
         respawnCfg.autoRespawnMs = opt.autoRespawnMs;
         respawnCfg.minDeadMs = opt.minDeadMs;
@@ -453,9 +530,119 @@ public:
         };
     }
 
+    // ---- Party loot modes: server API; wire: C2S 43 / S2C 1047, Party v3 only ----
+    // Leader-only change of the actor's party loot mode, enforced by PartyLootCore::SetMode: partyless actor or
+    // ids <= 0 -> InvalidId; actor not the PartyCore leader -> NotLeader; state cap -> CapReached. Game thread only.
+    mmo::core::partyloot::Result SetPartyLootMode(int64_t actor, mmo::core::partyloot::Mode mode)
+    {
+        const auto pid = actor > 0 ? parties.PartyOf(actor) : 0;
+        return partyLoot.SetMode(pid, actor, pid ? parties.Leader(pid) : 0, mode);
+    }
+    // Full request seam (C2S 43 maps onto it via ApplyPartyLootMode): expectedPartyId 0 = any current party. rawMode is the wire byte.
+    // Checks in order: NotInParty, StaleParty, InvalidMode, NotLeader (dead leaders may change it: no alive check),
+    // Unchanged, then PartyLootCore::SetMode (CapReached). requestId dedupe belongs to the wire layer: a replay of
+    // an applied request answers Unchanged here (idempotent), never a second emission.
+    PartyLootModeChange ChangePartyLootMode(int64_t actor, uint32_t expectedPartyId, uint8_t rawMode)
+    {
+        const PartyLootModeChange r = ApplyPartyLootMode(actor, expectedPartyId, rawMode);
+        if (r == PartyLootModeChange::Ok) EmitPartyLootModeChanged(parties.PartyOf(actor));
+        return r;
+    }
+    // ChangePartyLootMode without the emission (the C2S 43 wire path emits after its PartyResult).
+    PartyLootModeChange ApplyPartyLootMode(int64_t actor, uint32_t expectedPartyId, uint8_t rawMode)
+    {
+        namespace pl = mmo::core::partyloot;
+        const auto pid = actor > 0 ? parties.PartyOf(actor) : 0;
+        if (pid == 0) return PartyLootModeChange::NotInParty;
+        if (expectedPartyId != 0 && expectedPartyId != pid) return PartyLootModeChange::StaleParty;
+        if (rawMode > (uint8_t)pl::Mode::Random) return PartyLootModeChange::InvalidMode;
+        if (parties.Leader(pid) != actor) return PartyLootModeChange::NotLeader;
+        const pl::Mode mode = (pl::Mode)rawMode;
+        if (partyLoot.ModeOf(pid) == mode) return PartyLootModeChange::Unchanged;
+        switch (partyLoot.SetMode(pid, actor, actor, mode))
+        {
+        case pl::Result::Ok: break;
+        case pl::Result::CapReached: return PartyLootModeChange::CapReached;
+        case pl::Result::NotLeader: return PartyLootModeChange::NotLeader;
+        case pl::Result::InvalidId: return PartyLootModeChange::NotInParty;
+        }
+        return PartyLootModeChange::Ok;
+    }
+    // State emission (reason ModeChanged) to every online member of `pid`, in PartyCore Members() order.
+    void EmitPartyLootModeChanged(uint32_t pid)
+    {
+        if (pid == 0) return;
+        for (const int64_t c : parties.Members(pid))
+        {
+            uint32_t sid = 0;
+            if (FindOnlineCharacter(c, sid)) EmitPartyLootState(c, pid, PartyLootEmitReason::ModeChanged);
+        }
+    }
+    // S2C 1047 {partyId, mode} to `c` only if its live session negotiated Party v3 (SupportsLoot); v1/v2 sessions
+    // get nothing. Called after every PartySnapshot sent to `c` (party 0 = empty snapshot -> cleared state, Basic)
+    // and to each online member after an Ok change. The body must pass PartyRules::Valid(state, version).
+    void EmitPartyLootState(int64_t c, uint32_t party, PartyLootEmitReason why)
+    {
+        if (c <= 0) return;
+        const mmo::core::partyloot::Mode mode = party ? partyLoot.ModeOf(party) : mmo::core::partyloot::Mode::Basic;
+#ifdef MMO_GAMESERVER_TEST_SEAM
+        if (testOnPartyLootState) testOnPartyLootState(c, party, mode, why);
+#else
+        (void)why;
+#endif
+        if (!partyLootV3Enabled) return;
+        uint16_t version = 0;
+        auto s = PartyLootV3(c, version);
+        if (!s) return;
+        const S2C_PartyLootMode pkt{ party, (uint8_t)mode };
+        if (!PartyRules::Valid(pkt, version)) return;
+        SendPacket(s, PacketType::S2C_PartyLootMode, &pkt, sizeof(pkt));
+    }
+    // The loot mode of `member`'s party (Basic when partyless or never changed).
+    mmo::core::partyloot::Mode PartyLootModeOf(int64_t member) const
+    {
+        const auto pid = member > 0 ? parties.PartyOf(member) : 0;
+        return pid ? partyLoot.ModeOf(pid) : mmo::core::partyloot::Mode::Basic;
+    }
+    // The loot decision of a kill by `killer` now (see PartyLootPlan). Advances the Sequential cursor: call once
+    // per drop (dropId 0 = no item: no assignment, cursor unchanged). Basic / solo: owner = killer, money = {killer: gold}.
+    PartyLootPlan PlanPartyLoot(int64_t killer, uint64_t dropId, uint64_t gold, uint64_t nowMs)
+    {
+        PartyLootPlan plan;
+        plan.dropId = dropId;
+        plan.party = killer > 0 ? parties.PartyOf(killer) : 0;
+        plan.mode = plan.party ? partyLoot.ModeOf(plan.party) : mmo::core::partyloot::Mode::Basic;
+        std::vector<int64_t> candidates;
+        if (plan.party)
+        {
+            for (const int64_t c : parties.Members(plan.party))
+            {
+                uint32_t sid = 0;
+                if (FindOnlineCharacter(c, sid)) candidates.push_back(c);  // same map server, alive or not
+            }
+        }
+        plan.eligible = mmo::core::partyloot::PartyLootCore::Sanitize(candidates, killer);
+        if (dropId != 0) plan.item = partyLoot.AssignDrop(plan.party, dropId, killer, plan.eligible, nowMs);
+        else { plan.item.party = plan.party; plan.item.owner = killer; }  // no item: the cursor does not move
+        plan.money = mmo::core::partyloot::PartyLootCore::SplitMoney(gold, killer, plan.eligible);
+        return plan;
+    }
+
 #ifdef MMO_GAMESERVER_TEST_SEAM
     // Test seam: tests may form parties with PartyCore Invite/Accept directly (bypassing the Party v1 wire).
     mmo::core::party::PartyCore& PartiesForTest() { return parties; }
+    // Test seam: party loot modes / plans (see SetPartyLootMode).
+    mmo::core::partyloot::Result SetPartyLootModeForTest(int64_t actor, mmo::core::partyloot::Mode mode)
+    {
+        return SetPartyLootMode(actor, mode);
+    }
+    mmo::core::partyloot::Mode PartyLootModeForTest(int64_t member) const { return PartyLootModeOf(member); }
+    PartyLootPlan PlanPartyLootForTest(int64_t killer, uint64_t dropId, uint64_t gold, uint64_t nowMs)
+    {
+        return PlanPartyLoot(killer, dropId, gold, nowMs);
+    }
+    const std::vector<PartyLootPlan>& PartyLootPlansForTest() const { return partyLootPlans; }
+    std::function<void(int64_t, uint32_t, mmo::core::partyloot::Mode, PartyLootEmitReason)> testOnPartyLootState;
     // Test seam: Party vitals tracking (partyVitalsReleased holds this tick's sent 1046 bodies).
     const mmo::core::partyvitals::PartyVitalsCore& PartyVitalsForTest() const { return partyVitals; }
 #endif
@@ -472,6 +659,7 @@ private:
         CheckCharacterLeaseDeadlines();  // freeze before any input of this loop is applied
         DisconnectLostLeases();
         NetworkManager::GetInstance().Update();  // inputs are applied on arrival; their broadcast waits for the tick
+        PumpHelloGate(HelloNow());  // pre-Hello deadlines and drained closes of refused connections
         ProcessPersistenceReplies();
         PumpPortals(mmo::platform::NowMs());
         PumpTransferAdmissions(mmo::platform::NowMs());
@@ -556,7 +744,29 @@ private:
     // Same-map parties keyed by characterDbId. A character leaves its party when its session leaves the game
     // (HandleLogout / lease-lost drop) or when it leaves this map by portal (OnCharacterOffline is idempotent).
     mmo::core::party::PartyCore parties;
+    mmo::core::partyloot::PartyLootCore partyLoot;  // per-party loot mode + Sequential cursor (Basic if untouched)
+    std::vector<PartyLootPlan> partyLootPlans;      // last kGameServerMaxLootPlans non-Basic plans (diagnostics)
     int64_t lootOwnerMs = 30000, lootPublicMs = 60000;  // Options::lootOwnerMs / lootPublicMs (clamped)
+    bool partyLootV3Enabled = false;   // Options::enablePartyLootV3 (off: v3 never negotiated)
+
+    // ---- Client release gate (C2S 44 / S2C 1048, Shared/ClientReleaseRules.h) ----
+    // One entry per live connection instance: created AwaitHello at OnConnect (or, fail-closed, at the first frame
+    // of an unknown session), erased at OnDisconnect, so a reused session id never inherits acceptance.
+    enum class HelloPhase : uint8_t { AwaitHello, Accepted, Closing };
+    struct HelloState
+    {
+        HelloPhase phase = HelloPhase::AwaitHello;
+        uint64_t deadlineMs = 0;   // AwaitHello: Hello deadline; Closing: hard-close deadline
+        uint32_t frames = 0, bytes = 0;  // pre-Hello budget use
+        std::weak_ptr<NetworkSession> session;
+    };
+    std::unordered_map<uint32_t, HelloState> helloStates;
+    uint32_t requiredClientBuild = ClientReleaseRules::kClientBuildId;
+    uint32_t helloDeadlineMs = 5000, preHelloMaxFrames = 4, preHelloMaxBytes = 256, helloCloseDrainMs = 2000;
+    bool capsPinned = true;  // production: capability versions pinned to the release profile
+    uint64_t testHelloNowMs = 0;  // test seam (Options::testHelloNowMs); always 0 in production
+    // The single monotonic clock of the Hello gate (deadline set, receipt check and pump check).
+    uint64_t HelloNow() const { return testHelloNowMs ? testHelloNowMs : mmo::platform::NowMs(); }
     int64_t partyInviteTtlMs = 30000;  // Options::partyInviteTtlMs clamped to 1..PartyRules::MaxInviteTtlMs
 
     // ---- Party v1 wire (docs/design/party-protocol.md) ----
@@ -567,7 +777,7 @@ private:
     struct PartyPeer
     {
         bool capable = false;
-        uint16_t version = 0;    // negotiated Party version (1 or 2); never downgraded from 2
+        uint16_t version = 0;    // negotiated Party version (1, 2 or 3); never downgraded
         uint32_t highWater = 0;  // strictly increasing requestId high-water mark
         struct Cached { PacketType type; uint8_t size; std::array<char, 12> body; S2C_PartyResult result; };
         std::unordered_map<uint32_t, Cached> cache;  // last kPartyCache completed requests (full body + Result)
@@ -590,6 +800,7 @@ private:
         uint32_t actedInvite = 0;     // Respond: the invite acted on
         PartyInviteCloseReason actedReason = PartyInviteCloseReason::Invalidated;
         uint32_t syncTo = 0;          // Sync: session that gets a Sync snapshot
+        uint32_t lootChanged = 0;     // LootMode Ok: party whose online members get S2C 1047 (ModeChanged)
     };
 
     static uint8_t PartyWireResult(mmo::core::party::Result r)
@@ -749,7 +960,18 @@ private:
         auto s = PartyRecipient(sid, c);
         if (!s) return nullptr;
         auto it = partyPeers.find(sid);
-        return (it != partyPeers.end() && it->second.version == PartyRules::Version) ? s : nullptr;
+        return (it != partyPeers.end() && PartyRules::SupportsVitals(it->second.version)) ? s : nullptr;
+    }
+    // Live, created session of `c` on this map that negotiated Party v3 (loot modes); null otherwise.
+    std::shared_ptr<NetworkSession> PartyLootV3(int64_t c, uint16_t& version)
+    {
+        const uint32_t sid = PartyAliasOf(c);
+        auto s = PartyRecipient(sid, c);
+        if (!s) return nullptr;
+        auto it = partyPeers.find(sid);
+        if (it == partyPeers.end() || !PartyRules::SupportsLoot(it->second.version)) return nullptr;
+        version = it->second.version;
+        return s;
     }
 
     // Mirrors one PartyCore outcome into PartyVitalsCore (events in order; Disbanded frees every former member).
@@ -764,6 +986,7 @@ private:
             case EK::Left:
             case EK::Kicked: partyVitals.OnLeft(e.who); break;
             case EK::Disbanded:
+                partyLoot.OnPartyDeleted(e.party);  // PartyIds are never reused; frees the mode/cursor entry
                 if (auto it = fx.pre.find(e.party); it != fx.pre.end())
                     for (const int64_t c : it->second)
                         if (const auto* m = partyVitals.Find(c); m && m->party == e.party) partyVitals.OnLeft(c);
@@ -777,6 +1000,7 @@ private:
     // Full for an empty Snapshot), released once after the tick's final Snapshot. Non-v2: no vitals state.
     void PartyVitalsSnapshotSent(int64_t c, mmo::core::party::PartyId snapParty)
     {
+        EmitPartyLootState(c, snapParty, PartyLootEmitReason::Snapshot);  // the loot-mode state follows each snapshot
         if (c <= 0) return;
         if (!PartyVitalsV2(c) || (snapParty != 0 && !partyVitals.Find(c))) { partyVitalsRecipients.erase(c); return; }
         auto& st = partyVitalsRecipients[c];
@@ -977,6 +1201,7 @@ private:
             else if (fx.offline && (v.inviter == fx.exclude || v.target == fx.exclude)) r = PartyInviteCloseReason::Offline;
             SendPartyInviteClosed(v, r, fx.exclude);
         }
+        if (fx.lootChanged) EmitPartyLootModeChanged(fx.lootChanged);  // after the requester's PartyResult
     }
 
     // OnCharacterOffline at every leave-the-map hook; remaining members get a Snapshot (Left), invites are closed.
@@ -1014,7 +1239,10 @@ private:
         C2S_PartyCapabilities caps;
         memcpy(&caps, data, sizeof(caps));
         const PlayerEntity* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
-        if (!PartyRules::Valid(caps))
+        // Loot v3 disabled (Options::enablePartyLootV3 false): v3 is an unsupported version, same path as unknown.
+        // Release profile: production accepts only ClientReleaseRules::kPartyVersion (same unsupported path).
+        if (!PartyRules::Valid(caps) || (capsPinned && !ClientReleaseRules::Pinned(caps)) ||
+            (PartyRules::SupportsLoot(caps.version) && !partyLootV3Enabled))
         {
             // Unknown version: one 400, nothing else; an already-negotiated session keeps all its state.
             SendError(session, 400, "Unsupported party protocol version");
@@ -1022,16 +1250,16 @@ private:
         }
         if (!player || !player->characterCreated || player->characterDbId <= 0 || portalCommitted.count(session->sessionId)) return;
         if (auto pe = partyPeers.find(session->sessionId);
-            pe != partyPeers.end() && pe->second.capable && pe->second.version == PartyRules::Version && caps.version != PartyRules::Version)
+            pe != partyPeers.end() && pe->second.capable && pe->second.version > PartyRules::LegacyVersion && caps.version < pe->second.version)
         {
-            // No downgrade: a v2 session asking for v1 gets one 400 and keeps all its state (still v2).
+            // No downgrade: a v2/v3 session asking for a lower version gets one 400 and keeps all its state.
             SendError(session, 400, "Party protocol downgrade refused");
             return;
         }
         auto ins = partyPeers.try_emplace(session->sessionId);
         if (ins.second) ins.first->second.refillMs = mmo::platform::NowMs();
         ins.first->second.capable = true;  // a repeated handshake resends the state and resets nothing
-        ins.first->second.version = caps.version;  // 1 -> 2 upgrade allowed
+        ins.first->second.version = caps.version;  // upgrades (1 -> 2 -> 3) allowed
         const int64_t c = player->characterDbId;
         const S2C_PartyReady ready{ caps.version, PartyRules::MaxMembers, (uint32_t)partyInviteTtlMs };
         SendPacket(session, PacketType::S2C_PartyReady, &ready, sizeof(ready));
@@ -1066,6 +1294,7 @@ private:
         memcpy(&req, data, sizeof(req));
         auto it = partyPeers.find(session->sessionId);
         if (it == partyPeers.end() || !it->second.capable) return;  // not negotiated: no party packets at all
+        if (op == PartyOperation::LootMode && (!partyLootV3Enabled || !PartyRules::SupportsLoot(it->second.version))) return;  // off / v1/v2: ignored
         if (!PartyRules::Valid(req)) return;                         // malformed: no requestId to answer
         PlayerEntity* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
         if (!player || !player->characterCreated || player->characterDbId <= 0) return;
@@ -1197,6 +1426,22 @@ private:
         fx.out = parties.Delegate(actor, target);
         res.result = PartyWireResult(fx.out.result);
     }
+    // Party v3 loot mode (C2S 43): ChangePartyLootMode outcomes mapped onto the 14-byte result, operation 8.
+    // The ModeChanged emission is deferred to ApplyPartyEffects, after the requester's PartyResult.
+    void RunPartyOp(uint32_t, int64_t actor, const C2S_PartyLootMode& r, S2C_PartyResult& res, PartyEffects& fx, uint32_t&, int64_t)
+    {
+        const PartyLootModeChange ch = ApplyPartyLootMode(actor, r.expectedPartyId, r.mode);
+        switch (ch)
+        {
+        case PartyLootModeChange::Ok: res.result = (uint8_t)PartyResultCode::Ok; fx.lootChanged = parties.PartyOf(actor); break;
+        case PartyLootModeChange::Unchanged: res.result = (uint8_t)PartyResultCode::Ok; break;
+        case PartyLootModeChange::NotInParty: res.result = (uint8_t)PartyResultCode::NotMember; break;
+        case PartyLootModeChange::StaleParty: res.result = (uint8_t)PartyResultCode::PartyMismatch; break;
+        case PartyLootModeChange::NotLeader: res.result = (uint8_t)PartyResultCode::NotLeader; break;
+        case PartyLootModeChange::InvalidMode: res.result = (uint8_t)PartyResultCode::InvalidTarget; break;
+        case PartyLootModeChange::CapReached: res.result = (uint8_t)PartyResultCode::CapReached; break;
+        }
+    }
     // Ground items in the AOI (all sessions, legacy and v1). itemAoi: ground items on the player cell grid. A session
     // gets an item's S2C_ItemDrop when the item is in its 3x3 cells (at the drop, at login, or when it walks in later:
     // the ground-item AOI enter), and its removal (S2C_ItemPickup) only if it still knows it. Ground-item AOI leave
@@ -1277,9 +1522,116 @@ private:
 
     static bool RefusedWhileReconciling(PacketType type) { return mmo::core::RefusedWhileReconciling(type); }
 
+    // Refuses the connection: the reply already queued is given up to helloCloseDrainMs to leave (PumpHelloGate),
+    // then the transport close. Every later frame of this connection is dropped unprocessed.
+    void HelloRefuseAndClose(HelloState& hs)
+    {
+        hs.phase = HelloPhase::Closing;
+        hs.deadlineMs = HelloNow() + helloCloseDrainMs;
+    }
+    void SendHelloResult(const std::shared_ptr<NetworkSession>& session, const S2C_HelloResult& r)
+    {
+        ClientReleaseRules::ResultBytes bytes{};
+        if (ClientReleaseRules::EncodeResult(r, bytes))
+            SendPacket(session, PacketType::S2C_HelloResult, bytes.data(), bytes.size());
+    }
+    // Returns true when the frame may continue to the normal OnReceive handling (connection Accepted).
+    bool HelloGate(const std::shared_ptr<NetworkSession>& session, PacketType type, const char* payload, size_t size)
+    {
+        auto it = helloStates.find(session->sessionId);
+        if (it == helloStates.end())
+        {
+            // No OnConnect seen for this instance: fail closed (fresh AwaitHello, never Accepted).
+            HelloState fresh;
+            fresh.deadlineMs = HelloNow() + helloDeadlineMs;
+            fresh.session = session;
+            it = helloStates.emplace(session->sessionId, fresh).first;
+        }
+        HelloState& hs = it->second;
+        // Connection-instance identity: the entry belongs to exactly one NetworkSession object. A frame from any other
+        // instance carrying the same session id (a delayed frame of an old connection, or a reused id before its
+        // OnConnect) never sees this entry's state: it is dropped and that instance is closed.
+        if (hs.session.lock().get() != session.get())
+        {
+            session->Disconnect();
+            return false;
+        }
+        if (hs.phase == HelloPhase::Closing) return false;
+        if (hs.phase == HelloPhase::Accepted)
+        {
+            if (type != PacketType::C2S_ClientHello) return true;
+            SendError(session, 400, "Duplicate ClientHello");  // exactly one Hello per connection
+            HelloRefuseAndClose(hs);
+            return false;
+        }
+        // AwaitHello. The deadline is enforced at receipt too (same clock as PumpHelloGate): a frame arriving at or
+        // after the deadline is a timeout, whatever it is.
+        if (HelloNow() >= hs.deadlineMs)
+        {
+            SendError(session, 408, "ClientHello timeout");
+            HelloRefuseAndClose(hs);
+            return false;
+        }
+        if (type == PacketType::C2S_ClientHello)
+        {
+            C2S_ClientHello hello{};
+            S2C_HelloResult r{ uint8_t(ClientHelloResultCode::Malformed), ClientReleaseRules::kReleaseProtocolVersion,
+                               requiredClientBuild };
+            if (ClientReleaseRules::DecodeHello(payload, size, hello)) r = ClientReleaseRules::ResultFor(hello, requiredClientBuild);
+            SendHelloResult(session, r);
+            if (r.result == uint8_t(ClientHelloResultCode::Ok)) hs.phase = HelloPhase::Accepted;
+            else HelloRefuseAndClose(hs);
+            return false;  // the Hello itself is never forwarded
+        }
+        if (type == PacketType::C2S_Heartbeat)
+        {
+            // Pre-Hello heartbeat: not acknowledged, no state touched; counted in the bounded pre-Hello budget.
+            hs.frames++;
+            hs.bytes += (uint32_t)(std::min)(size, (size_t)UINT32_MAX / 2) + (uint32_t)sizeof(PacketHeader);
+            if (hs.frames > preHelloMaxFrames || hs.bytes > preHelloMaxBytes)
+            {
+                SendError(session, 429, "Too many frames before ClientHello");
+                HelloRefuseAndClose(hs);
+            }
+            return false;
+        }
+        // Login/Register/transfer/capabilities/gameplay before the Hello: a legacy or out-of-order client.
+        SendError(session, 426, "Update required");
+        HelloRefuseAndClose(hs);
+        return false;
+    }
+    template <typename S>
+    static auto QueuedBytesImpl(const S& s, int) -> decltype((size_t)s.QueuedSendBytes()) { return (size_t)s.QueuedSendBytes(); }
+    template <typename S>
+    static size_t QueuedBytesImpl(const S&, long) { return 0; }
+    // Pre-Hello deadline, and the drained close of refused connections (queue empty, or the drain bound elapsed).
+    void PumpHelloGate(uint64_t now)
+    {
+        std::vector<std::shared_ptr<NetworkSession>> close;
+        for (auto& kv : helloStates)
+        {
+            HelloState& hs = kv.second;
+            auto session = hs.session.lock();
+            if (!session || !session->IsLive()) continue;  // closing already; OnDisconnect erases the entry
+            if (hs.phase == HelloPhase::AwaitHello && now >= hs.deadlineMs)
+            {
+                SendError(session, 408, "ClientHello timeout");
+                HelloRefuseAndClose(hs);
+                continue;  // drained on a later pump
+            }
+            if (hs.phase == HelloPhase::Closing && (QueuedBytesImpl(*session, 0) == 0 || now >= hs.deadlineMs))
+                close.push_back(session);
+        }
+        for (auto& s : close) s->Disconnect();
+    }
+
     void OnConnect(std::shared_ptr<NetworkSession> session)
     {
         SessionGeneration(session->sessionId);  // fresh, never reused generation for this connection
+        HelloState hs;
+        hs.deadlineMs = HelloNow() + helloDeadlineMs;
+        hs.session = session;
+        helloStates[session->sessionId] = hs;  // a new connection instance always starts in AwaitHello
         if (verbose) printf("[CONNECT] Player connected: session %u\n", session->sessionId);
         if (verbose) printf("[CONNECT] Total players online: %zu\n", PlayerManager::GetInstance().GetPlayerCount() + 1);
     }
@@ -1287,6 +1639,7 @@ private:
     void OnReceive(std::shared_ptr<NetworkSession> session, PacketType type, const char* payload, size_t size)
     {
         if (verbose) printf("[RECV] Session %u: PacketType=%u, size=%u\n", session->sessionId, (uint16_t)type, (uint32_t)size);
+        if (!HelloGate(session, type, payload, size)) return;  // before ANY Login/Register/transfer/gameplay handling
 
         // Login creates a session player; entering the world is a separate,
         // one-time transition. Gameplay is unavailable before both transitions.
@@ -1402,6 +1755,9 @@ private:
         case PacketType::C2S_PartyDelegate:
             HandlePartyRequest<C2S_PartyDelegate>(session, type, PartyOperation::Delegate, payload, size);
             break;
+        case PacketType::C2S_PartyLootMode:
+            HandlePartyRequest<C2S_PartyLootMode>(session, type, PartyOperation::LootMode, payload, size);
+            break;
         case PacketType::C2S_MoveInput:
             HandleMoveInput(session, payload, size);
             break;
@@ -1438,6 +1794,10 @@ private:
         if (verbose) printf("[DISCONNECT] Player '%s' (session %u) disconnected\n", name, session->sessionId);
         if (verbose) printf("[DISCONNECT] Remaining players: %zu\n", PlayerManager::GetInstance().GetPlayerCount());
         HandleLogout(session, nullptr, 0);
+        // Only this instance's entry: a stale disconnect never erases a newer connection's state.
+        if (auto it = helloStates.find(session->sessionId);
+            it != helloStates.end() && (it->second.session.expired() || it->second.session.lock().get() == session.get()))
+            helloStates.erase(it);
     }
 
     void SendPacket(std::shared_ptr<NetworkSession> session, PacketType type, const void* payload, size_t payloadSize)
@@ -1525,7 +1885,10 @@ private:
         header->type = type;
         header->size = (uint32_t)payloadSize;
         memcpy(buffer.data() + sizeof(PacketHeader), payload, payloadSize);
-        NetworkManager::GetInstance().Broadcast(buffer.data(), buffer.size(), excludeId);
+        // Only Hello-accepted connections: a pre-Hello / refused connection never receives gameplay traffic.
+        for (const auto& kv : helloStates)
+            if (kv.first != excludeId && kv.second.phase == HelloPhase::Accepted)
+                NetworkManager::GetInstance().SendTo(kv.first, buffer.data(), buffer.size());
         size_t receivers = PlayerManager::GetInstance().GetPlayerCount();  // estimate: logged-in sessions
         if (excludeId && receivers) receivers--;
         metrics.Out(receivers, receivers * buffer.size());
@@ -3329,6 +3692,23 @@ private:
             req.lootOwnerMs = lootOwnerMs;
             req.lootPublicMs = lootPublicMs;
         }
+        // Party loot modes / money split: decided here (once, at kill time) but NOT applied yet. The world store
+        // persists loot_owner = killerCharacterId and CommitKill credits goldReward to the killer only (under the
+        // killer's fence), so another owner or per-member gold needs a Persistence change (KillRequest owner +
+        // per-recipient gold credits) outside Server/Core. Until then the request above stays byte-identical in
+        // every mode; non-Basic decisions are kept for diagnostics only. Basic parties and solo kills skip this.
+        if (const auto lpid = parties.PartyOf(k.killerCharacterId);
+            lpid != 0 && partyLoot.ModeOf(lpid) != mmo::core::partyloot::Mode::Basic)
+        {
+            PartyLootPlan plan = PlanPartyLoot(k.killerCharacterId, k.drops.empty() ? 0 : k.drops.front().entityId,
+                (uint64_t)(std::max)(k.gold, (int64_t)0), mmo::platform::NowMs());
+            if (verbose)
+                printf("[LOOT] party %u mode %u kill by %lld: planned owner %lld, %zu money shares (not applied: store "
+                    "owner/gold are killer-only)\n", plan.party, (unsigned)plan.mode, (long long)k.killerCharacterId,
+                    (long long)plan.item.owner, plan.money.size());
+            if (partyLootPlans.size() >= kGameServerMaxLootPlans) partyLootPlans.erase(partyLootPlans.begin());
+            partyLootPlans.push_back(std::move(plan));
+        }
         req.finalState = w::EncodeMonsterState({ (uint32_t)monster.type, monster.x, monster.y, 0 });
         req.eventPayload = "kill monster=" + std::to_string(k.entityId) + " gen=" + std::to_string(k.generation) +
             " by=" + std::to_string(k.killerCharacterId);
@@ -4141,7 +4521,7 @@ private:
         memcpy(&caps, data, sizeof(caps));
         const uint16_t version = caps.version;
         S2C_MotionReady ready{};  // version 0 (all zero) = not supported: the client stays on the legacy protocol
-        if (MotionRules::Valid(caps) && version == mmo::motion::ProtocolVersion)
+        if (MotionRules::Valid(caps) && version == mmo::motion::ProtocolVersion && (!capsPinned || ClientReleaseRules::Pinned(caps)))
         {
             auto ins = motion.try_emplace(session->sessionId);
             if (ins.second)
@@ -5286,6 +5666,7 @@ private:
         C2S_SocialCapabilities req;
         std::memcpy(&req, data, sizeof(req));
         if (!SocialPlayerRules::Valid(req)) return;
+        if (capsPinned && !ClientReleaseRules::Pinned(req)) return;  // release profile: same path as an invalid request
         auto it = socialSessions.find(session->sessionId);
         if (it == socialSessions.end() || it->second.capability != mmo::core::social::Capability::None) return;  // one-shot
         auto& s = it->second;
@@ -5676,6 +6057,7 @@ private:
         C2S_PortalCapabilities req;
         memcpy(&req, data, sizeof(req));
         if (!PortalRules::Valid(req)) return;
+        if (capsPinned && !ClientReleaseRules::Pinned(req)) return;  // release profile: same path as an invalid request
         const auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
         if (!player || player->accountDbId == 0) return;  // not authenticated: ignored
         portalCapable.insert(session->sessionId);

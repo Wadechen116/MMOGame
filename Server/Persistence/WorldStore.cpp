@@ -1,5 +1,6 @@
 // SQLite backend of WorldStore. Writes use BEGIN IMMEDIATE so concurrent processes on the same file serialize
 // their authoritative transactions; every write re-checks the lease inside the transaction.
+#include "ExpiryClock.h"
 #include "WorldStore.h"
 #include "WorldStoreCommon.h"
 #include "RegistrationRules.h"
@@ -108,14 +109,14 @@ bool ReadRegion(sqlite3* db, const RegionKey& r, RegionRow& out)
     if (rc == SQLITE_ROW) {
         out.exists = true;
         out.node = U(q.I(0)); out.boot = U(q.I(1)); out.epoch = U(q.I(2));
-        out.expires = q.I(3); out.seq = U(q.I(4)); out.now = q.I(5);
+        out.expires = q.I(3); out.seq = U(q.I(4)); out.now = persist::expiry::ObserveDbClock(q.I(5));
         return true;
     }
     if (rc != SQLITE_DONE) return false;
     Q n(db, (std::string("SELECT ") + kDbNowMs).c_str());
     if (!n.ok() || n.Step() != SQLITE_ROW) return false;
     out = RegionRow{};
-    out.now = n.I(0);
+    out.now = persist::expiry::ObserveDbClock(n.I(0));
     return true;
 }
 
@@ -275,6 +276,8 @@ WResult<Lease> WorldStore::Acquire(const RegionKey& r, const NodeIdentity& who, 
         if (WErr e = CheckRegistration(db, who); e != WErr::Ok) return e;
     RegionRow row;
     if (!ReadRegion(db, r, row)) return WErr::Io;
+    int64_t expires = 0;  // fail closed before any lease write: valid clock, no overflow, never saturated
+    if (!persist::expiry::CheckedExpiry(row.now, ttlMs, detail::kMaxTtlMs, expires)) return WErr::Io;
     const bool mine = row.exists && row.node == who.node && row.boot == who.boot;
     const bool valid = row.exists && row.expires > row.now;
     if (valid && !mine) return WErr::LeaseHeld;
@@ -289,7 +292,7 @@ WResult<Lease> WorldStore::Acquire(const RegionKey& r, const NodeIdentity& who, 
         return t.Commit() ? WResult<Lease>(l) : WResult<Lease>(WErr::Io);
     }
     l.epoch = row.epoch + 1;  // new owner (or same node after expiry/restart): always a new epoch
-    l.expiresAtMs = row.now + ttlMs;
+    l.expiresAtMs = expires;
     Q q(db, "INSERT INTO world_regions(world_id, map_id, region_id, owner_node, owner_boot, epoch, lease_expires_ms, committed_seq)"
             " VALUES(?1,?2,?3,?4,?5,?6,?7,0) ON CONFLICT(world_id, map_id, region_id) DO UPDATE SET"
             " owner_node=excluded.owner_node, owner_boot=excluded.owner_boot, epoch=excluded.epoch,"
@@ -311,19 +314,21 @@ WResult<Lease> WorldStore::Renew(const Fence& f, uint32_t ttlMs)
         if (WErr e = CheckRegistration(db, f.owner); e != WErr::Ok) return e;
     RegionRow row;
     if (!ReadRegion(db, f.region, row)) return WErr::Io;
+    int64_t expires = 0;  // fail closed before any lease write: valid clock, no overflow, never saturated
+    if (!persist::expiry::CheckedExpiry(row.now, ttlMs, detail::kMaxTtlMs, expires)) return WErr::Io;
     if (!row.exists || row.node != f.owner.node || row.boot != f.owner.boot) return WErr::NotOwner;
     if (row.epoch != f.epoch) return WErr::StaleEpoch;
     if (row.expires <= row.now) return WErr::ExpiredLease;  // never revive an expired lease
     Q q(db, "UPDATE world_regions SET lease_expires_ms=?4 WHERE world_id=?1 AND map_id=?2 AND region_id=?3");
     if (!q.ok()) return WErr::Io;
-    q.B(1, S(f.region.world)).B(2, S(f.region.map)).B(3, S(f.region.region)).B(4, row.now + ttlMs);
+    q.B(1, S(f.region.world)).B(2, S(f.region.map)).B(3, S(f.region.region)).B(4, expires);
     if (q.Step() != SQLITE_DONE || !t.Commit()) return WErr::Io;
     Lease l;
     l.region = f.region;
     l.owner = f.owner;
     l.epoch = f.epoch;
     l.dbNowMs = row.now;
-    l.expiresAtMs = row.now + ttlMs;
+    l.expiresAtMs = expires;
     l.committedSeq = row.seq;
     return l;
 }
@@ -414,6 +419,11 @@ WResult<KillOutcome> WorldStore::CommitKill(const Fence& f, uint64_t expectedSeq
     if (r != WErr::NotFound) return r;
     RegionRow row;
     if (WErr e = CheckFence(db, f, expectedSeq, row); e != WErr::Ok) return e;
+    // Loot windows (v13): created = the DB clock read by this transaction's fence (or the fixture clock). Checked
+    // here, before any write of the kill: valid clock, no overflow of created + window.
+    const bool owned = !k.lootEligible.empty();
+    const int64_t created = owned ? LootNow(row.now) : 0;
+    if (owned && !detail::LootWindowsFit(created, k.lootPublicMs)) return WErr::Io;
 
     Q ent(db, "SELECT generation, alive, version, map_id, region_id, kind FROM world_entities WHERE world_id=?1 AND entity_id=?2");
     if (!ent.ok()) return WErr::Io;
@@ -455,10 +465,7 @@ WResult<KillOutcome> WorldStore::CommitKill(const Fence& f, uint64_t expectedSeq
         if (reward.Step() != SQLITE_DONE) return WErr::Io;
     }
 
-    // Loot windows (v13): created = the DB clock read by this transaction's fence (or the fixture clock); the
-    // absolute deadlines are stored once and never recomputed.
-    const bool owned = !k.lootEligible.empty();
-    const int64_t created = owned ? LootNow(row.now) : 0;
+    // Loot windows: the absolute deadlines (created, checked above) are stored once and never recomputed.
     for (const auto& d : k.drops) {
         bool used = false;
         if (WErr e = IdInUse(db, f.region.world, d.entityId, used); e != WErr::Ok) return e;

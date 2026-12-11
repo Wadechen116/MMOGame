@@ -1,4 +1,5 @@
 #include "GameWindow.h"
+#include <PartyRules.h>
 
 #include <QComboBox>
 #include <QApplication>
@@ -12,6 +13,7 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStatusBar>
@@ -206,6 +208,16 @@ QWidget* GameWindow::makeParty()
     partyKick_ = button(tr("Kick selected"),page); partyKick_->setObjectName(QStringLiteral("partyKick"));
     partyDelegate_ = button(tr("Delegate leader"),page); partyDelegate_->setObjectName(QStringLiteral("partyDelegate"));
     leader->addWidget(partyKick_); leader->addWidget(partyDelegate_); layout->addLayout(leader);
+    partyLootInfo_ = new QLabel(page); partyLootInfo_->setObjectName(QStringLiteral("partyLootInfo"));
+    partyLootInfo_->setWordWrap(true); layout->addWidget(partyLootInfo_);
+    auto* loot = new QHBoxLayout;
+    partyLootMode_ = new QComboBox(page); partyLootMode_->setObjectName(QStringLiteral("partyLootMode"));
+    partyLootMode_->addItem(tr("Basic"),uint8_t(PartyLootMode::Basic));
+    partyLootMode_->addItem(tr("Sequential"),uint8_t(PartyLootMode::Sequential));
+    partyLootMode_->addItem(tr("Random"),uint8_t(PartyLootMode::Random));
+    partyLootMode_->setToolTip(tr("Choose how future loot is assigned. Only the party leader can change this."));
+    partyLootApply_ = button(tr("Apply loot mode"),page); partyLootApply_->setObjectName(QStringLiteral("partyLootApply"));
+    loot->addWidget(partyLootMode_,1); loot->addWidget(partyLootApply_); layout->addLayout(loot);
     auto* invite = new QHBoxLayout;
     partyInviteTarget_ = new QComboBox(page); partyInviteTarget_->setObjectName(QStringLiteral("partyInviteTarget"));
     partyInvite_ = button(tr("Invite"),page); partyInvite_->setObjectName(QStringLiteral("partyInvite"));
@@ -224,6 +236,13 @@ QWidget* GameWindow::makeParty()
     connect(partyInvite_,&QPushButton::clicked,this,[this,report] { report(session_.inviteParty(partyInviteTarget_->currentData().toUInt())); });
     connect(partyKick_,&QPushButton::clicked,this,[this,report] { report(session_.kickParty(selectedPartyMember())); });
     connect(partyDelegate_,&QPushButton::clicked,this,[this,report] { report(session_.delegateParty(selectedPartyMember())); });
+    connect(partyLootApply_,&QPushButton::clicked,this,[this,report] {
+        report(session_.setPartyLootMode(uint8_t(partyLootMode_->currentData().toUInt())));
+    });
+    connect(partyLootMode_,&QComboBox::currentIndexChanged,this,[this] {
+        partyLootApply_->setEnabled(session_.canSetPartyLootMode() &&
+            partyLootMode_->currentData().toUInt() != session_.partyLootMode);
+    });
     connect(partyAccept_,&QPushButton::clicked,this,[this,report] { report(session_.respondParty(true)); });
     connect(partyDecline_,&QPushButton::clicked,this,[this,report] { report(session_.respondParty(false)); });
     connect(partyFollow_,&QPushButton::clicked,this,[this] {
@@ -422,7 +441,7 @@ void GameWindow::refreshParty()
         const int row = partyMembers_->rowCount(); partyMembers_->insertRow(row);
         auto* name = new QTableWidgetItem(member.name); name->setData(Qt::UserRole,member.alias); partyMembers_->setItem(row,0,name);
         partyMembers_->setItem(row,1,new QTableWidgetItem(member.alias == session_.party.leader ? tr("Leader") : tr("Member")));
-        const auto unavailable = session_.partyVersion == 2 ? tr("Waiting…") : tr("Not provided");
+        const auto unavailable = PartyRules::SupportsVitals(session_.partyVersion) ? tr("Waiting…") : tr("Not provided");
         partyMembers_->setItem(row,2,new QTableWidgetItem(member.vitalsKnown ?
             tr("%1 / %2").arg(member.hp).arg(member.hpMax) : unavailable));
         partyMembers_->setItem(row,3,new QTableWidgetItem(!member.vitalsKnown ? unavailable : member.shieldAvailable ?
@@ -433,6 +452,23 @@ void GameWindow::refreshParty()
     partyCreate_->setEnabled(enabled && !session_.party.id); partyLeave_->setEnabled(enabled && session_.party.id); partySync_->setEnabled(enabled);
     const bool leader = enabled && session_.party.leader == session_.sessionId && selectedPartyMember() && selectedPartyMember() != session_.sessionId;
     partyKick_->setEnabled(leader); partyDelegate_->setEnabled(leader);
+    const bool lootAvailable = session_.inGame && session_.partyReady && PartyRules::SupportsLoot(session_.partyVersion);
+    partyLootInfo_->setVisible(lootAvailable); partyLootMode_->setVisible(lootAvailable); partyLootApply_->setVisible(lootAvailable);
+    if (!lootAvailable) partyLootInfo_->setText(tr("Loot settings are unavailable on this connection."));
+    else if (!session_.party.id) partyLootInfo_->setText(tr("Join a party to view loot settings."));
+    else if (!session_.partyLootKnown) partyLootInfo_->setText(tr("Waiting for loot settings…"));
+    else {
+        const QStringList names{tr("Basic"),tr("Sequential"),tr("Random")};
+        partyLootInfo_->setText(session_.partyLootPending ? tr("Loot: %1 · Updating…").arg(names.value(session_.partyLootMode)) :
+            tr("Loot: %1").arg(names.value(session_.partyLootMode)));
+    }
+    {
+        const QSignalBlocker blocked(partyLootMode_);
+        partyLootMode_->setCurrentIndex(session_.partyLootKnown ? partyLootMode_->findData(session_.partyLootMode) : -1);
+    }
+    partyLootMode_->setEnabled(session_.canSetPartyLootMode());
+    partyLootApply_->setEnabled(session_.canSetPartyLootMode() &&
+        partyLootMode_->currentData().toUInt() != session_.partyLootMode);
     refreshPartyTargets(); refreshPartyInvite(); refreshFollow();
 }
 void GameWindow::refreshRankings()

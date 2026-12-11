@@ -550,7 +550,7 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
 14. ⬜ 怪物 AOI 同步（需 v2 協定）。
 15. ⬜ 遊戲功能缺口：隊伍、私訊、副本、公會邀請／踢人、地形碰撞、客戶端技能鍵。（✅ 2026-12-08 公會改階級／轉會長 C2S 21/22 已接 Core，僅限線上成員。）
 16. ⬜ 大地圖完整地形（v2 分塊）。
-17. 🟡 **Map 端社交投遞（Core）**（2026-12-08，uncommitted (working tree)）：`MapSocialCore.h`＋可選注入的 `IMapSocialBridge`；C2S（Client-to-Server 客戶端到伺服器）23/24/25、S2C（Server-to-Client 伺服器到客戶端）1028/1029；玩家確認收到後才 Ack；發佈與投遞都受註冊健康閘門限制。⬜ `main.cpp` 尚未注入 bridge，正式行為仍是舊版聊天。
+17. 🟡 **Map 端社交投遞（Core）**（2026-12-08，uncommitted (working tree)）：`MapSocialCore.h`＋可選注入的 `IMapSocialBridge`；C2S（Client-to-Server 客戶端到伺服器）23/24/25、S2C（Server-to-Client 伺服器到客戶端）1028/1029；玩家確認收到後才 Ack；發佈與投遞都受註冊健康閘門限制。✅ `Server/main.cpp`（約 411–451 行）在註冊健康後以 `MakeMapSocialWorker` 建立 bridge 並呼叫 `SetSocialBridge`（同機實測：`pg_social_map_process`、`pg_social_qt_process`，見 `docs/CURRENT_STATUS.md`）。⬜ 仍未完成：跨 OS 服務故障驗收、世界／隊伍路由。
 18. ✅ **戰鬥修正**（2026-12-08，uncommitted (working tree)）：`HandleUseSkill` 先驗證再扣 MP 與冷卻；`DamageResult`／`PlayerUpdate` 只送 AOI（Area Of Interest 興趣範圍）內（當事人＋其觀察範圍）；`PlayerUpdate` 只在變化時送；用格子版本跳過閒置 AOI tick。
     - 2026-12-08 晚（uncommitted (working tree)）：`EquipUpdate`、`LevelUp`、`MonsterDie`、`ItemDrop`、`ItemPickup` 也改為只送 AOI 範圍；新增地上物品的 AOI 進入（玩家走近時補送該物品）。
     - ⬜ 已知缺口：沒有物品離開（item-leave）封包；距離遠的舊版客戶端永遠收不到 `MonsterDie`；`Chat` 仍廣播全伺服器（Codex 負責範圍）。
@@ -655,6 +655,8 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
 ### 14.5 開放決策（需使用者或雙方決定）
 - 原版客戶端／協定相容性是否需要（目前未要求、未驗證）。
 - ✅ 新客戶端方向（D6，使用者決定 2026-12-08）：只用原生 C++／Qt6（不用 web 技術）；分成純 C++ `ClientCore`＋Qt UI；火柴人佔位美術，流暢遊玩優先；先 Windows、後 Linux。（2026-12-09 更新：經典 PC 版 Dekaron 改為玩法／操作／系統的第一標準，仍不使用其名稱或素材。）
+- ✅ 決定（使用者 2026-12-11）：**登入時客戶端版本必須與伺服器一致**，否則拒絕登入並提示更新。正式環境的各功能版本協商（隊伍 v2/v3 等）固定為該發佈版本；未完成功能用伺服器端功能開關（預設關閉）控制，與版本檢查分開。🟡 實作（2026-12-11）：協定已凍結（C2S 44 `C2S_ClientHello` 12 bytes、S2C 1048 `S2C_HelloResult` 9 bytes，發佈協定版本與最新建置編號都須完全相同）；伺服器檢查在分支 `loot-wire` 711be68（5 秒期限於收包時即檢查、未驗證前任何封包回 426 並斷線、連線實例識別）；Codex 以真實 Windows 伺服器程序＋打包客戶端驗收 11 項拒絕情境與正常登入流程皆通過（實測）。⬜ 併入 main 由 Codex 整合中、尚未 commit；「確保通知送達後才斷線」僅在 Asio 傳輸驗證。
+- ⬜ 單人玩情境（使用者要求 2026-12-10，排在之後實作，細節未定）：玩家不必另架伺服器即可單人遊玩。初步方向：客戶端在本機背景啟動伺服器（SQLite 後端、僅 loopback），沿用同一套伺服器規則，不另寫離線邏輯。待決：是否允許之後轉為多人、存檔位置與多人資料是否分開、單人時隊伍／交易等社交系統如何呈現（例如 NPC 隊友）。
 - PostgreSQL 主備方案（工具選擇、同步備援）與正式部署環境。
 - 退役 boot 的 lease 處理（我提「立即撤銷」，待 Codex 回覆）。
 

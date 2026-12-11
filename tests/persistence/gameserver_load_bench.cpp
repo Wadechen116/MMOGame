@@ -19,6 +19,7 @@
 #endif
 
 #include <Protocol.h>
+#include <ClientReleaseRules.h>
 #include "../../Server/Network/GatewayIngress.h"
 #include "../../Server/Platform/Platform.h"
 
@@ -132,6 +133,10 @@ public:
         s->lastHeartbeat = mmo::platform::NowMs();
         sessions_[id] = s;
         inputs_.push_back({ Input::Kind::Connect, id, {}, {} });
+        // Release gate: every connection handshakes first (a valid C2S_ClientHello, exact release and build).
+        ClientReleaseRules::HelloBytes hello{};
+        ClientReleaseRules::EncodeHello(ClientReleaseRules::Hello(), hello);
+        inputs_.push_back({ Input::Kind::Packet, id, PacketType::C2S_ClientHello, std::vector<char>(hello.begin(), hello.end()) });
         return id;
     }
     template <typename T>
@@ -178,6 +183,7 @@ struct GameServerTestPeer {
     static bool Start(const std::string& db)
     {
         GameServer::Options o;
+        o.allowUnpinnedCapsForTest = true;  // suites exercise non-release capability versions
         o.dbPath = db;
         o.kdfIterations = 1000;
         o.monsters = kGroups;  // monster 1 = single-area target; 1..4 = spread targets

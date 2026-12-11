@@ -1,3 +1,4 @@
+#include "ReleaseHelloFixture.h"
 #include "GameWindow.h"
 #include "AppFonts.h"
 #include <PartyRules.h>
@@ -66,7 +67,9 @@ public:
                     if (status == PacketValidation::FrameStatus::Incomplete) return;
                     if (status == PacketValidation::FrameStatus::Invalid) { invalid = true; socket->abort(); return; }
                     const auto body = incoming.mid(sizeof header,header.size);
-                    incoming.remove(0,qsizetype(sizeof header)+header.size); requests.push_back({header.type,body});
+                    incoming.remove(0,qsizetype(sizeof header)+header.size);
+                    if (test::ReplyReleaseHello(socket,header.type,body)) continue;
+                    requests.push_back({header.type,body});
                     if (header.type == PacketType::C2S_Login) {
                         S2C_LoginResult result{}; result.success = 1; result.accountId = 42;
                         send(PacketType::S2C_LoginResult,result);
@@ -287,7 +290,7 @@ private slots:
         QVERIFY(session.inGame); QVERIFY(!session.partyReady); QVERIFY(!session.partyVitalsReady);
         QCOMPARE(server.count(PacketType::C2S_PartyCapabilities),1);
         QCOMPARE(server.count(PacketType::C2S_Login),1); QCOMPARE(server.count(PacketType::C2S_CreateCharacter),1);
-        auto invalid = credentials(server.port(),3); GameSession unsupported;
+        auto invalid = credentials(server.port(),4); GameSession unsupported;
         QVERIFY(!unsupported.login(invalid));
     }
     void legacyPanelDoesNotInventVitals()

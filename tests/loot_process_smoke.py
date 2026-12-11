@@ -21,7 +21,7 @@ import time
 import uuid
 
 from durability_smoke import free_port
-from party_process_smoke import Player
+from party_process_smoke import PARTY_VERSION, Player
 from persistence_smoke import OwnedServer, credentials, create, login, logout, peer
 from server_smoke import REGISTER, MOVED, PLAYER_MOVE, check, packet
 
@@ -188,11 +188,12 @@ def exercise(server, timeout, identities):
             login(player.connection, identity['account'], identity['password'])
             player.alias = create(player.connection, identity['character'], 0)
             player.drain()
-            player.connection.send(packet(35, struct.pack('<H', 1)))
+            player.capable = True
+            player.connection.send(packet(35, struct.pack('<H', PARTY_VERSION)))
             player.drain()
             ready = player.matching(1041)
-            check(len(ready) == 1 and struct.unpack('<HBI', ready[0])[:2] == (1, 7),
-                  'Party v1 negotiation failed')
+            check(len(ready) == 1 and struct.unpack('<HBI', ready[0])[:2] == (PARTY_VERSION, 7),
+                  'pinned Party v2 negotiation failed')
         DIAGNOSTIC['initialSpawns'] = [decoded(player, 1009, SPAWN) for player in players]
         spawns = DIAGNOSTIC['initialSpawns']
         verify('all observers see the same live one-HP monster checkpoint',

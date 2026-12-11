@@ -28,7 +28,10 @@ static int TestMovedQueue()
     moved.reserve(NetworkPolicy::MaxQueuedSendBytes / 2);
     const auto firstCapacity = moved.capacity();
     const auto* storage = moved.data();
+    const NetworkSession& observed = session;
+    CHECK(observed.QueuedSendBytes() == 0);
     session.QueueSend(std::move(moved));
+    CHECK(observed.QueuedSendBytes() == firstCapacity);
     CHECK(moved.empty() && moved.capacity() == 0);
     {
         std::lock_guard<std::mutex> lock(session.sendMutex);
@@ -46,6 +49,7 @@ static int TestMovedQueue()
     CHECK(session.closeRequested && rejected.data() == rejectedStorage && rejected.size() == 1);
     CHECK(session.queuedSendBytes == NetworkPolicy::MaxQueuedSendBytes && session.sendQueue.size() == 2);
     session.Disconnect();
+    CHECK(observed.QueuedSendBytes() == 0);
     CHECK(session.sendQueue.empty() && session.queuedSendBytes == 0 && session.sendOffset == 0);
     session.QueueSend(std::move(rejected));
     CHECK(rejected.data() == rejectedStorage && rejected.size() == 1);

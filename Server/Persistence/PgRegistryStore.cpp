@@ -1,4 +1,5 @@
 // PostgreSQL primitives of the persistent Registry. uint64 values are bit-cast into BIGINT (detail::S / detail::U).
+#include "ExpiryClock.h"
 #include "PgRegistryStore.h"
 
 #include "PgWorldStore.h"  // ApplyPgSchema
@@ -45,7 +46,7 @@ public:
     {
         auto r = c_.Exec(kNow);
         if (!r.Ok() || r.Rows() != 1) return false;
-        ms = r.I(0, 0);
+        ms = persist::expiry::ObserveDbClock(r.I(0, 0));
         return true;
     }
     bool LockNodes(const std::vector<uint64_t>& ids, bool exclusive, std::vector<NodeRow>& out) override

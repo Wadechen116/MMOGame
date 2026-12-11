@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real same-Map Party v1 wire checks; own SQLite DB, child, and ephemeral port.
+"""Real same-Map pinned Party v2 wire checks; own SQLite DB, child, and ephemeral port.
 
 This tests membership and routing, not PostgreSQL/HA, cross-Map parties or loot sharing.
 """
@@ -21,6 +21,9 @@ INVITE = struct.Struct('<II32sII')
 SNAPSHOT = struct.Struct('<IIBBI')
 MEMBER = struct.Struct('<I32s')
 CHAT = struct.Struct('<BI32s256s')
+VITALS = struct.Struct('<IBB')
+VITAL_MEMBER = struct.Struct('<IiiiiB')
+PARTY_VERSION = 2
 STAGE = 'arguments'
 
 
@@ -31,17 +34,64 @@ class Player:
         self.serial = 0
         self.last_command = 0.0
         self.log = []
+        self.capable = False
+        self.roster = None
+        self.last_full = None
+        self.vitals_frames = 0
+
+    def record(self, opcode, body):
+        check(opcode != 1047, 'production Party v2 received disabled loot v3 state')
+        if opcode == 1044:
+            check(self.capable and len(body) == 266, 'unexpected party snapshot')
+            party, _, count, _, _ = SNAPSHOT.unpack_from(body)
+            check(count <= 7, 'snapshot count outside capacity')
+            aliases = [MEMBER.unpack_from(body, SNAPSHOT.size + i * MEMBER.size)[0]
+                       for i in range(count)]
+            self.roster = (party, set(aliases))
+            self.last_full = None
+        if opcode == 1046:
+            check(self.capable and len(body) == 153, 'unexpected Party v2 vitals')
+            party, flags, count = VITALS.unpack_from(body)
+            check(flags in (0, 1) and count <= 7, 'invalid vitals flags/count')
+            check((count > 0 and party != 0) or (count == 0 and party == 0 and flags == 1),
+                  'invalid empty/full vitals identity')
+            aliases = []
+            for i in range(7):
+                values = VITAL_MEMBER.unpack_from(body, VITALS.size + i * VITAL_MEMBER.size)
+                if i >= count:
+                    check(values == (0, 0, 0, 0, 0, 0), 'nonzero unused vitals slot')
+                    continue
+                alias, hp, maximum, shield, shield_maximum, fields = values
+                check(alias != 0 and maximum > 0 and 0 <= hp <= maximum and fields in (0, 1),
+                      'invalid HP or member identity')
+                check((fields == 0 and shield == shield_maximum == 0) or
+                      (fields == 1 and shield_maximum > 0 and 0 <= shield <= shield_maximum),
+                      'invalid shield sample')
+                aliases.append(alias)
+            check(len(set(aliases)) == count, 'duplicate vitals member')
+            check(self.roster is not None and party == self.roster[0] and
+                  set(aliases) <= self.roster[1], 'vitals outside latest roster')
+            if flags == 1:
+                check(set(aliases) == self.roster[1], 'full vitals omitted a roster member')
+                self.last_full = (party, set(aliases))
+            self.vitals_frames += 1
+        self.log.append((opcode, body))
+
+    def wait_vitals(self, party, aliases):
+        deadline = time.monotonic() + self.connection.timeout
+        while self.last_full != (party, set(aliases)):
+            opcode, body = self.connection.receive(deadline)
+            self.record(opcode, body)
 
     def drain(self):
         self.connection.send(packet(HEARTBEAT, b'\x01'))
         deadline = time.monotonic() + self.connection.timeout
         while True:
             opcode, body = self.connection.receive(deadline)
-            check(opcode != 1046, 'Party v1 connection received v2 member vitals')
             if opcode == HEARTBEAT_ACK:
                 check(body == b'\x01', 'heartbeat mismatch')
                 return
-            self.log.append((opcode, body))
+            self.record(opcode, body)
 
     def matching(self, opcode):
         return [body for op, body in self.log if op == opcode]
@@ -82,8 +132,7 @@ class Player:
         deadline = time.monotonic() + self.connection.timeout
         while True:
             opcode, body = self.connection.receive(deadline)
-            check(opcode != 1046, 'Party v1 connection received v2 member vitals')
-            self.log.append((opcode, body))
+            self.record(opcode, body)
             if opcode == 1044:
                 return self.snapshot(party, leader, aliases)
 
@@ -102,26 +151,28 @@ def exercise(server, timeout):
             player.alias = create(player.connection, 'Pc%d%s' % (index, suffix), 0)
             player.drain()
         STAGE = 'capabilities'
-        # Unsupported negotiation versions must reach the application handler:
-        # return Error 400, keep the stream usable, and do not enable Party v1.
+        # Both non-pinned versions return one Error 400 without enabling Party.
         legacy = players[8]
-        legacy.log.clear()
-        legacy.connection.send(packet(35, struct.pack('<H', 3)))
-        legacy.drain()
-        errors = legacy.matching(1026)
-        check(len(errors) == 1 and len(errors[0]) == 132 and
-              struct.unpack_from('<I', errors[0])[0] == 400,
-              'unsupported version did not return one Error 400')
-        check(not any(1041 <= op <= 1046 for op, _ in legacy.log),
-              'unsupported version enabled party capability')
+        for version in (1, 3):
+            legacy.log.clear()
+            legacy.connection.send(packet(35, struct.pack('<H', version)))
+            legacy.drain()
+            errors = legacy.matching(1026)
+            check(len(errors) == 1 and len(errors[0]) == 132 and
+                  struct.unpack_from('<I', errors[0])[0] == 400,
+                  'non-pinned version did not return one Error 400')
+            check(not any(1041 <= op <= 1047 for op, _ in legacy.log),
+                  'non-pinned version enabled party capability')
         for player in players[:8]:
-            player.connection.send(packet(35, struct.pack('<H', 1)))
+            player.capable = True
+            player.connection.send(packet(35, struct.pack('<H', PARTY_VERSION)))
             player.drain()
             ready = player.matching(1041)
             check(len(ready) == 1 and len(ready[0]) == 7, 'missing PartyReady')
             version, capacity, ttl = struct.unpack('<HBI', ready[0])
-            check(version == 1 and capacity == 7 and 1 <= ttl <= 600000, 'invalid PartyReady')
+            check(version == PARTY_VERSION and capacity == 7 and 1 <= ttl <= 600000, 'invalid PartyReady')
             player.snapshot(0, 0, [])
+            player.wait_vitals(0, [])
 
         def barrier():
             for p in online:
@@ -139,6 +190,7 @@ def exercise(server, timeout):
         party = reply[3]
         check(party != 0, 'solo creation returned zero party')
         a.snapshot(party, a.alias, [a.alias])
+        a.wait_vitals(party, [a.alias])
         a.command(41, 6, struct.pack('<I', 0), expected=19)
         a.command(36, 1, struct.pack('<II', party, players[8].alias), expected=1)
         barrier()
@@ -160,7 +212,7 @@ def exercise(server, timeout):
         check(len(errors) == 1 and len(errors[0]) == 132 and
               struct.unpack_from('<I', errors[0])[0] == 400,
               'capable session did not reject unsupported version')
-        a.connection.send(packet(35, struct.pack('<H', 1)))
+        a.connection.send(packet(35, struct.pack('<H', PARTY_VERSION)))
         a.drain()
         a.snapshot(party, a.alias, [a.alias])
         a.connection.send(packet(36, original))
@@ -198,6 +250,8 @@ def exercise(server, timeout):
         aliases = [p.alias for p in players[:7]]
         for p in players[:7]:
             p.snapshot(party, a.alias, aliases)
+        for p in players[:7]:
+            p.wait_vitals(party, aliases)
         a.command(36, 1, struct.pack('<II', party, players[7].alias), expected=6)
         b.command(39, 4, struct.pack('<II', party, players[2].alias), expected=3)
         b.command(38, 3, struct.pack('<I', party + 1), expected=14)
@@ -293,6 +347,9 @@ def exercise(server, timeout):
         c.snapshot(0, 0, [])
         barrier()
         print('PASS leader disconnect preserves singleton; final leave deletes the party', flush=True)
+        check(all(p.vitals_frames > 0 for p in players[:8]) and legacy.vitals_frames == 0,
+              'vitals capability isolation not exercised')
+        print('PASS pinned v2 full vitals, HP/shield bounds, roster correlation and v1/v3 refusal', flush=True)
 
 
 class PrivateParser(argparse.ArgumentParser):
@@ -327,7 +384,7 @@ def main():
                 finally:
                     if server:
                         server.stop()
-        print('PASS Party v1 real TCP/SQLite process acceptance; no v2 member vitals', flush=True)
+        print('PASS pinned Party v2 real TCP/SQLite process acceptance', flush=True)
         return 0
     except Exception as error:
         print('FAIL stage=%s type=%s' % (STAGE, type(error).__name__), file=sys.stderr)

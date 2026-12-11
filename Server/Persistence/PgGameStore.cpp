@@ -1,3 +1,4 @@
+#include "ExpiryClock.h"
 #include "PgGameStore.h"
 
 #include "CharacterLeaseRules.h"
@@ -93,7 +94,7 @@ bool DbNow(pg::Conn& c, int64_t& out)
 {
     auto n = c.Exec(kNowSql);
     if (!n.Ok() || n.Rows() != 1) return false;
-    out = n.I(0, 0);
+    out = persist::expiry::ObserveDbClock(n.I(0, 0));
     return true;
 }
 
@@ -548,7 +549,8 @@ PResult<Unit> PgGameStore::TransferIn(const CharacterRecord& rec, const persist:
         // Ticket row in the same transaction: resulting data_version, DB-clock expiry, hash only (never the secret).
         int64_t now = 0;
         if (!DbNow(*conn_, now)) return Error::Io;
-        int64_t tixExp = 0;  // checked: no signed overflow, refused before the insert
+        int64_t tixExp = 0;  // merge: TTL CheckedExpiry (fail closed) AND v15 L::AddMs (NUM-02), refused before the insert
+        if (!persist::expiry::CheckedExpiry(now, ticket->ttlMs, persist::kMaxTransferTicketTtlMs, tixExp)) return Error::Io;
         if (!L::AddMs(now, int64_t(ticket->ttlMs), tixExp)) return Error::Io;
         auto ins = conn_->Exec(
             "INSERT INTO transfer_tickets(transfer_id, character_id, account_id, op_id, fingerprint, source_node,"
@@ -594,6 +596,8 @@ PResult<persist::CharacterLease> PgGameStore::AcquireCharacterLease(CharacterId 
     l.characterId = id;
     l.owner = owner;
     l.dbNowMs = now;
+    // merge: TTL CheckedExpiry (fail closed: clock > 0, ttl bounded, no overflow) AND v15 L::AddMs (NUM-02)
+    if (!persist::expiry::CheckedExpiry(now, ttlMs, persist::kMaxCharacterLeaseTtlMs, l.expiresAtMs)) return Error::Io;
     if (!L::AddMs(now, int64_t(ttlMs), l.expiresAtMs)) return Error::Io;  // checked: no signed overflow
     L::Acquire d = L::DecideAcquire(row, owner, now);
     if (d == L::Acquire::Held) {
@@ -656,6 +660,8 @@ PResult<persist::CharacterLease> PgGameStore::RenewCharacterLease(const persist:
     l.owner = f.owner;
     l.epoch = f.epoch;
     l.dbNowMs = now;
+    // merge: TTL CheckedExpiry (fail closed: clock > 0, ttl bounded, no overflow) AND v15 L::AddMs (NUM-02)
+    if (!persist::expiry::CheckedExpiry(now, ttlMs, persist::kMaxCharacterLeaseTtlMs, l.expiresAtMs)) return Error::Io;
     if (!L::AddMs(now, int64_t(ttlMs), l.expiresAtMs)) return Error::Io;  // checked: no signed overflow
     auto w = conn_->Exec("UPDATE character_leases SET expires_db_ms=$2 WHERE character_id=$1",
                          {Param::I(f.characterId), Param::I(l.expiresAtMs)});
@@ -1118,6 +1124,9 @@ PResult<persist::TransferClaimResult> PgGameStore::ClaimTransferTicket(const per
     out.lease.characterId = out.characterId;
     out.lease.owner = owner;
     out.lease.epoch = row.exists ? row.epoch + 1 : 1;
+    // merge: TTL CheckedExpiry (fail closed) AND v15 L::AddMs (NUM-02) for the claim lease; finalize_by stays L::AddMs
+    if (!persist::expiry::CheckedExpiry(now, leaseTtlMs, persist::kMaxCharacterLeaseTtlMs, out.lease.expiresAtMs))
+        return Error::Io;
     if (!L::AddMs(now, int64_t(leaseTtlMs), out.lease.expiresAtMs)) return Error::Io;  // checked: no signed overflow
     int64_t finalizeBy = 0;
     if (!L::AddMs(now, int64_t(persist::kTransferFinalizeWindowMs), finalizeBy)) return Error::Io;

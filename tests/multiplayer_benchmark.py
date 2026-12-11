@@ -90,6 +90,9 @@ def seed_fixture(db_path, count):
     return fixtures
 
 
+from client_release import async_hello
+
+
 class Bot:
     def __init__(self, harness, index, fixture):
         self.harness, self.index = harness, index
@@ -115,6 +118,7 @@ class Bot:
         if transport_socket:
             import socket
             transport_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        await async_hello(self.reader, self.writer, self.harness.args.timeout)
         self.reader_task = asyncio.create_task(self.receive())
         self.writer.write(packet(LOGIN, text32(self.username) + text32(PASSWORD)))
         await self.writer.drain()

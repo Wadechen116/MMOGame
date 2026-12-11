@@ -1,3 +1,4 @@
+#include "ReleaseHelloFixture.h"
 #include "GameWindow.h"
 #include "AppFonts.h"
 
@@ -37,6 +38,7 @@ public:
                     if (status == PacketValidation::FrameStatus::Incomplete) return;
                     if (status == PacketValidation::FrameStatus::Invalid) { invalid = true; socket->abort(); return; }
                     const auto body = incoming.mid(sizeof header,header.size); incoming.remove(0,qsizetype(sizeof header)+header.size);
+                    if (test::ReplyReleaseHello(socket,header.type,body)) continue;
                     requests.push_back(header.type);
                     if (request) request(header.type,body);
                 }

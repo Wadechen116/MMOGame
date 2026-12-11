@@ -1,3 +1,4 @@
+#include "ExpiryClock.h"
 #include "PgWorldStore.h"
 #include "RegistrationRules.h"
 
@@ -312,7 +313,7 @@ WErr LockRegion(pg::Conn& c, const RegionKey& r, RegionRow& out)
     }
     auto now = c.Exec(std::string("SELECT ") + kNow);
     if (!now.Ok() || now.Rows() != 1) return WErr::Io;
-    out.now = now.I(0, 0);
+    out.now = persist::expiry::ObserveDbClock(now.I(0, 0));
     return WErr::Ok;
 }
 
@@ -515,6 +516,8 @@ WResult<Lease> PgWorldStore::Acquire(const RegionKey& r, const NodeIdentity& who
         return WErr::Io;
     RegionRow row;
     if (WErr e = LockRegion(c, r, row); e != WErr::Ok) return e;
+    int64_t expires = 0;  // fail closed before any lease write: valid clock, no overflow, never saturated
+    if (!persist::expiry::CheckedExpiry(row.now, ttlMs, kMaxTtlMs, expires)) return WErr::Io;
     const bool mine = row.node == who.node && row.boot == who.boot;
     const bool valid = row.expires > row.now;
     if (valid && !mine) return WErr::LeaseHeld;
@@ -529,7 +532,7 @@ WResult<Lease> PgWorldStore::Acquire(const RegionKey& r, const NodeIdentity& who
         return t.Commit() ? WResult<Lease>(l) : WResult<Lease>(WErr::Io);
     }
     l.epoch = row.epoch + 1;
-    l.expiresAtMs = row.now + ttlMs;
+    l.expiresAtMs = expires;
     auto p = RegionParams(r);
     p.push_back(Param::I(S(who.node)));
     p.push_back(Param::I(S(who.boot)));
@@ -552,11 +555,13 @@ WResult<Lease> PgWorldStore::Renew(const Fence& f, uint32_t ttlMs)
         if (WErr e = CheckRegistration(c, f.owner); e != WErr::Ok) return e;
     RegionRow row;
     if (WErr e = LockRegion(c, f.region, row); e != WErr::Ok) return e;
+    int64_t expires = 0;  // fail closed before any lease write: valid clock, no overflow, never saturated
+    if (!persist::expiry::CheckedExpiry(row.now, ttlMs, kMaxTtlMs, expires)) return WErr::Io;
     if (!row.exists || row.node != f.owner.node || row.boot != f.owner.boot) return WErr::NotOwner;
     if (row.epoch != f.epoch) return WErr::StaleEpoch;
     if (row.expires <= row.now) return WErr::ExpiredLease;
     auto p = RegionParams(f.region);
-    p.push_back(Param::I(row.now + ttlMs));
+    p.push_back(Param::I(expires));
     if (!c.Exec("UPDATE world_regions SET lease_expires_ms=$4 WHERE world_id=$1 AND map_id=$2 AND region_id=$3", p).Ok() ||
         !t.Commit())
         return WErr::Io;
@@ -565,7 +570,7 @@ WResult<Lease> PgWorldStore::Renew(const Fence& f, uint32_t ttlMs)
     l.owner = f.owner;
     l.epoch = f.epoch;
     l.dbNowMs = row.now;
-    l.expiresAtMs = row.now + ttlMs;
+    l.expiresAtMs = expires;
     l.committedSeq = row.seq;
     return l;
 }
@@ -655,6 +660,11 @@ WResult<KillOutcome> PgWorldStore::CommitKill(const Fence& f, uint64_t expectedS
     if (r == WErr::Ok) return KillOutcome{true, prevSeq, 0};
     if (r != WErr::NotFound) return r;
     if (WErr e = CheckFence(c, f, expectedSeq, row); e != WErr::Ok) return e;
+    // Loot windows (v13): created = the DB clock read by this transaction's fence (or the fixture clock). Checked
+    // here, before any write of the kill: valid clock, no overflow of created + window.
+    const bool owned = !k.lootEligible.empty();
+    const int64_t created = owned ? LootNow(row.now) : 0;
+    if (owned && !detail::LootWindowsFit(created, k.lootPublicMs)) return WErr::Io;
 
     auto ent = c.Exec("SELECT generation, alive, version, map_id, region_id, kind FROM world_entities"
                       " WHERE world_id=$1 AND entity_id=$2 FOR UPDATE",
@@ -689,10 +699,7 @@ WResult<KillOutcome> PgWorldStore::CommitKill(const Fence& f, uint64_t expectedS
                 {Param::I(k.killerCharacterId), Param::I(exp), Param::I(gold)}).Ok())
         return WErr::Io;
 
-    // Loot windows (v13): created = the DB clock read by this transaction's fence after the region lock (or the
-    // fixture clock); the absolute deadlines are stored once and never recomputed.
-    const bool owned = !k.lootEligible.empty();
-    const int64_t created = owned ? LootNow(row.now) : 0;
+    // Loot windows: the absolute deadlines (created, checked above) are stored once and never recomputed.
     for (const auto& d : k.drops) {
         bool used = false;
         if (WErr e = IdInUse(c, f.region.world, d.entityId, used); e != WErr::Ok) return e;

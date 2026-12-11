@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare transports with concurrent, unauthenticated TCP heartbeat round trips.
 
+A release Hello is completed before measurement, without account authentication.
 This is a transport microbenchmark, not an MMORPG player-capacity measurement.
 Each connected client keeps at most one heartbeat outstanding. Run the same
 arguments against each server binary; use --label and --output to retain results.
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import time
 
+from client_release import async_hello
 from durability_smoke import free_port
 from benchmark_common import describe_binary
 from persistence_smoke import OwnedServer
@@ -94,15 +96,19 @@ async def workload(host, port, args, measurements):
     began = clock()
 
     async def connect(client_id):
+        writer = None
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(host, port, limit=4096), args.connect_timeout)
             transport_socket = writer.get_extra_info("socket")
             if transport_socket is not None:
                 transport_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            await async_hello(reader, writer, args.connect_timeout)
             connections.append((client_id, reader, writer))
             measurements.connected += 1
-        except (OSError, asyncio.TimeoutError) as error:
+        except (OSError, EOFError, AssertionError, asyncio.IncompleteReadError, asyncio.TimeoutError) as error:
+            if writer is not None:
+                writer.close()
             measurements.fail(client_id, "connect", error)
 
     try:

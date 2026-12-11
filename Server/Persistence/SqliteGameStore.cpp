@@ -1,3 +1,4 @@
+#include "ExpiryClock.h"
 #include "SqliteGameStore.h"
 
 #include "CharacterLeaseRules.h"
@@ -148,7 +149,7 @@ bool DbNow(sqlite3* h, int64_t& out)
 {
     Q q(h, kDbNowSql);
     if (!q.ok() || q.Step() != SQLITE_ROW) return false;
-    out = q.I(0);
+    out = persist::expiry::ObserveDbClock(q.I(0));
     return true;
 }
 
@@ -359,6 +360,8 @@ Result<CharacterLease> SqliteGameStore::AcquireCharacterLease(CharacterId id, co
     l.characterId = id;
     l.owner = owner;
     l.dbNowMs = now;
+    // merge: TTL CheckedExpiry (fail closed: clock > 0, ttl bounded, no overflow) AND v15 lease::AddMs (NUM-02)
+    if (!persist::expiry::CheckedExpiry(now, ttlMs, persist::kMaxCharacterLeaseTtlMs, l.expiresAtMs)) return Error::Io;
     if (!lease::AddMs(now, int64_t(ttlMs), l.expiresAtMs)) return Error::Io;  // checked: no signed overflow
     lease::Acquire d = lease::DecideAcquire(row, owner, now);
     if (d == lease::Acquire::Held) {
@@ -431,6 +434,8 @@ Result<CharacterLease> SqliteGameStore::RenewCharacterLease(const CharacterFence
     l.owner = f.owner;
     l.epoch = f.epoch;
     l.dbNowMs = now;
+    // merge: TTL CheckedExpiry (fail closed: clock > 0, ttl bounded, no overflow) AND v15 lease::AddMs (NUM-02)
+    if (!persist::expiry::CheckedExpiry(now, ttlMs, persist::kMaxCharacterLeaseTtlMs, l.expiresAtMs)) return Error::Io;
     if (!lease::AddMs(now, int64_t(ttlMs), l.expiresAtMs)) return Error::Io;  // checked: no signed overflow
     Q q(h, "UPDATE character_leases SET expires_db_ms=?2 WHERE character_id=?1");
     if (!q.ok() || !q.B(1, f.characterId).B(2, l.expiresAtMs).Done() || sqlite3_changes(h) != 1) return Error::Io;
@@ -535,7 +540,8 @@ Result<Unit> SqliteGameStore::TransferIn(const CharacterRecord& rec, const Chara
         // Ticket row in the same transaction: resulting data_version, DB-clock expiry, hash only (never the secret).
         int64_t now = 0;
         if (!DbNow(h, now)) return Error::Io;
-        int64_t tixExp = 0;  // checked: no signed overflow, refused before the insert
+        int64_t tixExp = 0;  // merge: TTL CheckedExpiry (fail closed) AND v15 lease::AddMs (NUM-02), refused before the insert
+        if (!persist::expiry::CheckedExpiry(now, ticket->ttlMs, kMaxTransferTicketTtlMs, tixExp)) return Error::Io;
         if (!lease::AddMs(now, int64_t(ticket->ttlMs), tixExp)) return Error::Io;
         Q ins(h, "INSERT INTO transfer_tickets(transfer_id, character_id, account_id, op_id, fingerprint, source_node,"
                  " source_boot, source_epoch, dest_world, dest_map, dest_region, result_data_version, ticket_hash,"
@@ -856,6 +862,9 @@ Result<TransferClaimResult> SqliteGameStore::ClaimTransferTicket(const TransferC
     out.lease.characterId = out.characterId;
     out.lease.owner = owner;
     out.lease.epoch = row.exists ? row.epoch + 1 : 1;
+    // merge: TTL CheckedExpiry (fail closed) AND v15 lease::AddMs (NUM-02) for the claim lease; finalize_by stays lease::AddMs
+    if (!persist::expiry::CheckedExpiry(now, leaseTtlMs, persist::kMaxCharacterLeaseTtlMs, out.lease.expiresAtMs))
+        return Error::Io;
     if (!lease::AddMs(now, int64_t(leaseTtlMs), out.lease.expiresAtMs)) return Error::Io;  // checked: no signed overflow
     int64_t finalizeBy = 0;
     if (!lease::AddMs(now, int64_t(kTransferFinalizeWindowMs), finalizeBy)) return Error::Io;
