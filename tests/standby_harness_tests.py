@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import standby_process_smoke as harness
+from client_release import RELEASE, BUILD, hello_body
 from server_smoke import HEADER, LOGIN_RESULT, PLAYER_MOVE, packet
 
 
@@ -59,6 +60,11 @@ def owned_player_server(ready, abort_at=None):
                 if not ready.is_set():
                     raise AssertionError("player connection opened before the readiness sample")
                 connection.settimeout(2)
+                if request(connection, 44) != hello_body():
+                    raise AssertionError("wrong release Hello")
+                if abort_at == "hello":
+                    return
+                connection.sendall(packet(1048, struct.pack("<BII", 0, RELEASE, BUILD)))
                 if len(request(connection, 1)) != 64:
                     raise AssertionError("wrong login payload")
                 if abort_at == "login":
@@ -115,7 +121,7 @@ class ReconnectTests(unittest.TestCase):
         self.assertEqual(oracle.owner_queries, 1)
         self.assertEqual(len(samples), 2)
         self.assertEqual(state["accepted"], 1)
-        self.assertEqual(state["packets"], [1, 3, 19, 20])
+        self.assertEqual(state["packets"], [44, 1, 3, 19, 20])
 
     def test_readiness_failure_never_opens_a_gameplay_stream(self):
         oracle = LeaseOracle()
@@ -126,11 +132,14 @@ class ReconnectTests(unittest.TestCase):
         self.assertIsInstance(failure.exception.original, TimeoutError)
         opened.assert_not_called()
 
+    def test_hello_transport_failure_is_not_retried(self):
+        self.assert_not_retried("hello", "gateway_reconnect_open", [44])
+
     def test_login_transport_failure_is_not_retried(self):
-        self.assert_not_retried("login", "gateway_reconnect_login", [1])
+        self.assert_not_retried("login", "gateway_reconnect_login", [44, 1])
 
     def test_selection_transport_failure_is_not_retried(self):
-        self.assert_not_retried("select", "gateway_reconnect_select", [1, 3])
+        self.assert_not_retried("select", "gateway_reconnect_select", [44, 1, 3])
 
     def assert_not_retried(self, abort_at, phase, expected_packets):
         oracle = LeaseOracle()

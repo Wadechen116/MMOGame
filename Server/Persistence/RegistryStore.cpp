@@ -1,4 +1,5 @@
 // SQLite primitives of the persistent Registry. uint64 values are bit-cast into INTEGER (detail::S / detail::U).
+#include "ExpiryClock.h"
 #include "RegistryStore.h"
 #include "WorldStoreCommon.h"
 
@@ -63,7 +64,7 @@ public:
     {
         Q q(db_, kDbNowMs);
         if (!q.ok() || q.Step() != SQLITE_ROW) return false;
-        ms = q.I(0);
+        ms = persist::expiry::ObserveDbClock(q.I(0));
         return true;
     }
     bool LockNodes(const std::vector<uint64_t>& ids, bool, std::vector<NodeRow>& out) override

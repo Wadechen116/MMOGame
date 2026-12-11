@@ -112,6 +112,7 @@ class EntryPeer(Peer):
                 magic, version, status, delay = ROUTE_RESULT.unpack(_exact(self.socket, 12, deadline))
                 check(magic == b"MMRR" and version == 1, "invalid Gateway route result")
                 if status == 0:
+                    self.release_hello()
                     return
                 check(status in (1, 2, 4) and delay <= 60000, "Gateway refused the Map701 destination")
             except BaseException:

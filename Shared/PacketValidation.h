@@ -5,6 +5,7 @@
 #include "MotionRules.h"
 #include "PortalRules.h"
 #include "PartyRules.h"
+#include "ClientReleaseRules.h"
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -58,6 +59,8 @@ namespace PacketValidation
         CLIENT_PACKET(C2S_PartySync);
         CLIENT_PACKET(C2S_PartyCreate);
         CLIENT_PACKET(C2S_PartyDelegate);
+        CLIENT_PACKET(C2S_PartyLootMode);
+        CLIENT_PACKET(C2S_ClientHello);
 #undef CLIENT_PACKET
         case PacketType::C2S_GuildLeave:
         case PacketType::C2S_Leaderboard:
@@ -128,6 +131,8 @@ namespace PacketValidation
         // Unsupported versions are well-framed negotiation requests. The
         // session handler returns Error 400 without closing the connection.
         case PacketType::C2S_PartyCapabilities: return true;
+        // Magic/zero/unsupported release values receive a typed pre-login refusal.
+        case PacketType::C2S_ClientHello: return true;
         case PacketType::C2S_PartyInvite: return PartyRules::Valid(Read<C2S_PartyInvite>(payload));
         case PacketType::C2S_PartyRespond: return PartyRules::Valid(Read<C2S_PartyRespond>(payload));
         case PacketType::C2S_PartyLeave: return PartyRules::Valid(Read<C2S_PartyLeave>(payload));
@@ -135,6 +140,7 @@ namespace PacketValidation
         case PacketType::C2S_PartySync: return PartyRules::Valid(Read<C2S_PartySync>(payload));
         case PacketType::C2S_PartyCreate: return PartyRules::Valid(Read<C2S_PartyCreate>(payload));
         case PacketType::C2S_PartyDelegate: return PartyRules::Valid(Read<C2S_PartyDelegate>(payload));
+        case PacketType::C2S_PartyLootMode: return PartyRules::Valid(Read<C2S_PartyLootMode>(payload));
         case PacketType::C2S_UsePortal: return PortalRules::Valid(Read<C2S_UsePortal>(payload));
         // Inspect binary spans directly: a typed temporary would leave an
         // unnecessary stack copy of the bearer ticket after validation.

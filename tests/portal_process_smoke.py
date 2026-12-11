@@ -20,6 +20,7 @@ from pg_multi_process_smoke import free_port, wait_for, barrier
 from persistence_smoke import credentials, login, create, logout
 from registry_bootstrap_smoke import Child, run_checked
 from server_smoke import check, listening, packet, text32
+from client_release import MAGIC, RELEASE, BUILD, hello_body
 from portal_support import gateway_peer, capabilities, identity, TRANSFER, claim, transfer_result, barrier_until
 
 NOW = '(extract(epoch FROM clock_timestamp())*1000)::bigint'
@@ -286,6 +287,42 @@ def qt_case(args, db, work, stack, gateway_port, ca, who, identifier, pulse):
     wait_for(lambda: no_lease(db, identifier), args.timeout, 'Qt target logout lease release', pulse=pulse)
 
 
+def release_gate_cases(db, gateway_port, ca, timeout):
+    """The real Gateway must relay the Map's result before any auth writes."""
+    stage('gateway-release-gate')
+    tables = ('accounts', 'characters', 'character_leases', 'party_auth_presence')
+    # Compare complete actor tables; Registry's independent ready/TTL writes
+    # are intentionally outside this gate's no-account-write assertion.
+    signature_sql = "SELECT jsonb_build_array(" + ','.join(
+        "COALESCE((SELECT jsonb_agg(to_jsonb(t)) FROM (SELECT * FROM " + table +
+        " ORDER BY 1) t),'[]'::jsonb)" for table in tables) + ")::text"
+    before = db.scalar(signature_sql)
+    registration = text32('version_probe') + text32('fixture-secret') + b'probe@example.invalid'.ljust(64, b'\0')
+    with gateway_peer(gateway_port, ca, SOURCE, timeout, release_handshake=False) as client:
+        client.send(packet(1, text32('legacy_probe') + text32('fixture-secret')))
+        opcode, body = client.receive(time.monotonic() + timeout)
+        check(opcode == 1026 and len(body) == 132 and struct.unpack_from('<I', body)[0] == 426,
+              'Gateway legacy Login-first did not relay Map426')
+        client.expect_closed(forbidden=(1001, 1002, 1003))
+    check(db.scalar(signature_sql) == before, 'Gateway legacy refusal changed actor tables')
+    for magic, release, build, expected in ((0, RELEASE, BUILD, 2), (MAGIC, RELEASE + 1, BUILD, 1),
+                                           (MAGIC, RELEASE, BUILD + 1, 1), (MAGIC, RELEASE, 0, 2)):
+        with gateway_peer(gateway_port, ca, SOURCE, timeout, release_handshake=False) as client:
+            client.send(packet(44, struct.pack('<III', magic, release, build)) + packet(2, registration))
+            opcode, body = client.receive(time.monotonic() + timeout)
+            check(opcode == 1048 and len(body) == 9 and struct.unpack('<BII', body) == (expected, RELEASE, BUILD),
+                  'Gateway did not relay exact Map HelloResult')
+            client.expect_closed(forbidden=(1001, 1002, 1003))
+        check(db.scalar(signature_sql) == before, 'Gateway Hello refusal changed actor tables')
+    with gateway_peer(gateway_port, ca, SOURCE, timeout, release_handshake=False) as client:
+        client.send(packet(44, hello_body()))
+        opcode, body = client.receive(time.monotonic() + timeout)
+        check(opcode == 1048 and len(body) == 9 and struct.unpack('<BII', body) == (0, RELEASE, BUILD), 'Gateway exact Hello refused')
+        barrier(client)
+    check(db.scalar(signature_sql) == before, 'Gateway Hello alone created actor authority')
+    print('PASS real Gateway: 6 release-gate controls, exact Map replies, no actor-table writes', flush=True)
+
+
 def exercise(args, db, work):
     stage('fixture-certificates')
     tls = work / 'tls'; tls.mkdir()
@@ -336,6 +373,7 @@ def exercise(args, db, work):
             for child in children:
                 child.live()
         who, replay, stranger = identity('QtGate'), identity('Replay'), identity('Other')
+        release_gate_cases(db, gateway_port, tls/'ca.crt', args.timeout)
         stage('authenticated-fixture-registration')
         identifier = register_character(db, gateway_port, tls/'ca.crt', who, args.timeout)
         replay_id = register_character(db, gateway_port, tls/'ca.crt', replay, args.timeout)
@@ -370,7 +408,8 @@ def main():
                 exercise(args, db, Path(directory))
         print(json.dumps({'ok': True, 'frontendTls': True, 'sourceMap': 1, 'targetMap': 2,
             'targetRegion': 1, 'qtPortalTransfers': 1, 'finalizedTransfers': 2,
-            'singleActorReplay': True, 'hintPrivacy': True, 'ownSchemaCleanup': True}, sort_keys=True))
+            'singleActorReplay': True, 'hintPrivacy': True, 'ownSchemaCleanup': True,
+            'releaseGateChecks': 6, 'releaseGateActorTablesUnchanged': True}, sort_keys=True))
         return 0
     except PostgresNotConfigured:
         print('SKIP PostgreSQL portal fixture is not configured'); return 77

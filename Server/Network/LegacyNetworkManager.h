@@ -33,7 +33,7 @@ public:
     sockaddr_in address;
     std::vector<char> recvBuffer;
     std::queue<std::vector<char>> sendQueue;
-    std::mutex sendMutex;
+    mutable std::mutex sendMutex;
     size_t sendOffset;
     size_t queuedSendBytes;
     std::atomic<bool> closeRequested;
@@ -87,6 +87,13 @@ public:
     void MarkAuthenticated() { authenticated = true; }
 
     bool IsLive() const { return isConnected && !closeRequested.load(); }
+    // The game thread uses this to drain refusal replies before disconnecting.
+    // Queued capacity includes partially sent buffers until the adapter frees them.
+    size_t QueuedSendBytes() const
+    {
+        std::lock_guard<std::mutex> lock(sendMutex);
+        return queuedSendBytes;
+    }
     mmo::net::IngressSecurity GetIngressSecurity() const { return mmo::net::IngressSecurity::Plaintext; }
 
     void QueueSend(const void* data, size_t size)

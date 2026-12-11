@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import subprocess
 
 
 def main():
@@ -30,6 +31,17 @@ def main():
             parser.error("required matching SDK file is missing: %s" % source.name)
     if output == sdk or sdk in output.parents or output in sdk.parents:
         parser.error("output must be separate from the SDK")
+    # Query the actual binary; its identifiers come from Shared/ClientReleaseRules.h.
+    # Never label an old executable with a newer source-manifest build number.
+    try:
+        result = subprocess.run([str(client), "--build-info"], check=True, capture_output=True,
+                                text=True, timeout=10)
+        release = json.loads(result.stdout)
+        if set(release) != {"releaseProtocolVersion", "clientBuild"} or any(
+                type(value) is not int or not 0 < value <= 0xFFFFFFFF for value in release.values()):
+            raise ValueError("invalid release identifiers")
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+        parser.error("cannot verify client build metadata: " + str(exc))
     output.mkdir(parents=True, exist_ok=True)
     manifest = {}
     for source, relative in files:
@@ -110,6 +122,8 @@ def main():
         "Development prototype. Linux/macOS Qt builds remain unverified;\n"
         "GPU/RHI rendering is pending.\n",
         encoding="utf-8")
+    (output / "release.json").write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
+    manifest["release.json"] = hashlib.sha256((output / "release.json").read_bytes()).hexdigest()
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print("Packaged %s runtime files in %s" % (len(files), output))
 

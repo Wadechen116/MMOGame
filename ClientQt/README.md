@@ -10,6 +10,19 @@ Death shows an overlay and stops movement and combat input; chat and logout rema
 
 Rendering currently uses QPainter with procedural terrain and placeholder skeleton figures. A 16 ms repaint timer is independent of the 34 ms movement-input timer; these are scheduling targets, not a measured frame-rate guarantee. Motion v1 predicts self movement using the shared movement rules, replays pending inputs after acknowledgements, smooths small corrections, and snaps large corrections. Remote entities interpolate with a 100 ms buffer and at most 100 ms of extrapolation. Complete keyframes remove monsters outside the current AOI. GPU/RHI rendering, full animation assets and latency/load playtesting are future work.
 
+## Required client release
+
+Before sign-in, account creation, or a map transfer, the client checks its release
+and build against the target Map server. Both must match exactly. An update
+message shows the required release/build; install that server's current client
+package and sign in again. The client does not switch versions or update itself.
+
+`MMOGameQtClient --build-info` prints the identifiers compiled from
+`Shared/ClientReleaseRules.h`. The packaging helper queries the executable and
+writes `release.json`; it refuses an executable without valid build metadata.
+The server's `--required-client-build` must name the published build. Gateway
+routing completes before this exchange, and the target Map sends the reply.
+
 ## Windows build
 
 The verified local toolkit is Qt 6.5.1 `mingw_64` with its matching MinGW 11.2 compiler. Use one matching compiler/Qt SDK pair. From PowerShell with CMake available:
@@ -98,6 +111,16 @@ authoritative Shield resource. Use `--party-version 1` explicitly for a v1
 server; that version has no party HP display. The default is version 2, and
 there is no implicit fallback on error 400. A version 1 connection must never
 receive the new Vitals event.
+
+Party v3 adds an optional loot-mode state and leader-only selector. It is a
+test foundation: the server must explicitly enable it, and ordinary builds
+keep the client default at v2 with these controls hidden. Use
+`--party-version 3` only against a matching enabled test server. The mode shown
+comes from the server; sending a request or receiving a successful operation
+result does not invent a new mode. A roster change clears the mode until its
+matching state arrives. V1/v2 packet layouts are unchanged, with no automatic
+version downgrade. Applying the selected item owner and money split to both
+world stores remains separate work; these UI tests do not prove loot allocation.
 
 `qt_client_party` exercises the panel and session state with a test server.
 For two real `GameSession` instances against an isolated, matching game server,

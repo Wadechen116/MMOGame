@@ -57,8 +57,16 @@ GameSession::GameSession(QObject* parent) : QObject(parent)
     });
     authTimeout_.setSingleShot(true); authTimeout_.setInterval(15000);
     connect(&authTimeout_,&QTimer::timeout,this,[this] {
-        busy = false; wire.close(); setStatus(tr("Sign-in timed out"));
+        resetReleaseHandshake(); busy = false; wire.close(); setStatus(tr("Sign-in timed out"));
         if (error) error(tr("Sign-in timed out. Please try again."));
+    });
+    releaseHelloTimeout_.setSingleShot(true);
+    releaseHelloTimeout_.setInterval(int(mmo::client::ReleaseHandshake::TimeoutMs));
+    releaseHelloTimeout_.setTimerType(Qt::PreciseTimer);
+    connect(&releaseHelloTimeout_,&QTimer::timeout,this,[this] {
+        if (releaseHello_.Current()!=mmo::client::ReleaseHandshake::State::Awaiting) return;
+        if (!releaseHello_.Expire(now())) { releaseHelloTimeout_.start(1); return; }
+        rejectReleaseHandshake(tr("Client version check timed out. Please update the client and try again."));
     });
     transferDeadline_.setSingleShot(true); transferRetry_.setSingleShot(true);
     connect(&transferDeadline_,&QTimer::timeout,this,[this] { if (transfer_.Active()) failTransfer(); });
@@ -69,20 +77,9 @@ GameSession::GameSession(QObject* parent) : QObject(parent)
         else if (wire.isConnected()) sendTransferStep();
         else failTransfer();
     });
-    wire.connected = [this] {
-        if (transfer_.Active()) {
-            if (transfer_.State() != mmo::client::Transfer::Phase::Connecting || !transfer_.Live(now())) { failTransfer(); return; }
-            sendTransferStep(); return;
-        }
-        authTimeout_.start();
-        if (request_.createAccount) {
-            C2S_Register registration{};
-            if (!copy(registration.username,request_.username) || !copy(registration.password,request_.password) ||
-                !copy(registration.email,request_.email)) { protocolError(); return; }
-            setStatus(tr("Creating account…")); wire.send(PacketType::C2S_Register,registration);
-        } else sendLogin();
-    };
+    wire.connected = [this] { beginReleaseHandshake(); };
     wire.disconnected = [this] {
+        resetReleaseHandshake();
         cancelFollowing(tr("Follow stopped: disconnected."));
         clearPartyState();
         if (transfer_.Active()) { transferDisconnected(); return; }
@@ -95,6 +92,7 @@ GameSession::GameSession(QObject* parent) : QObject(parent)
         setStatus(tr("Disconnected"));
     };
     wire.error = [this](const QString& message) {
+        resetReleaseHandshake();
         cancelFollowing(tr("Follow stopped: connection failed."));
         clearPartyState();
         if (transfer_.Active()) { transferDisconnected(); return; }
@@ -106,6 +104,7 @@ GameSession::GameSession(QObject* parent) : QObject(parent)
 }
 GameSession::~GameSession()
 {
+    releaseHelloTimeout_.stop();
     followTimer_.stop(); following_.Stop();
     clearTransfer();
     wire.connected = {}; wire.disconnected = {}; wire.packet = {}; wire.error = {}; wire.close();
@@ -136,6 +135,7 @@ bool GameSession::login(const LoginRequest& request)
         return false;
     }
     if (busy || inGame || transfer_.Active()) return false;
+    resetReleaseHandshake();
     clearTransfer(); authenticated_ = characterRequested_ = portalNegotiated_ = false;
     clearPartyState();
     portalTransfers = 0; portalSourceMap = portalMap = 0;
@@ -151,23 +151,27 @@ bool GameSession::login(const LoginRequest& request)
 }
 void GameSession::sendLogin()
 {
+    if (!releaseHello_.CanAuthenticate()) return;
     C2S_Login login{};
     if (!copy(login.username,request_.username) || !copy(login.password,request_.password)) { protocolError(); return; }
     setStatus(tr("Signing in…")); wire.send(PacketType::C2S_Login,login);
 }
 void GameSession::logout()
 {
+    const bool maySendLogout = wire.isConnected() && releaseHello_.CanAuthenticate();
     cancelFollowing(tr("Follow stopped: signed out."));
     clearPartyState();
     timing_.Reset(tickHz_);
     motionReady = haveSnapshot_ = false; tracks_.clear();
     clearTransfer(); request_.password.clear(); authenticated_ = characterRequested_ = portalNegotiated_ = false;
     clearRespawnState();
-    if (wire.isConnected()) wire.send(PacketType::C2S_Logout);
+    if (maySendLogout) wire.send(PacketType::C2S_Logout);
+    resetReleaseHandshake();
     inGame = busy = false; socialReady = false; wire.close(); notify(All);
 }
 void GameSession::protocolError()
 {
+    resetReleaseHandshake();
     cancelFollowing(tr("Follow stopped: invalid server data."));
     clearPartyState();
     timing_.Reset(tickHz_);
@@ -177,6 +181,41 @@ void GameSession::protocolError()
     clearRespawnState();
     wire.close(); busy = false; inGame = false; authTimeout_.stop();
     setStatus(tr("Connection closed")); if (error) error(tr("The server sent invalid game data."));
+}
+void GameSession::resetReleaseHandshake()
+{
+    releaseHelloTimeout_.stop(); releaseHello_.Reset(); wire.setHeartbeatEnabled(false);
+}
+void GameSession::beginReleaseHandshake()
+{
+    if (transfer_.Active() && (transfer_.State()!=mmo::client::Transfer::Phase::Connecting || !transfer_.Live(now()))) {
+        failTransfer(); return;
+    }
+    resetReleaseHandshake();
+    ClientReleaseRules::HelloBytes hello{};
+    if (!releaseHello_.Begin(now(),hello)) { protocolError(); return; }
+    setStatus(tr("Checking client version…")); releaseHelloTimeout_.start();
+    if (!wire.send(PacketType::C2S_ClientHello,QByteArray(reinterpret_cast<const char*>(hello.data()),qsizetype(hello.size()))))
+        rejectReleaseHandshake(tr("Could not check the client version."));
+}
+void GameSession::afterReleaseHandshake()
+{
+    if (!releaseHello_.CanAuthenticate()) return;
+    wire.setHeartbeatEnabled(true);
+    if (transfer_.Active()) { sendTransferStep(); return; }
+    authTimeout_.start();
+    if (request_.createAccount) {
+        C2S_Register registration{};
+        if (!copy(registration.username,request_.username) || !copy(registration.password,request_.password) ||
+            !copy(registration.email,request_.email)) { protocolError(); return; }
+        setStatus(tr("Creating account…")); wire.send(PacketType::C2S_Register,registration);
+    } else sendLogin();
+}
+void GameSession::rejectReleaseHandshake(const QString& message)
+{
+    resetReleaseHandshake(); authTimeout_.stop(); busy = inGame = false;
+    if (transfer_.Active()) failTransfer(); else wire.close();
+    setStatus(tr("Client update required")); if (error) error(message);
 }
 bool GameSession::securePortalProfile() const
 {
@@ -225,6 +264,7 @@ void GameSession::beginTransfer(S2C_MapTransfer& value)
     const bool started = transfer_.Start(value,attempt,now());
     mmo::client::WipeTransferBytes(attempt.data(),attempt.size()); mmo::client::WipeTransferBytes(&value,sizeof value);
     if (!started) { protocolError(); return; }
+    resetReleaseHandshake();
     clearPartyState();
     portalSourceMap = mapId; portalMap = transfer_.map;
     request_.transport.world = transfer_.world; request_.transport.map = transfer_.map; request_.transport.region = transfer_.region;
@@ -246,6 +286,7 @@ void GameSession::beginTransfer(S2C_MapTransfer& value)
 }
 void GameSession::sendTransferStep()
 {
+    if (!releaseHello_.CanAuthenticate()) return;
     if (!transfer_.Live(now()) || !wire.isConnected()) { failTransfer(); return; }
     bool sent = false;
     if (transfer_.State() == mmo::client::Transfer::Phase::Connecting || transfer_.State() == mmo::client::Transfer::Phase::Claiming) {
@@ -386,13 +427,15 @@ bool GameSession::createGuild(const QString& name)
     return wire.send(PacketType::C2S_GuildCreate,request);
 }
 void GameSession::requestRankings() { if (inGame && !expectedRankings_) wire.send(PacketType::C2S_Leaderboard); }
-void GameSession::heartbeat() { wire.send(PacketType::C2S_Heartbeat,QByteArray(1,'\1')); }
+void GameSession::heartbeat() { if (releaseHello_.CanAuthenticate()) wire.send(PacketType::C2S_Heartbeat,QByteArray(1,'\1')); }
 void GameSession::clearPartyState()
 {
     cancelFollowing(tr("Follow stopped: party is unavailable."));
     visibleFollowPlayers_.clear();
     partyInviteTimeout_.stop(); partyReady = partyResponding = partyNegotiated_ = false;
     partyVitalsReady = partySnapshotSeen_ = false; partyVersion = 0;
+    partyLootKnown = partyLootPending = false; partyLootRequest_ = 0;
+    partyLootMode = partyLootRequestedMode_ = uint8_t(PartyLootMode::Basic);
     partyMaximum = 0; partyInviteTtlMs_ = partyRequestSequence_ = 0;
     party = {}; partyInvitation = {}; partyRequests_.clear(); notify(PartyChanged);
 }
@@ -527,6 +570,22 @@ bool GameSession::syncParty()
     const auto request = nextPartyRequest(5);
     return request && wire.send(PacketType::C2S_PartySync,C2S_PartySync{request});
 }
+bool GameSession::canSetPartyLootMode() const
+{
+    return inGame && partyReady && PartyRules::SupportsLoot(partyVersion) && partySnapshotSeen_ &&
+        party.id && party.leader == sessionId && partyLootKnown && !partyLootPending && !transfer_.Active();
+}
+bool GameSession::setPartyLootMode(uint8_t mode)
+{
+    if (!canSetPartyLootMode() || mode > uint8_t(PartyLootMode::Random)) return false;
+    const auto request = nextPartyRequest(uint8_t(PartyOperation::LootMode));
+    if (!request) return false;
+    if (!wire.send(PacketType::C2S_PartyLootMode,C2S_PartyLootMode{request,party.id,mode})) {
+        partyRequests_.remove(request); return false;
+    }
+    partyLootRequest_ = request; partyLootRequestedMode_ = mode; partyLootPending = true;
+    notify(PartyChanged); return true;
+}
 bool GameSession::chat(ChatChannel channel,const QString& message,const QString& recipient)
 {
     if (!inGame || message.isEmpty()) return false;
@@ -570,6 +629,29 @@ uint8_t GameSession::tile(int x,int y) const
 void GameSession::receive(PacketType type,const QByteArray& bytes)
 {
 #define READ_PACKET(T) T value{}; if (!decode(bytes,value)) { protocolError(); return; }
+    if (type==PacketType::S2C_HelloResult) {
+        const auto reply=releaseHello_.Receive(bytes.constData(),std::size_t(bytes.size()),now());
+        releaseHelloTimeout_.stop();
+        if (reply==mmo::client::ReleaseHandshake::Reply::Accepted) afterReleaseHandshake();
+        else if (reply==mmo::client::ReleaseHandshake::Reply::UpdateRequired) {
+            S2C_HelloResult result{};
+            if (!ClientReleaseRules::DecodeResult(bytes.constData(),std::size_t(bytes.size()),result)) { protocolError(); return; }
+            rejectReleaseHandshake(tr("Client update required. Install server release %1, build %2.")
+                .arg(result.serverReleaseProtocolVersion).arg(result.requiredClientBuild));
+        }
+        else if (reply==mmo::client::ReleaseHandshake::Reply::Malformed)
+            rejectReleaseHandshake(tr("The server rejected this client's version information."));
+        else protocolError();
+        return;
+    }
+    if (!releaseHello_.CanAuthenticate()) {
+        if (type==PacketType::S2C_Error) {
+            READ_PACKET(S2C_Error)
+            QString message; if (!text(value.message,message)) { protocolError(); return; }
+            rejectReleaseHandshake(message);
+        } else protocolError();
+        return;
+    }
     if (transfer_.Active() && type != PacketType::S2C_TransferResult && type != PacketType::S2C_HeartbeatAck &&
         !(transfer_.State() == mmo::client::Transfer::Phase::AwaitWorld && type == PacketType::S2C_CharacterCreated)) {
         failTransfer(); return;
@@ -594,12 +676,21 @@ void GameSession::receive(PacketType type,const QByteArray& bytes)
             update.members.push_back(member);
         }
         if (update.id && !includesSelf) { protocolError(); return; }
+        if (update.id != party.id || !update.id) { partyLootPending = false; partyLootRequest_ = 0; }
         party = update; partySnapshotSeen_ = true; partyVitalsReady = false;
+        partyLootKnown = false; partyLootMode = uint8_t(PartyLootMode::Basic);
+        notify(PartyChanged); break;
+    }
+    case PacketType::S2C_PartyLootMode: {
+        READ_PACKET(S2C_PartyLootMode)
+        if (!inGame || !partyReady || !partySnapshotSeen_ || !PartyRules::Valid(value,partyVersion) ||
+            value.partyId != party.id) { protocolError(); return; }
+        partyLootMode = value.mode; partyLootKnown = true;
         notify(PartyChanged); break;
     }
     case PacketType::S2C_PartyMemberVitals: {
         READ_PACKET(S2C_PartyMemberVitals)
-        if (!inGame || !partyReady || partyVersion != PartyRules::Version || !partySnapshotSeen_ ||
+        if (!inGame || !partyReady || !PartyRules::SupportsVitals(partyVersion) || !partySnapshotSeen_ ||
             !PartyRules::Valid(value) || value.partyId != party.id) { protocolError(); return; }
         const bool full = (value.flags & PartyRules::VitalsFull) != 0;
         if ((full && value.count != party.members.size()) || (!full && !partyVitalsReady)) {
@@ -646,11 +737,18 @@ void GameSession::receive(PacketType type,const QByteArray& bytes)
     }
     case PacketType::S2C_PartyResult: {
         READ_PACKET(S2C_PartyResult)
-        if (!inGame || !partyReady || !PartyRules::Valid(value) || value.requestId > partyRequestSequence_) { protocolError(); return; }
+        if (!inGame || !partyReady || !PartyRules::Valid(value,partyVersion) || value.requestId > partyRequestSequence_) { protocolError(); return; }
         const auto found = partyRequests_.constFind(value.requestId);
         if (found == partyRequests_.cend()) break; // A cached/late result cannot change current membership.
         if (*found != value.operation) { protocolError(); return; }
         partyRequests_.remove(value.requestId);
+        if (value.operation == uint8_t(PartyOperation::LootMode) && value.requestId == partyLootRequest_) {
+            partyLootPending = false; partyLootRequest_ = 0;
+            // A result confirms the request, not the current mode. A missing
+            // state packet leaves the display unknown until a refresh.
+            if (!value.result && value.partyId == party.id && partyLootMode != partyLootRequestedMode_)
+                partyLootKnown = false;
+        }
         if (value.operation == 2) partyResponding = false;
         if (value.result) {
             static const char* reasons[] = {"","Choose an online player on this map.","Choose another player.","Only the party leader can do that.",

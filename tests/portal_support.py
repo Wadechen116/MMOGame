@@ -31,7 +31,7 @@ def exact(stream, size, deadline):
 
 class GatewayPeer(Peer):
     """Explicit socket initialization, without replacing any global Peer factory."""
-    def __init__(self, port, ca, destination, timeout):
+    def __init__(self, port, ca, destination, timeout, *, release_handshake=True):
         self.timeout = timeout
         self.buffer = bytearray()
         self.created, self.hints = [], []
@@ -52,6 +52,8 @@ class GatewayPeer(Peer):
                 check(magic == b'MMRR' and version == 1, 'invalid Gateway route result')
                 if status == 0:
                     check(delay == 0, 'successful route carried retry delay')
+                    if release_handshake:
+                        self.release_hello()
                     return
                 check(status in (1, 2, 4) and delay <= 60000, 'Gateway refused fixture destination')
                 if status in (1, 4):
@@ -76,8 +78,8 @@ class GatewayPeer(Peer):
 
 
 @contextlib.contextmanager
-def gateway_peer(port, ca, destination, timeout):
-    client = GatewayPeer(port, ca, destination, timeout)
+def gateway_peer(port, ca, destination, timeout, *, release_handshake=True):
+    client = GatewayPeer(port, ca, destination, timeout, release_handshake=release_handshake)
     try:
         yield client
     finally:

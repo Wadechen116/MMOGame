@@ -1,5 +1,7 @@
 #include "GameWindow.h"
 #include "AppFonts.h"
+#include <PartyRules.h>
+#include <ClientReleaseRules.h>
 
 #include <QApplication>
 #include <QCommandLineParser>
@@ -14,6 +16,11 @@
 
 int main(int argc,char** argv)
 {
+    for (int index=1;index<argc;++index) if (QByteArray(argv[index])=="--build-info") {
+        std::printf("{\"releaseProtocolVersion\":%u,\"clientBuild\":%u}\n",
+            unsigned(ClientReleaseRules::kReleaseProtocolVersion),unsigned(ClientReleaseRules::kClientBuildId));
+        return 0;
+    }
     bool smoke = false;
     for (int index = 1; index < argc; ++index) if (QByteArray(argv[index]) == "--smoke") smoke = true;
     if (smoke && qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) qputenv("QT_QPA_PLATFORM","offscreen");
@@ -35,7 +42,7 @@ int main(int argc,char** argv)
         {QStringLiteral("register"),QStringLiteral("Create the account before signing in")},
         {QStringLiteral("connect"),QStringLiteral("Connect using the supplied fields")},
         {QStringLiteral("adaptive-interpolation"),QStringLiteral("Use experimental bounded snapshot timing for remote entities")},
-        {QStringLiteral("party-version"),QStringLiteral("Party protocol version (1 or 2)"),QStringLiteral("version"),QStringLiteral("2")},
+        {QStringLiteral("party-version"),QStringLiteral("Party protocol version (1, 2 or 3; 3 requires server loot support)"),QStringLiteral("version"),QStringLiteral("2")},
         {QStringLiteral("smoke"),QStringLiteral("Run an offscreen real-server connection/chat check, then exit")},
         {QStringLiteral("require-motion"),QStringLiteral("Require a real Motion v1 snapshot and movement acknowledgement during smoke")},
         {QStringLiteral("require-party-vitals"),QStringLiteral("Require a solo party and authoritative HP state during smoke")},
@@ -54,9 +61,9 @@ int main(int argc,char** argv)
     request.adaptiveInterpolation = parser.isSet(QStringLiteral("adaptive-interpolation"));
     bool partyVersionOk = false;
     const auto partyVersion = parser.value(QStringLiteral("party-version")).toUInt(&partyVersionOk);
-    if (!partyVersionOk || (partyVersion != 1 && partyVersion != 2)) return 2;
+    if (!partyVersionOk || partyVersion > UINT16_MAX || !PartyRules::SupportedVersion(uint16_t(partyVersion))) return 2;
     request.partyVersion = uint16_t(partyVersion);
-    if (parser.isSet(QStringLiteral("require-party-vitals")) && partyVersion != 2) return 2;
+    if (parser.isSet(QStringLiteral("require-party-vitals")) && !PartyRules::SupportsVitals(uint16_t(partyVersion))) return 2;
     request.transport.tls = parser.isSet(QStringLiteral("tls"));
     request.transport.caFile = parser.value(QStringLiteral("tls-ca"));
     request.transport.peerName = parser.value(QStringLiteral("tls-peer-name"));
@@ -139,7 +146,7 @@ int main(int argc,char** argv)
             auto& session = window.session();
             if (!session.inGame || !session.mapId || session.local.hp <= 0 || !session.heartbeatAcks) return;
             if (parser.isSet(QStringLiteral("require-party-vitals"))) {
-                if (session.partyVersion != 2 || !session.partyVitalsReady) return;
+                if (!PartyRules::SupportsVitals(session.partyVersion) || !session.partyVitalsReady) return;
                 if (!session.party.id) {
                     if (!*partyRequested) { *partyRequested = true; if (!session.createParty()) { report(false); return; } }
                     return;
