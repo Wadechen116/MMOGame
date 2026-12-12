@@ -61,6 +61,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         return relay, reader, writer
 
     async def test_full_duplex_bytes_and_half_close(self):
+        self.assertTrue(asyncio.get_running_loop().get_debug())
         payload = bytes(range(256)) * 4096
         greeting = b'upstream-first\x00\xff'
 
@@ -76,11 +77,22 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         relay, reader, writer = await self.connect(
             port, buffer_bytes=16384, chunk_bytes=4096)
         self.assertEqual(await asyncio.wait_for(reader.readexactly(len(greeting)), 2), greeting)
-        writer.write(payload)
-        await writer.drain()
-        writer.write_eof()
-        self.assertEqual(await asyncio.wait_for(reader.read(), 5), payload[::-1])
-        await relay.close()
+
+        async def transfer():
+            writer.write(payload)
+            await writer.drain()
+            writer.write_eof()
+            response = await reader.read()
+            await relay.close()
+            return response
+
+        # Integrity budget, not a relay latency SLA: 1 MiB in each direction
+        # passes through at least 512 4-KiB chunks and four queued chunks per
+        # direction. Asyncio debug captures source/traceback context on those
+        # scheduling paths; drvfs plus concurrent builds can exceed five seconds.
+        # One 15-second budget includes drain, half-close, EOF read and cleanup;
+        # the CTest suite's 30-second limit remains the outer bound.
+        self.assertEqual(await asyncio.wait_for(transfer(), 15), payload[::-1])
         self.assertFalse(relay.connections)
         self.assertEqual(relay.errors, 0)
 
