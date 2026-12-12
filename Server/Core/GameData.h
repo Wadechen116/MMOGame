@@ -77,14 +77,18 @@ inline uint64_t LegacyRequiredExp(uint32_t level)
     if (!t || *t > kV15ExpCap) ExpNarrowFailure(t ? *t : 0, "LegacyRequiredExp");
     return *t;
 }
-// Historical GainExp addition, preserved exactly: uint32 `exp += amount` (modulo 2^32, well-defined unsigned wrap).
-// Type-only preparation: changing the wrap (e.g. to the store's cap) is a separate, reviewable bugfix, not done here.
-// Inputs outside the v15 uint32 domain are refused loudly (never capped): current/amount must be <= kV15ExpCap.
-inline uint64_t V15LegacyAdd(uint64_t current, uint64_t amount)
+// Kill-reward addition, identical to the world store's committed sum (exp-store-memory-fix): CommitKill writes
+// characters.exp = min(cap, cur + reward) (WorldStoreCommon.h CheckedCappedRewardSum, bound-before-add), and
+// OnKillReply applies the reward in memory only when the in-memory row is the one the store summed
+// (DecideGrantApply: same session/epoch, dataVersion == expectedBefore). So this must be the SAME capped sum,
+// never the historical uint32 wrap (which made memory, and then the save, disagree with the committed row:
+// L1, exp UINT32_MAX-5, +10 gave exp 4 in memory while the DB held UINT32_MAX).
+// Inputs outside the v15 domain are refused loudly (never capped), like the store refuses out-of-profile rows.
+inline uint64_t V15CappedRewardSum(uint64_t current, uint64_t amount)
 {
-    if (current > kV15ExpCap) ExpNarrowFailure(current, "V15LegacyAdd.current");
-    if (amount > kV15ExpCap) ExpNarrowFailure(amount, "V15LegacyAdd.amount");
-    return (uint64_t)(uint32_t)((uint32_t)current + (uint32_t)amount);
+    if (current > kV15ExpCap) ExpNarrowFailure(current, "V15CappedRewardSum.current");
+    if (amount > kV15ExpCap) ExpNarrowFailure(amount, "V15CappedRewardSum.amount");
+    return amount > kV15ExpCap - current ? kV15ExpCap : current + amount;
 }
 } // namespace mmo::exp64
 
@@ -219,7 +223,8 @@ struct PlayerEntity
 
     void GainExp(uint64_t amount)
     {
-        exp = mmo::exp64::V15LegacyAdd(exp, amount);  // exact historical uint32 semantics
+        // The store's committed sum (no wrap); the legacy level-up loop below is unchanged.
+        exp = mmo::exp64::V15CappedRewardSum(exp, amount);
         while (exp >= GetRequiredExp() && level < MAX_LEVEL)
         {
             exp -= GetRequiredExp();

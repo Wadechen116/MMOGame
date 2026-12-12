@@ -2,7 +2,8 @@
 // EXP64 preparation equivalence cases (owner: Claude). Included by gameserver_combat_tests.cpp, which supplies
 // CHECK, GameData.h (via GameServer.h) and VitalsCore. Proves the uint64 server types behave exactly like the
 // historical uint32 code wherever the historical code was defined, and documents the two places where it was not
-// (double->uint32 UB above level 44 -> legacy reference cap). The uint32 wrap of GainExp is kept bit-exact.
+// (double->uint32 UB above level 44 -> legacy reference cap). Reward overflow: GainExp now adds exactly like the
+// world store's committed sum (min(cap, cur + reward), exp-store-memory-fix) instead of the old uint32 wrap.
 #include "../../Server/Persistence/WorldStoreCommon.h"
 
 #include <algorithm>
@@ -66,18 +67,24 @@ template <typename Check> inline void RunCurveAndGain(Check&& CHECKF)
     { PlayerEntity p; p.level = 99; p.exp = kCap - 1; p.GainExp(0); CHECKF(p.level == 99 && p.exp == kCap - 1); }
     { PlayerEntity p; p.level = 99; p.exp = kCap - 1; p.GainExp(1); CHECKF(p.level == 100 && p.exp == 0); }
     { PlayerEntity p; p.level = 100; p.exp = kCap - 1; p.GainExp(1); CHECKF(p.level == 100 && p.exp == kCap); }  // MAX_LEVEL: no level-up
-    // Reward overflow: the historical uint32 wrap is preserved exactly (old == new), not capped.
-    { PlayerEntity p; p.level = 100; p.exp = kCap; p.GainExp(1); CHECKF(p.level == 100 && p.exp == 0); }
-    { PlayerEntity p; p.level = 99; p.exp = kCap - 1; p.GainExp(2); CHECKF(p.level == 99 && p.exp == 0); }
+    // Reward overflow (exp-store-memory-fix): the sum is the store's capped sum, never the old uint32 wrap.
+    { PlayerEntity p; p.level = 100; p.exp = kCap; p.GainExp(1); CHECKF(p.level == 100 && p.exp == kCap); }  // old: 0
+    { PlayerEntity p; p.level = 99; p.exp = kCap - 1; p.GainExp(2); CHECKF(p.level == 100 && p.exp == 0); }   // old: L99/0
     for (uint32_t cur : { (uint32_t)kCap - 5, (uint32_t)kCap - 1, (uint32_t)kCap })
-        for (uint32_t a : { 1u, 5u, 6u, 10u, 80u, (uint32_t)kCap }) {
-            OldPlayer o{ 1, cur }; OldGainExp(o, a);
-            if (o.level > 44) continue;
+        for (uint32_t a : { 0u, 1u, 5u, 6u, 10u, 80u, (uint32_t)kCap }) {
+            // Model: store sum, then the unchanged legacy loop (old loop on the capped value when it stays <= 44).
+            const uint64_t sum = (std::min)(kCap, (uint64_t)cur + a);
             PlayerEntity p; p.level = 1; p.exp = cur; p.GainExp(a);
-            CHECKF(p.level == o.level && p.exp == (uint64_t)o.exp);
+            PlayerEntity q; q.level = 1; q.exp = sum; q.GainExp(0);
+            CHECKF(p.level == q.level && p.exp == q.exp);
+            if ((uint64_t)cur + a <= kCap) {  // no overflow: identical to the historical code
+                OldPlayer o{ 1, cur }; OldGainExp(o, a);
+                if (o.level <= 44) CHECKF(p.level == o.level && p.exp == (uint64_t)o.exp);
+            }
         }
-    { OldPlayer o{ 1, (uint32_t)kCap - 5 }; OldGainExp(o, 10); CHECKF(o.level == 1 && o.exp == 4); }  // Codex example
-    // Amounts outside the v15 uint32 domain are refused loudly by V15LegacyAdd (abort), never capped: not executed here.
+    { OldPlayer o{ 1, (uint32_t)kCap - 5 }; OldGainExp(o, 10); CHECKF(o.level == 1 && o.exp == 4); }  // Codex example, old
+    { PlayerEntity p; p.level = 1; p.exp = kCap - 5; p.GainExp(10); CHECKF(p.level == 42 && p.exp == 977767818ull); }  // new
+    // Amounts outside the v15 uint32 domain are refused loudly by V15CappedRewardSum (abort), never capped: not executed here.
 
     // Checked narrowing is the identity on the whole v15 domain edge.
     for (uint64_t v : { (uint64_t)0, (uint64_t)1, kCap - 1, kCap }) {
@@ -85,8 +92,14 @@ template <typename Check> inline void RunCurveAndGain(Check&& CHECKF)
         CHECKF((uint64_t)X::CheckedV15ExpToI64(v, "test") == v);
         CHECKF(X::CheckedV15ExpFromI64((int64_t)v, "test") == v);
     }
-    CHECKF(X::V15LegacyAdd(kCap - 1, 1) == kCap && X::V15LegacyAdd(kCap, 0) == kCap && X::V15LegacyAdd(0, kCap) == kCap);
-    CHECKF(X::V15LegacyAdd(kCap, 1) == 0 && X::V15LegacyAdd(kCap, kCap) == kCap - 1);
+    CHECKF(X::V15CappedRewardSum(kCap - 1, 1) == kCap && X::V15CappedRewardSum(kCap, 0) == kCap && X::V15CappedRewardSum(0, kCap) == kCap);
+    CHECKF(X::V15CappedRewardSum(kCap, 1) == kCap && X::V15CappedRewardSum(kCap, kCap) == kCap && X::V15CappedRewardSum(0, 0) == 0);
+    // Same function as the store's CheckedCappedRewardSum on the whole v15 domain edge.
+    for (uint64_t c : { (uint64_t)0, (uint64_t)1, kCap / 2, kCap - 10, kCap - 1, kCap })
+        for (uint64_t a : { (uint64_t)0, (uint64_t)1, (uint64_t)10, kCap / 2, kCap - 1, kCap }) {
+            int64_t out = -1;
+            CHECKF(mmo::store::detail::CheckedCappedRewardSum((int64_t)c, (int64_t)a, out) && (uint64_t)out == X::V15CappedRewardSum(c, a));
+        }
 }
 
 // Death penalty: old uint32 path vs new uint64 path through the real VitalsCore::TryRespawn.

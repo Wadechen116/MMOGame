@@ -4001,7 +4001,7 @@ private:
                     rep.kill.characterDataVersion, sid))
             {
                 const uint16_t previousLevel = p->level;
-                p->GainExp(killExp);  // writes hp/mp on a level-up; the vitals decide below
+                p->GainExp(killExp);  // = the store's capped sum (memVersion == expectedBefore) + legacy level-ups; writes hp/mp
                 if (p->level > previousLevel) LevelUpVitals(sid, *p);
                 else MirrorVitals(*p);
                 p->gold = (uint32_t)(std::min)((uint64_t)UINT32_MAX, (uint64_t)p->gold + (uint64_t)k.gold);
