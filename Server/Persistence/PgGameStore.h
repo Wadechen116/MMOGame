@@ -77,6 +77,10 @@ public:
                                                          const persist::TransferAttempt& clientAttempt,
                                                          const persist::CharacterFence& f) override;
     persist::Result<size_t> PurgeTransferTickets(size_t limit) override;
+    // GM extension (GameStore.h): explicit provisioning only (never ApplyPgSchema).
+    persist::Result<int> LoadGmLevel(persist::AccountId account) override;
+    persist::Result<persist::Unit> ProvisionGmExtension() override;
+    persist::Result<persist::Unit> SetGmLevel(persist::AccountId account, int level) override;
     persist::OpApplied LastOpApplied() const override { return lastOp_; }
     bool ArmNextOp(const persist::CharacterOp& op) override { armed_ = op; return true; }
 

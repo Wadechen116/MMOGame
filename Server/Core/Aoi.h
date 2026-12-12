@@ -93,8 +93,19 @@ public:
     const std::vector<EntityKey>* ViewOf(EntityKey observer) const;
     size_t ObserverCount() const { return views_.size(); }
 
+    // Optional visibility filter (GM /hide). While active, a rebuilt view keeps a neighbour k only if
+    // visible(observer, k). Inactive (the default): no call is made and views are exactly as without a filter.
+    // Changing the filter's answers requires InvalidateViews() so every view is rebuilt at the next Tick (the
+    // unchanged-neighbourhood fast path would otherwise keep a stale membership).
+    void SetVisibilityFilter(std::function<bool(EntityKey observer, EntityKey subject)> visible) { visible_ = std::move(visible); }
+    void SetVisibilityFilterActive(bool on) { filterActive_ = on && static_cast<bool>(visible_); }
+    bool VisibilityFilterActive() const { return filterActive_; }
+    void InvalidateViews() { for (auto& kv : views_) kv.second.seen = 0; }
+
 private:
     int radius_;
+    std::function<bool(EntityKey, EntityKey)> visible_;
+    bool filterActive_ = false;
     struct View { std::vector<EntityKey> keys; uint64_t seen = 0; };  // keys sorted; seen = grid version of last rebuild
     std::unordered_map<EntityKey, View> views_;
     uint64_t lastGridVersion_ = 0;

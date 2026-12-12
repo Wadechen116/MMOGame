@@ -347,3 +347,71 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   endif()
   add_test(NAME party_authority_v15_model_tests COMMAND party_authority_v15_model_tests)
 endif()
+
+# GM extension operator CLI (tools/gmctl.cpp): provision / grant / revoke / show on the --db store. Run offline only.
+add_executable(gmctl ${MMO_ROOT}/tools/gmctl.cpp)
+target_compile_features(gmctl PRIVATE cxx_std_17)
+target_link_libraries(gmctl PRIVATE mmo_store_factory mmo_persistence mmo_sqlite)
+if(TARGET mmo_pg)  # read-only `show` talks to libpq directly (MMO_HAVE_POSTGRES is not visible in this scope)
+  target_link_libraries(gmctl PRIVATE mmo_pg)
+  target_compile_definitions(gmctl PRIVATE MMO_HAVE_POSTGRES=1)
+endif()
+if(MSVC)
+  target_compile_options(gmctl PRIVATE /W4 /WX /utf-8)
+else()
+  target_compile_options(gmctl PRIVATE -Wall -Wextra -Werror)
+endif()
+
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  # GM chat commands in GameServer (permission, switch, audit, every command, /hide observer paths) + gm_accounts
+  # on SQLite, same in-process fake-transport harness as the gameserver_* suites.
+  add_executable(gm_commands_tests ${MMO_ROOT}/tests/persistence/gm_commands_tests.cpp)
+  target_include_directories(gm_commands_tests PRIVATE ${MMO_ROOT}/Shared)
+  target_compile_definitions(gm_commands_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_link_libraries(gm_commands_tests PRIVATE mmo_core mmo_sqlite)
+  if(MSVC)
+    target_compile_options(gm_commands_tests PRIVATE /utf-8 /bigobj)
+  endif()
+  add_test(NAME gm_commands_tests COMMAND gm_commands_tests ${CMAKE_CURRENT_BINARY_DIR})
+  set_tests_properties(gm_commands_tests PROPERTIES TIMEOUT 180)
+  # Initialize fails after persistence opened: DB closed + worker joined BEFORE the shared deployment lock is released;
+  # contenders: an in-process lock object and a separate gmctl provision process.
+  add_test(NAME gm_abort_startup_lock_order COMMAND gm_commands_tests ${CMAKE_CURRENT_BINARY_DIR} abort-startup
+           $<TARGET_FILE:gmctl>)
+  set_tests_properties(gm_abort_startup_lock_order PROPERTIES TIMEOUT 60)
+  # gmctl end to end on a SQLite file (exit codes, --offline gate, provision idempotence, grant / revoke).
+  add_test(NAME gmctl_cli_tests COMMAND ${CMAKE_COMMAND} -DGMCTL=$<TARGET_FILE:gmctl>
+           -DWORK=${CMAKE_CURRENT_BINARY_DIR}/gmctl_cli_work -P ${CMAKE_CURRENT_LIST_DIR}/gmctl_cli_tests.cmake)
+endif()
+
+# GM commands over loopback TCP: real MMOGameServer process (--gm-commands) + gmctl + a scripted chat client.
+if(BUILD_TESTING AND MMO_BUILD_SERVER)
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    set(_gm_locker)
+    if(TARGET deploy_lock_tests)  # EX holder process for the "show while EX is held" case
+      set(_gm_locker --locker $<TARGET_FILE:deploy_lock_tests>)
+    endif()
+    add_test(NAME tcp_gm_commands
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/gm_e2e_smoke.py --spawn $<TARGET_FILE:MMOGameServer>
+              --gmctl $<TARGET_FILE:gmctl> --work ${CMAKE_CURRENT_BINARY_DIR} --timeout 15 ${_gm_locker})
+    set_tests_properties(tcp_gm_commands PROPERTIES TIMEOUT 120 LABELS "gameplay;process;sqlite;gm")
+  endif()
+endif()
+
+# --bind for the player listener: real acceptor local_endpoint + a loopback connection (mmo_asio is defined later by
+# the root, so the target is added at the end of the root directory, only when mmo_asio exists).
+if(BUILD_TESTING AND NOT PROJECT_IS_TOP_LEVEL)
+  function(mmo_core_register_net_bind_test)
+    if(TARGET mmo_asio)
+      add_executable(net_bind_tests ${CMAKE_SOURCE_DIR}/Server/Core/net_bind_tests.cpp)
+      target_compile_features(net_bind_tests PRIVATE cxx_std_17)
+      target_include_directories(net_bind_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/third_party/asio/include)
+      target_compile_definitions(net_bind_tests PRIVATE ASIO_STANDALONE)
+      target_link_libraries(net_bind_tests PRIVATE mmo_asio Threads::Threads)
+      add_test(NAME net_bind_tests COMMAND net_bind_tests)
+      set_tests_properties(net_bind_tests PROPERTIES TIMEOUT 60 LABELS "net")
+    endif()
+  endfunction()
+  cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL mmo_core_register_net_bind_test)
+endif()

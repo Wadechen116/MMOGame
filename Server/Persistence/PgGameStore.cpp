@@ -1196,4 +1196,80 @@ PResult<size_t> PgGameStore::PurgeTransferTickets(size_t limit)
     return n;
 }
 
+
+// ---- GM extension (GameStore.h). Explicit provisioning only; Open / ApplyPgSchema never create these tables. ----
+namespace {
+// 1 = present at kGmExtensionVersion, 0 = absent, -1 = partial / other version, -2 = read error.
+int PgGmExtensionState(pg::Conn& c)
+{
+    auto t = c.Exec("SELECT (to_regclass('gm_extension') IS NOT NULL)::int + (to_regclass('gm_accounts') IS NOT NULL)::int");
+    if (!t.Ok() || t.Rows() != 1) return -2;
+    const int64_t n = t.I(0, 0);
+    if (n == 0) return 0;
+    if (n != 2) return -1;
+    auto v = c.Exec("SELECT version FROM gm_extension WHERE id = 1");
+    if (!v.Ok()) return -2;
+    if (v.Rows() != 1) return -1;
+    return v.I(0, 0) == persist::kGmExtensionVersion ? 1 : -1;
+}
+}  // namespace
+
+PResult<int> PgGameStore::LoadGmLevel(AccountId account)
+{
+    if (account <= 0) return 0;
+    if (!conn_->Healthy()) conn_->Reset();
+    pg::Tx t(*conn_, pg::Iso::RepeatableReadReadOnly);  // guarded read scope (C3b)
+    if (!t.begun()) return TxFail(*conn_);
+    const int st = PgGmExtensionState(*conn_);
+    if (st == -2) return Error::Io;
+    if (st != 1) return t.Commit() ? PResult<int>(0) : PResult<int>(Error::Io);
+    auto s = conn_->Exec("SELECT gm_level FROM gm_accounts WHERE account_id = $1", {Param::I(account)});
+    if (!s.Ok() || s.Rows() > 1 || !t.Commit()) return Error::Io;
+    if (s.Rows() == 0) return 0;
+    const int64_t level = s.I(0, 0);
+    return (level >= 1 && level <= persist::kMaxGmLevel) ? int(level) : 0;
+}
+
+PResult<Unit> PgGameStore::ProvisionGmExtension()
+{
+    if (!conn_->Healthy()) conn_->Reset();
+    pg::Tx tx(*conn_);
+    if (!tx.begun()) return TxFail(*conn_);
+    // Serializes concurrent provisioning runs (transaction-scoped advisory lock).
+    if (!conn_->Exec("SELECT pg_advisory_xact_lock(7213001)").Ok()) return Error::Io;
+    const int st = PgGmExtensionState(*conn_);
+    if (st == 1) return Unit{};
+    if (st != 0) return st == -1 ? Error::InvalidInput : Error::Io;
+    const std::string ddl =
+        "CREATE TABLE gm_extension (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);"
+        "CREATE TABLE gm_accounts ("
+        "  account_id BIGINT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,"
+        "  gm_level INTEGER NOT NULL CHECK (gm_level BETWEEN 1 AND " + std::to_string(persist::kMaxGmLevel) + "));"
+        "INSERT INTO gm_extension (id, version) VALUES (1, " + std::to_string(persist::kGmExtensionVersion) + ");";
+    if (!conn_->Run(ddl)) return Error::Io;
+    if (!tx.Commit()) return Error::Io;
+    return Unit{};
+}
+
+PResult<Unit> PgGameStore::SetGmLevel(AccountId account, int level)
+{
+    if (account <= 0 || level < 0 || level > persist::kMaxGmLevel) return Error::InvalidInput;
+    if (!conn_->Healthy()) conn_->Reset();
+    pg::Tx tx(*conn_);
+    if (!tx.begun()) return TxFail(*conn_);
+    const int st = PgGmExtensionState(*conn_);
+    if (st != 1) return st == 0 ? Error::NotFound : st == -1 ? Error::InvalidInput : Error::Io;
+    auto a = conn_->Exec("SELECT 1 FROM accounts WHERE id = $1", {Param::I(account)});
+    if (!a.Ok()) return Error::Io;
+    if (a.Rows() == 0) return Error::ForeignKey;
+    auto w = level == 0
+        ? conn_->Exec("DELETE FROM gm_accounts WHERE account_id = $1", {Param::I(account)})
+        : conn_->Exec("INSERT INTO gm_accounts (account_id, gm_level) VALUES ($1, $2) "
+                      "ON CONFLICT (account_id) DO UPDATE SET gm_level = EXCLUDED.gm_level",
+                      {Param::I(account), Param::I(level)});
+    if (!w.Ok()) return Error::Io;
+    if (!tx.Commit()) return Error::Io;
+    return Unit{};
+}
+
 } // namespace mmo::store

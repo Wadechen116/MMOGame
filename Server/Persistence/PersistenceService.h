@@ -100,6 +100,10 @@ struct Reply {
     std::array<uint8_t, kTransferSecretBytes> transferSecret{};
     int64_t transferResultVersion = 0;
     bool transferAlreadyClaimed = false;
+    // Login / ClaimTransferTicket (Ok): GM level of rep.account (the authenticated permanent account id) from the
+    // gm_accounts extension (IGameStore::LoadGmLevel), read right after authentication. Fail-closed: absent
+    // extension / read error -> 0.
+    int gmLevel = 0;
 };
 
 class PersistenceService {

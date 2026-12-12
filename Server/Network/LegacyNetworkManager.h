@@ -12,6 +12,7 @@
 #include <PacketValidation.h>
 #include <Constants.h>
 #include "IngressSecurity.h"
+#include <string>
 #include <thread>
 #include <system_error>
 #include <exception>
@@ -162,7 +163,8 @@ public:
 
     // Initialize/Shutdown belong to the owning game thread. acceptThread only
     // publishes new sessions; it never manages Winsock lifetime or game state.
-    bool Initialize(uint16_t port)
+    // bindAddress: empty = INADDR_ANY (unchanged default); otherwise numeric IPv4 only, checked before the socket is created.
+    bool Initialize(uint16_t port, const std::string& bindAddress = std::string())
     {
         if (winsockInitialized || listenSocket != INVALID_SOCKET || acceptThread.joinable())
             return false;  // A duplicate initialization must not tear down the live server.
@@ -172,6 +174,10 @@ public:
             return false;
         winsockInitialized = true;
         const auto fail = [this]() { Shutdown(); return false; };
+        IN_ADDR bindIn{};
+        bindIn.s_addr = INADDR_ANY;
+        if (!bindAddress.empty() && InetPtonA(AF_INET, bindAddress.c_str(), &bindIn) != 1)
+            return fail();
 
         listenSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (listenSocket == INVALID_SOCKET)
@@ -187,7 +193,7 @@ public:
         sockaddr_in addr;
         ZeroMemory(&addr, sizeof(addr));
         addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = INADDR_ANY;
+        addr.sin_addr = bindIn;
         addr.sin_port = htons(port);
 
         if (bind(listenSocket, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR)

@@ -621,7 +621,11 @@ Reply PersistenceService::Process(IGameStore& db, Request& r)
     case Reply::Kind::Login: {
         auto res = db.VerifyLogin(r.a, r.b);
         rep.error = res.error();
-        if (res) rep.account = res.value();
+        if (res) {
+            rep.account = res.value();
+            auto gm = db.LoadGmLevel(rep.account);  // fail-closed: any error -> not a GM
+            rep.gmLevel = gm ? gm.value() : 0;
+        }
         break;
     }
     case Reply::Kind::SelectOrCreate: {
@@ -959,6 +963,10 @@ Reply PersistenceService::Process(IGameStore& db, Request& r)
         rep.account = c.account;
         rep.leaseEpoch = c.lease.epoch;
         rep.transferAlreadyClaimed = c.alreadyClaimed;
+        {
+            auto gm = db.LoadGmLevel(c.account);  // fail-closed: any error -> not a GM
+            rep.gmLevel = gm ? gm.value() : 0;
+        }
         auto loaded = db.LoadCharacter(c.characterId);
         rep.error = loaded.error();
         if (!loaded) {
