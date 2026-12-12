@@ -2,7 +2,7 @@
 // EXP64 preparation equivalence cases (owner: Claude). Included by gameserver_combat_tests.cpp, which supplies
 // CHECK, GameData.h (via GameServer.h) and VitalsCore. Proves the uint64 server types behave exactly like the
 // historical uint32 code wherever the historical code was defined, and documents the two places where it was not
-// (double->uint32 UB above level 44; uint32 wrap in GainExp), which now follow the v15 cap the DB already applies.
+// (double->uint32 UB above level 44 -> legacy reference cap). The uint32 wrap of GainExp is kept bit-exact.
 #include "../../Server/Persistence/WorldStoreCommon.h"
 
 #include <algorithm>
@@ -62,21 +62,22 @@ template <typename Check> inline void RunCurveAndGain(Check&& CHECKF)
     }
     CHECKF(compared > 50000);
 
-    // Boundaries UINT32_MAX-1 / UINT32_MAX at level 99 and 100 (threshold == cap there).
+    // Boundaries UINT32_MAX-1 / UINT32_MAX at level 99 and 100 (threshold == cap there; old code was UB at 45+).
     { PlayerEntity p; p.level = 99; p.exp = kCap - 1; p.GainExp(0); CHECKF(p.level == 99 && p.exp == kCap - 1); }
     { PlayerEntity p; p.level = 99; p.exp = kCap - 1; p.GainExp(1); CHECKF(p.level == 100 && p.exp == 0); }
-    { PlayerEntity p; p.level = 99; p.exp = kCap - 1; p.GainExp(2); CHECKF(p.level == 100 && p.exp == 0); }  // capped first, like the DB
     { PlayerEntity p; p.level = 100; p.exp = kCap - 1; p.GainExp(1); CHECKF(p.level == 100 && p.exp == kCap); }  // MAX_LEVEL: no level-up
-    { PlayerEntity p; p.level = 100; p.exp = kCap; p.GainExp(1); CHECKF(p.level == 100 && p.exp == kCap); }      // old: wrapped to 0
-    // Reward overflow attempts never wrap and never leave the v15 domain.
-    for (uint64_t a : { kCap, kCap + 1, (uint64_t)INT64_MAX, UINT64_MAX }) {
-        PlayerEntity p; p.level = 100; p.exp = kCap - 5; p.GainExp(a);
-        CHECKF(p.level == 100 && p.exp == kCap);
-        PlayerEntity q; q.level = 1; q.exp = 0; q.GainExp(a);
-        CHECKF(q.level <= MAX_LEVEL && q.exp <= kCap);
-    }
-    // A huge reward from level 1 is capped to the v15 domain before normalizing (cap < sum of T1..T44).
-    { PlayerEntity p; p.level = 1; p.exp = 0; p.GainExp(UINT64_MAX); CHECKF(p.level < 45 && p.exp < p.GetRequiredExp()); }
+    // Reward overflow: the historical uint32 wrap is preserved exactly (old == new), not capped.
+    { PlayerEntity p; p.level = 100; p.exp = kCap; p.GainExp(1); CHECKF(p.level == 100 && p.exp == 0); }
+    { PlayerEntity p; p.level = 99; p.exp = kCap - 1; p.GainExp(2); CHECKF(p.level == 99 && p.exp == 0); }
+    for (uint32_t cur : { (uint32_t)kCap - 5, (uint32_t)kCap - 1, (uint32_t)kCap })
+        for (uint32_t a : { 1u, 5u, 6u, 10u, 80u, (uint32_t)kCap }) {
+            OldPlayer o{ 1, cur }; OldGainExp(o, a);
+            if (o.level > 44) continue;
+            PlayerEntity p; p.level = 1; p.exp = cur; p.GainExp(a);
+            CHECKF(p.level == o.level && p.exp == (uint64_t)o.exp);
+        }
+    { OldPlayer o{ 1, (uint32_t)kCap - 5 }; OldGainExp(o, 10); CHECKF(o.level == 1 && o.exp == 4); }  // Codex example
+    // Amounts outside the v15 uint32 domain are refused loudly by V15LegacyAdd (abort), never capped: not executed here.
 
     // Checked narrowing is the identity on the whole v15 domain edge.
     for (uint64_t v : { (uint64_t)0, (uint64_t)1, kCap - 1, kCap }) {
@@ -84,8 +85,8 @@ template <typename Check> inline void RunCurveAndGain(Check&& CHECKF)
         CHECKF((uint64_t)X::CheckedV15ExpToI64(v, "test") == v);
         CHECKF(X::CheckedV15ExpFromI64((int64_t)v, "test") == v);
     }
-    CHECKF(X::V15BoundedAdd(kCap - 1, 1) == kCap && X::V15BoundedAdd(kCap, 0) == kCap && X::V15BoundedAdd(0, kCap) == kCap);
-    CHECKF(X::V15BoundedAdd(kCap - 1, UINT64_MAX) == kCap);
+    CHECKF(X::V15LegacyAdd(kCap - 1, 1) == kCap && X::V15LegacyAdd(kCap, 0) == kCap && X::V15LegacyAdd(0, kCap) == kCap);
+    CHECKF(X::V15LegacyAdd(kCap, 1) == 0 && X::V15LegacyAdd(kCap, kCap) == kCap - 1);
 }
 
 // Death penalty: old uint32 path vs new uint64 path through the real VitalsCore::TryRespawn.

@@ -77,12 +77,14 @@ inline uint64_t LegacyRequiredExp(uint32_t level)
     if (!t || *t > kV15ExpCap) ExpNarrowFailure(t ? *t : 0, "LegacyRequiredExp");
     return *t;
 }
-// Bound-before-add in the v15 domain: the same cap CommitKill applies in the DB (WorldStoreCommon kMaxCharValue),
-// so memory and store agree. The historical uint32 `exp += amount` could wrap; this never does.
-inline uint64_t V15BoundedAdd(uint64_t current, uint64_t amount)
+// Historical GainExp addition, preserved exactly: uint32 `exp += amount` (modulo 2^32, well-defined unsigned wrap).
+// Type-only preparation: changing the wrap (e.g. to the store's cap) is a separate, reviewable bugfix, not done here.
+// Inputs outside the v15 uint32 domain are refused loudly (never capped): current/amount must be <= kV15ExpCap.
+inline uint64_t V15LegacyAdd(uint64_t current, uint64_t amount)
 {
-    if (current > kV15ExpCap) ExpNarrowFailure(current, "V15BoundedAdd");
-    return amount > kV15ExpCap - current ? kV15ExpCap : current + amount;
+    if (current > kV15ExpCap) ExpNarrowFailure(current, "V15LegacyAdd.current");
+    if (amount > kV15ExpCap) ExpNarrowFailure(amount, "V15LegacyAdd.amount");
+    return (uint64_t)(uint32_t)((uint32_t)current + (uint32_t)amount);
 }
 } // namespace mmo::exp64
 
@@ -217,7 +219,7 @@ struct PlayerEntity
 
     void GainExp(uint64_t amount)
     {
-        exp = mmo::exp64::V15BoundedAdd(exp, amount);
+        exp = mmo::exp64::V15LegacyAdd(exp, amount);  // exact historical uint32 semantics
         while (exp >= GetRequiredExp() && level < MAX_LEVEL)
         {
             exp -= GetRequiredExp();

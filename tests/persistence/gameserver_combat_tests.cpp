@@ -1002,7 +1002,7 @@ static void RunExp64Prep()
     static_assert(sizeof(S2C_ExpUpdate::currentExp) == 4 && sizeof(S2C_ExpUpdate::requiredExp) == 4, "Build1 wire");
     static_assert(sizeof(S2C_MonsterDie::expReward) == 4 && sizeof(LeaderboardEntry::exp) == 4, "Build1 wire");
 
-    // End to end: a real kill at the cap (level 100, exp UINT32_MAX-1). The committed MonsterDie carries the
+    // End to end: a real kill reaching the cap exactly (level 100, exp UINT32_MAX-reward). The committed MonsterDie carries the
     // monster's reward, the ExpUpdate carries UINT32_MAX / UINT32_MAX, no wrap.
     const uint32_t s = Join("exp64", "ExpCap");
     PlayerEntity* p = Player(s);
@@ -1017,9 +1017,9 @@ static void RunExp64Prep()
     if (!t) return;
     p->level = 100;
     p->RecalculateStats();
-    p->exp = 0xffffffffull - 1;
     const uint64_t reward = t->expReward;
     CHECK(reward >= 1);
+    p->exp = 0xffffffffull - reward;  // lands exactly on UINT32_MAX (no wrap involved)
     P::Place(s, t->x, t->y);
     P::FlushWorld();
     const size_t mk = g_net.Mark();
