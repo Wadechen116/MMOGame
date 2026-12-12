@@ -214,6 +214,16 @@ bad addresses refused) and `tcp_gm_commands` (runs the GM server with `--bind 12
 - `tcp_gm_commands` runs end to end over loopback TCP: real server process, gmctl offline grant, `/money 1000`
   typed in chat, nothing relayed, gold persisted, audit present.
 
+- **Network file systems (WSL /mnt/c is 9p/drvfs):** the deployment lock refuses them by design
+  ("Unsupported: database on a network or cross-OS file system"); this stays, and there is no test bypass.
+  `gmctl_cli_tests` and `tcp_gm_commands` first probe the lock with one real `gmctl show` on a scratch file in their
+  work dir. Only when that prints the lock's network refusal do the lock-dependent cases print
+  `NOT TESTED: <case> (network filesystem)` (gmctl provision/grant/revoke/show on a real file, the GM server phase,
+  the EX/SHARED holder cases). The non-lock cases still run and must pass: argument errors and the `--offline` gate, a
+  missing file never created, `--bind` refusals, the non-loopback WARNING. The test exits 0 only when those ran, and prints a
+  summary line with the counts. Any other failure still fails. Windows (NTFS) is the authority for the lock cases:
+  there both tests run every case, and nothing is NOT TESTED.
+
 ## Status (2026-12-12, final)
 Rebased onto main e8ac13e and squashed into one commit. WSL Debug ASan/UBSan asio: full ctest -j1 114/114.
 `gm_commands_tests` 275 checks, `net_bind_tests` 19, `gmctl_cli_tests` and `tcp_gm_commands` passed. The Windows

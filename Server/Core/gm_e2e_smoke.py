@@ -5,6 +5,11 @@ Own SQLite file, ephemeral port and child process only. Accounts are registered 
 stopped, gmctl provisions the GM extension and grants level 1 offline, the server is restarted with --gm-commands,
 and a scripted client types "/money 1000" in chat. Checks: the GM gets a System reply, the watcher gets nothing, a
 non-GM is refused, the gold is persisted after logout, and the audit line is in the server log.
+
+Network file systems (WSL /mnt/c 9p/drvfs): the deployment lock refuses them by design. A probe (gmctl show on a scratch
+file in the work dir) detects exactly that refusal; then the lock-dependent cases print
+"NOT TESTED: <case> (network filesystem)" and the non-lock cases (--bind refusals, WARNING) still run and must pass.
+Exit 0 only if those ran. Any other failure still fails. Windows / local file systems: every case runs.
 """
 import argparse
 import hashlib
@@ -32,6 +37,26 @@ def query1(db, sql, args=()):
         return c.execute(sql, args).fetchone()[0]
     finally:
         c.close()
+
+
+NETFS_TEXT = 'deployment lock Unsupported: database on a network'
+NETFS_SERVER_TEXT = 'cannot hold the shared deployment lock (Unsupported): database on a network'
+
+
+def netfs_probe(gmctl, work):
+    """True only when the deploy lock itself reports the network-filesystem Unsupported status for work."""
+    probe = work / 'netfs_probe.db'
+    probe.write_bytes(b'')
+    try:
+        r = subprocess.run([gmctl, 'show', '1', '--db', str(probe)], capture_output=True, text=True)
+        return NETFS_TEXT in r.stdout + r.stderr
+    finally:
+        for f in work.glob('netfs_probe.db*'):
+            f.unlink()
+
+
+def not_tested(case):
+    print('NOT TESTED: %s (network filesystem)' % case, flush=True)
 
 
 def say(client, text):
@@ -62,6 +87,10 @@ def main():
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
     db = work / 'gm.db'
+    netfs = netfs_probe(a.gmctl, work)
+    if netfs:
+        print('network filesystem detected by the deploy lock (%s): lock-dependent cases are NOT TESTED here' % work,
+              flush=True)
     port = free_port()
     log = open(work / 'server.log', 'w+')
     base = ('--kdf-iterations', '1000', '--monsters', '0', '--seed', '3')
@@ -76,10 +105,17 @@ def main():
     finally:
         server.stop()
     account = query1(db, 'SELECT id FROM accounts WHERE username = ?', ('gmadmin',))
+    skipped = False
     for args in (['provision'], ['grant', str(account), '1']):
         r = subprocess.run([a.gmctl, *args, '--db', str(db), '--offline'], capture_output=True, text=True)
+        if netfs and r.returncode == 1 and NETFS_TEXT in r.stderr:
+            skipped = True
+            continue
         check(r.returncode == 0, 'gmctl %s: %s%s' % (args, r.stdout, r.stderr))
-    print('PASS gmctl provision + grant (offline)', flush=True)
+    if skipped:
+        not_tested('gmctl provision + grant (offline)')
+    else:
+        print('PASS gmctl provision + grant (offline)', flush=True)
 
     for addr in ('localhost', '::1', '999.1.1.1'):
         bad = subprocess.run([a.spawn, '--db', str(db), '--port', str(port), '--bind', addr, '--gm-commands'],
@@ -95,6 +131,20 @@ def main():
     out = r.stdout
     check(r.returncode == 2, 'bad fixture start: %r' % (r,))
     check('--gm-commands is ON and the player listener is NOT loopback-only (0.0.0.0)' in out, 'WARNING missing: %r' % out)
+    if netfs and NETFS_SERVER_TEXT in out:
+        # The WARNING is printed before the lock; the server then refuses to start (exit 2) on this file system.
+        print('PASS --gm-commands --bind 0.0.0.0 WARNING (exit 2)', flush=True)
+        for case in ('failed start closes the DB before releasing the lock; gmctl EX right after',
+                     'gmctl write / show refused (Busy) while a real --gm-commands server runs',
+                     'GM /money 1000 over TCP; non-GM refused; gold persisted; audit lines',
+                     'gmctl show reads gm_level 1 with every file unchanged',
+                     'gmctl show refused while another process holds EX / SHARED'):
+            not_tested(case)
+        print('SUMMARY: non-lock cases passed (register, --bind refusals, WARNING); lock-dependent cases NOT TESTED '
+              '(network filesystem: the deploy lock refuses it by design; Windows is the authority)', flush=True)
+        log.close()
+        shutil.rmtree(work, ignore_errors=True)
+        return 0
     ready, released = out.find('[PERSIST] ready'), out.find('[GM] deployment lock released')
     check(0 <= ready < released, 'lock released before the DB was open/closed: %r' % out)
     r = subprocess.run([a.gmctl, 'provision', '--db', str(db), '--offline'], capture_output=True, text=True)
