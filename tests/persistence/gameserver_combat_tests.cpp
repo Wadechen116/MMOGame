@@ -31,6 +31,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <variant>
 #include <vector>
 
 // ---------------------------------------------------------------- fake transport ----------------------------------
@@ -200,7 +201,91 @@ private:
 #include <filesystem>
 #include <set>
 
+#include "sqlite3.h"
+
 using namespace mmo;
+
+// ---- EXP store/memory oracle: world store wrapper (owner: Claude) ----
+// Pass-through unless a mode is armed for the NEXT CommitKill:
+//   Unknown: the kill is committed by the real store, then the reply is "lost" (Io) -> the server must reload.
+//   Replay : the kill is committed, then the SAME request is sent again; the store's replay answer (replayed=true,
+//            characterDataVersion 0) is what the server receives (duplicate RequestId).
+// After every successful commit the characters row the store just wrote is read back (own SQLite connection, WAL),
+// i.e. the committed authoritative (level, exp, data_version) of the killer.
+enum class KillMode { Pass, Unknown, Replay };
+static std::atomic<int> g_killMode{ (int)KillMode::Pass };
+static std::string g_dbPath;
+struct DbRow { bool ok = false; int64_t level = 0, exp = -1, dataVersion = -1; };
+static std::mutex g_rowMu;
+static DbRow g_committedRow;
+static int g_replayedSeen = 0;
+static mmo::store::RequestId g_lost{};
+static bool g_lostValid = false;
+static DbRow ReadRow(int64_t characterId)
+{
+    DbRow r;
+    sqlite3* h = nullptr;
+    if (sqlite3_open_v2(g_dbPath.c_str(), &h, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) { sqlite3_close(h); return r; }
+    sqlite3_busy_timeout(h, 5000);
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(h, "SELECT level, exp, data_version FROM characters WHERE id=?1", -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, characterId);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            r.ok = true;
+            r.level = sqlite3_column_int64(st, 0);
+            r.exp = sqlite3_column_int64(st, 1);
+            r.dataVersion = sqlite3_column_int64(st, 2);
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(h);
+    return r;
+}
+class ExpOracleWorldStore final : public mmo::store::IWorldStore {
+public:
+    explicit ExpOracleWorldStore(std::unique_ptr<mmo::store::IWorldStore> in) : in_(std::move(in)) {}
+    template <typename T> using R = mmo::store::WResult<T>;
+    R<mmo::store::Lease> Acquire(const mmo::store::RegionKey& r, const mmo::store::NodeIdentity& w, uint32_t t) override { return in_->Acquire(r, w, t); }
+    R<mmo::store::Lease> Renew(const mmo::store::Fence& f, uint32_t t) override { return in_->Renew(f, t); }
+    R<mmo::persist::Unit> Release(const mmo::store::Fence& f) override { return in_->Release(f); }
+    R<uint64_t> Append(const mmo::store::Fence& f, const mmo::store::RequestId& q, uint64_t s, std::vector<mmo::store::Event> e,
+                       const std::vector<mmo::store::EntityState>& u) override { return in_->Append(f, q, s, std::move(e), u); }
+    R<mmo::store::KillOutcome> CommitKill(const mmo::store::Fence& f, uint64_t s, const mmo::store::KillRequest& k) override
+    {
+        {
+            // The lost request: every WorldService retry of it (same RequestId) is lost too, so the Io really
+            // reaches OnKillReply as an unknown outcome (a single lost reply is absorbed by the worker's retry,
+            // which then receives the store's replay answer).
+            std::lock_guard<std::mutex> l(g_rowMu);
+            if (g_lostValid && k.request.hi == g_lost.hi && k.request.lo == g_lost.lo) return mmo::store::WErr::Io;
+        }
+        const KillMode mode = (KillMode)g_killMode.exchange((int)KillMode::Pass);
+        auto r = in_->CommitKill(f, s, k);
+        if (!std::holds_alternative<mmo::store::KillOutcome>(r)) return r;
+        { std::lock_guard<std::mutex> l(g_rowMu); g_committedRow = ReadRow(k.killerCharacterId); }
+        if (mode == KillMode::Unknown) {
+            std::lock_guard<std::mutex> l(g_rowMu);
+            g_lost = k.request;
+            g_lostValid = true;
+            return mmo::store::WErr::Io;
+        }
+        if (mode == KillMode::Replay) {
+            auto again = in_->CommitKill(f, s, k);  // duplicate request id: the store's idempotent answer
+            if (std::holds_alternative<mmo::store::KillOutcome>(again) && std::get<mmo::store::KillOutcome>(again).replayed) { std::lock_guard<std::mutex> l(g_rowMu); ++g_replayedSeen; }
+            return again;
+        }
+        return r;
+    }
+    R<mmo::store::PickupOutcome> CommitPickup(const mmo::store::Fence& f, uint64_t s, const mmo::store::PickupRequest& p) override { return in_->CommitPickup(f, s, p); }
+    R<uint64_t> ExpireGroundItems(const mmo::store::Fence& f, const mmo::store::RequestId& q, uint64_t s, const std::vector<mmo::store::ItemKey>& i) override
+    { return in_->ExpireGroundItems(f, q, s, i); }
+    R<uint32_t> CheckpointMonsterHp(const mmo::store::Fence& f, const std::vector<mmo::store::MonsterHp>& b) override { return in_->CheckpointMonsterHp(f, b); }
+    R<mmo::store::RegionSnapshot> LoadRegion(const mmo::store::RegionKey& r) override { return in_->LoadRegion(r); }
+    R<std::vector<mmo::store::Event>> ReadEvents(const mmo::store::RegionKey& r, uint64_t a, uint32_t m) override { return in_->ReadEvents(r, a, m); }
+    R<mmo::store::RegionHead> ReadRegionHead(const mmo::store::RegionKey& r) override { return in_->ReadRegionHead(r); }
+private:
+    std::unique_ptr<mmo::store::IWorldStore> in_;
+};
 
 static int g_fail = 0, g_pass = 0;
 #define CHECK(cond) do { if (cond) ++g_pass; else { ++g_fail; std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); std::fflush(stdout); } } while (0)
@@ -218,6 +303,10 @@ struct GameServerTestPeer {
         o.seed = 7;
         o.nodeId = 1;
         o.bootId = 0x5678;
+        g_dbPath = db;
+        o.testWrapWorldStore = [](std::unique_ptr<mmo::store::IWorldStore> st) -> std::unique_ptr<mmo::store::IWorldStore> {
+            return std::make_unique<ExpOracleWorldStore>(std::move(st));
+        };
         return gs().Initialize(o);
     }
     static void Pump() { gs().PumpIngress(); }
@@ -258,6 +347,16 @@ struct GameServerTestPeer {
     static auto& ItemViews() { return gs().itemViews; }
     static auto& ChatScope() { return gs().chatScope; }
     static mmo::core::party::PartyCore& Parties() { return gs().PartiesForTest(); }
+    static void Save(uint32_t sid) { gs().SaveCharacter(sid, *PlayerManager::GetInstance().GetPlayer(sid)); }
+    static void Reload(uint32_t sid)
+    {
+        auto* p = PlayerManager::GetInstance().GetPlayer(sid);
+        gs().saves->HoldForReload(p->characterDbId, p->accountDbId);
+    }
+    static bool Held(int64_t id) { return gs().saves->IsHeld(id) || gs().reloads.count(id) != 0; }
+    static bool SavesPending(int64_t id) { return gs().saves->HasPending(id); }
+    static void RespawnDue(MonsterEntity& m) { gs().OnRespawnDue(m); }
+    static bool KillPending(uint32_t wire) { return gs().MonsterDeathPending(wire); }
 };
 using P = GameServerTestPeer;
 
@@ -1043,6 +1142,167 @@ static void RunExp64Prep()
     CHECK(p->level == 100 && p->exp == 0xffffffffull);
 }
 
+// ---- EXP store/memory oracle (named bugfix "exp-store-memory-fix"; Codex 20261213-010) ----
+// Real flow: SaveCharacter (setup row) -> attack -> CommitKill (real SQLite WorldStore) -> kill reply ->
+// in-memory apply -> SaveCharacter -> authoritative reload (HoldForReload -> ApplyRecord from the DB row).
+// Invariants (v15 domain: cap UINT32_MAX, MAX_LEVEL 100, legacy capped curve):
+//   I1 the committed row C is (L0, min(cap, E0 + award)) (the store's cap; level untouched by the store);
+//   I2 InMemory reply: memory == LevelUp(C) (the committed exp, then the unchanged legacy level-up loop; no wrap,
+//      no second add after commit), data_version == C.data_version;
+//   I3 after save + reload, memory == DB row == LevelUp(C) (what memory had is what is durable);
+//   Replay (duplicate RequestId answered from world_requests): first reply for this posting -> same as I2/I3.
+//   I4 Unknown (reply lost, every retry lost): nothing applied in memory; hold + reload, memory == DB row == C
+//      (the store does not level up: a pending level-up stays in exp until the next GainExp, as before).
+namespace expfix {
+struct Mem { uint16_t level = 0; uint64_t exp = 0; int64_t dataVersion = 0; };
+static Mem Snap(PlayerEntity* p) { return { p->level, p->exp, p->dataVersion }; }
+static Mem LevelUp(uint64_t level, uint64_t exp)
+{
+    // The legacy GainExp loop on an already committed exp (model of the expectation, not production code).
+    while (exp >= mmo::exp64::LegacyRequiredExp((uint32_t)level) && level < MAX_LEVEL) {
+        exp -= mmo::exp64::LegacyRequiredExp((uint32_t)level);
+        ++level;
+    }
+    return { (uint16_t)level, exp, 0 };
+}
+static int g_caseFail = 0;
+#define OCHECK(cond) do { if (cond) ++g_pass; else { ++g_fail; ++expfix::g_caseFail; std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); std::fflush(stdout); } } while (0)
+
+static MonsterEntity* AliveMonster()
+{
+    for (int round = 0; round < 4; ++round) {
+        for (uint32_t id = 1; id <= 2; ++id) {
+            MonsterEntity* m = MonsterManager::GetInstance().GetMonster(id);
+            if (m && m->isAlive && !P::KillPending(id)) return m;
+        }
+        for (uint32_t id = 1; id <= 2; ++id) {
+            MonsterEntity* m = MonsterManager::GetInstance().GetMonster(id);
+            if (m && !m->isAlive && !P::KillPending(id)) P::RespawnDue(*m);
+        }
+        P::SettleWorld();
+    }
+    return nullptr;
+}
+static void SettleUntilIdle(int64_t id)
+{
+    for (int i = 0; i < 40 && (P::Held(id) || P::SavesPending(id)); ++i) P::SettleWorld();
+    P::SettleWorld();
+}
+
+// One case. Returns true when every invariant held.
+static bool Case(uint32_t sid, const char* name, KillMode mode, uint16_t L0, uint64_t E0, uint64_t award)
+{
+    g_caseFail = 0;
+    PlayerEntity* p = Player(sid);
+    const int64_t id = p->characterDbId;
+    // Setup: the authoritative row holds (L0, E0) through the normal save path.
+    p->level = L0;
+    p->exp = E0;
+    p->RecalculateStats();
+    P::Save(sid);
+    SettleUntilIdle(id);
+    const DbRow before = ReadRow(id);
+    OCHECK(before.ok && before.level == L0 && (uint64_t)before.exp == E0 && before.dataVersion == p->dataVersion);
+
+    MonsterEntity* t = AliveMonster();
+    OCHECK(t != nullptr);
+    if (!t) return false;
+    t->expReward = award;
+    t->goldReward = 0;
+    P::Place(sid, t->x, t->y);
+    P::FlushWorld();
+    { std::lock_guard<std::mutex> l(g_rowMu); g_committedRow = DbRow{}; }
+    const int replayedBefore = g_replayedSeen;
+    g_killMode = (int)mode;
+    for (int i = 0; i < 200 && t->isAlive; ++i) {
+        p->lastAttackTime = 0;
+        p->hp = p->currentStats.maxHp;
+        t->hp = 1;
+        Attack(sid, t->id);
+    }
+    OCHECK(!t->isAlive);
+    P::SettleWorld();
+    p = Player(sid);
+    const Mem afterReply = Snap(p);
+    DbRow C;
+    { std::lock_guard<std::mutex> l(g_rowMu); C = g_committedRow; }
+    const uint64_t cap = mmo::exp64::kV15ExpCap;
+    const uint64_t capped = award > cap - E0 ? cap : E0 + award;
+    // I1
+    OCHECK(C.ok && C.level == L0 && (uint64_t)C.exp == capped && C.dataVersion == before.dataVersion + 1);
+    const Mem want = LevelUp((uint64_t)C.level, (uint64_t)C.exp);
+    // A replayed answer (characterDataVersion 0) to the request this server posted once is still the first
+    // reply it handles (WorldLedger::TakeKill): DecideGrantApply applies it in memory like a fresh commit.
+    const bool inMemory = mode != KillMode::Unknown;
+    if (mode == KillMode::Replay) OCHECK(g_replayedSeen == replayedBefore + 1);
+    if (inMemory) {
+        // I2: memory follows the committed result.
+        OCHECK(afterReply.level == want.level && afterReply.exp == want.exp && afterReply.dataVersion == C.dataVersion);
+    }
+    SettleUntilIdle(id);
+    const Mem afterSave = Snap(p);
+    const DbRow saved = ReadRow(id);
+    // Authoritative reload (InMemory path) / the reload the server already did (Replay / Unknown).
+    P::Reload(sid);
+    SettleUntilIdle(id);
+    p = Player(sid);
+    const Mem reloaded = Snap(p);
+    const DbRow db = ReadRow(id);
+    OCHECK(db.ok && reloaded.level == db.level && reloaded.exp == (uint64_t)db.exp && reloaded.dataVersion == db.dataVersion);
+    if (inMemory) {
+        // I3
+        OCHECK(reloaded.level == want.level && reloaded.exp == want.exp);
+    } else {
+        // I4 (Unknown): no in-memory apply at all; the hold + reload makes memory the committed row.
+        OCHECK(afterSave.level == C.level && afterSave.exp == (uint64_t)C.exp);
+        OCHECK(reloaded.level == C.level && reloaded.exp == (uint64_t)C.exp && db.dataVersion == C.dataVersion);
+    }
+    std::printf("[EXPFIX] %-34s %-7s L0=%-3u E0=%-10llu award=%-10llu | committed L%lld/%lld dv%lld | memory after reply L%u/%llu"
+                " | after save L%u/%llu (db L%lld/%lld) | reloaded L%u/%llu (db L%lld/%lld dv%lld) | want L%u/%llu => %s\n",
+        name, mode == KillMode::Pass ? "inmem" : mode == KillMode::Replay ? "replay" : "unknown", L0,
+        (unsigned long long)E0, (unsigned long long)award, (long long)C.level, (long long)C.exp, (long long)C.dataVersion,
+        afterReply.level, (unsigned long long)afterReply.exp, afterSave.level, (unsigned long long)afterSave.exp,
+        (long long)saved.level, (long long)saved.exp, reloaded.level, (unsigned long long)reloaded.exp, (long long)db.level,
+        (long long)db.exp, (long long)db.dataVersion, inMemory ? want.level : (uint16_t)C.level,
+        (unsigned long long)(inMemory ? want.exp : (uint64_t)C.exp), g_caseFail == 0 ? "PASS" : "FAIL");
+    std::fflush(stdout);
+    return g_caseFail == 0;
+}
+} // namespace expfix
+
+static void RunExpStoreMemoryOracle()
+{
+    using expfix::Case;
+    const uint32_t s = Join("expfix", "ExpFix");
+    PlayerEntity* p = Player(s);
+    CHECK(p != nullptr && p->characterCreated);
+    if (!p) return;
+    const uint64_t cap = mmo::exp64::kV15ExpCap;
+    const uint64_t r43 = mmo::exp64::LegacyRequiredExp(43), r44 = mmo::exp64::LegacyRequiredExp(44);
+    CHECK(r44 == 3731849658ull && mmo::exp64::LegacyRequiredExp(45) == cap);
+    int failed = 0, total = 0;
+    auto run = [&](const char* n, KillMode m, uint16_t L, uint64_t E, uint64_t a) { ++total; if (!Case(s, n, m, L, E, a)) ++failed; };
+    run("codex-example L1 cap-5 +10", KillMode::Pass, 1, cap - 5, 10);
+    run("zero award", KillMode::Pass, 10, 5, 0);
+    run("zero award at cap", KillMode::Pass, 100, cap, 0);
+    run("exactly on cap L44", KillMode::Pass, 44, cap - 10, 10);
+    run("just over cap L44", KillMode::Pass, 44, cap - 5, 10);
+    run("exactly on cap L45 (threshold=cap)", KillMode::Pass, 45, cap - 1, 1);
+    run("just over cap L45", KillMode::Pass, 45, cap - 1, 2);
+    run("just over cap L99", KillMode::Pass, 99, cap - 1, 2);
+    run("just over cap L100 (max level)", KillMode::Pass, 100, cap - 1, 2);
+    run("chain L43->44 no cap", KillMode::Pass, 43, 0, r43 + 5);
+    run("chain L43->44 award cap", KillMode::Pass, 43, r43 - 1, cap);
+    run("chain L43 at cap-1 +award req44", KillMode::Pass, 43, cap - 1, r44);
+    run("max award from 0 at L1", KillMode::Pass, 1, 0, cap);
+    run("replay just over cap L44", KillMode::Replay, 44, cap - 5, 10);
+    run("replay zero award", KillMode::Replay, 20, 7, 0);
+    run("unknown just over cap L44", KillMode::Unknown, 44, cap - 5, 10);
+    run("unknown on cap L45", KillMode::Unknown, 45, cap - 1, 1);
+    run("unknown zero award", KillMode::Unknown, 20, 7, 0);
+    std::printf("[EXPFIX] oracle: %d/%d cases passed\n", total - failed, total);
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 2) { std::printf("usage: gameserver_combat_tests <scratch dir>\n"); return 2; }
@@ -1056,6 +1316,7 @@ int main(int argc, char** argv)
     RunChatScope();
     RunPartyChat();
     RunExp64Prep();
+    RunExpStoreMemoryOracle();
     P::Shutdown();
     std::printf("gameserver_combat_tests: %d checks passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
