@@ -408,8 +408,17 @@ OfflineStatus OpenOfflineReadOnlyImmutable(const std::string& path, const deploy
     OfflineStatus c = CheckLock(path, lock);
     if (c != OfflineStatus::Ok) return c;
     if (!FileExists(path)) return OfflineStatus::Missing;
-    std::string p = path;
+    // Build the URI from the canonical ABSOLUTE path the held lock was verified against (LockPath() minus the lock
+    // suffix), never from `path` itself: a relative path prefixed with file:/// would resolve against the root.
+    static const std::string kLockSuffix = ".deploy.lock";
+    const std::string& lp = lock.LockPath();
+    if (lp.size() <= kLockSuffix.size() || lp.compare(lp.size() - kLockSuffix.size(), kLockSuffix.size(), kLockSuffix) != 0)
+        return OfflineStatus::WrongLock;
+    std::string p = lp.substr(0, lp.size() - kLockSuffix.size());
     for (char& ch : p) if (ch == '\\') ch = '/';
+    const bool absPosix = !p.empty() && p[0] == '/';
+    const bool absDrive = p.size() >= 3 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':' && p[2] == '/';
+    if (!absPosix && !absDrive) return OfflineStatus::WrongLock;
     std::string uri = p.size() && p[0] == '/' ? "file://" : "file:///";
     static const char* hex = "0123456789ABCDEF";
     for (unsigned char ch : p) {
@@ -419,7 +428,11 @@ OfflineStatus OpenOfflineReadOnlyImmutable(const std::string& path, const deploy
     uri += "?mode=ro&immutable=1";
     sqlite3* raw = RawOpenFlags(uri, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX);
     if (!raw) return OfflineStatus::Io;
-    out = CapOpenAccess::Wrap(raw);
+    std::unique_ptr<Database> db = CapOpenAccess::Wrap(raw);
+    // The handle must name the same canonical file the lock was verified against (path re-resolved now).
+    c = CheckLockAndHandle(*db, path, lock);
+    if (c != OfflineStatus::Ok) return c;
+    out = std::move(db);
     return OfflineStatus::Ok;
 }
 

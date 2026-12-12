@@ -708,13 +708,9 @@ Probe ProbeSchemaNoWrite(const std::string& path)
     if (!ReadMainHeaderViaVfs(path, main, mainSize) || !ReadPrefix(path + "-journal", 0, journal, jSize)) {
         r.kind = Probe::Corrupt; r.why = "cannot read the database file or a sidecar"; return r;
     }
-    // Fast path: a main header already AT the production version cannot hide a pre-production version in its WAL
-    // (versions only move forward), so the WAL is not scanned (a busy server's WAL can be large). A WAL that moved
-    // such a file beyond production is still refused, before any write, by the in-transaction gate of Migrate (the
-    // only statement before it, PRAGMA journal_mode=WAL, is a no-op on a WAL database).
-    const bool mainAtProduction = main.size() >= 100 && std::memcmp(main.data(), "SQLite format 3", 16) == 0 &&
-                                  Be32(reinterpret_cast<const unsigned char*>(main.data()) + 60) == uint32_t(kProductionSchemaVersion);
-    const bool wok = mainAtProduction || WalCommittedUserVersion(path + "-wal", walHasPage1, walVersion);
+    // The committed WAL is ALWAYS scanned (streaming, bounded memory), even when the main header is at production:
+    // a committed page-1 frame can carry a newer user_version, and that must be refused before any RW open.
+    const bool wok = WalCommittedUserVersion(path + "-wal", walHasPage1, walVersion);
     if (!wok) {
         r.kind = Probe::Corrupt; r.why = "cannot read the -wal"; return r;
     }

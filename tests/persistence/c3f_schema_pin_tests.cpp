@@ -57,6 +57,7 @@ using namespace mmo;
 using namespace mmo::persist;
 namespace fs = std::filesystem;
 
+namespace mmo { namespace persist { namespace detail { int LatestSchemaVersion(); } } }  // defined in Persistence.cpp
 static int g_fail = 0, g_pass = 0;
 static void Check(bool ok, const std::string& name, const std::string& detail = "")
 {
@@ -294,6 +295,40 @@ static void SqliteCases()
         WriteAll(q + "-wal", std::string(4096 + 32, '\x33'));
         { auto db = Database::Open(q); Check(db.ok() && db.value()->SchemaVersion() == 15, "v15 + invalid -wal opens (WAL ignored, as SQLite)"); }
     }
+    // C3f follow-up: main header AT 15 with a committed WAL whose page 1 says 16 (newer schema). The WAL is always
+    // scanned, so this is refused before any open; -shm present and absent; main + sidecars byte/existence identical.
+    // Control: main 15 + committed WAL page 1 at 15 opens.
+    for (bool keepShm : {true, false}) {
+        const std::string tag = keepShm ? "main15_wal16_shm" : "main15_wal16_noshm";
+        const std::string p = P(tag + ".db");
+        Check(MakeSqliteAt(p, 15) && !Exists(p + "-wal"), tag + ": closed v15 base");
+        sqlite3* h = nullptr;
+        bool ok = sqlite3_open_v2(p.c_str(), &h, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK &&
+                  RawExec(h, "PRAGMA journal_mode=WAL") && RawExec(h, "PRAGMA wal_autocheckpoint=0") &&
+                  sqlite3_db_config(h, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr) == SQLITE_OK &&
+                  RawExec(h, "PRAGMA user_version=16");
+        sqlite3_close_v2(h);
+        std::error_code ec;
+        if (!keepShm) fs::remove(p + "-shm", ec);
+        const std::string m = ReadAll(p);
+        Check(ok && m.size() >= 64 && (unsigned char)m[63] == 15 && Exists(p + "-wal") && Exists(p + "-shm") == keepShm,
+              tag + ": main header 15, user_version 16 committed only in the -wal");
+        const Error want = 16 > detail::LatestSchemaVersion() ? Error::Io : Error::SchemaTooNew;
+        ExpectRefused(p, want, tag);
+    }
+    {
+        const std::string p = P("main15_wal15.db");
+        Check(MakeSqliteAt(p, 15), "main15_wal15: closed v15 base");
+        sqlite3* h = nullptr;
+        bool ok = sqlite3_open_v2(p.c_str(), &h, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK &&
+                  RawExec(h, "PRAGMA journal_mode=WAL") && RawExec(h, "PRAGMA wal_autocheckpoint=0") &&
+                  sqlite3_db_config(h, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr) == SQLITE_OK &&
+                  RawExec(h, "PRAGMA user_version=15; CREATE TABLE ctl(x); INSERT INTO ctl VALUES(1)");
+        sqlite3_close_v2(h);
+        Check(ok && Exists(p + "-wal"), "main15_wal15: committed WAL page 1 at 15");
+        auto db = Database::Open(p);
+        Check(db.ok() && db.value()->SchemaVersion() == 15, "main 15 + committed WAL page 1 at 15 opens");
+    }
     // Large and sparse WALs are streamed frame by frame (bounded memory).
     {
         const std::string p = P("bigwal.db");
@@ -315,6 +350,25 @@ static void SqliteCases()
         const auto ws = fs::file_size(p + "-wal", ec);
         Check(ok && ws > 40u * 1000u * 1000u, "large pending WAL built (> 40 MB)", std::to_string(ws));
         ExpectRefused(p, Error::SchemaUpgradeRequired, "large pending WAL");
+        // Main 15 + > 40 MB committed WAL (page 1 at 15): opens; time of the always-on WAL scan (probe only).
+        const std::string r = P("bigwal15.db");
+        Check(MakeSqliteAt(r, 15), "large-WAL v15 fixture base");
+        h = nullptr;
+        ok = sqlite3_open_v2(r.c_str(), &h, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK && RawExec(h, "PRAGMA journal_mode=WAL") &&
+             RawExec(h, "PRAGMA wal_autocheckpoint=0") && sqlite3_db_config(h, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr) == SQLITE_OK &&
+             RawExec(h, "CREATE TABLE big(b); WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 40000)"
+                        " INSERT INTO big SELECT randomblob(1000) FROM c");
+        sqlite3_close_v2(h);
+        const auto ws15 = fs::file_size(r + "-wal", ec);
+        Check(ok && ws15 > 40u * 1000u * 1000u, "large committed WAL on main 15 built (> 40 MB)", std::to_string(ws15));
+        {
+            const auto s0 = std::chrono::steady_clock::now();
+            auto db = Database::Open(r);
+            const auto ms15 = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - s0).count();
+            std::printf("TIMING: main15 + %llu-byte WAL: Database::Open (incl. full WAL scan) %lld ms\n",
+                        (unsigned long long)ws15, (long long)ms15);
+            Check(db.ok() && db.value()->SchemaVersion() == 15, "main 15 + large committed WAL opens");
+        }
         const std::string q = P("sparsewal.db");
         Check(MakeSqliteAt(q, 14), "sparse-WAL fixture");
         { std::ofstream(q + "-wal", std::ios::binary); }
@@ -493,6 +547,33 @@ static void ProcessCases()
         Check(rc != 0, "upgrade/" + tag + ": exit non-zero", ReadAll(log));
         Check(after == before, "upgrade/" + tag + ": main + sidecars byte/existence identical", before.Describe() + "-> " + after.Describe());
         Check(!Exists((fs::path(dir) / "b.db").string()), "upgrade/" + tag + ": no backup created");
+    }
+    // C3f follow-up: RELATIVE database path and backup dir (process cwd = test dir). The read-only verification
+    // must open the cwd-relative backup, not a root-anchored one.
+    {
+        const std::string dir = P("bk_rel"), dirInj = P("bk_rel_inj");
+        Check(MakeSqliteAt(P("up_rel.db"), 14) && MakeSqliteAt(P("up_rel_inj.db"), 14) && MakePrivateDir(dir) && MakePrivateDir(dirInj),
+              "upgrade/relative: fixtures");
+#ifdef _WIN32
+        const std::string cd = "cd /d \"" + g_dir + "\" && ";
+#else
+        const std::string cd = "cd \"" + g_dir + "\" && ";
+#endif
+        const int rc = RunCmd(cd + "\"" + exe + "\" --upgrade-schema up_rel.db --backup-dir bk_rel --backup-name b.db > up_rel.log 2>&1");
+        const std::string out = ReadAll(P("up_rel.log"));
+        const std::string b = (fs::path(dir) / "b.db").string();
+        Check(rc == 0 && out.find("[UPGRADE] OK") != std::string::npos, "upgrade/relative: exit 0", out);
+        Check(RawUserVersion(P("up_rel.db")) == 15 && RawUserVersion(b) == 14, "upgrade/relative: source 15, backup v14 in the cwd-relative dir");
+        const Snapshot before = Snapshot::Of(P("up_rel_inj.db"));
+        SetEnv("MMO_TEST_UPGRADE_FAIL_AFTER_BACKUP", "1");
+        const int rc2 = RunCmd(cd + "\"" + exe + "\" --upgrade-schema up_rel_inj.db --backup-dir bk_rel_inj --backup-name b.db > up_rel_inj.log 2>&1");
+        SetEnv("MMO_TEST_UPGRADE_FAIL_AFTER_BACKUP", "");
+        const std::string out2 = ReadAll(P("up_rel_inj.log"));
+        Check(rc2 != 0 && out2.find("backup verified") != std::string::npos && out2.find("injected test failure") != std::string::npos,
+              "upgrade/relative refusal: backup verified read-only, then refused", out2);
+        Check(Snapshot::Of(P("up_rel_inj.db")) == before && RawUserVersion(P("up_rel_inj.db")) == 14,
+              "upgrade/relative refusal: source + sidecars byte-identical, still v14");
+        Check(RawUserVersion((fs::path(dirInj) / "b.db").string()) == 14, "upgrade/relative refusal: backup kept (v14)");
     }
     // C3F-P02: the backup directory is swapped by an attacker (test seam) before the create / during the backup.
     for (const char* at : {"before_create", "during_backup"}) {
