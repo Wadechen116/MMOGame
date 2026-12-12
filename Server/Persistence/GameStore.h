@@ -355,6 +355,20 @@ public:
     virtual bool ArmNextOp(const CharacterOp& op) { (void)op; return false; }
     // Outcome of the most recent fenced write (reset by every fenced write; default when it carried no op or failed).
     virtual OpApplied LastOpApplied() const { return {}; }
+
+    // ---- GM extension (gm_accounts + gm_extension, extension version kGmExtensionVersion) ----
+    // NOT part of the core schema and never created by Open / migrations: only ProvisionGmExtension (tools/gmctl,
+    // run offline) creates it. The server only calls LoadGmLevel. Fail-closed: extension absent, other version, no
+    // row, or a stored level out of range -> 0 (not a GM); a read error -> Io (callers treat it as 0).
+    // Keyed by the permanent accounts.id returned by VerifyLogin only (never a session id / name / client input).
+    // ProvisionGmExtension: one transaction; already provisioned at this version -> Ok (no change); partial or
+    // another version -> InvalidInput. SetGmLevel: level 1..kMaxGmLevel upserts, 0 deletes (revoke); extension
+    // absent -> NotFound; unknown account -> ForeignKey; level out of range -> InvalidInput.
+    virtual Result<int> LoadGmLevel(AccountId account) { (void)account; return 0; }
+    virtual Result<Unit> ProvisionGmExtension() { return Error::Io; }
+    virtual Result<Unit> SetGmLevel(AccountId account, int level) { (void)account; (void)level; return Error::Io; }
 };
+constexpr int kGmExtensionVersion = 1;
+constexpr int kMaxGmLevel = 2;
 
 } // namespace mmo::persist

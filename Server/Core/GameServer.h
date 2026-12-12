@@ -55,6 +55,7 @@
 #include <ClientReleaseRules.h>
 #include <tuple>
 #include "TickMetrics.h"
+#include "GmCommands.h"
 #include "BenchProfile.h"
 #include "TickTimer.h"
 #include <atomic>
@@ -107,9 +108,22 @@ public:
         return instance;
     }
 
+    // Player listener with an optional bind address. Transports (and test fakes) without the two-argument
+    // Initialize only support the default bind: a non-empty address is refused there instead of being ignored.
+    template <typename N>
+    static auto InitializeListener(N& n, uint16_t port, const std::string& addr, int)
+        -> decltype(n.Initialize(port, addr))
+    { return n.Initialize(port, addr); }
+    template <typename N>
+    static bool InitializeListener(N& n, uint16_t port, const std::string& addr, long)
+    { return addr.empty() && n.Initialize(port); }
+    template <typename N>
+    static bool InitializeListener(N& n, uint16_t port, const std::string& addr) { return InitializeListener(n, port, addr, 0); }
+
     struct Options
     {
         uint16_t port = SERVER_PORT;
+        std::string bindAddress;  // player listener: empty = all IPv4 interfaces; else numeric IPv4 (--bind)
         std::string dbPath;
         uint32_t kdfIterations = 600000;
         int monsters = -1;        // -1 = the normal spawn table; N = first N entries of it (0 = none)
@@ -152,6 +166,9 @@ public:
         // (whisper/guild/world are the social lane). main.cpp: --chat-scope legacy|aoi.
         enum class ChatScope : uint8_t { Legacy, Aoi };
         ChatScope chatScope = ChatScope::Legacy;
+        // GM chat commands (GmCommands.h, --gm-commands). OFF (default): every '/' chat message is answered
+        // "Unknown command" to its sender only, nobody is a GM. Permission per account comes from gm_accounts.
+        bool gmCommands = false;
         // Same-map parties (PartyCore.h, Party v1 wire 35..42 / 1041..1045): pending invite lifetime (clamped 1..600000).
         int64_t partyInviteTtlMs = 30000;
         // Basic party loot windows of monster drops, measured from the drop's creation (the kill commit, DB clock):
@@ -221,6 +238,15 @@ public:
         world::g_width = world::g_height = opt.mapSize;
         spawnRandom = opt.spawnRandom;
         chatScope = opt.chatScope;
+        gmCommandsEnabled = opt.gmCommands;
+        gmHiddenSessions.clear();
+        gmRate.clear();
+        gmAudit.clear();
+        gmSpawned.clear();
+        interest.SetVisibilityFilter([this](mmo::core::EntityKey observer, mmo::core::EntityKey subject) {
+            return GmVisibleTo(mmo::core::IdOf(observer), subject);
+        });
+        interest.SetVisibilityFilterActive(false);
         lootPublicMs = (std::min)((std::max)(opt.lootPublicMs, (int64_t)0), mmo::store::kMaxLootWindowMs);
         lootOwnerMs = (std::min)((std::max)(opt.lootOwnerMs, (int64_t)0), lootPublicMs);
         {
@@ -427,7 +453,11 @@ public:
         // Standby takeover: the ready proof must be Ok BEFORE the player listener exists (no player can reach a
         // node that has not proven its recovery). Refusal or no Ok -> exit 4.
         if (opt.standby && !PublishStandbyProof()) return false;
-        if (!network.Initialize(port)) return false;
+        if (!InitializeListener(network, port, opt.bindAddress))
+        {
+            printf("[NET] FAILED to listen on %s:%u\n", opt.bindAddress.empty() ? "0.0.0.0" : opt.bindAddress.c_str(), (unsigned)port);
+            return false;
+        }
         if (opt.standby)
         {
             standbyTiming.listenMs = mmo::platform::NowMs();
@@ -1145,6 +1175,8 @@ private:
     // Snapshots (one final per affected recipient), then InviteClosed for every invite the op removed.
     void ApplyPartyEffects(const PartyEffects& fx, uint32_t newInvite, int64_t nowMs)
     {
+        // GM /hide: party members see a hidden GM (GmVisibleTo); a membership change must rebuild the views.
+        if (!gmHiddenSessions.empty()) interest.InvalidateViews();
         PartyVitalsMembership(fx, nowMs);
         if (fx.syncTo)
         {
@@ -1362,6 +1394,12 @@ private:
     {
         int64_t target = 0;
         if (!PartyExpectOk(actor, r.expectedPartyId, res) || !PartyTargetOk(r.targetAlias, target, res)) return;
+        if (gmHiddenSessions.count(r.targetAlias) && GmLevelOf(sid) == 0 && !GmSameParty(sid, r.targetAlias))
+        {
+            // GM /hide: a stranger cannot address a hidden GM; same answer as an unknown alias (reveals nothing).
+            res.result = (uint8_t)PartyResultCode::InvalidTarget;
+            return;
+        }
         fx.subjectAlias = sid;
         CapturePartyPre(fx, parties.PartyOf(actor));
         CapturePartyPre(fx, parties.PartyOf(target));
@@ -1925,13 +1963,30 @@ private:
             bytes += b.size();
         };
         if (auto self = net.GetSession(subjectId); self && self->IsLive()) send(self, subjectId);
-        if (const auto* view = interest.ViewOf(mmo::core::MakeKey(mmo::core::EntityKind::Player, subjectId)))
+        const auto subjectKey = mmo::core::MakeKey(mmo::core::EntityKind::Player, subjectId);
+        const auto* view = interest.ViewOf(subjectKey);
+        // GM /hide: views are no longer symmetric. A hidden subject's view lists players that must not see it, and a
+        // hidden GM that sees the subject is missing from the subject's view. Nothing changes while nobody hides.
+        const bool hiding = !gmHiddenSessions.empty();
+        if (view)
             for (auto k : *view)
             {
                 if (mmo::core::KindOf(k) != mmo::core::EntityKind::Player) continue;
+                if (hiding && !GmVisibleTo(mmo::core::IdOf(k), subjectKey)) continue;
                 auto to = net.GetSession(mmo::core::IdOf(k));
                 if (!to || !to->IsLive()) continue;
                 send(to, mmo::core::IdOf(k));
+            }
+        if (hiding)
+            for (uint32_t h : gmHiddenSessions)
+            {
+                if (h == subjectId) continue;
+                const auto hk = mmo::core::MakeKey(mmo::core::EntityKind::Player, h);
+                if (view && std::binary_search(view->begin(), view->end(), hk)) continue;  // already sent above
+                const auto* hv = interest.ViewOf(hk);
+                if (!hv || !std::binary_search(hv->begin(), hv->end(), subjectKey)) continue;
+                auto to = net.GetSession(h);
+                if (to && to->IsLive()) send(to, h);
             }
         metrics.Out(receivers, bytes);
     }
@@ -2246,8 +2301,11 @@ private:
             SendLoginResult(session, PacketType::S2C_LoginResult, false, "Account already online");
             return;
         }
+        GmForgetSession(req.sessionId);  // a reused session id never inherits GM state
         PlayerEntity* player = PlayerManager::GetInstance().CreatePlayer(req.sessionId, req.sessionId);
         player->accountDbId = rep.account;
+        // Permission is keyed by the authenticated permanent account id only (gm_accounts, read with the login).
+        player->gmLevel = (uint8_t)((rep.gmLevel >= 1 && rep.gmLevel <= mmo::persist::kMaxGmLevel) ? rep.gmLevel : 0);
         mmo::platform::CopyStr(player->name, req.username);
         onlineAccounts[rep.account] = req.sessionId;
         session->MarkAuthenticated();
@@ -2829,7 +2887,7 @@ private:
         if (IsMotion(session->sessionId)) return;  // Motion v1 session: movement only via C2S_MoveInput
         // Dead: refused (hp 0 to MovementRules = position unchanged); the self PlayerMove correction still goes out.
         MovementRules::Move(player->movement, player->x, player->y, move->x, move->y,
-            mmo::platform::NowMs(), MoveGateHp(*player), PLAYER_MOVE_SPEED,
+            mmo::platform::NowMs(), MoveGateHp(*player), PLAYER_MOVE_SPEED * player->gmSpeed,
             0.5f, 0.5f, world::W() - 0.5f, world::H() - 0.5f);
 
         // Authoritative position is updated now; observers and the sender get ONE PlayerMove per tick
@@ -3431,11 +3489,17 @@ private:
         S2C_ItemPickup gone{};
         gone.itemEntityId = wire;
         gone.playerId = playerId;
+        S2C_ItemPickup anon = gone;
+        anon.playerId = 0;  // GM /hide: non-GM recipients never learn a hidden picker's id
+        const bool hiddenPicker = playerId != 0 && gmHiddenSessions.count(playerId) != 0;
         auto& net = NetworkManager::GetInstance();
         for (auto& kv : itemViews)
         {
             if (!kv.second.seen.erase(wire)) continue;
-            if (auto to = net.GetSession(kv.first); to && to->IsLive()) SendPacket(to, PacketType::S2C_ItemPickup, &gone, sizeof(gone));
+            auto to = net.GetSession(kv.first);
+            if (!to || !to->IsLive()) continue;
+            if (hiddenPicker && kv.first != playerId && !GmLevelOf(kv.first) && !GmSameParty(kv.first, playerId)) SendPacket(to, PacketType::S2C_ItemPickup, &anon, sizeof(anon));
+            else SendPacket(to, PacketType::S2C_ItemPickup, &gone, sizeof(gone));
         }
     }
 
@@ -3487,6 +3551,15 @@ private:
         header->type = PacketType::S2C_MonsterDie;
         header->size = (uint32_t)sizeof(diePacket);
         memcpy(buffer.data() + sizeof(PacketHeader), &diePacket, sizeof(diePacket));
+        // GM /hide: a non-GM recipient never learns a hidden killer's id (killerId 0 = unknown killer).
+        std::vector<char> masked;
+        if (killerSession && gmHiddenSessions.count(killerSession))
+        {
+            masked = buffer;
+            S2C_MonsterDie m = diePacket;
+            m.killerId = 0;
+            memcpy(masked.data() + sizeof(PacketHeader), &m, sizeof(m));
+        }
         auto& net = NetworkManager::GetInstance();
         size_t receivers = 0;
         std::unordered_set<uint32_t> sent;
@@ -3496,6 +3569,7 @@ private:
             if (!to || !to->IsLive()) return;
             const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(id);
             if (!p || !p->characterCreated) return;
+            if (!masked.empty() && id != killerSession && p->gmLevel == 0 && !GmSameParty(id, killerSession)) { to->QueueSend(masked.data(), masked.size()); receivers++; return; }
             to->QueueSend(buffer.data(), buffer.size());
             receivers++;
         };
@@ -3628,6 +3702,13 @@ private:
     void OnMonsterKilled(uint32_t killerSession, const PlayerEntity& killer, const MonsterEntity& monster)
     {
         namespace w = mmo::core::world;
+        if (gmSpawned.count(monster.id))
+        {
+            // GM /spawn monster: not in the world ledger, never persisted. Dies for good, grants nothing.
+            if (MonsterEntity* m = MonsterManager::GetInstance().GetMonster(monster.id)) m->respawnTime = UINT64_MAX;
+            BroadcastMonsterDie(monster.id, killerSession, 0, 0);
+            return;
+        }
         if (!worldSvc)
         {
             BroadcastMonsterDie(monster.id, killerSession, 0, 0);  // no world authority configured: legacy, no reward
@@ -4281,7 +4362,7 @@ private:
     {
         const SkillData& skillData = c.data;
         namespace vit = mmo::core::vitals;
-        vit::ApplyMp(player.vitals, -(int64_t)skillData.mpCost);
+        if (!player.gmGod) vit::ApplyMp(player.vitals, -(int64_t)skillData.mpCost);  // GM /god: no MP cost
         NoteVitals(session->sessionId, player, vit::HpSource::Skill);
         c.skill->lastUsedTime = c.now;
 
@@ -4385,6 +4466,11 @@ private:
     }
     void ChangeVitals(uint32_t id, PlayerEntity& p, int64_t dHp, int64_t dMp, mmo::core::vitals::HpSource src)
     {
+        if (p.gmGod)  // GM /god: hp and mp never decrease (gains still apply)
+        {
+            dHp = (std::max)(dHp, (int64_t)0);
+            dMp = (std::max)(dMp, (int64_t)0);
+        }
         const auto d = mmo::core::vitals::ApplyHp(p.vitals, dHp, mmo::platform::NowMs(), p.x, p.y);
         mmo::core::vitals::ApplyMp(p.vitals, dMp);
         NoteVitals(id, p, src, d.died);
@@ -4403,6 +4489,7 @@ private:
     }
     void OnMonsterHitPlayer(uint32_t id, PlayerEntity& p, int32_t damage, uint64_t now)
     {
+        if (p.gmGod) return;  // GM /god: the hit lands on nothing (no hp change, no death)
         const auto d = mmo::core::vitals::ApplyDamage(p.vitals, damage, now, p.x, p.y);
         NoteVitals(id, p, mmo::core::vitals::HpSource::MonsterDamage, d.died);
     }
@@ -4603,7 +4690,7 @@ private:
                 const float rx = in.x, ry = in.y;
                 const uint8_t dir = in.direction;
                 const bool ok = MovementRules::Move(player->movement, player->x, player->y, rx, ry,
-                    now, MoveGateHp(*player), PLAYER_MOVE_SPEED, 0.5f, 0.5f, world::W() - 0.5f, world::H() - 0.5f);  // dead: rejected SelfAck
+                    now, MoveGateHp(*player), PLAYER_MOVE_SPEED * player->gmSpeed, 0.5f, 0.5f, world::W() - 0.5f, world::H() - 0.5f);  // dead: rejected SelfAck
                 uint8_t flags = 0;
                 if (!ok) flags |= mmo::motion::SelfAckRejected;
                 else if (player->x != rx || player->y != ry) flags |= mmo::motion::SelfAckClamped;
@@ -4872,11 +4959,490 @@ private:
         }
     }
 
+
+    // ---------------- GM commands (GmCommands.h) ----------------
+    // Reply path: S2C_ChatMessage channel System, senderId 0, senderName "[GM]", to the sender only (the existing
+    // server-originated system message; C2S chat can never carry System). Announce: same packet, all accepted sessions.
+    bool gmCommandsEnabled = false;
+    std::set<uint32_t> gmHiddenSessions;                         // sessions with /hide on (memory only)
+    std::unordered_map<uint32_t, mmo::core::gm::RateWindow> gmRate;  // per session
+    std::deque<std::string> gmAudit;                             // last kAuditKeep audit lines (also printed)
+    std::unordered_set<uint32_t> gmSpawned;                      // monster wires created by /spawn
+    struct GmResult { bool ok = false; std::string status; std::string message; };
+
+    uint8_t GmLevelOf(uint32_t sid) const
+    {
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid);
+        return p ? p->gmLevel : 0;
+    }
+    // Interest filter + every observer fan-out: a hidden GM is visible to itself and to GMs only.
+    // Hide is world visibility for strangers: party members keep seeing the GM (rosters, vitals, leadership and
+    // the world entity are unchanged for them).
+    bool GmVisibleTo(uint32_t observer, mmo::core::EntityKey subject) const
+    {
+        if (mmo::core::KindOf(subject) != mmo::core::EntityKind::Player) return true;
+        const uint32_t s = mmo::core::IdOf(subject);
+        if (s == observer || !gmHiddenSessions.count(s)) return true;
+        return GmLevelOf(observer) > 0 || GmSameParty(observer, s);
+    }
+    bool GmSameParty(uint32_t a, uint32_t b) const
+    {
+        const PlayerEntity* pa = PlayerManager::GetInstance().GetPlayer(a);
+        const PlayerEntity* pb = PlayerManager::GetInstance().GetPlayer(b);
+        if (!pa || !pb || pa->characterDbId <= 0 || pb->characterDbId <= 0) return false;
+        const auto pid = parties.PartyOf(pa->characterDbId);
+        return pid != 0 && pid == parties.PartyOf(pb->characterDbId);
+    }
+    // True when `subject` is a hidden GM session and `viewer` is another session without GM level. Used where the
+    // server reports ONLINE presence (guild roster/master, leaderboard): the hidden GM is reported as offline.
+    bool GmHiddenFromViewer(uint32_t viewer, uint32_t subject) const
+    {
+        return subject != 0 && subject != viewer && gmHiddenSessions.count(subject) && GmLevelOf(viewer) == 0;
+    }
+    // Guild presence on a /hide toggle: non-GM online guildmates get "left" (offline) on ON and "online" on OFF.
+    void GmGuildPresence(uint32_t sid, const PlayerEntity& p, bool hidden)
+    {
+        if (p.guildId == 0) return;
+        Guild* g = GuildManager::GetInstance().GetGuild(p.guildId);
+        if (!g) return;
+        uint8_t rank = (uint8_t)GuildRank::Member;
+        for (auto& m : g->members)
+            if (m.playerId == sid) rank = (uint8_t)m.rank;
+        for (auto& m : g->members)
+        {
+            if (!m.playerId || m.playerId == sid || GmLevelOf(m.playerId) > 0) continue;
+            SendGuildMemberUpdate(m.playerId, p.guildId, hidden ? 1 : 0, sid, p.name, rank);
+            if (g->masterId == sid)
+                if (auto sess = NetworkManager::GetInstance().GetSession(m.playerId)) SendGuildInfo(sess, p.guildId);
+        }
+    }
+    void GmHiddenChanged()
+    {
+        interest.SetVisibilityFilterActive(!gmHiddenSessions.empty());
+        interest.InvalidateViews();  // next Tick rebuilds every view: PlayerLeave / PlayerEnter go out
+    }
+    // Session end or reuse: hide and rate state are dropped (god / speed / level live in the PlayerEntity).
+    void GmForgetSession(uint32_t sid)
+    {
+        gmRate.erase(sid);
+        if (gmHiddenSessions.erase(sid)) GmHiddenChanged();
+    }
+
+    void GmReply(const std::shared_ptr<NetworkSession>& session, const std::string& text)
+    {
+        S2C_ChatMessage msg{};
+        msg.channel = (uint8_t)::ChatChannel::System;
+        msg.senderId = 0;
+        mmo::platform::CopyStr(msg.senderName, mmo::core::gm::kReplySender);
+        mmo::platform::CopyStr(msg.message, mmo::core::gm::Sanitize(text.c_str(), sizeof(msg.message) - 1).c_str());
+        SendPacket(session, PacketType::S2C_ChatMessage, &msg, sizeof(msg));
+    }
+
+    void GmAuditLine(const PlayerEntity& p, uint32_t sid, const char* command, const GmResult& r)
+    {
+        char line[768];
+        snprintf(line, sizeof(line),
+            "[GM-AUDIT] time_ms=%llu account=%lld character=%lld name=%s session=%u level=%u cmd=\"%s\" result=%s detail=\"%s\"",
+            (unsigned long long)mmo::platform::NowMs(), (long long)p.accountDbId, (long long)p.characterDbId,
+            mmo::core::gm::Sanitize(p.name, MAX_NAME_LENGTH).c_str(), sid, (unsigned)p.gmLevel,
+            mmo::core::gm::Sanitize(command, 255).c_str(), r.status.c_str(),
+            mmo::core::gm::Sanitize(r.message.c_str(), 200).c_str());
+        printf("%s\n", line);
+        gmAudit.emplace_back(line);
+        while (gmAudit.size() > mmo::core::gm::kAuditKeep) gmAudit.pop_front();
+    }
+
+    void HandleGmCommand(const std::shared_ptr<NetworkSession>& session, PlayerEntity& p, const char* text)
+    {
+        namespace gm = mmo::core::gm;
+        const uint32_t sid = session->sessionId;
+        GmResult r;
+        const bool allowed = gmRate[sid].Allow(mmo::platform::NowMs());
+        if (!allowed) r = { false, "refused:rate", "Too many commands, slow down" };
+        else if (!gmCommandsEnabled) r = { false, "refused:disabled", "Unknown command" };
+        else if (p.gmLevel == 0) r = { false, "refused:not-gm", "Unknown command" };
+        else r = GmExecute(session, p, text);
+        GmAuditLine(p, sid, text, r);
+        // The session may have been closed by the command (/kick of oneself is refused, so it is still live).
+        if (session->IsLive()) GmReply(session, r.message);
+    }
+
+    // Economy / item mutations go through the same guards as gameplay mutations and then the normal save path.
+    bool GmMutationBusy(uint32_t sid, const PlayerEntity& p) const
+    {
+        const int64_t id = p.characterDbId;
+        return id <= 0 || WorldGrantBusy(id) || saves->IsHeld(id) || saves->IsFenced(id) || saves->IsLeaseLost(id) ||
+            reloads.count(id) != 0 || unknownOutcome.count(id) != 0 || guildAdminInflight.Busy(id) ||
+            busySessions.count(sid) != 0 || portalFrozen.count(sid) != 0;
+    }
+
+    // Same-map teleport (as a respawn jump): authoritative position, AOI, PlayerMove to self + observers this tick.
+    void GmTeleport(uint32_t sid, PlayerEntity& p, float x, float y)
+    {
+        p.x = x;
+        p.y = y;
+        p.movement.Reset(mmo::platform::NowMs());
+        const auto key = mmo::core::MakeKey(mmo::core::EntityKind::Player, sid);
+        aoi.Upsert(key, x, y);
+        interest.MarkDirty(key);
+        movedThisTick[sid] = 0;
+        respawnedThisTick.push_back(sid);  // v1 observers of the new view get a keyframe
+    }
+
+    PlayerEntity* GmFindOnlineByName(const std::string& name, uint32_t& outSid)
+    {
+        PlayerEntity* found = nullptr;
+        const std::string want = mmo::core::gm::Lower(name);
+        PlayerManager::GetInstance().ForEachPlayer([&](uint32_t id, PlayerEntity& q) {
+            if (found || !q.characterCreated) return;
+            if (mmo::core::gm::Lower(q.name) == want) { found = &q; outSid = id; }
+        });
+        return found;
+    }
+
+    GmResult GmExecute(const std::shared_ptr<NetworkSession>& session, PlayerEntity& p, const char* text)
+    {
+        namespace gm = mmo::core::gm;
+        namespace vit = mmo::core::vitals;
+        const uint32_t sid = session->sessionId;
+        const std::string line(text + 1);  // without '/'
+        const auto t = gm::Tokenize(line, 8);
+        if (t.empty()) return { false, "refused:unknown", "Unknown command (try /help)" };
+        const gm::CmdInfo* info = gm::Find(gm::Lower(t[0]));
+        if (!info) return { false, "refused:unknown", "Unknown command (try /help)" };
+        if (p.gmLevel < info->minLevel) return { false, "refused:level", "Permission denied: /" + std::string(info->name) + " needs GM level " + std::to_string(info->minLevel) };
+        if (!p.characterCreated || p.characterDbId <= 0) return { false, "refused:no-character", "Enter the world first" };
+        auto usage = [&]() { return GmResult{ false, "refused:usage", std::string("Usage: ") + info->usage }; };
+        auto onOff = [&](bool& out) {
+            if (t.size() != 2) return false;
+            const std::string v = gm::Lower(t[1]);
+            if (v == "on") { out = true; return true; }
+            if (v == "off") { out = false; return true; }
+            return false;
+        };
+        auto busy = [&]() { return GmResult{ false, "refused:busy", "Character is busy (save or reward in progress), try again" }; };
+
+        switch (info->cmd)
+        {
+        case gm::Cmd::Help:
+        {
+            std::string a = "Commands:", b = "Stats for /stat: hp mp exp (saved), attack defense (until next recalculation)";
+            for (const auto& c : gm::Table())
+                if (p.gmLevel >= c.minLevel) a += std::string(" /") + c.name;
+            GmReply(session, a);
+            return { true, "ok", b };
+        }
+        case gm::Cmd::God:
+        {
+            bool on = false;
+            if (!onOff(on)) return usage();
+            p.gmGod = on;
+            return { true, "ok", on ? "God mode on: hp and mp never decrease" : "God mode off" };
+        }
+        case gm::Cmd::Heal:
+        {
+            if (Refused(p, vit::GatedAction::UseItem)) return { false, "refused:dead", "You are dead: respawn first" };
+            ChangeVitals(sid, p, p.vitals.maxHp, p.vitals.maxMp, vit::HpSource::Stats);
+            SendPlayerUpdateIfChanged(session, p);
+            return { true, "ok", "Healed: hp " + std::to_string(p.hp) + ", mp " + std::to_string(p.mp) };
+        }
+        case gm::Cmd::Money:
+        {
+            if (t.size() != 2) return usage();
+            if (gm::IsNegativeNumber(t[1])) return { false, "refused:negative", "Gold cannot be negative" };
+            uint64_t v = 0;
+            bool clamped = false;
+            if (!gm::ParseU64(t[1], UINT64_MAX, v))
+            {
+                // Digits only but beyond uint64: clamp too; anything else is not a number.
+                bool digits = !t[1].empty();
+                for (char c : t[1]) digits = digits && c >= '0' && c <= '9';
+                if (!digits) return usage();
+                v = UINT64_MAX;
+            }
+            if (v > UINT32_MAX) { v = UINT32_MAX; clamped = true; }
+            if (GmMutationBusy(sid, p)) return busy();
+            p.gold = (uint32_t)v;
+            SaveCharacter(sid, p);
+            return { true, clamped ? "ok:clamped" : "ok", "Gold set to " + std::to_string(p.gold) + (clamped ? " (clamped to the maximum)" : "") };
+        }
+        case gm::Cmd::Level:
+        {
+            uint64_t v = 0;
+            if (t.size() != 2) return usage();
+            if (gm::IsNegativeNumber(t[1]) || !gm::ParseU64(t[1], UINT64_MAX, v) || v < 1 || v > (uint64_t)MAX_LEVEL)
+                return { false, "refused:range", "Level must be 1-" + std::to_string(MAX_LEVEL) };
+            if (Refused(p, vit::GatedAction::UseItem)) return { false, "refused:dead", "You are dead: respawn first" };
+            if (GmMutationBusy(sid, p)) return busy();
+            p.level = (uint16_t)v;
+            p.exp = (std::min)(p.exp, p.GetRequiredExp() - 1);
+            p.RecalculateStats();
+            LevelUpVitals(sid, p);  // new maxima, full restore (as a level-up)
+            SendLevelUp(sid, p);
+            SendExpUpdate(session);
+            SendPlayerUpdateIfChanged(session, p);
+            SaveCharacter(sid, p);
+            return { true, "ok", "Level set to " + std::to_string(p.level) };
+        }
+        case gm::Cmd::Stat:
+        {
+            if (t.size() != 3) return usage();
+            const std::string name = gm::Lower(t[1]);
+            const bool isMax = gm::Lower(t[2]) == "max";
+            if (!isMax && gm::IsNegativeNumber(t[2])) return { false, "refused:negative", "Value cannot be negative" };
+            uint64_t v = 0;
+            if (!isMax && !gm::ParseU64(t[2], UINT64_MAX, v)) return usage();
+            if (Refused(p, vit::GatedAction::UseItem)) return { false, "refused:dead", "You are dead: respawn first" };
+            if (name == "hp" || name == "mp")
+            {
+                const bool hp = name == "hp";
+                const int64_t maxV = hp ? p.vitals.maxHp : p.vitals.maxMp;
+                if (isMax) v = (uint64_t)maxV;
+                if ((int64_t)v > maxV || (hp && v < 1)) return { false, "refused:range", std::string(hp ? "hp" : "mp") + " must be " + (hp ? "1" : "0") + "-" + std::to_string(maxV) };
+                if (GmMutationBusy(sid, p)) return busy();
+                // Direct set (bypasses /god, which only blocks decreases from gameplay).
+                if (hp) vit::ApplyHp(p.vitals, (int64_t)v - p.vitals.hp, mmo::platform::NowMs(), p.x, p.y);
+                else vit::ApplyMp(p.vitals, (int64_t)v - p.vitals.mp);
+                NoteVitals(sid, p, vit::HpSource::Stats);
+                SendPlayerUpdateIfChanged(session, p);
+                SaveCharacter(sid, p);
+                return { true, "ok", name + " set to " + std::to_string(hp ? p.hp : p.mp) };
+            }
+            if (name == "exp")
+            {
+                const uint64_t maxV = (uint64_t)p.GetRequiredExp() - 1;
+                if (isMax) v = maxV;
+                if (v > maxV) return { false, "refused:range", "exp must be 0-" + std::to_string(maxV) + " at this level (use /level)" };
+                if (GmMutationBusy(sid, p)) return busy();
+                p.exp = (uint32_t)v;
+                SendExpUpdate(session);
+                SaveCharacter(sid, p);
+                return { true, "ok", "exp set to " + std::to_string(p.exp) };
+            }
+            if (name == "attack" || name == "defense")
+            {
+                if (isMax) v = (uint64_t)gm::kMaxStatValue;
+                if (v > (uint64_t)gm::kMaxStatValue) return { false, "refused:range", name + " must be 0-" + std::to_string(gm::kMaxStatValue) };
+                (name == "attack" ? p.currentStats.attack : p.currentStats.defense) = (int32_t)v;
+                SendPlayerUpdateIfChanged(session, p);
+                return { true, "ok", name + " set to " + std::to_string(v) + " (session only, reset by level/equipment changes)" };
+            }
+            return { false, "refused:unknown-stat", "Unknown stat. Stats: hp mp exp attack defense" };
+        }
+        case gm::Cmd::Item:
+        {
+            if (t.size() != 2 && t.size() != 3) return usage();
+            uint64_t id = 0, n = 1;
+            if (gm::IsNegativeNumber(t[1]) || !gm::ParseU64(t[1], UINT32_MAX, id) || id == 0) return { false, "refused:unknown-item", "Unknown item" };
+            ItemData itemData;
+            if (!ItemDatabase::GetInstance().GetItemData((uint32_t)id, itemData)) return { false, "refused:unknown-item", "Unknown item" };
+            if (t.size() == 3)
+            {
+                if (gm::IsNegativeNumber(t[2]) || !gm::ParseU64(t[2], UINT64_MAX, n) || n < 1 || n > gm::kMaxItemsPerCommand)
+                    return { false, "refused:range", "Count must be 1-" + std::to_string(gm::kMaxItemsPerCommand) };
+            }
+            uint64_t freeSlots = 0;
+            for (int i = 0; i < MAX_INVENTORY_SLOTS; i++)
+                if (p.inventory[i].itemId == 0 && p.inventory[i].quantity == 0) freeSlots++;
+            if (freeSlots < n) return { false, "refused:inventory-full", "Inventory has " + std::to_string(freeSlots) + " free slots" };
+            if (GmMutationBusy(sid, p)) return busy();
+            uint64_t given = 0;
+            for (int i = 0; i < MAX_INVENTORY_SLOTS && given < n; i++)
+            {
+                if (p.inventory[i].itemId != 0 || p.inventory[i].quantity != 0) continue;
+                p.inventory[i].itemId = (uint32_t)id;
+                p.inventory[i].quantity = 1;  // one unit per slot, as a pickup
+                SendInventorySlot(session, p, i);
+                given++;
+            }
+            SaveCharacter(sid, p);
+            return { true, "ok", "Gave " + std::to_string(given) + " x item " + std::to_string(id) };
+        }
+        case gm::Cmd::Goto:
+        {
+            if (t.size() != 4) return usage();
+            uint64_t map = 0;
+            float x = 0, y = 0;
+            if (!gm::ParseU64(t[1], 65535, map) || map == 0) return { false, "refused:unknown-map", "Unknown map" };
+            if (!gm::ParseFloat(t[2], x) || !gm::ParseFloat(t[3], y)) return usage();
+            if (map != mapContext.mapId)
+            {
+                // Cross-map: only through the normal portal transfer (ticket, lease handoff, capability, attested
+                // ingress, busy gates). The destination is a CONFIGURED portal of this map leading to `map` (lowest
+                // id); the GM arrives at that portal's configured exit, x/y are not used across maps (the source
+                // server cannot validate another map's geometry). Use /goto again on arrival.
+                const mmo::core::PortalDef* via = nullptr;
+                if (portalsEnabled)
+                    for (const auto& d : portals.All())
+                        if (d.srcMap == mapContext.mapId && d.map == map && (!via || d.id < via->id)) via = &d;
+                if (!via) return { false, "refused:other-map", "Map " + std::to_string(map) + " is not served here and no enabled portal of map " + std::to_string(mapContext.mapId) + " leads there" };
+                if (Refused(p, vit::GatedAction::Move)) return { false, "refused:dead", "You are dead: respawn first" };
+                switch (StartPortal(sid, *via, mmo::platform::NowMs()))
+                {
+                case PortalStart::Started: return { true, "ok:transfer", "Transferring to map " + std::to_string(map) + " via portal " + std::to_string(via->id) + " (arrive at its exit; x/y ignored)" };
+                case PortalStart::Ignored:
+                case PortalStart::Busy: return busy();
+                default: return { false, "refused:transfer", "Transfer refused (portal capability, attested ingress, leases or level)" };
+                }
+            }
+            const float maxX = world::W() - 0.5f, maxY = world::H() - 0.5f;
+            if (x < 0.5f || y < 0.5f || x > maxX || y > maxY) return { false, "refused:bounds", "Position outside the map (0.5-" + std::to_string((int)maxX) + ")" };
+            if (Refused(p, vit::GatedAction::Move)) return { false, "refused:dead", "You are dead: respawn first" };
+            if (portalFrozen.count(sid)) return busy();
+            GmTeleport(sid, p, x, y);
+            return { true, "ok", "Moved to map " + std::to_string(map) + " (" + std::to_string((int)x) + "," + std::to_string((int)y) + ")" };
+        }
+        case gm::Cmd::Speed:
+        {
+            float v = 0;
+            if (t.size() != 2) return usage();
+            if (!gm::ParseFloat(t[1], v)) return usage();
+            if (v <= 0) return { false, "refused:range", "Speed must be 1-10" };
+            bool clamped = false;
+            if (v < gm::kMinSpeed) { v = gm::kMinSpeed; clamped = true; }
+            if (v > gm::kMaxSpeed) { v = gm::kMaxSpeed; clamped = true; }
+            p.gmSpeed = v;
+            p.movement.Reset(mmo::platform::NowMs());
+            char buf[64];
+            snprintf(buf, sizeof(buf), "Speed x%.2f%s", v, clamped ? " (clamped to 1-10)" : "");
+            return { true, clamped ? "ok:clamped" : "ok", buf };
+        }
+        case gm::Cmd::Spawn:
+        {
+            if (t.size() != 2 && t.size() != 3) return usage();
+            uint64_t type = 0, n = 1;
+            if (gm::IsNegativeNumber(t[1]) || !gm::ParseU64(t[1], 255, type) || !MonsterManager::KnownType((uint32_t)type))
+                return { false, "refused:unknown-monster", "Unknown monster type (0-6)" };
+            bool clamped = false;
+            if (t.size() == 3)
+            {
+                if (gm::IsNegativeNumber(t[2])) return { false, "refused:negative", "Count cannot be negative" };
+                if (!gm::ParseU64(t[2], UINT64_MAX, n))
+                {
+                    bool digits = true;
+                    for (char c : t[2]) digits = digits && c >= '0' && c <= '9';
+                    if (!digits) return usage();
+                    n = UINT64_MAX;
+                }
+                if (n == 0) return { false, "refused:range", "Count must be 1-" + std::to_string(gm::kMaxSpawnPerCommand) };
+                if (n > gm::kMaxSpawnPerCommand) { n = gm::kMaxSpawnPerCommand; clamped = true; }
+            }
+            auto& mm = MonsterManager::GetInstance();
+            if (gmSpawned.size() + n > gm::kMaxSpawnedTotal || mm.GetMonsters().size() + n > mmo::core::world::kMaxMonsterWire)
+                return { false, "refused:cap", "Spawn cap reached (" + std::to_string(gm::kMaxSpawnedTotal) + " GM monsters per server run)" };
+            uint32_t made = 0;
+            for (uint64_t i = 0; i < n; i++)
+            {
+                const float ox = (float)((int)(i % 5) - 2), oy = (float)((int)((i / 5) % 5) - 2) + 1.0f;
+                const float x = (std::min)((std::max)(p.x + ox, 0.5f), world::W() - 0.5f);
+                const float y = (std::min)((std::max)(p.y + oy, 0.5f), world::H() - 0.5f);
+                const uint32_t wire = mm.SpawnExtra((MonsterType)type, x, y);
+                if (!wire) break;
+                gmSpawned.insert(wire);
+                made++;
+                // Legacy sessions get monster spawns globally (as at login); Motion v1 sessions via their AOI.
+                if (const MonsterEntity* m = mm.GetMonster(wire))
+                    PlayerManager::GetInstance().ForEachPlayer([&](uint32_t id, PlayerEntity& q) {
+                        if (!q.characterCreated || IsMotion(id)) return;
+                        auto to = NetworkManager::GetInstance().GetSession(id);
+                        if (to && to->IsLive()) SendMonsterSpawnTo(to, *m);
+                    });
+            }
+            return { true, clamped ? "ok:clamped" : "ok", "Spawned " + std::to_string(made) + " monster(s) of type " + std::to_string(type) + (clamped ? " (count capped)" : "") };
+        }
+        case gm::Cmd::Kill:
+        {
+            if (t.size() != 1) return usage();
+            MonsterEntity* best = nullptr;
+            float bestD = gm::kKillRange * gm::kKillRange + 1e-3f;  // ties: the lowest wire id wins
+            for (MonsterEntity& m : MonsterManager::GetInstance().GetMonsters())
+            {
+                if (!m.isAlive || MonsterDeathPending(m.id)) continue;
+                const float dx = m.x - p.x, dy = m.y - p.y, d = dx * dx + dy * dy;
+                if (d < bestD) { bestD = d; best = &m; }
+            }
+            if (!best) return { false, "refused:no-target", "No monster within " + std::to_string((int)gm::kKillRange) + " tiles" };
+            const uint32_t id = best->id;
+            const int32_t hpBefore = best->hp;
+            MonsterManager::GetInstance().DamageMonster(id, best->hp + best->defense, sid);  // defense/2 absorbed
+            EmitDamage(sid, id, hpBefore - (std::max)(best->hp, 0), false, false, best->hp);
+            MarkMonsterHpDirty(*best);
+            if (best->hp <= 0) OnMonsterKilled(sid, p, *best);
+            return { true, "ok", "Killed monster " + std::to_string(id) };
+        }
+        case gm::Cmd::Hide:
+        {
+            bool on = false;
+            if (!onOff(on)) return usage();
+            if (on)
+            {
+                p.gmHidden = true;
+                if (gmHiddenSessions.insert(sid).second) { GmHiddenChanged(); GmGuildPresence(sid, p, true); }
+                return { true, "ok", "Hidden: only GMs can see you; monsters ignore you" };
+            }
+            p.gmHidden = false;
+            if (gmHiddenSessions.erase(sid)) { GmHiddenChanged(); GmGuildPresence(sid, p, false); }
+            return { true, "ok", "Visible again" };
+        }
+        case gm::Cmd::Summon:
+        case gm::Cmd::Kick:
+        {
+            if (t.size() != 2) return usage();
+            uint32_t tsid = 0;
+            PlayerEntity* target = GmFindOnlineByName(t[1], tsid);
+            if (!target) return { false, "refused:unknown-name", "No such character online on this map" };
+            if (tsid == sid) return { false, "refused:self", "Not on yourself" };
+            if (target->gmLevel > p.gmLevel) return { false, "refused:level", "Target has a higher GM level" };
+            const std::string tname = target->name;
+            auto tsession = NetworkManager::GetInstance().GetSession(tsid);
+            if (info->cmd == gm::Cmd::Summon)
+            {
+                if (Refused(*target, vit::GatedAction::Move)) return { false, "refused:dead", "Target is dead" };
+                if (portalFrozen.count(tsid)) return busy();
+                GmTeleport(tsid, *target, p.x, p.y);
+                if (tsession && tsession->IsLive()) GmReply(tsession, "You were summoned by a GM");
+                return { true, "ok", "Summoned " + tname };
+            }
+            if (!tsession) return { false, "refused:unknown-name", "No such character online on this map" };
+            if (tsession->IsLive()) GmReply(tsession, "You were disconnected by a GM");
+            HandleLogout(tsession, nullptr, 0);  // normal logout: final save, lease release, disconnect
+            return { true, "ok", "Kicked " + tname };
+        }
+        case gm::Cmd::Announce:
+        {
+            const char* rest = text + 1 + strlen(info->name);
+            while (*rest == ' ') rest++;
+            const std::string body(rest);
+            if (body.empty()) return usage();
+            if (body.size() > gm::kMaxAnnounceBytes) return { false, "refused:too-long", "Announcement too long (max " + std::to_string(gm::kMaxAnnounceBytes) + " bytes)" };
+            if (!gm::ValidAnnounceText(body)) return { false, "refused:invalid-text", "Announcement must be valid UTF-8 text without control characters" };
+            S2C_ChatMessage msg{};
+            msg.channel = (uint8_t)::ChatChannel::System;
+            msg.senderId = 0;
+            mmo::platform::CopyStr(msg.senderName, gm::kAnnounceSender);
+            mmo::platform::CopyStr(msg.message, body.c_str());
+            BroadcastPacket(PacketType::S2C_ChatMessage, &msg, sizeof(msg));
+            return { true, "ok", "Announced (" + std::to_string(body.size()) + " bytes)" };
+        }
+        }
+        return { false, "refused:unknown", "Unknown command (try /help)" };
+    }
+
     void HandleChat(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
     {
         C2S_Chat* chat = (C2S_Chat*)data;
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
         if (!player) return;
+
+        // GM commands: any '/' message, on any channel, is a command attempt and is NEVER relayed to anyone.
+        if (chat->message[0] == '/')
+        {
+            char text[sizeof(chat->message) + 1];
+            memcpy(text, chat->message, sizeof(chat->message));
+            text[sizeof(chat->message)] = '\0';
+            HandleGmCommand(session, *player, text);
+            return;
+        }
 
         // Fail-closed: the legacy C2S_Chat carries only ChatChannel::Normal. Guild has C2S_GuildChat / Social scope 2,
         // Whisper has Social scope 1, Party has no membership source yet, and System is server-originated only. Any
@@ -5090,6 +5656,8 @@ private:
         info.guildId = guild->id;
         mmo::platform::CopyStr(info.guildName, guild->name);
         info.masterId = guild->masterId;
+        // Hidden GM leader: strangers (non-GMs) see no online master session (treated as offline).
+        if (GmHiddenFromViewer(session->sessionId, info.masterId)) info.masterId = 0;
         for (auto& m : guild->members)
             if (m.rank == GuildRank::Master) mmo::platform::CopyStr(info.masterName, m.name);
         info.memberCount = (uint32_t)guild->members.size();
@@ -5122,6 +5690,8 @@ private:
     {
         auto sess = NetworkManager::GetInstance().GetSession(toSession);
         if (!sess) return;
+        // A hidden GM is offline for non-GM guildmates: no "online" (action 0) upsert reaches them.
+        if (action == 0 && GmHiddenFromViewer(toSession, memberSession)) return;
         S2C_GuildMemberUpdate update{};
         update.guildId = guildId;
         update.action = action;  // 0 = joined, 1 = left (also sent to each member of a disbanded guild)
@@ -5836,6 +6406,7 @@ private:
         std::vector<PlayerRanking> rankings;
 
         PlayerManager::GetInstance().ForEachPlayer([&](uint32_t id, PlayerEntity& player) {
+            if (GmHiddenFromViewer(session->sessionId, id)) return;  // a hidden GM is not online for non-GMs
             PlayerRanking r;
             r.playerId = id;
             mmo::platform::CopyStr(r.name, player.name);
@@ -6734,8 +7305,10 @@ private:
             return;
         }
         // World entry exactly like a normal select, from the authoritative row + guild just read.
+        GmForgetSession(sid);
         PlayerEntity* player = PlayerManager::GetInstance().CreatePlayer(sid, sid);
         player->accountDbId = c.account;
+        player->gmLevel = (uint8_t)((c.gmLevel >= 1 && c.gmLevel <= mmo::persist::kMaxGmLevel) ? c.gmLevel : 0);
         mmo::platform::CopyStr(player->name, c.character.name.c_str());
         onlineAccounts[c.account] = sid;
         session->MarkAuthenticated();
@@ -6934,6 +7507,7 @@ private:
             itemViews.erase(session->sessionId);
             PlayerManager::GetInstance().RemovePlayer(session->sessionId);
         }
+        GmForgetSession(session->sessionId);  // hide/rate state ends with the session (god/speed died with the entity)
         ForgetPortalSession(session->sessionId);
 
         session->Disconnect();

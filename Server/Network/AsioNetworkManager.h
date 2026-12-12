@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace mmo::net::detail {
@@ -79,7 +80,9 @@ public:
 
     // Owner/game-thread API. Callbacks run only inside Update, never on the IO
     // thread. Shutdown is idempotent and callback-free, including destruction.
-    bool Initialize(uint16_t port);
+    // bindAddress: empty = all IPv4 interfaces (unchanged default); otherwise a numeric IPv4 address (e.g.
+    // 127.0.0.1). A non-numeric or invalid address fails before any socket is opened.
+    bool Initialize(uint16_t port, const std::string& bindAddress = std::string());
     // Owner/game thread. Configure before Initialize; unavailable TLS builds
     // reject explicitly. Only admitted streams become visible to callbacks.
     bool ConfigureGatewayIngress(const mmo::net::GatewayIngressConfig& config);
@@ -93,6 +96,7 @@ public:
     void SendTo(uint32_t sessionId, const void* data, size_t size);
     std::shared_ptr<AsioNetworkSession> GetSession(uint32_t sessionId);
     uint16_t BoundPort() const;
+    std::string BoundAddress() const;  // acceptor.local_endpoint() address; empty before Initialize
     Metrics GetMetrics() const;
 
     std::function<void(std::shared_ptr<AsioNetworkSession>)> onConnect;

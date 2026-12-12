@@ -95,6 +95,12 @@ struct PlayerEntity
     bool characterCreated;
     bool isInDungeon;
     uint8_t dungeonType;
+    // GM state (GmCommands). gmLevel: from gm_accounts at login (0 = not a GM). The rest is memory-only and dies
+    // with this entity (logout / session end; CreatePlayer assigns a fresh PlayerEntity on any reuse).
+    uint8_t gmLevel = 0;
+    bool gmGod = false;      // hp/mp never decrease
+    bool gmHidden = false;   // invisible to non-GM observers, never targeted by monsters
+    float gmSpeed = 1.0f;    // movement validation multiplier (1..10)
 
     PlayerEntity()
         : sessionId(0), accountId(0), characterClass(CharacterClass::Warrior)
@@ -398,7 +404,66 @@ public:
     // Only players that are in the world, alive, not in a dungeon and outside the safe zone can be targeted.
     static bool Targetable(const PlayerEntity& p)
     {
-        return p.characterCreated && p.hp > 0 && !p.isInDungeon && !InSafeZone(p.x, p.y);
+        return p.characterCreated && p.hp > 0 && !p.isInDungeon && !p.gmHidden && !InSafeZone(p.x, p.y);
+    }
+
+    // GM /spawn: appends one monster of the spawn-table type at (x, y) with a new wire id (after every table
+    // monster). Not persisted, not in the world ledger: it never respawns and its kill grants nothing.
+    // Returns the new wire id, 0 if the type is unknown.
+    uint32_t SpawnExtra(MonsterType type, float x, float y)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        for (const auto& s : SpawnTable())
+        {
+            if (s.type != type) continue;
+            MonsterEntity monster;
+            monster.id = nextMonsterId++;
+            monster.type = s.type;
+            monster.level = s.level;
+            monster.maxHp = s.hp;
+            monster.hp = s.hp;
+            monster.attack = s.attack;
+            monster.defense = s.defense;
+            monster.expReward = s.exp;
+            monster.goldReward = s.gold;
+            monster.x = x;
+            monster.y = y;
+            monster.patrolX = x;
+            monster.patrolY = y;
+            monsters.push_back(monster);
+            return monster.id;
+        }
+        return 0;
+    }
+    static bool KnownType(uint32_t type)
+    {
+        for (const auto& s : SpawnTable()) if ((uint32_t)s.type == type) return true;
+        return false;
+    }
+
+    struct MonsterSpawnInfo
+    {
+        MonsterType type;
+        uint16_t level;
+        int32_t hp;
+        int32_t attack;
+        int32_t defense;
+        uint32_t exp;
+        uint32_t gold;
+        int count;
+    };
+    static const std::vector<MonsterSpawnInfo>& SpawnTable()
+    {
+        static const std::vector<MonsterSpawnInfo> spawns = {
+            { MonsterType::Slime, 1, 50, 5, 2, 10, 5, 20 },
+            { MonsterType::Goblin, 5, 100, 12, 6, 30, 15, 15 },
+            { MonsterType::Skeleton, 10, 200, 25, 12, 80, 40, 12 },
+            { MonsterType::Orc, 20, 500, 50, 25, 200, 100, 10 },
+            { MonsterType::Demon, 40, 1500, 120, 60, 800, 400, 8 },
+            { MonsterType::Dragon, 60, 5000, 300, 150, 3000, 1500, 5 },
+            { MonsterType::Boss, 80, 20000, 800, 400, 10000, 5000, 2 }
+        };
+        return spawns;
     }
 
     void Update()
@@ -495,29 +560,7 @@ private:
 
     void SpawnInitialMonsters(int maxMonsters)
     {
-        struct MonsterSpawnInfo
-        {
-            MonsterType type;
-            uint16_t level;
-            int32_t hp;
-            int32_t attack;
-            int32_t defense;
-            uint32_t exp;
-            uint32_t gold;
-            int count;
-        };
-
-        MonsterSpawnInfo spawns[] = {
-            { MonsterType::Slime, 1, 50, 5, 2, 10, 5, 20 },
-            { MonsterType::Goblin, 5, 100, 12, 6, 30, 15, 15 },
-            { MonsterType::Skeleton, 10, 200, 25, 12, 80, 40, 12 },
-            { MonsterType::Orc, 20, 500, 50, 25, 200, 100, 10 },
-            { MonsterType::Demon, 40, 1500, 120, 60, 800, 400, 8 },
-            { MonsterType::Dragon, 60, 5000, 300, 150, 3000, 1500, 5 },
-            { MonsterType::Boss, 80, 20000, 800, 400, 10000, 5000, 2 }
-        };
-
-        for (auto& spawn : spawns)
+        for (auto& spawn : SpawnTable())
         {
             for (int i = 0; i < spawn.count; i++)
             {

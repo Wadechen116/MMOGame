@@ -940,4 +940,89 @@ Result<size_t> SqliteGameStore::PurgeTransferTickets(size_t limit)
     return n;
 }
 
+
+// ---- GM extension (GameStore.h). Explicit provisioning only; Open never creates these tables. ----
+namespace {
+// 1 = extension present at kGmExtensionVersion, 0 = absent, -1 = partial / other version, -2 = read error.
+int SqliteGmExtensionState(sqlite3* db)
+{
+    Q t(db, "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('gm_extension', 'gm_accounts')");
+    if (!t.ok() || t.Step() != SQLITE_ROW) return -2;
+    const int64_t n = t.I(0);
+    if (n == 0) return 0;
+    if (n != 2) return -1;
+    Q v(db, "SELECT version FROM gm_extension WHERE id = 1");
+    if (!v.ok()) return -2;
+    const int rc = v.Step();
+    if (rc != SQLITE_ROW) return rc == SQLITE_DONE ? -1 : -2;
+    return v.I(0) == kGmExtensionVersion ? 1 : -1;
+}
+}  // namespace
+
+Result<int> SqliteGameStore::LoadGmLevel(AccountId account)
+{
+    if (account <= 0) return 0;
+    ReadTx t(db_->Handle());  // guarded read scope (v15 C3a)
+    if (!t.begun()) return t.failure();
+    const int st = SqliteGmExtensionState(db_->Handle());
+    if (st == -2) return Error::Io;
+    if (st != 1) return 0;
+    Q q(db_->Handle(), "SELECT gm_level FROM gm_accounts WHERE account_id = ?1");
+    if (!q.ok()) return Error::Io;
+    q.B(1, account);
+    const int rc = q.Step();
+    if (rc == SQLITE_DONE) return 0;
+    if (rc != SQLITE_ROW) return Error::Io;
+    const int64_t level = q.I(0);
+    return (level >= 1 && level <= kMaxGmLevel) ? int(level) : 0;
+}
+
+Result<Unit> SqliteGameStore::ProvisionGmExtension()
+{
+    sqlite3* db = db_->Handle();
+    ImmediateTx t(db);  // guarded write scope (v15 C3a); rolls back unless committed
+    if (!t.begun()) return t.failure();
+    const int st = SqliteGmExtensionState(db);
+    if (st == 1) return Unit{};
+    if (st != 0) return st == -1 ? Error::InvalidInput : Error::Io;
+    const std::string ddl =
+        "CREATE TABLE gm_extension (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);"
+        "CREATE TABLE gm_accounts ("
+        "  account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,"
+        "  gm_level INTEGER NOT NULL CHECK (gm_level BETWEEN 1 AND " + std::to_string(kMaxGmLevel) + "));"
+        "INSERT INTO gm_extension (id, version) VALUES (1, " + std::to_string(kGmExtensionVersion) + ");";
+    if (sqlite3_exec(db, ddl.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) return Error::Io;
+    if (!t.Commit()) return Error::Io;
+    return Unit{};
+}
+
+Result<Unit> SqliteGameStore::SetGmLevel(AccountId account, int level)
+{
+    if (account <= 0 || level < 0 || level > kMaxGmLevel) return Error::InvalidInput;
+    sqlite3* db = db_->Handle();
+    ImmediateTx t(db);
+    if (!t.begun()) return t.failure();
+    const int st = SqliteGmExtensionState(db);
+    if (st != 1) return st == 0 ? Error::NotFound : st == -1 ? Error::InvalidInput : Error::Io;
+    {
+        Q a(db, "SELECT 1 FROM accounts WHERE id = ?1");
+        if (!a.ok()) return Error::Io;
+        a.B(1, account);
+        const int rc = a.Step();
+        if (rc == SQLITE_DONE) return Error::ForeignKey;
+        if (rc != SQLITE_ROW) return Error::Io;
+    }
+    {
+        Q w(db, level == 0 ? "DELETE FROM gm_accounts WHERE account_id = ?1"
+                           : "INSERT INTO gm_accounts (account_id, gm_level) VALUES (?1, ?2) "
+                             "ON CONFLICT(account_id) DO UPDATE SET gm_level = excluded.gm_level");
+        if (!w.ok()) return Error::Io;
+        w.B(1, account);
+        if (level != 0) w.B(2, level);
+        if (w.Step() != SQLITE_DONE) return Error::Io;
+    }
+    if (!t.Commit()) return Error::Io;
+    return Unit{};
+}
+
 } // namespace mmo::persist

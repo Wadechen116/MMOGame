@@ -65,6 +65,10 @@ public:
                                        const CharacterFence& f) override;
     Result<size_t> PurgeTransferTickets(size_t limit) override;
     OpApplied LastOpApplied() const override { return lastOp_; }
+    // GM extension (GameStore.h): explicit provisioning only, BEGIN IMMEDIATE transactions.
+    Result<int> LoadGmLevel(AccountId account) override;
+    Result<Unit> ProvisionGmExtension() override;
+    Result<Unit> SetGmLevel(AccountId account, int level) override;
     bool ArmNextOp(const CharacterOp& op) override { armed_ = op; return true; }
 
     Database& Db() { return *db_; }  // tests only

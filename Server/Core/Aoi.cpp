@@ -141,8 +141,13 @@ void InterestManager::Tick(const AoiGrid& grid, const std::function<void(EntityK
                 std::sort(near.begin(), near.end());
             }
             now.reserve(near.size());
-            for (EntityKey k : near)
-                if (k != observer) now.push_back(k);
+            if (!filterActive_) {
+                for (EntityKey k : near)
+                    if (k != observer) now.push_back(k);
+            } else {
+                for (EntityKey k : near)
+                    if (k != observer && visible_(observer, k)) now.push_back(k);
+            }
         }
         d.enter.clear();
         d.leave.clear();

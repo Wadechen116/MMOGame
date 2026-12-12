@@ -14,6 +14,8 @@
 #include <string>
 #include "Core/GameServer.h"
 #include "Core/GatewayFlags.h"
+#include "DeployLock.h"
+#include "StoreFactory.h"
 #ifdef MMO_HAS_REGISTRY_CLIENT
 #include "Services/RegistryControlClient.h"
 #include <asio/ip/address.hpp>
@@ -46,8 +48,27 @@ static bool AdvertisedEndpoint(const std::string& text, uint16_t port, mmo::serv
 #include <csignal>
 #endif
 
+// --bind: strict numeric dotted IPv4 (4 decimal octets 0-255, no leading zeros, no DNS), checked before listening.
+static bool IsDottedIPv4(const std::string& t)
+{
+    int parts = 0;
+    size_t i = 0;
+    while (i <= t.size()) {
+        size_t j = i;
+        while (j < t.size() && t[j] >= '0' && t[j] <= '9') j++;
+        const size_t n = j - i;
+        if (n == 0 || n > 3 || (n > 1 && t[i] == '0') || std::stoi(t.substr(i, n)) > 255) return false;
+        parts++;
+        if (j == t.size()) break;
+        if (t[j] != '.' || parts == 4) return false;
+        i = j + 1;
+    }
+    return parts == 4;
+}
+
 // Usage: MMOGameServer [--db PATH] [--port N] [--kdf-iterations N] [--monsters N] [--seed S] [--verbose] [--map-size N] [--spawn-random]
 //   --monsters/--seed: deterministic test fixtures; --verbose: per-packet logs
+//   --bind            player listener address: numeric IPv4 only (no hostname, no IPv6); default 0.0.0.0
 //   --db              SQLite file (default: mmogame.db next to the executable)
 //   --port            TCP port (default: SERVER_PORT)
 //   --motion-snapshot-interval N  Motion v1 WorldSnapshot every N ticks (1..4, default 1; out of range / malformed:
@@ -71,6 +92,8 @@ static bool AdvertisedEndpoint(const std::string& text, uint16_t port, mmo::serv
 //                     message names the line number only, never file contents)
 //   --enable-portals  let portals trigger (requires --portals; a trigger additionally requires a FrontendTlsAttested
 //                     session, which nothing sets yet, so portals do not fire in this build)
+//   --gm-commands     enable GM chat commands ('/...' from accounts listed in the gm_accounts extension; default
+//                     OFF: every '/' message gets "Unknown command"). Grant/revoke/provision with tools/gmctl (offline).
 //   --kdf-iterations  PBKDF2 work factor for new/upgraded password hashes (default 600000; tests may lower it)
 // Stop: Ctrl+C / CTRL_BREAK_EVENT (Windows) or SIGINT / SIGTERM (POSIX) -> saves every online character,
 // closes the DB, exits 0 (3 = some snapshots could not be written to the DB and were quarantined to
@@ -211,6 +234,8 @@ int main(int argc, char** argv)
     unsigned long motionSnapshotInterval = 1;
     unsigned long requiredClientBuild = ClientReleaseRules::kClientBuildId;
     GameServer::Options::ChatScope chatScope = GameServer::Options::ChatScope::Legacy;
+    bool gmCommands = false;
+    std::string bindAddress;  // --bind: empty = 0.0.0.0 (unchanged default)
     unsigned long autoRespawnMs = 0, respawnMinDeadMs = 3000;
     // Registered mode (all of --registry, --registry-node-id, TLS files, --boot-id, --advertise-ip).
     std::string registryAddr, registryCa, registryCert, registryKey, advertiseIp;
@@ -229,11 +254,13 @@ int main(int argc, char** argv)
     {
         bool hasValue = i + 1 < argc;
         if (!strcmp(argv[i], "--db") && hasValue) dbPath = argv[++i];
+        else if (!strcmp(argv[i], "--bind") && hasValue && bindAddress.empty() && argv[i + 1][0]) bindAddress = argv[++i];
         else if (!strcmp(argv[i], "--port") && hasValue && ParseUint(argv[i + 1], 1, 65535, port)) i++;
         else if (!strcmp(argv[i], "--kdf-iterations") && hasValue && ParseUint(argv[i + 1], 1000, 2000000, kdf)) i++;
         else if (!strcmp(argv[i], "--monsters") && hasValue && ParseUint(argv[i + 1], 0, 100000, monsters)) { haveMonsters = true; i++; }
         else if (!strcmp(argv[i], "--seed") && hasValue && ParseUint(argv[i + 1], 1, 4294967295ul, seed)) i++;
         else if (!strcmp(argv[i], "--verbose")) verbose = true;
+        else if (!strcmp(argv[i], "--gm-commands")) gmCommands = true;
         else if (!strcmp(argv[i], "--portals") && hasValue && argv[i + 1][0]) portalsPath = argv[++i];
         else if (!strcmp(argv[i], "--enable-portals")) enablePortals = true;
         else if (!strcmp(argv[i], "--spawn-random")) spawnRandom = true;
@@ -287,7 +314,7 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "aoi")) { chatScope = GameServer::Options::ChatScope::Aoi; i++; }
         else
         {
-            printf("Usage: %s [--db PATH] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
+            printf("Usage: %s [--db PATH] [--bind IPv4-only a.b.c.d, default 0.0.0.0] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--gm-commands] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
             return 2;
         }
     }
@@ -404,6 +431,39 @@ int main(int argc, char** argv)
     opt.motionSnapshotInterval = (uint32_t)motionSnapshotInterval;
     opt.requiredClientBuild = (uint32_t)requiredClientBuild;  // Initialize also refuses 0 (exit 2)
     opt.chatScope = chatScope;
+    opt.gmCommands = gmCommands;
+    if (!bindAddress.empty() && !IsDottedIPv4(bindAddress))
+    {
+        printf("[NET] --bind: invalid IPv4 address: numeric a.b.c.d IPv4 only (hostnames and IPv6 are refused), e.g. 127.0.0.1\n");
+        return 2;
+    }
+    opt.bindAddress = bindAddress;
+    if (gmCommands && (bindAddress.empty() || bindAddress.rfind("127.", 0) != 0))
+        printf("[GM] WARNING: ********************************************************************\n"
+               "[GM] WARNING: --gm-commands is ON and the player listener is NOT loopback-only (%s).\n"
+               "[GM] WARNING: GM accounts are reachable from the network. Use --bind 127.0.0.1 for tests.\n"
+               "[GM] WARNING: ********************************************************************\n",
+               bindAddress.empty() ? "0.0.0.0" : bindAddress.c_str());
+    if (gmCommands) printf("[GM] GM chat commands ENABLED (--gm-commands); permissions from gm_accounts\n");
+    // GM-enabled SQLite servers hold the SHARED deployment lock for their lifetime, so gmctl's EXCLUSIVE lock proves
+    // they are offline before it writes gm_accounts. Busy (an offline tool holds it) or unsupported -> refuse start.
+    static std::unique_ptr<mmo::deploy::FileDeployLock> gmDeployLock;
+    if (gmCommands)
+    {
+        const auto url = mmo::store::ParseBackendUrl(dbPath);
+        if (url.kind == mmo::store::BackendKind::Sqlite)
+        {
+            mmo::deploy::LockStatus ls = mmo::deploy::LockStatus::Error;
+            std::string lerr;
+            gmDeployLock = mmo::deploy::AcquireShared(url.target, ls, lerr);
+            if (!gmDeployLock)
+            {
+                printf("[GM] --gm-commands: cannot hold the shared deployment lock (%s): %s\n",
+                       mmo::deploy::ToString(ls), lerr.c_str());
+                return 2;
+            }
+        }
+    }
     opt.autoRespawnMs = autoRespawnMs;
     opt.minDeadMs = respawnMinDeadMs;
     if (enablePortals && portalsPath.empty())

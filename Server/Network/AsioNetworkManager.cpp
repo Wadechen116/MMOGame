@@ -128,6 +128,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
     std::atomic<bool> running{false};
     std::mutex postMutex; // prevents posting work after shutdown reset the work guard
     uint16_t boundPort = 0;
+    std::string boundAddress;
     uint64_t nextSessionId = 1;
     bool stopping = false; // IO thread only
     std::unordered_map<uint32_t, std::shared_ptr<SessionState>> states; // IO thread only
@@ -146,7 +147,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
         activity.notify_one();
     }
 
-    bool Open(uint16_t port)
+    bool Open(uint16_t port, const asio::ip::address_v4& bindAddr)
     {
         if (!config.maxConnections || !config.maxPendingEvents || !config.maxPendingEventBytes ||
             !config.maxSessionEvents || !config.maxSessionEventBytes || !config.maxQueuedSendBytes ||
@@ -187,13 +188,14 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
         acceptor.set_option(asio::socket_base::reuse_address(true), error);
         if (error) return false;
 #endif
-        acceptor.bind(Tcp::endpoint(Tcp::v4(), port), error);
+        acceptor.bind(Tcp::endpoint(bindAddr, port), error);
         if (error) return false;
         acceptor.listen(asio::socket_base::max_listen_connections, error);
         if (error) return false;
         const auto endpoint = acceptor.local_endpoint(error);
         if (error) return false;
         boundPort = endpoint.port();
+        boundAddress = endpoint.address().to_string();
         return true;
     }
 
@@ -733,11 +735,18 @@ AsioNetworkManager::AsioNetworkManager() : AsioNetworkManager(Config{}) {}
 AsioNetworkManager::AsioNetworkManager(Config config) : impl_(std::make_unique<Impl>(config)) {}
 AsioNetworkManager::~AsioNetworkManager() { Shutdown(); }
 
-bool AsioNetworkManager::Initialize(uint16_t port)
+bool AsioNetworkManager::Initialize(uint16_t port, const std::string& bindAddress)
 {
     if (impl_->core || impl_->thread.joinable()) return false;
+    asio::ip::address_v4 bindAddr = asio::ip::address_v4::any();
+    if (!bindAddress.empty())
+    {
+        asio::error_code parseError;
+        bindAddr = asio::ip::make_address_v4(bindAddress, parseError);  // numeric dotted IPv4 only, no DNS
+        if (parseError) return false;
+    }
     auto core = std::make_shared<mmo::net::detail::TransportCore>(impl_->config, impl_->ingress, impl_->authority);
-    if (!core->Open(port)) return false;
+    if (!core->Open(port, bindAddr)) return false;
     core->running = true;
     core->Accept();
     core->Tick();
@@ -868,6 +877,7 @@ std::shared_ptr<AsioNetworkSession> AsioNetworkManager::GetSession(uint32_t id)
 }
 
 uint16_t AsioNetworkManager::BoundPort() const { return impl_->core ? impl_->core->boundPort : 0; }
+std::string AsioNetworkManager::BoundAddress() const { return impl_->core ? impl_->core->boundAddress : std::string(); }
 
 AsioNetworkManager::Metrics AsioNetworkManager::GetMetrics() const
 {
