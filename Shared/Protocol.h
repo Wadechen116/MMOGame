@@ -98,7 +98,8 @@ enum class PacketType : uint16_t
     S2C_PartyInviteClosed = 1045,
     S2C_PartyMemberVitals = 1046,
     S2C_PartyLootMode = 1047,
-    S2C_HelloResult = 1048
+    S2C_HelloResult = 1048,
+    S2C_HitEvent = 1049 // build-2 presentation event; never send to build 1
 };
 
 enum class ClientHelloResultCode : uint8_t { Ok = 0, UpdateRequired = 1, Malformed = 2 };
@@ -304,6 +305,19 @@ struct S2C_CombatEvent
     uint8_t flags; // bit0 critical, bit1 skill
     int32_t targetHp;
 };
+// Explicit entity namespaces for damage presentation. HP/state stay authoritative.
+// Server emission requires an accepted build-2 Hello.
+enum class HitEntityKind : uint8_t { Player = 1, Monster = 2 };
+struct S2C_HitEvent
+{
+    uint32_t attackerId;
+    uint8_t attackerKind;
+    uint32_t targetId;
+    uint8_t targetKind;
+    int32_t damage;
+    uint8_t flags; // bit0 critical, bit1 skill; zero damage has no floating label
+};
+static_assert(sizeof(S2C_HitEvent) == 15, "typed hit presentation wire size");
 struct S2C_TimeSync { uint32_t clientTimeMs,serverTick,serverTimeMs; };
 static_assert(sizeof(C2S_MoveInput) == 15 && sizeof(C2S_ActionV1) == 21, "motion input wire sizes");
 static_assert(sizeof(S2C_MotionReady) == 12 && sizeof(S2C_SelfAck) == 17, "motion acknowledgement wire sizes");
