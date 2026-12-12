@@ -269,7 +269,8 @@ struct GameServerTestPeer {
     }
     static void MonsterHit(uint32_t sid, int32_t dmg)
     {
-        gs().OnMonsterHitPlayer(sid, *PlayerManager::GetInstance().GetPlayer(sid), dmg, mmo::platform::NowMs());
+        gs().OnMonsterHitPlayer(sid, *PlayerManager::GetInstance().GetPlayer(sid), dmg, mmo::platform::NowMs(),
+                                1u);  // fixture monster id 1 (D-prep: id is recorded only)
     }
     static void Vitals(uint32_t sid, int64_t dHp, int64_t dMp)
     {

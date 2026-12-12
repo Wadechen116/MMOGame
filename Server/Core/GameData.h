@@ -508,7 +508,8 @@ public:
     std::function<bool(MonsterEntity&)> respawnGate;
     // Optional (set by GameServer): a monster hit on a player goes through the player's vitals (VitalsCore) and the
     // per-tick HP notification tracker. Unset: the hp is lowered directly (legacy behaviour, standalone tools).
-    std::function<void(uint32_t playerId, PlayerEntity& player, int32_t damage, uint64_t now)> onPlayerDamaged;
+    // monsterId: the attacking monster (D-prep: threaded through, not yet used by any packet or rule).
+    std::function<void(uint32_t playerId, PlayerEntity& player, int32_t damage, uint64_t now, uint32_t monsterId)> onPlayerDamaged;
 
     void Respawn(MonsterEntity& monster)
     {
@@ -606,7 +607,7 @@ private:
                     {
                         monster.lastAttackTime = now;
                         int32_t damage = std::max(1, monster.attack - player->currentStats.defense / 2);
-                        if (onPlayerDamaged) onPlayerDamaged(monster.aggroTarget, *player, damage, now);
+                        if (onPlayerDamaged) onPlayerDamaged(monster.aggroTarget, *player, damage, now, monster.id);
                         else player->hp = std::max(0, player->hp - damage);
                     }
                 }

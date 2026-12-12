@@ -298,8 +298,8 @@ public:
         respawnCfg.autoRespawnMs = opt.autoRespawnMs;
         respawnCfg.minDeadMs = opt.minDeadMs;
         hpTracker = mmo::core::vitals::HpChangeTracker{};
-        MonsterManager::GetInstance().onPlayerDamaged = [this](uint32_t id, PlayerEntity& p, int32_t damage, uint64_t now) {
-            OnMonsterHitPlayer(id, p, damage, now);
+        MonsterManager::GetInstance().onPlayerDamaged = [this](uint32_t id, PlayerEntity& p, int32_t damage, uint64_t now, uint32_t monsterId) {
+            OnMonsterHitPlayer(id, p, damage, now, monsterId);
         };
         spawnRng.seed(opt.seed ? opt.seed : (uint32_t)time(nullptr));
         aoi = mmo::core::AoiGrid(world::W(), world::H(), AOI_CELL);
@@ -802,6 +802,7 @@ private:
         uint64_t deadlineMs = 0;   // AwaitHello: Hello deadline; Closing: hard-close deadline
         uint32_t frames = 0, bytes = 0;  // pre-Hello budget use
         std::weak_ptr<NetworkSession> session;
+        uint32_t acceptedClientBuild = 0;  // the Hello build that was accepted (valid only when phase == Accepted)
     };
     std::unordered_map<uint32_t, HelloState> helloStates;
     uint32_t requiredClientBuild = ClientReleaseRules::kClientBuildId;
@@ -1634,7 +1635,11 @@ private:
                                requiredClientBuild };
             if (ClientReleaseRules::DecodeHello(payload, size, hello)) r = ClientReleaseRules::ResultFor(hello, requiredClientBuild);
             SendHelloResult(session, r);
-            if (r.result == uint8_t(ClientHelloResultCode::Ok)) hs.phase = HelloPhase::Accepted;
+            if (r.result == uint8_t(ClientHelloResultCode::Ok))
+            {
+                hs.phase = HelloPhase::Accepted;
+                hs.acceptedClientBuild = hello.clientBuild;  // record only; nothing reads it yet (D-prep)
+            }
             else HelloRefuseAndClose(hs);
             return false;  // the Hello itself is never forwarded
         }
@@ -2778,6 +2783,10 @@ private:
     }
 #ifdef MMO_GAMESERVER_TEST_SEAM
     uint64_t testSaveCharacterCalls = 0;
+#endif
+#ifdef MMO_GAMESERVER_TEST_SEAM
+    uint64_t testMonsterHitCalls = 0;
+    uint32_t testLastHitMonsterId = 0;
 #endif
 
     void AutosaveDirty()
@@ -4543,8 +4552,14 @@ private:
         mmo::core::vitals::SetMax(p.vitals, p.currentStats.maxHp, p.currentStats.maxMp);
         ChangeVitals(id, p, p.vitals.maxHp, p.vitals.maxMp, mmo::core::vitals::HpSource::Stats);
     }
-    void OnMonsterHitPlayer(uint32_t id, PlayerEntity& p, int32_t damage, uint64_t now)
+    void OnMonsterHitPlayer(uint32_t id, PlayerEntity& p, int32_t damage, uint64_t now, uint32_t monsterId)
     {
+#ifdef MMO_GAMESERVER_TEST_SEAM
+        ++testMonsterHitCalls;  // test seam: proves the attacking monster id reaches this point
+        testLastHitMonsterId = monsterId;
+#else
+        (void)monsterId;  // D-prep: threaded through only; no packet, no rule change
+#endif
         if (p.gmGod) return;  // GM /god: the hit lands on nothing (no hp change, no death)
         const auto d = mmo::core::vitals::ApplyDamage(p.vitals, damage, now, p.x, p.y);
         NoteVitals(id, p, mmo::core::vitals::HpSource::MonsterDamage, d.died);
@@ -6057,6 +6072,19 @@ private:
     };
     std::unordered_map<mmo::persist::Ticket, SocialLookup> socialLookups;
     static constexpr size_t kSocialNameInflightMax = 1024;
+
+public:
+    // Game thread. The client build accepted by this connection's C2S_ClientHello (D-prep record; no reader yet).
+    bool HasAcceptedHello(uint32_t sessionId) const
+    {
+        const auto it = helloStates.find(sessionId);
+        return it != helloStates.end() && it->second.phase == HelloPhase::Accepted;
+    }
+    // 0 when the session has no accepted Hello.
+    uint32_t AcceptedClientBuild(uint32_t sessionId) const
+    {
+        return HasAcceptedHello(sessionId) ? helloStates.find(sessionId)->second.acceptedClientBuild : 0;
+    }
 
 public:
     // Game thread, before Initialize or between passes. world 0 disables the bridge (legacy chat only).
