@@ -7,6 +7,7 @@ and a scripted client types "/money 1000" in chat. Checks: the GM gets a System 
 non-GM is refused, the gold is persisted after logout, and the audit line is in the server log.
 """
 import argparse
+import hashlib
 from pathlib import Path
 import shutil
 import sqlite3
@@ -23,6 +24,14 @@ from server_smoke import REGISTER, check, packet  # noqa: E402
 CHAT_OUT = struct.Struct('<BI32s256s')
 CHAT_MSG, CHAT_IN, SYSTEM = 1019, 9, 4
 PASSWORD = 'gm-smoke-pass'
+
+
+def query1(db, sql, args=()):
+    c = sqlite3.connect(db)  # closed at once: a lingering connection keeps -wal/-shm (gmctl show refuses those)
+    try:
+        return c.execute(sql, args).fetchone()[0]
+    finally:
+        c.close()
 
 
 def say(client, text):
@@ -47,6 +56,7 @@ def main():
     ap.add_argument('--gmctl', required=True)
     ap.add_argument('--work', required=True)
     ap.add_argument('--timeout', type=float, default=15)
+    ap.add_argument('--locker', help='deploy_lock_tests binary (child mode --hold <db> E) for the EX-held show case')
     a = ap.parse_args()
     work = Path(a.work) / 'gm_e2e'
     shutil.rmtree(work, ignore_errors=True)
@@ -65,16 +75,31 @@ def main():
                 check(ok == 1, 'register ' + name)
     finally:
         server.stop()
-    account = sqlite3.connect(db).execute('SELECT id FROM accounts WHERE username = ?', ('gmadmin',)).fetchone()[0]
+    account = query1(db, 'SELECT id FROM accounts WHERE username = ?', ('gmadmin',))
     for args in (['provision'], ['grant', str(account), '1']):
         r = subprocess.run([a.gmctl, *args, '--db', str(db), '--offline'], capture_output=True, text=True)
         check(r.returncode == 0, 'gmctl %s: %s%s' % (args, r.stdout, r.stderr))
     print('PASS gmctl provision + grant (offline)', flush=True)
 
-    bad = subprocess.run([a.spawn, '--db', str(db), '--port', str(port), '--bind', 'localhost', '--gm-commands'],
-                         capture_output=True, text=True, timeout=a.timeout)
-    check(bad.returncode == 2 and 'invalid IPv4' in bad.stdout, '--bind localhost accepted: %r' % (bad,))
-    print('PASS --bind refuses a non-numeric address at startup', flush=True)
+    for addr in ('localhost', '::1', '999.1.1.1'):
+        bad = subprocess.run([a.spawn, '--db', str(db), '--port', str(port), '--bind', addr, '--gm-commands'],
+                             capture_output=True, text=True, timeout=a.timeout)
+        check(bad.returncode == 2 and 'invalid IPv4' in bad.stdout, '--bind %s accepted: %r' % (addr, bad))
+    print('PASS --bind refuses localhost, ::1 and 999.1.1.1 at startup (exit 2)', flush=True)
+
+    # --gm-commands on a non-loopback bind prints the WARNING (stdout). Initialize is made to fail AFTER persistence
+    # opened (unknown --fixture-drop-item), so no 0.0.0.0 socket is ever opened, and the process-level order is
+    # checked: DB ready, then the shared deployment lock released, then exit 2; gmctl gets EX right after.
+    r = subprocess.run([a.spawn, '--db', str(db), '--port', str(port), '--bind', '0.0.0.0', '--gm-commands',
+                        '--fixture-drop-item', '4000000000', *base], capture_output=True, text=True, timeout=a.timeout)
+    out = r.stdout
+    check(r.returncode == 2, 'bad fixture start: %r' % (r,))
+    check('--gm-commands is ON and the player listener is NOT loopback-only (0.0.0.0)' in out, 'WARNING missing: %r' % out)
+    ready, released = out.find('[PERSIST] ready'), out.find('[GM] deployment lock released')
+    check(0 <= ready < released, 'lock released before the DB was open/closed: %r' % out)
+    r = subprocess.run([a.gmctl, 'provision', '--db', str(db), '--offline'], capture_output=True, text=True)
+    check(r.returncode == 0, 'EX not available after the failed start: %r' % (r,))
+    print('PASS --gm-commands --bind 0.0.0.0 WARNING; failed start closes the DB before releasing the lock', flush=True)
     server = OwnedServer(a.spawn, db, '127.0.0.1', port, a.timeout, log,
                          extra_args=base + ('--gm-commands', '--bind', '127.0.0.1'))
     server.start()
@@ -105,7 +130,7 @@ def main():
             logout(watch)
     finally:
         server.stop()
-    gold = sqlite3.connect(db).execute("SELECT gold FROM characters WHERE name = 'GmAdmin'").fetchone()[0]
+    gold = query1(db, "SELECT gold FROM characters WHERE name = 'GmAdmin'")
     check(gold == 1000, 'persisted gold %r' % gold)
     log.seek(0)
     text = log.read()
@@ -114,6 +139,29 @@ def main():
     check(PASSWORD not in text, 'password in server log')
     check(text.count('--gm-commands is ON and the player listener is NOT loopback') == 0, 'loopback GM server warned')
     print('PASS gold persisted after logout; audit lines present; no password logged', flush=True)
+
+    def snap():
+        s = []
+        for sfx in ('', '-wal', '-shm', '-journal'):
+            f = Path(str(db) + sfx)
+            s.append((sfx, hashlib.sha256(f.read_bytes()).hexdigest() if f.exists() else None))
+        return s
+    before = snap()
+    r = subprocess.run([a.gmctl, 'show', str(account), '--db', str(db)], capture_output=True, text=True)
+    check(r.returncode == 0 and 'gm_level 1' in r.stdout and snap() == before, 'show (provisioned): %r' % (r,))
+    print('PASS gmctl show reads gm_level 1 with every file unchanged', flush=True)
+    if a.locker:
+        holder = subprocess.Popen([a.locker, '--hold', str(db), 'E'], stdout=subprocess.PIPE, text=True)
+        try:
+            check(holder.stdout.readline().startswith('HELD'), 'EX holder did not start')
+            before = snap()
+            r = subprocess.run([a.gmctl, 'show', str(account), '--db', str(db)], capture_output=True, text=True,
+                               timeout=a.timeout)
+            check(r.returncode == 1 and 'Busy' in r.stderr and snap() == before, 'show under EX: %r' % (r,))
+        finally:
+            holder.kill()
+            holder.wait()
+        print('PASS gmctl show refused (not blocked) while another process holds EX; files unchanged', flush=True)
     log.close()
     shutil.rmtree(work, ignore_errors=True)
     return 0

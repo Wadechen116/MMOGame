@@ -694,6 +694,7 @@ static void TestInventory()
         {"Server/Persistence/StoreFactory.cpp SqliteSocialStore::Open(", 1},   // O7 legacy (C3)
         {"Server/Persistence/PersistenceService.cpp SqliteGameStore::Open(", 1},  // O9 legacy (C3)
         {"Server/Services/RegistryBackendFactory.cpp Database::Open(", 1},     // O10 legacy (C3)
+        {"tools/gmctl.cpp sqlite3_open", 1},  // gmctl show: SQLITE_OPEN_READONLY + mode=ro&immutable=1, never creates/migrates
     };
     bool ok = true;
     std::string diff;

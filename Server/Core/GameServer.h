@@ -24,6 +24,7 @@
 #include "../Network/NetworkManager.h"
 #endif
 #include "PersistenceService.h"
+#include "DeployLock.h"
 #include "SaveCoordinator.h"
 #include "GuildReconcile.h"
 #include "CharacterLease.h"
@@ -1531,6 +1532,10 @@ private:
 
     ItemRules::GroundItems groundItems;
     uint16_t listenPort = SERVER_PORT;
+    // SQLite deployment barrier held SHARED by a --gm-commands server (adopted from main). Declared BEFORE every
+    // DB-owning member (persistence, saves, worldSvc, ...) so even plain destruction closes the DB first; the explicit
+    // paths (AbortStartup, ShutdownGracefully) release it only after persistence/world are closed and joined.
+    std::unique_ptr<mmo::deploy::FileDeployLock> deployLock;
     std::unique_ptr<mmo::persist::PersistenceService> persistence;
     mmo::persist::Ticket nextTicket = 1;
     std::unordered_map<mmo::persist::Ticket, PendingRequest> pending;      // ticket -> requesting session
@@ -2754,8 +2759,14 @@ private:
         if (PortalBlocksPersistence(sessionId, p.characterDbId)) return;  // the issue transaction is (or was) the save
         mmo::persist::CharacterRecord rec = ToRecord(p);
         lastSaved[sessionId] = rec;
+#ifdef MMO_GAMESERVER_TEST_SEAM
+        ++testSaveCharacterCalls;  // test seam: lets suites prove a refused command queued no save
+#endif
         saves->Save(std::move(rec));
     }
+#ifdef MMO_GAMESERVER_TEST_SEAM
+    uint64_t testSaveCharacterCalls = 0;
+#endif
 
     void AutosaveDirty()
     {
@@ -2822,10 +2833,43 @@ private:
         persistence->Flush();
         saves.reset();
         persistence.reset();  // closes the DB
+        ReleaseDeployLock();  // only now: the DB is closed and its worker joined
         printf("[SHUTDOWN] saved %d characters, %zu unsaved\n", saved - (int)unsaved, unsaved);
         // Network last: everything is already durable (or quarantined) even if socket teardown is slow.
         NetworkManager::GetInstance().Shutdown();
         return exitCode;
+    }
+
+public:
+    // Takes ownership of the shared deployment lock main acquired for --gm-commands; released only after the DB is
+    // closed (ShutdownGracefully / AbortStartup / destruction order).
+    void AdoptDeployLock(std::unique_ptr<mmo::deploy::FileDeployLock> lock) { deployLock = std::move(lock); }
+    bool HoldsDeployLock() const { return deployLock != nullptr; }
+    // Initialize failed (possibly AFTER persistence / world authority were opened): stop the world service, join the
+    // persistence worker and close the DB, THEN release the deployment lock. main calls this on every failed start.
+    void AbortStartup()
+    {
+        StopSocial();
+        StopWorldAuthority();
+        if (persistence) persistence->Flush();
+        saves.reset();
+        persistence.reset();  // joins the worker and closes the DB
+        ReleaseDeployLock();
+    }
+#ifdef MMO_GAMESERVER_TEST_SEAM
+    // Test seam: runs just before the deployment lock is released (persistence must already be closed).
+    std::function<void()> testBeforeDeployLockRelease;
+    bool PersistenceOpenForTest() const { return persistence != nullptr || saves != nullptr || worldSvc != nullptr; }
+#endif
+private:
+    void ReleaseDeployLock()
+    {
+        if (!deployLock) return;
+#ifdef MMO_GAMESERVER_TEST_SEAM
+        if (testBeforeDeployLockRelease) testBeforeDeployLockRelease();
+#endif
+        deployLock.reset();
+        printf("[GM] deployment lock released (database closed)\n");
     }
 
     void EnterWorld(const std::shared_ptr<NetworkSession>& session, PlayerEntity& player)
@@ -5126,7 +5170,7 @@ private:
         {
         case gm::Cmd::Help:
         {
-            std::string a = "Commands:", b = "Stats for /stat: hp mp exp (saved), attack defense (until next recalculation)";
+            std::string a = "Commands:", b = "Stats for /stat: hp mp exp (saved), attack defense (until next recalculation). /speed: server movement allowance x<N> (client speed unchanged)";
             for (const auto& c : gm::Table())
                 if (p.gmLevel >= c.minLevel) a += std::string(" /") + c.name;
             GmReply(session, a);
@@ -5198,7 +5242,9 @@ private:
                 const bool hp = name == "hp";
                 const int64_t maxV = hp ? p.vitals.maxHp : p.vitals.maxMp;
                 if (isMax) v = (uint64_t)maxV;
-                if ((int64_t)v > maxV || (hp && v < 1)) return { false, "refused:range", std::string(hp ? "hp" : "mp") + " must be " + (hp ? "1" : "0") + "-" + std::to_string(maxV) };
+                // Range-check in the UNSIGNED domain before any signed conversion: a parsed value above INT64_MAX must
+                // never become negative and slip past the bound (or overflow the signed delta below).
+                if (maxV < 0 || v > (uint64_t)maxV || (hp && v < 1)) return { false, "refused:range", std::string(hp ? "hp" : "mp") + " must be " + (hp ? "1" : "0") + "-" + std::to_string(maxV) };
                 if (GmMutationBusy(sid, p)) return busy();
                 // Direct set (bypasses /god, which only blocks decreases from gameplay).
                 if (hp) vit::ApplyHp(p.vitals, (int64_t)v - p.vitals.hp, mmo::platform::NowMs(), p.x, p.y);
@@ -5303,8 +5349,9 @@ private:
             if (v > gm::kMaxSpeed) { v = gm::kMaxSpeed; clamped = true; }
             p.gmSpeed = v;
             p.movement.Reset(mmo::platform::NowMs());
-            char buf[64];
-            snprintf(buf, sizeof(buf), "Speed x%.2f%s", v, clamped ? " (clamped to 1-10)" : "");
+            char buf[128];
+            // Only the SERVER movement-validation allowance changes: clients predict at a fixed PLAYER_MOVE_SPEED.
+            snprintf(buf, sizeof(buf), "Server movement allowance x%.2f (client speed unchanged)%s", v, clamped ? " (clamped to 1-10)" : "");
             return { true, clamped ? "ok:clamped" : "ok", buf };
         }
         case gm::Cmd::Spawn:

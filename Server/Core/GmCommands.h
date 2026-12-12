@@ -36,7 +36,7 @@ inline const std::vector<CmdInfo>& Table()
         { Cmd::Level, "level", 1, "/level <1-100>" },
         { Cmd::Item, "item", 1, "/item <itemId> [count 1-50]" },
         { Cmd::Goto, "goto", 1, "/goto <mapId> <x> <y>" },
-        { Cmd::Speed, "speed", 1, "/speed <1-10>" },
+        { Cmd::Speed, "speed", 1, "/speed <1-10> (server movement allowance only; client speed unchanged)" },
         { Cmd::Spawn, "spawn", 1, "/spawn <monsterType 0-6> [count 1-50]" },
         { Cmd::Kill, "kill", 1, "/kill" },
         { Cmd::Hide, "hide", 1, "/hide on|off" },

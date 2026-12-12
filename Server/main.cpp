@@ -447,7 +447,9 @@ int main(int argc, char** argv)
     if (gmCommands) printf("[GM] GM chat commands ENABLED (--gm-commands); permissions from gm_accounts\n");
     // GM-enabled SQLite servers hold the SHARED deployment lock for their lifetime, so gmctl's EXCLUSIVE lock proves
     // they are offline before it writes gm_accounts. Busy (an offline tool holds it) or unsupported -> refuse start.
-    static std::unique_ptr<mmo::deploy::FileDeployLock> gmDeployLock;
+    // Owned by the GameServer from here on (AdoptDeployLock): it is released only after the DB is closed, on the normal
+    // shutdown, on every Initialize failure (AbortStartup) and by member destruction order.
+    std::unique_ptr<mmo::deploy::FileDeployLock> gmDeployLock;
     if (gmCommands)
     {
         const auto url = mmo::store::ParseBackendUrl(dbPath);
@@ -462,6 +464,7 @@ int main(int argc, char** argv)
                        mmo::deploy::ToString(ls), lerr.c_str());
                 return 2;
             }
+            server.AdoptDeployLock(std::move(gmDeployLock));
         }
     }
     opt.autoRespawnMs = autoRespawnMs;
@@ -476,6 +479,7 @@ int main(int argc, char** argv)
     if (!server.Initialize(opt))
     {
         printf("Failed to initialize server on port %lu\n", port);
+        server.AbortStartup();  // close the DB / join workers BEFORE the deployment lock is released
         return server.StartupFailureCode();  // 2 bad config, 4 lease held / registration refused, 5 registry unreachable
     }
 

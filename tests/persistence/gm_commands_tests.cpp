@@ -235,6 +235,7 @@ struct GameServerTestPeer {
         Pump();
     }
     static void Shutdown() { gs().ShutdownGracefully(); }
+    static uint64_t SaveCalls() { return gs().testSaveCharacterCalls; }
     static void Place(uint32_t sid, float x, float y)
     {
         auto* p = PlayerManager::GetInstance().GetPlayer(sid);
@@ -623,7 +624,7 @@ static void Run()
             if (Has(m.message, "/god") && Has(m.message, "/hide")) listed = true;
             if (Has(m.message, "/kick")) noL2 = false;
         }
-        CHECK(listed && noL2 && Has(h.text, "hp mp exp"));
+        CHECK(listed && noL2 && Has(h.text, "hp mp exp") && Has(h.text, "client speed unchanged"));
         auto h2 = Say(carol, "/help");
         bool kick = false;
         for (const auto& e : Of(h2.events, carol, PacketType::S2C_ChatMessage)) if (Has(As<S2C_ChatMessage>(e).message, "/kick")) kick = true;
@@ -669,10 +670,23 @@ static void Run()
     }
     // ---- /stat ----
     {
-        CHECK(Audited(Say(bob, "/stat hp 10"), "ok", bob) && b->hp == 10);
+        {
+            const uint64_t s0 = GameServerTestPeer::SaveCalls();
+            CHECK(Audited(Say(bob, "/stat hp 10"), "ok", bob) && b->hp == 10);
+            CHECK(GameServerTestPeer::SaveCalls() == s0 + 1);  // control: the save seam observes an accepted /stat
+        }
         CHECK(Audited(Say(bob, "/stat hp 0"), "refused:range", bob) && b->hp == 10);
         CHECK(Audited(Say(bob, "/stat hp 99999999"), "refused:range", bob) && b->hp == 10);
         CHECK(Audited(Say(bob, "/stat hp -3"), "refused:negative", bob));
+        // Values at/above the signed 64-bit limit must be refused in the unsigned domain (no wrap to negative).
+        for (const char* big : { "9223372036854775807", "9223372036854775808", "18446744073709551615", "18446744073709551614" })
+        {
+            const int64_t hpBefore = b->hp, mpBefore = b->mp;
+            const uint64_t savesBefore = GameServerTestPeer::SaveCalls();
+            CHECK(Audited(Say(bob, (std::string("/stat hp ") + big).c_str()), "refused:range", bob) && b->hp == hpBefore);
+            CHECK(Audited(Say(bob, (std::string("/stat mp ") + big).c_str()), "refused:range", bob) && b->mp == mpBefore);
+            CHECK(GameServerTestPeer::SaveCalls() == savesBefore);  // a refusal queues no SaveCharacter
+        }
         CHECK(Audited(Say(bob, "/stat mp 0"), "ok", bob) && b->mp == 0);
         CHECK(Audited(Say(bob, "/stat mp max"), "ok", bob) && b->mp == b->currentStats.maxMp);
         CHECK(Audited(Say(bob, "/stat exp max"), "ok", bob) && b->exp == b->GetRequiredExp() - 1);
@@ -751,7 +765,12 @@ static void Run()
         CHECK(Audited(Say(bob, "/speed x"), "refused:usage", bob));
         CHECK(Audited(Say(bob, "/speed 50"), "ok:clamped", bob) && b->gmSpeed == 10.0f);
         CHECK(Audited(Say(bob, "/speed 0.5"), "ok:clamped", bob) && b->gmSpeed == 1.0f);
-        CHECK(Audited(Say(bob, "/speed 10"), "ok", bob) && b->gmSpeed == 10.0f);
+        {
+            auto r = Say(bob, "/speed 10");
+            CHECK(Audited(r, "ok", bob) && b->gmSpeed == 10.0f);
+            // The reply states the truth: only the server validator's allowance moved; clients predict at a fixed speed.
+            CHECK(Has(r.text, "Server movement allowance x10.00") && Has(r.text, "client speed unchanged"));
+        }
         auto stride = [&](uint32_t sid) {
             PlayerEntity* p = Player(sid);
             P::Place(sid, 70.0f, 30.0f);
@@ -1209,10 +1228,69 @@ static void RunLifecycle()
     CHECK(Player(third) && Player(third)->gmLevel == 0);
 }
 
+// Separate process (ctest gm_abort_startup_lock_order): Initialize fails AFTER persistence is opened (unknown fixture
+// item) while the server owns the SHARED deployment lock. AbortStartup must close the DB / join the worker BEFORE the
+// lock goes: at the release point a contender's EXCLUSIVE attempt is still Busy, persistence is gone and SQLite has
+// removed -wal (last connection closed); right after, the contender gets EX.
+static int AbortStartupLockOrder(const std::string& dir)
+{
+    namespace fs = std::filesystem;
+    const std::string db = dir + "/gm_abort_startup.db";
+    for (const char* sfx : { "", "-wal", "-shm", "-journal" }) std::remove((db + sfx).c_str());
+    auto& gs = GameServer::GetInstance();
+    deploy::LockStatus ls = deploy::LockStatus::Error;
+    std::string le;
+    auto shared = deploy::AcquireShared(db, ls, le);
+    CHECK(shared != nullptr);
+    if (!shared) return 1;
+    gs.AdoptDeployLock(std::move(shared));
+    bool hookRan = false, closedAtRelease = false, exBusyAtRelease = false, noWalAtRelease = false;
+    gs.testBeforeDeployLockRelease = [&] {
+        hookRan = true;
+        closedAtRelease = !gs.PersistenceOpenForTest();
+        deploy::LockStatus s = deploy::LockStatus::Error;
+        std::string e;
+        auto ex = deploy::AcquireExclusive(db, s, e);  // the contender (gmctl provision takes exactly this lock)
+        exBusyAtRelease = !ex && s == deploy::LockStatus::Busy;
+        std::error_code ec;
+        noWalAtRelease = fs::exists(db, ec) && !fs::exists(db + "-wal", ec);
+    };
+    GameServer::Options o;
+    o.allowUnpinnedCapsForTest = true;
+    o.dbPath = db;
+    o.kdfIterations = 1000;
+    o.monsters = 0;
+    o.seed = 7;
+    o.nodeId = 1;
+    o.bootId = 0x5680;
+    o.gmCommands = true;
+    o.fixtureDropItem = 4000000000u;  // unknown item: Initialize fails after "[PERSIST] ready"
+    CHECK(!gs.Initialize(o));
+    CHECK(gs.PersistenceOpenForTest());  // the failure really happened with the DB open
+    CHECK(gs.HoldsDeployLock());
+    {
+        deploy::LockStatus s = deploy::LockStatus::Error;
+        std::string e;
+        CHECK(!deploy::AcquireExclusive(db, s, e) && s == deploy::LockStatus::Busy);  // contender refused meanwhile
+    }
+    gs.AbortStartup();
+    CHECK(hookRan && closedAtRelease && exBusyAtRelease && noWalAtRelease);
+    CHECK(!gs.HoldsDeployLock() && !gs.PersistenceOpenForTest());
+    {
+        deploy::LockStatus s = deploy::LockStatus::Error;
+        std::string e;
+        CHECK(deploy::AcquireExclusive(db, s, e) != nullptr);  // contender gets EX only now
+    }
+    gs.testBeforeDeployLockRelease = nullptr;
+    std::printf("gm_abort_startup_lock_order: %d checks passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}
+
 int main(int argc, char** argv)
 {
-    if (argc < 2) { std::printf("usage: gm_commands_tests <scratch dir>\n"); return 2; }
+    if (argc < 2) { std::printf("usage: gm_commands_tests <scratch dir> [abort-startup]\n"); return 2; }
     const std::string dir = argv[1];
+    if (argc >= 3 && std::string(argv[2]) == "abort-startup") return AbortStartupLockOrder(dir);
     ParseTests();
     CHECK(!P::ListenerShim("127.0.0.1"));  // fake transport + non-empty bind -> refused, not silently ignored
     StoreTests(dir);

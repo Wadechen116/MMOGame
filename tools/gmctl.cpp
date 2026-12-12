@@ -13,10 +13,25 @@
 // which every --gm-commands server holds shared; Busy -> refused. PostgreSQL: --offline is the operator's statement
 // (no server holds the PG deployment lock on main yet; see .claude/proposals/gm-commands-impl.md).
 // A grant takes effect at the account's next login (gm_level is read once per login).
+// `show` is GENUINELY read-only and never goes through OpenGameStore (which initializes / migrates the core schema):
+//   SQLite: takes the SHARED deployment lock (the one --gm-commands servers hold; an EXCLUSIVE holder -> Busy ->
+//   refused, never waits), refuses a missing file (never created), a 0-byte file (never initialized) and any
+//   -wal/-shm/-journal sidecar (a read-only open could create -shm or need recovery), then opens with
+//   SQLITE_OPEN_READONLY + "mode=ro&immutable=1" (a plain read-only open of a WAL database creates -wal/-shm),
+//   runs one SELECT in a read transaction, and touches no other file
+//   than the <db>.deploy.lock lock file.
+//   PostgreSQL: plain connection, BEGIN ... READ ONLY, to_regclass checks, SELECT, ROLLBACK. No DDL, no
+//   ApplyPgSchema.
+//   gm_extension / gm_accounts absent -> "not provisioned" (exit 1); other extension version -> refused (exit 1).
 // Exit: 0 ok, 1 store refused / failed, 2 usage.
 #include "DeployLock.h"
 #include "GameStore.h"
 #include "StoreFactory.h"
+
+#include <sqlite3.h>
+#ifdef MMO_HAVE_POSTGRES
+#include "GmctlPgShow.h"
+#endif
 
 #include <cstdint>
 #include <cstdio>
@@ -38,6 +53,103 @@ bool ParseId(const char* s, int64_t& out)
     out = v;
     return true;
 }
+
+// Read-only show on SQLite. Returns the exit code; prints the level on success.
+int ShowSqlite(const std::string& path, int64_t account)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists(path, ec) || ec) { std::fprintf(stderr, "gmctl: database file not found\n"); return 1; }
+    // Shared deployment barrier: compatible with GM-enabled servers, refused while an offline writer holds EX.
+    mmo::deploy::LockStatus ls = mmo::deploy::LockStatus::Error;
+    std::string lerr;
+    auto lock = mmo::deploy::AcquireShared(path, ls, lerr);
+    if (!lock) {
+        std::fprintf(stderr, "gmctl: refusing to read: deployment lock %s%s%s\n", mmo::deploy::ToString(ls),
+                     ls == mmo::deploy::LockStatus::Busy ? " (an offline tool holds this database exclusively)" : "",
+                     lerr.empty() ? "" : (": " + lerr).c_str());
+        return 1;
+    }
+    const auto size = fs::file_size(path, ec);
+    if (ec || !fs::is_regular_file(path, ec)) { std::fprintf(stderr, "gmctl: cannot stat the database file\n"); return 1; }
+    if (size == 0) { std::fprintf(stderr, "gmctl: empty file: not a GM database (never initialized by show)\n"); return 1; }
+    for (const char* sfx : { "-wal", "-shm", "-journal" }) {
+        if (fs::exists(path + sfx, ec) || ec) {
+            std::fprintf(stderr, "gmctl: refusing to read: %s sidecar present (database in use or needs recovery)\n", sfx);
+            return 1;
+        }
+    }
+    // A WAL database opened plainly read-only still CREATES -wal/-shm (measured). With no sidecar present (checked
+    // above: no live connection, no pending WAL / hot journal) "mode=ro&immutable=1" reads the main file only and
+    // creates nothing; no SQLITE_OPEN_CREATE: never creates, writes or migrates. Sidecars are re-checked after the
+    // read: if a writer appeared meanwhile the result is discarded (refused).
+    std::string uri = "file:";
+    if (path.size() >= 2 && path[1] == ':') uri += '/';  // Windows drive path -> file:/C:/...
+    for (char c : path) {
+        if (c == '%' || c == '?' || c == '#') { char b[4]; std::snprintf(b, sizeof(b), "%%%02X", (unsigned)(unsigned char)c); uri += b; }
+        else if (c == '\\') uri += '/';
+        else uri += c;
+    }
+    uri += "?mode=ro&immutable=1";
+    sqlite3* db = nullptr;
+    const int rc = sqlite3_open_v2(uri.c_str(), &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nullptr);
+    struct Closer { sqlite3* d; ~Closer() { if (d) sqlite3_close(d); } } closer{db};  // also on a failed open
+    if (rc != SQLITE_OK) { std::fprintf(stderr, "gmctl: cannot open the database read-only\n"); return 1; }
+    sqlite3_busy_timeout(db, 2000);
+    auto one = [&](const char* sql, int64_t bind, int64_t& out) -> int {  // 1 row, 0 none, -1 error
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) != SQLITE_OK) return -1;
+        if (bind) sqlite3_bind_int64(st, 1, bind);
+        const int r = sqlite3_step(st);
+        int res = -1;
+        if (r == SQLITE_ROW) { out = sqlite3_column_int64(st, 0); res = 1; }
+        else if (r == SQLITE_DONE) res = 0;
+        sqlite3_finalize(st);
+        return res;
+    };
+    if (sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr) != SQLITE_OK) { std::fprintf(stderr, "gmctl: read failed\n"); return 1; }
+    int64_t n = 0;
+    if (one("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('gm_extension', 'gm_accounts')", 0, n) != 1) {
+        std::fprintf(stderr, "gmctl: not a readable SQLite game database\n");
+        return 1;
+    }
+    if (n != 2) { std::fprintf(stderr, "gmctl: GM extension not provisioned (run gmctl provision)\n"); return 1; }
+    int64_t ver = 0;
+    if (one("SELECT version FROM gm_extension WHERE id = 1", 0, ver) != 1 || ver != mmo::persist::kGmExtensionVersion) {
+        std::fprintf(stderr, "gmctl: unsupported GM extension version\n");
+        return 1;
+    }
+    int64_t level = 0;
+    const int r = one("SELECT gm_level FROM gm_accounts WHERE account_id = ?1", account, level);
+    sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr);
+    if (r < 0) { std::fprintf(stderr, "gmctl: read failed\n"); return 1; }
+    for (const char* sfx : { "-wal", "-shm", "-journal" }) {
+        if (fs::exists(path + sfx, ec) || ec) {
+            std::fprintf(stderr, "gmctl: refusing: %s sidecar appeared during the read (database in use)\n", sfx);
+            return 1;
+        }
+    }
+    if (r == 0 || level < 1 || level > mmo::persist::kMaxGmLevel) level = 0;
+    std::printf("account %lld gm_level %d\n", (long long)account, (int)level);
+    return 0;
+}
+
+#ifdef MMO_HAVE_POSTGRES
+int ShowPg(const std::string& target, int64_t account)
+{
+    if (mmo::store::ConninfoHasPassword(target)) {
+        std::fprintf(stderr, "gmctl: postgres conninfo must not contain a password (use PGPASSWORD or PGPASSFILE)\n");
+        return 2;
+    }
+    std::string bounded, error;
+    if (!mmo::pg::PrepareBoundedConninfo(target, bounded, error)) { std::fprintf(stderr, "gmctl: %s\n", error.c_str()); return 2; }
+    int level = 0;
+    const auto st = mmo::gmctl::ReadGmLevelPgReadOnly(bounded, account, level, error);
+    if (st != mmo::gmctl::ShowStatus::Ok) { std::fprintf(stderr, "gmctl: %s\n", error.c_str()); return 1; }
+    std::printf("account %lld gm_level %d\n", (long long)account, level);
+    return 0;
+}
+#endif
 
 int Usage()
 {
@@ -85,6 +197,15 @@ int main(int argc, char** argv)
     }
     const auto url = mmo::store::ParseBackendUrl(db);
     if (url.kind == mmo::store::BackendKind::Invalid) { std::fprintf(stderr, "gmctl: unsupported --db\n"); return 2; }
+    if (op == "show") {
+        if (url.kind == mmo::store::BackendKind::Sqlite) return ShowSqlite(url.target, account);
+#ifdef MMO_HAVE_POSTGRES
+        return ShowPg(url.target, account);
+#else
+        std::fprintf(stderr, "gmctl: built without PostgreSQL support\n");
+        return 2;
+#endif
+    }
     if (url.kind == mmo::store::BackendKind::Sqlite) {
         std::error_code ec;
         if (!std::filesystem::exists(url.target, ec)) {  // never create an empty game database by accident
@@ -96,7 +217,7 @@ int main(int argc, char** argv)
     // exit. Every --gm-commands server holds the SHARED lock for its lifetime, so Busy means a GM-enabled server
     // (or another offline tool) uses this database: refuse. Unsupported / Error also refuse (fail closed).
     std::unique_ptr<mmo::deploy::FileDeployLock> lock;
-    if (write && url.kind == mmo::store::BackendKind::Sqlite) {
+    if (url.kind == mmo::store::BackendKind::Sqlite) {
         mmo::deploy::LockStatus ls = mmo::deploy::LockStatus::Error;
         std::string lerr;
         lock = mmo::deploy::AcquireExclusive(url.target, ls, lerr);
@@ -116,12 +237,6 @@ int main(int argc, char** argv)
         auto r = store->ProvisionGmExtension();
         if (!r) { std::fprintf(stderr, "gmctl: provision failed: %s\n", mmo::persist::ToString(r.error())); return 1; }
         std::printf("gm extension version %d provisioned\n", mmo::persist::kGmExtensionVersion);
-        return 0;
-    }
-    if (op == "show") {
-        auto r = store->LoadGmLevel(account);
-        if (!r) { std::fprintf(stderr, "gmctl: read failed: %s\n", mmo::persist::ToString(r.error())); return 1; }
-        std::printf("account %lld gm_level %d\n", (long long)account, r.value());
         return 0;
     }
     auto r = store->SetGmLevel(account, op == "grant" ? level : 0);

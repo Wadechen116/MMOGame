@@ -351,7 +351,11 @@ endif()
 # GM extension operator CLI (tools/gmctl.cpp): provision / grant / revoke / show on the --db store. Run offline only.
 add_executable(gmctl ${MMO_ROOT}/tools/gmctl.cpp)
 target_compile_features(gmctl PRIVATE cxx_std_17)
-target_link_libraries(gmctl PRIVATE mmo_store_factory mmo_persistence)
+target_link_libraries(gmctl PRIVATE mmo_store_factory mmo_persistence mmo_sqlite)
+if(TARGET mmo_pg)  # read-only `show` talks to libpq directly (MMO_HAVE_POSTGRES is not visible in this scope)
+  target_link_libraries(gmctl PRIVATE mmo_pg)
+  target_compile_definitions(gmctl PRIVATE MMO_HAVE_POSTGRES=1)
+endif()
 if(MSVC)
   target_compile_options(gmctl PRIVATE /W4 /WX /utf-8)
 else()
@@ -370,6 +374,9 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   endif()
   add_test(NAME gm_commands_tests COMMAND gm_commands_tests ${CMAKE_CURRENT_BINARY_DIR})
   set_tests_properties(gm_commands_tests PROPERTIES TIMEOUT 180)
+  # Initialize fails after persistence opened: DB closed + worker joined BEFORE the shared deployment lock is released.
+  add_test(NAME gm_abort_startup_lock_order COMMAND gm_commands_tests ${CMAKE_CURRENT_BINARY_DIR} abort-startup)
+  set_tests_properties(gm_abort_startup_lock_order PROPERTIES TIMEOUT 60)
   # gmctl end to end on a SQLite file (exit codes, --offline gate, provision idempotence, grant / revoke).
   add_test(NAME gmctl_cli_tests COMMAND ${CMAKE_COMMAND} -DGMCTL=$<TARGET_FILE:gmctl>
            -DWORK=${CMAKE_CURRENT_BINARY_DIR}/gmctl_cli_work -P ${CMAKE_CURRENT_LIST_DIR}/gmctl_cli_tests.cmake)
@@ -379,9 +386,13 @@ endif()
 if(BUILD_TESTING AND MMO_BUILD_SERVER)
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
+    set(_gm_locker)
+    if(TARGET deploy_lock_tests)  # EX holder process for the "show while EX is held" case
+      set(_gm_locker --locker $<TARGET_FILE:deploy_lock_tests>)
+    endif()
     add_test(NAME tcp_gm_commands
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/gm_e2e_smoke.py --spawn $<TARGET_FILE:MMOGameServer>
-              --gmctl $<TARGET_FILE:gmctl> --work ${CMAKE_CURRENT_BINARY_DIR} --timeout 15)
+              --gmctl $<TARGET_FILE:gmctl> --work ${CMAKE_CURRENT_BINARY_DIR} --timeout 15 ${_gm_locker})
     set_tests_properties(tcp_gm_commands PROPERTIES TIMEOUT 120 LABELS "gameplay;process;sqlite;gm")
   endif()
 endif()
