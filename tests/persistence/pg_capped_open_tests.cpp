@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -219,6 +220,15 @@ static std::vector<std::string> g_schemas;
 static std::unique_ptr<pg::Conn> g_admin;
 static int g_seq = 0;
 static std::set<int> g_ourPids;
+// Per-run application_name tag on every backend this test opens (admin, Raw, and every OpenCappedPg connection via
+// the conninfo seam), so serializer holders are attributable even for a backend the opener connects internally and
+// then refuses (e.g. identity mismatch) before its pid could be registered in g_ourPids.
+static std::string g_appTag;
+static std::string Tagged(const std::string& ci) { return g_appTag.empty() ? ci : ci + " application_name=" + g_appTag; }
+static void SetTaggedOverride(std::function<std::string(const std::string&)> f)
+{
+    pgcap_testing::SetConninfoOverride([f](const std::string& ci) { return Tagged(f ? f(ci) : ci); });
+}
 
 static std::string Kv(const std::string& ci, const std::string& key)
 {
@@ -240,7 +250,7 @@ static std::string NewSchema(const std::string& tag, bool create = true)
 static std::unique_ptr<pg::Conn> Raw(const std::string& searchPath = "", const std::string& extra = "")
 {
     std::string e;
-    std::string ci = g_base + extra;
+    std::string ci = Tagged(g_base + extra);
     if (!searchPath.empty()) ci += " options='-csearch_path=" + searchPath + "'";
     auto c = pg::Conn::Open(ci, e);
     if (c) g_ourPids.insert(c->BackendPid());
@@ -351,8 +361,14 @@ static std::vector<int> AdvisoryHolders(int64_t key)
 // cluster may legitimately hold it. Assertions about "released" must therefore only look at backends this test opened.
 static std::vector<int> OurAdvisoryHolders(int64_t key)
 {
+    std::set<int> tagged;
+    auto r = g_admin->Exec("SELECT l.pid FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE l.locktype = 'advisory' AND l.granted "
+                           "AND l.objsubid = 1 AND l.classid::int8 = (($1::int8 >> 32) & 4294967295) AND l.objid::int8 = ($1::int8 & 4294967295) "
+                           "AND a.application_name = $2",
+                           {pg::Param::I(key), pg::Param::T(g_appTag)});
+    for (int i = 0; r.Ok() && i < r.Rows(); ++i) tagged.insert(int(r.I(i, 0)));
     std::vector<int> out;
-    for (int pid : AdvisoryHolders(key)) if (g_ourPids.count(pid)) out.push_back(pid);
+    for (int pid : AdvisoryHolders(key)) if (g_ourPids.count(pid) || tagged.count(pid)) out.push_back(pid);
     return out;
 }
 static bool Terminate(int pid)
@@ -644,14 +660,14 @@ static void TestBinding()
         BuildAt(other, 14);
         const PgTarget t = Target(s, DbIdentity::Legacy());
         auto sess = Session(t);
-        pgcap_testing::SetConninfoOverride([&](const std::string& ci) {
+        SetTaggedOverride([&](const std::string& ci) {
             const size_t p = ci.find("-csearch_path=" + s);
             return p == std::string::npos ? ci : ci.substr(0, p) + "-csearch_path=" + other + ci.substr(p + 14 + s.size());
         });
         OpenRefusal why;
         std::string d;
         auto c = OpenCappedPg(*sess, t, Policy(DbMode::V1, DbIdentity::Legacy()), why, d);
-        pgcap_testing::SetConninfoOverride(nullptr);
+        SetTaggedOverride(nullptr);
         const auto holders = AdvisoryHolders(sess->Key());
         Check(!c && why == OpenRefusal::Config && holders.size() == 1 && holders[0] == sess->LockBackendPid(),
               "T-oc2-02b/wrong-schema-refused-before-K", d);
@@ -703,13 +719,13 @@ static void TestBinding()
         const int64_t n0 = pg::testing::ConnectAttempts();
         auto c = OpenCappedPg(*sess, other, Policy(DbMode::V1, DbIdentity::Legacy()), why, d);
         Check(!c && why == OpenRefusal::Config && pg::testing::ConnectAttempts() == n0, "T-pg-wrong-db-binding/target-mismatch-before-connect");
-        pgcap_testing::SetConninfoOverride([](const std::string& ci) {
+        SetTaggedOverride([](const std::string& ci) {
             const size_t p = ci.find("dbname='");
             const size_t q = ci.find('\'', p + 8);
             return ci.substr(0, p) + "dbname='postgres'" + ci.substr(q + 1);
         });
         c = OpenCappedPg(*sess, t, Policy(DbMode::V1, DbIdentity::Legacy()), why, d);
-        pgcap_testing::SetConninfoOverride(nullptr);
+        SetTaggedOverride(nullptr);
         if (!c && why == OpenRefusal::Io)
             NotTested("T-pg-wrong-db-binding/bypass", "a connection to the postgres database is not permitted: " + d);
         else
@@ -1011,7 +1027,10 @@ static void PgTests()
     g_db = Kv(g_base, "dbname");
     g_user = Kv(g_base, "user");
     std::string e;
-    g_admin = pg::Conn::Open(g_base, e);
+    g_appTag = "mmo_pgcap_" + std::to_string(MMO_GETPID()) + "_" +
+               std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    SetTaggedOverride(nullptr);
+    g_admin = pg::Conn::Open(Tagged(g_base), e);
     if (!g_admin) { Check(false, "pg_connect", "cannot connect"); return; }
     g_ourPids.insert(g_admin->BackendPid());
     TestInventoryPg();
