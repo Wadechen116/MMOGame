@@ -441,6 +441,10 @@ WResult<KillOutcome> WorldStore::CommitKill(const Fence& f, uint64_t expectedSeq
     if (WErr e = RowOr(cur.Step()); e != WErr::Ok) return e;
     const int64_t curExp = cur.I(0), curGold = cur.I(1), dataVersion = cur.I(2);
     if (WErr e = CheckActorAndVersion(db, k.actor, dataVersion); e != WErr::Ok) return e;
+    // v15 cap (uint32 game fields), bound-before-add (CheckedCappedRewardSum); out-of-profile rows refuse.
+    int64_t exp = 0, gold = 0;
+    if (!CheckedCappedRewardSum(curExp, k.expReward, exp) || !CheckedCappedRewardSum(curGold, k.goldReward, gold))
+        return WErr::Io;
 
     const uint64_t seq = expectedSeq + 1;
     Q kill(db, "INSERT INTO world_kills(world_id, entity_id, generation, killer_character_id, request_hi, request_lo, seq)"
@@ -456,9 +460,6 @@ WResult<KillOutcome> WorldStore::CommitKill(const Fence& f, uint64_t expectedSeq
     if (dead.Step() != SQLITE_DONE) return WErr::Io;
 
     {
-        // Saturate instead of overflowing the game's uint32 fields (checked arithmetic; no REAL promotion).
-        const int64_t exp = std::min(kMaxCharValue, curExp + k.expReward);
-        const int64_t gold = std::min(kMaxCharValue, curGold + k.goldReward);
         Q reward(db, "UPDATE characters SET exp=?2, gold=?3, data_version = data_version + 1 WHERE id=?1");
         if (!reward.ok()) return WErr::Io;
         reward.B(1, k.killerCharacterId).B(2, exp).B(3, gold);

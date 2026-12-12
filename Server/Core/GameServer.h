@@ -2555,8 +2555,8 @@ private:
                 SendReconciledState(session, *player);
                 ApplyReloadedGuild(session, *player, rep);
                 SaveCharacter(sessionId, *player);  // fresh snapshot carrying the DB dataVersion
-                printf("[RECONCILE] character %lld '%s' reloaded from DB: level=%u exp=%u gold=%u dataVersion=%lld\n",
-                    (long long)id, player->name, player->level, player->exp, player->gold, (long long)player->dataVersion);
+                printf("[RECONCILE] character %lld '%s' reloaded from DB: level=%u exp=%llu gold=%u dataVersion=%lld\n",
+                    (long long)id, player->name, player->level, (unsigned long long)player->exp, player->gold, (long long)player->dataVersion);
                 return;
             }
         }
@@ -2689,7 +2689,7 @@ private:
         r.name = p.name;
         r.classId = (int32_t)p.characterClass;
         r.level = p.level;
-        r.exp = p.exp;
+        r.exp = mmo::exp64::CheckedV15ExpToI64(p.exp, "MakeRecord");  // v15 DB value, unchanged
         r.hp = (std::max)(0, p.hp);
         r.mp = (std::max)(0, p.mp);
         r.gold = p.gold;
@@ -2717,7 +2717,7 @@ private:
     bool ApplyRecord(PlayerEntity& p, const mmo::persist::CharacterRecord& r, bool created)
     {
         if (r.classId < 0 || r.classId > (int32_t)CharacterClass::Assassin || r.level < 1 || r.level > 65535 ||
-            r.exp < 0 || r.exp > (int64_t)UINT32_MAX || r.gold < 0 || r.gold > (int64_t)UINT32_MAX)
+            r.exp < 0 || (uint64_t)r.exp > mmo::exp64::kV15ExpCap || r.gold < 0 || r.gold > (int64_t)UINT32_MAX)
             return false;
         for (const auto& s : r.inventory)
             if (s.slot < 0 || s.slot >= MAX_INVENTORY_SLOTS) return false;
@@ -2729,7 +2729,7 @@ private:
         mmo::platform::CopyStr(p.name, r.name.c_str());
         p.characterClass = (CharacterClass)r.classId;
         p.level = (uint16_t)r.level;
-        p.exp = (uint32_t)r.exp;
+        p.exp = (uint64_t)r.exp;  // validated above: 0..kV15ExpCap
         p.gold = (uint32_t)r.gold;
         for (int i = 0; i < MAX_INVENTORY_SLOTS; i++) p.inventory[i] = InventorySlot();
         for (int i = 0; i < MAX_EQUIP_SLOTS; i++) p.equipment[i] = EquipSlot();
@@ -3602,12 +3602,12 @@ private:
         SendToSubjectAndObservers(sid, PacketType::S2C_LevelUp, &levelUp, sizeof(levelUp));
     }
 
-    void BroadcastMonsterDie(uint32_t wire, uint32_t killerSession, uint32_t exp, uint32_t gold)
+    void BroadcastMonsterDie(uint32_t wire, uint32_t killerSession, uint64_t exp, uint32_t gold)
     {
         S2C_MonsterDie diePacket;
         diePacket.monsterId = wire;
         diePacket.killerId = killerSession;
-        diePacket.expReward = exp;
+        diePacket.expReward = mmo::exp64::CheckedV15ExpU32(exp, "S2C_MonsterDie.expReward");  // Build1 wire u32
         diePacket.goldReward = gold;
         // Legacy sessions: the players near the monster (3x3 AOI cells of its position) and the killer (its reward).
         // Opted-in (v1) sessions: only if the monster is in their AOI (announced and not left).
@@ -3792,7 +3792,7 @@ private:
         k.generation = life->generation;
         k.killerCharacterId = killer.characterDbId;
         k.killerSession = killerSession;
-        k.exp = monster.expReward;
+        k.exp = mmo::exp64::CheckedV15ExpToI64(monster.expReward, "PendingKill.exp");
         k.gold = monster.goldReward;
         const uint32_t itemId = fixtureDropItem ? fixtureDropItem
             : ItemDatabase::GetInstance().RollDrop(monster);  // RNG resolved here, never re-rolled
@@ -3994,13 +3994,14 @@ private:
         {
             worldLedger->ResolveKill(k.monsterWire);
             if (w::MonsterLife* life = worldLedger->Monster(k.monsterWire)) life->version++;
-            BroadcastMonsterDie(k.monsterWire, k.killerSession, (uint32_t)k.exp, (uint32_t)k.gold);
+            const uint64_t killExp = mmo::exp64::CheckedV15ExpFromI64(k.exp, "OnKillReply.exp");  // ValidateKill bound
+            BroadcastMonsterDie(k.monsterWire, k.killerSession, killExp, (uint32_t)k.gold);
             uint32_t sid = 0;
             if (PlayerEntity* p = CommittedGrantTarget(k.killerCharacterId, k.killerSession, k.leaseEpoch, k.expectedDataVersion,
                     rep.kill.characterDataVersion, sid))
             {
                 const uint16_t previousLevel = p->level;
-                p->GainExp((uint32_t)k.exp);  // writes hp/mp on a level-up; the vitals decide below
+                p->GainExp(killExp);  // writes hp/mp on a level-up; the vitals decide below
                 if (p->level > previousLevel) LevelUpVitals(sid, *p);
                 else MirrorVitals(*p);
                 p->gold = (uint32_t)(std::min)((uint64_t)UINT32_MAX, (uint64_t)p->gold + (uint64_t)k.gold);
@@ -4382,7 +4383,7 @@ private:
         MarkMonsterHpDirty(*monster);
         if (monster->hp <= 0)
         {
-            printf("[ATTACK] Session %u: Monster %u killed! EXP=%u, Gold=%u (pending DB commit)\n", session->sessionId, targetId, monster->expReward, monster->goldReward);
+            printf("[ATTACK] Session %u: Monster %u killed! EXP=%llu, Gold=%u (pending DB commit)\n", session->sessionId, targetId, (unsigned long long)monster->expReward, monster->goldReward);
             OnMonsterKilled(session->sessionId, player, *monster);  // reward/drops only after CommitKill
         }
 
@@ -4604,9 +4605,12 @@ private:
     bool RespawnPlayer(uint32_t sid, PlayerEntity& p, uint32_t seq, uint64_t now)
     {
         namespace vit = mmo::core::vitals;
-        const vit::RespawnResult r = vit::TryRespawn(p.vitals, respawnCfg, MapRespawnPoint(), now, seq, p.exp, p.GetRequiredExp());
+        // VitalsCore's penalty API is still uint32 (v15 domain): checked narrowing, never truncation.
+        const vit::RespawnResult r = vit::TryRespawn(p.vitals, respawnCfg, MapRespawnPoint(), now, seq,
+            mmo::exp64::CheckedV15ExpU32(p.exp, "TryRespawn.exp"),
+            mmo::exp64::CheckedV15ExpU32(p.GetRequiredExp(), "TryRespawn.requiredExp"));
         if (!r.ok() || r.duplicate) return false;
-        p.exp -= (std::min)(p.exp, r.xpLoss);
+        p.exp -= (std::min)(p.exp, (uint64_t)r.xpLoss);
         p.x = r.x;
         p.y = r.y;
         p.movement.Reset(now);  // the jump is not a speed violation
@@ -5283,11 +5287,11 @@ private:
             }
             if (name == "exp")
             {
-                const uint64_t maxV = (uint64_t)p.GetRequiredExp() - 1;
+                const uint64_t maxV = p.GetRequiredExp() - 1;  // threshold >= 1 on the legacy curve
                 if (isMax) v = maxV;
                 if (v > maxV) return { false, "refused:range", "exp must be 0-" + std::to_string(maxV) + " at this level (use /level)" };
                 if (GmMutationBusy(sid, p)) return busy();
-                p.exp = (uint32_t)v;
+                p.exp = v;  // v <= required-1 <= kV15ExpCap-1
                 SendExpUpdate(session);
                 SaveCharacter(sid, p);
                 return { true, "ok", "exp set to " + std::to_string(p.exp) };
@@ -6486,7 +6490,7 @@ private:
             uint32_t playerId;
             char name[MAX_NAME_LENGTH];
             uint16_t level;
-            uint32_t exp;
+            uint64_t exp;
             char guildName[MAX_NAME_LENGTH];
         };
 
@@ -6525,7 +6529,7 @@ private:
             entry.playerId = r.playerId;
             mmo::platform::CopyStr(entry.name, r.name);
             entry.level = r.level;
-            entry.exp = r.exp;
+            entry.exp = mmo::exp64::CheckedV15ExpU32(r.exp, "LeaderboardEntry.exp");  // Build1 wire u32
             mmo::platform::CopyStr(entry.guildName, r.guildName);
             SendPacket(session, PacketType::S2C_LeaderboardData, &entry, sizeof(entry));
         }
@@ -7674,8 +7678,8 @@ private:
         if (!player) return;
 
         S2C_ExpUpdate expUpdate;
-        expUpdate.currentExp = player->exp;
-        expUpdate.requiredExp = player->GetRequiredExp();
+        expUpdate.currentExp = mmo::exp64::CheckedV15ExpU32(player->exp, "S2C_ExpUpdate.currentExp");
+        expUpdate.requiredExp = mmo::exp64::CheckedV15ExpU32(player->GetRequiredExp(), "S2C_ExpUpdate.requiredExp");
         expUpdate.level = player->level;
         SendPacket(session, PacketType::S2C_ExpUpdate, &expUpdate, sizeof(expUpdate));
     }

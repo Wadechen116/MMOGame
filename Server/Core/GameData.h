@@ -13,6 +13,7 @@
 #include <GameTypes.h>
 #include <Constants.h>
 #include <MovementRules.h>
+#include <ExperienceProgressionRules.h>
 #include "VitalsCore.h"
 #include <string>
 #include <vector>
@@ -22,6 +23,68 @@
 #include <functional>
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+
+// ---- EXP64 preparation (type-only; docs/design/exp64-backend-review.md) ----
+// Server EXP values are uint64 internally, but the live profile is still schema v15 / Build1: the effective
+// EXP domain is [0, kV15ExpCap] = [0, UINT32_MAX], the curve is the legacy one and MAX_LEVEL stays 100. Every
+// conversion back to a uint32 wire/DB-facing field goes through CheckedV15ExpU32, which can never fail while the
+// cap is UINT32_MAX; if the cap is ever raised without Build2/schema16 it fails loudly instead of truncating.
+namespace mmo::exp64 {
+inline constexpr uint64_t kV15ExpCap = ExperienceProgressionRules::LegacyExperienceCap;
+static_assert(kV15ExpCap == (uint64_t)(std::numeric_limits<uint32_t>::max)(),
+              "v15/Build1 EXP cap must stay UINT32_MAX until schema16+Build2 (narrowing below relies on it)");
+static_assert(kV15ExpCap <= (uint64_t)(std::numeric_limits<int64_t>::max)(), "v15 cap must fit signed DB storage");
+
+[[noreturn]] inline void ExpNarrowFailure(uint64_t v, const char* site)
+{
+    std::fprintf(stderr, "[FATAL] EXP %llu exceeds the v15/Build1 uint32 domain at %s; refusing to truncate\n",
+                 (unsigned long long)v, site);
+    std::fflush(stderr);
+    std::abort();
+}
+// Checked narrowing to a uint32 wire/legacy field. Never saturates, never truncates.
+inline uint32_t CheckedV15ExpU32(uint64_t v, const char* site)
+{
+    if (v > kV15ExpCap) ExpNarrowFailure(v, site);
+    return (uint32_t)v;
+}
+// Checked widening from a signed in-process/DB value (PendingKill::exp, CharacterRecord::exp).
+inline uint64_t CheckedV15ExpFromI64(int64_t v, const char* site)
+{
+    if (v < 0 || (uint64_t)v > kV15ExpCap) ExpNarrowFailure((uint64_t)v, site);
+    return (uint64_t)v;
+}
+inline int64_t CheckedV15ExpToI64(uint64_t v, const char* site)
+{
+    if (v > kV15ExpCap) ExpNarrowFailure(v, site);
+    return (int64_t)v;
+}
+// Legacy threshold for `level`: floor(100*1.5^(level-1)) for levels 1..44 (bit-identical to the historical
+// (uint32_t)(EXP_BASE*pow(EXP_MULTIPLIER, level-1)), proven in exp64_prep_cases.h), and the historical uint32 cap
+// from level 45 on, where the old double->uint32 conversion was undefined behaviour. This is the explicit legacy
+// reference curve of ExperienceProgressionRules, not the approved cubic curve.
+inline uint64_t LegacyRequiredExp(uint32_t level)
+{
+    static_assert(EXP_BASE == 100, "legacy reference curve is floor(100*1.5^(L-1)); EXP_MULTIPLIER==1.5 is checked by exp64_prep_cases.h");
+    static const ExperienceProgressionRules::Curve curve =
+        ExperienceProgressionRules::BuildLegacyReferenceCappedCurve((std::size_t)MAX_LEVEL);
+    if (level == 0) return 66;  // historical value of (uint32_t)(100*1.5^-1); level 0 is never loaded (ApplyRecord)
+    if (level > (uint32_t)MAX_LEVEL) return kV15ExpCap;  // old formula: UB above level 44; v15 cap
+    const auto t = curve.ThresholdFor(level);
+    if (!t || *t > kV15ExpCap) ExpNarrowFailure(t ? *t : 0, "LegacyRequiredExp");
+    return *t;
+}
+// Bound-before-add in the v15 domain: the same cap CommitKill applies in the DB (WorldStoreCommon kMaxCharValue),
+// so memory and store agree. The historical uint32 `exp += amount` could wrap; this never does.
+inline uint64_t V15BoundedAdd(uint64_t current, uint64_t amount)
+{
+    if (current > kV15ExpCap) ExpNarrowFailure(current, "V15BoundedAdd");
+    return amount > kV15ExpCap - current ? kV15ExpCap : current + amount;
+}
+} // namespace mmo::exp64
 
 struct ItemData;
 bool GetItemData(uint32_t itemId, ItemData& out);
@@ -75,7 +138,7 @@ struct PlayerEntity
     char name[MAX_NAME_LENGTH];
     CharacterClass characterClass;
     uint16_t level;
-    uint32_t exp;
+    uint64_t exp;   // EXP64 prep: uint64 type, v15 domain [0, UINT32_MAX] (mmo::exp64)
     uint32_t gold;
     float x;
     float y;
@@ -112,9 +175,9 @@ struct PlayerEntity
         mp = baseStats.maxMp;
     }
 
-    uint32_t GetRequiredExp() const
+    uint64_t GetRequiredExp() const
     {
-        return (uint32_t)(EXP_BASE * pow(EXP_MULTIPLIER, level - 1));
+        return mmo::exp64::LegacyRequiredExp(level);
     }
 
     void RecalculateStats()
@@ -152,9 +215,9 @@ struct PlayerEntity
         return (int32_t)(currentStats.attack * multiplier * variance);
     }
 
-    void GainExp(uint32_t amount)
+    void GainExp(uint64_t amount)
     {
-        exp += amount;
+        exp = mmo::exp64::V15BoundedAdd(exp, amount);
         while (exp >= GetRequiredExp() && level < MAX_LEVEL)
         {
             exp -= GetRequiredExp();
@@ -187,7 +250,7 @@ struct MonsterEntity
     int32_t maxHp;
     int32_t attack;
     int32_t defense;
-    uint32_t expReward;
+    uint64_t expReward;  // EXP64 prep: uint64 type, values unchanged (spawn table)
     uint32_t goldReward;
     bool isAlive;
     uint64_t lastAttackTime;
@@ -448,7 +511,7 @@ public:
         int32_t hp;
         int32_t attack;
         int32_t defense;
-        uint32_t exp;
+        uint64_t exp;
         uint32_t gold;
         int count;
     };

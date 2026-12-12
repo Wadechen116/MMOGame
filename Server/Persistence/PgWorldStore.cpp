@@ -738,6 +738,10 @@ WResult<KillOutcome> PgWorldStore::CommitKill(const Fence& f, uint64_t expectedS
     if (cur.Rows() == 0) return WErr::NotFound;
     const int64_t curExp = cur.I(0, 0), curGold = cur.I(0, 1), dataVersion = cur.I(0, 2);
     if (WErr e = CheckActorAndVersion(c, k.actor, dataVersion); e != WErr::Ok) return e;
+    // v15 cap (uint32 game fields), bound-before-add (CheckedCappedRewardSum); out-of-profile rows refuse.
+    int64_t exp = 0, gold = 0;
+    if (!CheckedCappedRewardSum(curExp, k.expReward, exp) || !CheckedCappedRewardSum(curGold, k.goldReward, gold))
+        return WErr::Io;
 
     auto kill = c.Exec("INSERT INTO world_kills(world_id, entity_id, generation, killer_character_id, request_hi, request_lo, seq)"
                        " VALUES($1,$2,$3,$4,$5,$6,$7)",
@@ -748,8 +752,6 @@ WResult<KillOutcome> PgWorldStore::CommitKill(const Fence& f, uint64_t expectedS
                 {Param::I(S(f.region.world)), Param::I(S(k.entityId)), Param::I(S(version)), Param::B(k.finalState)}).Ok())
         return WErr::Io;
 
-    const int64_t exp = std::min(kMaxCharValue, curExp + k.expReward);
-    const int64_t gold = std::min(kMaxCharValue, curGold + k.goldReward);
     if (!c.Exec("UPDATE characters SET exp=$2, gold=$3, data_version = data_version + 1 WHERE id=$1",
                 {Param::I(k.killerCharacterId), Param::I(exp), Param::I(gold)}).Ok())
         return WErr::Io;

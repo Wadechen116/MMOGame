@@ -25,6 +25,17 @@ constexpr size_t kMaxExpireItems = 4096;
 constexpr size_t kMaxHpBatch = 1024;  // CheckpointMonsterHp entries per call
 constexpr float kMaxCoord = 1.0e7f;  // drop positions: finite, |v| <= kMaxCoord
 
+// CommitKill reward sum (EXP64 prep): bound-before-add, no signed overflow. Same result as the historical
+// std::min(kMaxCharValue, cur + reward) for every in-profile row (0 <= cur <= kMaxCharValue, ValidateKill bounds
+// reward to 0..kMaxCharValue). A stored value outside the v15 profile (negative or above the cap) is refused
+// instead of being silently rewritten to the cap (the old expression could also overflow int64 there).
+inline bool CheckedCappedRewardSum(int64_t cur, int64_t reward, int64_t& out)
+{
+    if (cur < 0 || cur > kMaxCharValue || reward < 0 || reward > kMaxCharValue) return false;
+    out = reward > kMaxCharValue - cur ? kMaxCharValue : cur + reward;
+    return true;
+}
+
 inline int64_t S(uint64_t v) { int64_t r; std::memcpy(&r, &v, sizeof r); return r; }
 inline uint64_t U(int64_t v) { uint64_t r; std::memcpy(&r, &v, sizeof r); return r; }
 

@@ -226,6 +226,15 @@ struct GameServerTestPeer {
         for (int i = 0; i < rounds; i++) { Pump(); gs().persistence->Flush(); }
         Pump();
     }
+    static void SettleWorld(int rounds = 8)
+    {
+        for (int i = 0; i < rounds; i++) {
+            Pump();
+            gs().persistence->Flush();
+            if (gs().worldSvc) gs().worldSvc->Flush();
+        }
+        Pump();
+    }
     static void Shutdown() { gs().ShutdownGracefully(); }
     // Teleports a player (authoritative position + AOI grid), as a move would, without flushing the world sync.
     static void Place(uint32_t sid, float x, float y)
@@ -980,6 +989,60 @@ static void RunPartyChat()
     }
 }
 
+// ---- EXP64 preparation: uint64 server EXP types, Build1 wire bytes and v15 values unchanged ----
+#include "exp64_prep_cases.h"
+static void RunExp64Prep()
+{
+    auto chk = [](bool c) { CHECK(c); };
+    exp64_prep_cases::RunCurveAndGain(chk);
+    exp64_prep_cases::RunDeathPenalty(chk);
+    exp64_prep_cases::RunRanking(chk);
+
+    // Wire layout of the Build1 EXP fields is untouched (uint32 everywhere).
+    static_assert(sizeof(S2C_ExpUpdate::currentExp) == 4 && sizeof(S2C_ExpUpdate::requiredExp) == 4, "Build1 wire");
+    static_assert(sizeof(S2C_MonsterDie::expReward) == 4 && sizeof(LeaderboardEntry::exp) == 4, "Build1 wire");
+
+    // End to end: a real kill at the cap (level 100, exp UINT32_MAX-1). The committed MonsterDie carries the
+    // monster's reward, the ExpUpdate carries UINT32_MAX / UINT32_MAX, no wrap.
+    const uint32_t s = Join("exp64", "ExpCap");
+    PlayerEntity* p = Player(s);
+    CHECK(p != nullptr);
+    if (!p) return;
+    MonsterEntity* t = nullptr;
+    for (uint32_t id = 1; id <= 2 && !t; ++id) {
+        MonsterEntity* m = MonsterManager::GetInstance().GetMonster(id);
+        if (m && m->isAlive) t = m;
+    }
+    CHECK(t != nullptr);
+    if (!t) return;
+    p->level = 100;
+    p->RecalculateStats();
+    p->exp = 0xffffffffull - 1;
+    const uint64_t reward = t->expReward;
+    CHECK(reward >= 1);
+    P::Place(s, t->x, t->y);
+    P::FlushWorld();
+    const size_t mk = g_net.Mark();
+    for (int i = 0; i < 200 && t->isAlive; ++i) {
+        p->lastAttackTime = 0;
+        t->hp = 1;
+        Attack(s, t->id);
+    }
+    CHECK(!t->isAlive);
+    P::SettleWorld();
+    const auto ev = g_net.Since(mk);
+    const auto dies = Of(ev, s, PacketType::S2C_MonsterDie);
+    const auto ups = Of(ev, s, PacketType::S2C_ExpUpdate);
+    CHECK(dies.size() == 1);
+    if (!dies.empty()) CHECK((uint64_t)As<S2C_MonsterDie>(dies.back()).expReward == reward);
+    CHECK(!ups.empty());
+    if (!ups.empty()) {
+        const auto u = As<S2C_ExpUpdate>(ups.back());
+        CHECK(u.currentExp == 0xffffffffu && u.requiredExp == 0xffffffffu && u.level == 100);
+    }
+    CHECK(p->level == 100 && p->exp == 0xffffffffull);
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 2) { std::printf("usage: gameserver_combat_tests <scratch dir>\n"); return 2; }
@@ -992,6 +1055,7 @@ int main(int argc, char** argv)
     RunItemLeave();
     RunChatScope();
     RunPartyChat();
+    RunExp64Prep();
     P::Shutdown();
     std::printf("gameserver_combat_tests: %d checks passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
