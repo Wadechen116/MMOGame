@@ -374,8 +374,10 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   endif()
   add_test(NAME gm_commands_tests COMMAND gm_commands_tests ${CMAKE_CURRENT_BINARY_DIR})
   set_tests_properties(gm_commands_tests PROPERTIES TIMEOUT 180)
-  # Initialize fails after persistence opened: DB closed + worker joined BEFORE the shared deployment lock is released.
-  add_test(NAME gm_abort_startup_lock_order COMMAND gm_commands_tests ${CMAKE_CURRENT_BINARY_DIR} abort-startup)
+  # Initialize fails after persistence opened: DB closed + worker joined BEFORE the shared deployment lock is released;
+  # contenders: an in-process lock object and a separate gmctl provision process.
+  add_test(NAME gm_abort_startup_lock_order COMMAND gm_commands_tests ${CMAKE_CURRENT_BINARY_DIR} abort-startup
+           $<TARGET_FILE:gmctl>)
   set_tests_properties(gm_abort_startup_lock_order PROPERTIES TIMEOUT 60)
   # gmctl end to end on a SQLite file (exit codes, --offline gate, provision idempotence, grant / revoke).
   add_test(NAME gmctl_cli_tests COMMAND ${CMAKE_COMMAND} -DGMCTL=$<TARGET_FILE:gmctl>

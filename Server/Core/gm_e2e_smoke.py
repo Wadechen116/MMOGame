@@ -56,7 +56,7 @@ def main():
     ap.add_argument('--gmctl', required=True)
     ap.add_argument('--work', required=True)
     ap.add_argument('--timeout', type=float, default=15)
-    ap.add_argument('--locker', help='deploy_lock_tests binary (child mode --hold <db> E) for the EX-held show case')
+    ap.add_argument('--locker', help='deploy_lock_tests binary (child mode --hold <db> E|S) for the EX/SHARED-held show cases')
     a = ap.parse_args()
     work = Path(a.work) / 'gm_e2e'
     shutil.rmtree(work, ignore_errors=True)
@@ -107,6 +107,11 @@ def main():
         r = subprocess.run([a.gmctl, 'revoke', str(account), '--db', str(db), '--offline'], capture_output=True, text=True)
         check(r.returncode == 1 and 'Busy' in r.stderr, 'gmctl wrote while a GM server runs: %r' % (r,))
         print('PASS gmctl write refused while the GM server holds the deployment lock', flush=True)
+        r = subprocess.run([a.gmctl, 'show', str(account), '--db', str(db)], capture_output=True, text=True,
+                           timeout=a.timeout)
+        check(r.returncode == 1 and 'Busy: a server is using this database; stop it first' in r.stderr,
+              'gmctl show while a GM server runs: %r' % (r,))
+        print('PASS gmctl show refused (Busy) while a real --gm-commands server runs', flush=True)
         with peer('127.0.0.1', port, a.timeout) as gm, peer('127.0.0.1', port, a.timeout) as watch:
             login(gm, 'gmadmin', PASSWORD)
             create(gm, 'GmAdmin', 0)
@@ -151,17 +156,21 @@ def main():
     check(r.returncode == 0 and 'gm_level 1' in r.stdout and snap() == before, 'show (provisioned): %r' % (r,))
     print('PASS gmctl show reads gm_level 1 with every file unchanged', flush=True)
     if a.locker:
-        holder = subprocess.Popen([a.locker, '--hold', str(db), 'E'], stdout=subprocess.PIPE, text=True)
-        try:
-            check(holder.stdout.readline().startswith('HELD'), 'EX holder did not start')
-            before = snap()
-            r = subprocess.run([a.gmctl, 'show', str(account), '--db', str(db)], capture_output=True, text=True,
-                               timeout=a.timeout)
-            check(r.returncode == 1 and 'Busy' in r.stderr and snap() == before, 'show under EX: %r' % (r,))
-        finally:
-            holder.kill()
-            holder.wait()
-        print('PASS gmctl show refused (not blocked) while another process holds EX; files unchanged', flush=True)
+        # E: another offline tool holds EX. S: a SHARED holder, i.e. what a running --gm-commands server holds.
+        for mode, what in (('E', 'EX'), ('S', 'SHARED (as a running GM server)')):
+            holder = subprocess.Popen([a.locker, '--hold', str(db), mode], stdout=subprocess.PIPE, text=True)
+            try:
+                check(holder.stdout.readline().startswith('HELD'), '%s holder did not start' % mode)
+                before = snap()
+                r = subprocess.run([a.gmctl, 'show', str(account), '--db', str(db)], capture_output=True, text=True,
+                                   timeout=a.timeout)
+                check(r.returncode == 1 and 'Busy: a server is using this database; stop it first' in r.stderr
+                      and snap() == before, 'show under %s: %r' % (mode, r))
+            finally:
+                holder.kill()
+                holder.wait()
+            print('PASS gmctl show refused (not blocked) while another process holds %s; files unchanged' % what,
+                  flush=True)
     log.close()
     shutil.rmtree(work, ignore_errors=True)
     return 0

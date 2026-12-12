@@ -32,6 +32,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 
 // ---------------------------------------------------------------- fake transport ----------------------------------
 
@@ -1232,7 +1235,32 @@ static void RunLifecycle()
 // item) while the server owns the SHARED deployment lock. AbortStartup must close the DB / join the worker BEFORE the
 // lock goes: at the release point a contender's EXCLUSIVE attempt is still Busy, persistence is gone and SQLite has
 // removed -wal (last connection closed); right after, the contender gets EX.
-static int AbortStartupLockOrder(const std::string& dir)
+// Contenders: an in-process lock object, and (when the gmctl path is given) a SEPARATE gmctl process
+// (`gmctl provision --offline`) launched synchronously from the release hook (Busy, exit 1) and again after
+// AbortStartup (exit 0): the cross-process order is checked with a real second process.
+static int RunGmctl(const std::string& gmctl, const std::string& db, const std::string& outFile)
+{
+    std::string cmd = "\"" + gmctl + "\" provision --db \"" + db + "\" --offline > \"" + outFile + "\" 2>&1";
+#ifdef _WIN32
+    cmd = "\"" + cmd + "\"";  // cmd /c strips one outer quote pair
+    return std::system(cmd.c_str());
+#else
+    const int r = std::system(cmd.c_str());
+    return (r != -1 && WIFEXITED(r)) ? WEXITSTATUS(r) : -1;
+#endif
+}
+static std::string ReadAll(const std::string& f)
+{
+    std::string s;
+    if (FILE* fp = std::fopen(f.c_str(), "rb")) {
+        char b[512];
+        size_t n;
+        while ((n = std::fread(b, 1, sizeof(b), fp)) > 0) s.append(b, n);
+        std::fclose(fp);
+    }
+    return s;
+}
+static int AbortStartupLockOrder(const std::string& dir, const std::string& gmctl)
 {
     namespace fs = std::filesystem;
     const std::string db = dir + "/gm_abort_startup.db";
@@ -1245,6 +1273,7 @@ static int AbortStartupLockOrder(const std::string& dir)
     if (!shared) return 1;
     gs.AdoptDeployLock(std::move(shared));
     bool hookRan = false, closedAtRelease = false, exBusyAtRelease = false, noWalAtRelease = false;
+    bool procBusyAtRelease = gmctl.empty();
     gs.testBeforeDeployLockRelease = [&] {
         hookRan = true;
         closedAtRelease = !gs.PersistenceOpenForTest();
@@ -1254,6 +1283,10 @@ static int AbortStartupLockOrder(const std::string& dir)
         exBusyAtRelease = !ex && s == deploy::LockStatus::Busy;
         std::error_code ec;
         noWalAtRelease = fs::exists(db, ec) && !fs::exists(db + "-wal", ec);
+        if (!gmctl.empty()) {  // separate process contender while the server still owns SHARED
+            const std::string out = dir + "/gm_abort_startup_gmctl1.txt";
+            procBusyAtRelease = RunGmctl(gmctl, db, out) == 1 && ReadAll(out).find("Busy") != std::string::npos;
+        }
     };
     GameServer::Options o;
     o.allowUnpinnedCapsForTest = true;
@@ -1275,11 +1308,18 @@ static int AbortStartupLockOrder(const std::string& dir)
     }
     gs.AbortStartup();
     CHECK(hookRan && closedAtRelease && exBusyAtRelease && noWalAtRelease);
+    CHECK(procBusyAtRelease);  // the separate gmctl process was refused (Busy) at the release point
     CHECK(!gs.HoldsDeployLock() && !gs.PersistenceOpenForTest());
     {
         deploy::LockStatus s = deploy::LockStatus::Error;
         std::string e;
         CHECK(deploy::AcquireExclusive(db, s, e) != nullptr);  // contender gets EX only now
+    }
+    if (!gmctl.empty()) {  // and a separate gmctl process gets EX too (the in-process probe above is released)
+        const std::string out = dir + "/gm_abort_startup_gmctl2.txt";
+        const int rc = RunGmctl(gmctl, db, out);
+        CHECK(rc == 0);
+        if (rc != 0) std::printf("gmctl after AbortStartup: rc=%d %s\n", rc, ReadAll(out).c_str());
     }
     gs.testBeforeDeployLockRelease = nullptr;
     std::printf("gm_abort_startup_lock_order: %d checks passed, %d failed\n", g_pass, g_fail);
@@ -1290,7 +1330,7 @@ int main(int argc, char** argv)
 {
     if (argc < 2) { std::printf("usage: gm_commands_tests <scratch dir> [abort-startup]\n"); return 2; }
     const std::string dir = argv[1];
-    if (argc >= 3 && std::string(argv[2]) == "abort-startup") return AbortStartupLockOrder(dir);
+    if (argc >= 3 && std::string(argv[2]) == "abort-startup") return AbortStartupLockOrder(dir, argc >= 4 ? argv[3] : "");
     ParseTests();
     CHECK(!P::ListenerShim("127.0.0.1"));  // fake transport + non-empty bind -> refused, not silently ignored
     StoreTests(dir);

@@ -57,7 +57,7 @@ The level is read once per login, so a grant or revoke takes effect at the next 
 gmctl provision --db URL --offline
 gmctl grant <account_id> <1|2> --db URL --offline
 gmctl revoke <account_id> --db URL --offline
-gmctl show <account_id> --db URL
+gmctl show <account_id> --db URL   (SQLite: the server must be stopped)
 ```
 - **The URL** is the server's `--db` value. PostgreSQL takes its password from PGPASSWORD or PGPASSFILE, never from
   argv.
@@ -74,6 +74,19 @@ gmctl show <account_id> --db URL
   such a server never honors GM levels, so a concurrent grant has no effect there until its next start.
   PostgreSQL: no server holds the PG deployment lock on main yet, so `--offline` stays the operator's statement;
   each write is one transaction under `pg_advisory_xact_lock(7213001)`.
+- **show (SQLite) requires the server to be stopped.** It opens the file with `mode=ro&immutable=1`, which disables
+  SQLite locking and change detection, so the main file must not change during the read. A SHARED lock was not
+  enough: a cooperating `--gm-commands` server also holds SHARED and could start, write, checkpoint and close
+  entirely between show's pre- and post-read sidecar checks. show therefore takes the EXCLUSIVE deployment lock,
+  non-blocking, exactly like provision/grant/revoke; any holder -> "Busy: a server is using this database; stop it
+  first" (exit 1). Kept: it never creates, initializes or migrates; the immutable open happens only after confirming
+  no -wal/-shm/-journal sidecar; missing / empty / not-provisioned files are refused; the database bytes and
+  sidecars stay identical. With EX held no cooperating GM server can run concurrently. Residual (unverified until
+  C3d): a non-GM server or an external writer does not take the lock, so "all writers stopped" remains the
+  operator's offline precondition.
+- **show (PostgreSQL)** is unchanged: one `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` transaction
+  (`tools/GmctlPgShow.h`), i.e. one consistent snapshot for all its statements, so it needs no lock. The PG show
+  helper is tested in-process only (`pg_gm_store_tests`); there is no gmctl subprocess show against PG.
 
 ## Entry, switch, permission, reply, audit, rate limit
 - **Entry:** any `C2S_Chat` message whose first byte is `/` is a command attempt, on any channel. It is never relayed
@@ -193,6 +206,11 @@ bad addresses refused) and `tcp_gm_commands` (runs the GM server with `--bind 12
   - one audit line per attempt;
   - lifecycle: cleared on logout and session reuse, revoke effective at the next login.
 - `gmctl_cli_tests` covers exit codes and the `--offline` gate.
+- `tcp_gm_commands` also checks that show is refused with Busy while a real `--gm-commands` server runs, while a
+  separate process holds EX, and while a separate process holds SHARED (what a GM server holds); files unchanged.
+- `gm_abort_startup_lock_order`: at the lock-release point both an in-process lock object and a SEPARATE
+  `gmctl provision --offline` process (launched synchronously from the release hook) are refused with Busy; after
+  AbortStartup the separate gmctl process succeeds.
 - `tcp_gm_commands` runs end to end over loopback TCP: real server process, gmctl offline grant, `/money 1000`
   typed in chat, nothing relayed, gold persisted, audit present.
 

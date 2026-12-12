@@ -14,8 +14,9 @@
 // (no server holds the PG deployment lock on main yet; see .claude/proposals/gm-commands-impl.md).
 // A grant takes effect at the account's next login (gm_level is read once per login).
 // `show` is GENUINELY read-only and never goes through OpenGameStore (which initializes / migrates the core schema):
-//   SQLite: takes the SHARED deployment lock (the one --gm-commands servers hold; an EXCLUSIVE holder -> Busy ->
-//   refused, never waits), refuses a missing file (never created), a 0-byte file (never initialized) and any
+//   SQLite: requires the server to be stopped: takes the EXCLUSIVE deployment lock (non-blocking; any holder, e.g. a
+//   running --gm-commands server holding SHARED -> "Busy: a server is using this database; stop it first", exit 1),
+//   refuses a missing file (never created), a 0-byte file (never initialized) and any
 //   -wal/-shm/-journal sidecar (a read-only open could create -shm or need recovery), then opens with
 //   SQLITE_OPEN_READONLY + "mode=ro&immutable=1" (a plain read-only open of a WAL database creates -wal/-shm),
 //   runs one SELECT in a read transaction, and touches no other file
@@ -60,13 +61,19 @@ int ShowSqlite(const std::string& path, int64_t account)
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!fs::exists(path, ec) || ec) { std::fprintf(stderr, "gmctl: database file not found\n"); return 1; }
-    // Shared deployment barrier: compatible with GM-enabled servers, refused while an offline writer holds EX.
+    // EXCLUSIVE deployment lock, non-blocking (like provision/grant/revoke). immutable=1 disables SQLite locking and
+    // change detection, so the main file must not change during the read: every --gm-commands server holds SHARED
+    // for its lifetime, so a running GM server -> Busy -> refused. A non-GM server or an external writer does not
+    // take this lock: "all writers stopped" stays the operator's offline precondition (until C3d).
     mmo::deploy::LockStatus ls = mmo::deploy::LockStatus::Error;
     std::string lerr;
-    auto lock = mmo::deploy::AcquireShared(path, ls, lerr);
+    auto lock = mmo::deploy::AcquireExclusive(path, ls, lerr);
     if (!lock) {
-        std::fprintf(stderr, "gmctl: refusing to read: deployment lock %s%s%s\n", mmo::deploy::ToString(ls),
-                     ls == mmo::deploy::LockStatus::Busy ? " (an offline tool holds this database exclusively)" : "",
+        if (ls == mmo::deploy::LockStatus::Busy) {
+            std::fprintf(stderr, "Busy: a server is using this database; stop it first\n");
+            return 1;
+        }
+        std::fprintf(stderr, "gmctl: refusing to read: deployment lock %s%s\n", mmo::deploy::ToString(ls),
                      lerr.empty() ? "" : (": " + lerr).c_str());
         return 1;
     }
@@ -157,7 +164,7 @@ int Usage()
         "usage: gmctl provision --db URL --offline\n"
         "       gmctl grant <account_id> <1|2> --db URL --offline\n"
         "       gmctl revoke <account_id> --db URL --offline\n"
-        "       gmctl show <account_id> --db URL\n");
+        "       gmctl show <account_id> --db URL   (SQLite: the server must be stopped)\n");
     return 2;
 }
 
