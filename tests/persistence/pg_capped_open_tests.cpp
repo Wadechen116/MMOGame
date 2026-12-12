@@ -347,6 +347,14 @@ static std::vector<int> AdvisoryHolders(int64_t key)
     for (int i = 0; r.Ok() && i < r.Rows(); ++i) out.push_back(int(r.I(i, 0)));
     return out;
 }
+// The schema-serializer advisory key is cluster-global: any other process applying a schema on the shared dev
+// cluster may legitimately hold it. Assertions about "released" must therefore only look at backends this test opened.
+static std::vector<int> OurAdvisoryHolders(int64_t key)
+{
+    std::vector<int> out;
+    for (int pid : AdvisoryHolders(key)) if (g_ourPids.count(pid)) out.push_back(pid);
+    return out;
+}
 static bool Terminate(int pid)
 {
     if (!g_ourPids.count(pid)) { std::printf("  refusing to terminate a backend not opened here (%d)\n", pid); return false; }
@@ -383,7 +391,7 @@ static void TestOc201()
               "T-oc2-01a/wrong-id-v13-refused", ToString(o.why) + std::string(" ") + o.detail);
         Check(Digest(s) == d0 && Version(s) == 13 && !HasRel(s, "mmo_db_identity"), "T-oc2-01a/byte-identical-catalog-and-content");
         const auto holders = AdvisoryHolders(key);
-        Check(holders.size() == 1 && holders[0] == o.session->LockBackendPid() && AdvisoryHolders(pg::kSchemaSerializerKey).empty(),
+        Check(holders.size() == 1 && holders[0] == o.session->LockBackendPid() && OurAdvisoryHolders(pg::kSchemaSerializerKey).empty(),
               "T-oc2-01a/opener-released-K-and-S");
         o.session.reset();
         Opened ok = Open(s, DbIdentity::Legacy());
@@ -938,7 +946,7 @@ static void TestSnapshots()
         else if (bump) Check(waited && !begun && lost, "T-snapshot-fresh-rc/reads-15-guard-refuses-OwnershipLost");
         else Check(waited && begun && !lost, "T-snapshot-fresh-rc/control-no-bump-commits");
         if (rr) {
-            const auto h = AdvisoryHolders(pg::kSchemaSerializerKey);
+            const auto h = OurAdvisoryHolders(pg::kSchemaSerializerKey);
             Check(h.empty(), "T-snapshot-fresh-rr/session-S-released-after-end");
         }
     }
