@@ -71,7 +71,11 @@ int main(int argc, char** argv)
                 return v;
             };
             u.schemaVersionSql = "PRAGMA user_version";
-            u.openGame = [&up] { std::string err; return mmo::store::OpenGameStore(up, 1000, err); };
+            u.openGame = [&up] {
+                { auto explicitUpgrade = mmo::persist::Database::OpenAtVersionForTest(up, 15); }  // C3f: explicit upgrade
+                std::string err;
+                return mmo::store::OpenGameStore(up, 1000, err);
+            };
             u.openSocial = [&up] {
                 std::string err;
                 return mmo::store::OpenSocialStore("sqlite:" + up, sstest::Config(), mmo::store::StoreOptions{}, err);
@@ -107,7 +111,11 @@ int main(int argc, char** argv)
             };
             u.schemaVersionSql = "PRAGMA user_version";
             u.blob = [](const std::string& b) { return "X'" + sstest::Hex(b) + "'"; };
-            u.openGame = [&up9] { std::string err; return mmo::store::OpenGameStore(up9, 1000, err); };
+            u.openGame = [&up9] {
+                { auto explicitUpgrade = mmo::persist::Database::OpenAtVersionForTest(up9, 15); }  // C3f: explicit upgrade
+                std::string err;
+                return mmo::store::OpenGameStore(up9, 1000, err);
+            };
             u.openSocial = [&up9] {
                 std::string err;
                 return mmo::store::OpenSocialStore("sqlite:" + up9, sstest::Config(), mmo::store::StoreOptions{}, err);

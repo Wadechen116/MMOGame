@@ -113,6 +113,10 @@ struct DbState {
 
 // 1. Raw open: no create, no migration, no journal-mode change. On Ok `out` is set.
 OfflineStatus OpenOffline(const std::string& path, const deploy::FileDeployLock& lock, std::unique_ptr<Database>& out);
+// 1b. C3f: TRUE read-only open (SQLITE_OPEN_READONLY, URI mode=ro&immutable=1: no lock, no -wal/-shm, no write) of
+//     a file nobody else writes, e.g. a just-written backup verified under its own exclusive lock. On Ok `out` is set.
+OfflineStatus OpenOfflineReadOnlyImmutable(const std::string& path, const deploy::FileDeployLock& lock,
+                                           std::unique_ptr<Database>& out);
 // 2. Read schema version + identity in one read transaction.
 OfflineStatus ReadState(Database& db, const std::string& path, const deploy::FileDeployLock& lock, DbState& out);
 // 3. Atomic 14 -> 15: ONE BEGIN IMMEDIATE transaction runs the 14->15 migration (creates mmo_db_identity), inserts

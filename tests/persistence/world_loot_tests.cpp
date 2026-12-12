@@ -77,7 +77,7 @@ static void RunUpgradeV12(const std::string& dir)
         CHECK(loot_cases::SeedV12([h](const std::string& q) { return Exec(h, q); }));
     }
     {
-        auto db = persist::Database::Open(up);
+        auto db = persist::Database::OpenAtVersionForTest(up, 15);
         CHECK(db.ok() && db.value()->SchemaVersion() == 15);
         if (db.ok()) {
             sqlite3* h = db.value()->Handle();

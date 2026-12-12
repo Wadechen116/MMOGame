@@ -371,6 +371,18 @@ public:
         if (!svc)
         {
             printf("[PERSIST] FAILED to open db=%s error=%s\n", DbForLog().c_str(), mmo::persist::ToString(svc.error()));
+            if (svc.error() == mmo::persist::Error::SchemaUpgradeRequired)
+            {
+                // C3f (R-09): an older schema is never upgraded by a normal start. Nothing was written to the database.
+                printf("[PERSIST] the database schema is older than this server's production schema %d; stop every server, "
+                       "then run: MMOGameServer --upgrade-schema <db> --backup-dir <private dir>  (PostgreSQL: "
+                       "MMOGameServer --upgrade-schema postgres:<conninfo> --confirm-pg-backup-taken)\n",
+                    mmo::persist::kProductionSchemaVersion);
+            }
+            else if (svc.error() == mmo::persist::Error::SchemaTooNew)
+            {
+                printf("[PERSIST] the database schema is newer than this server build; use a newer server\n");
+            }
             return false;
         }
         persistence = std::move(svc.value());

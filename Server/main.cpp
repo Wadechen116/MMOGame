@@ -14,6 +14,8 @@
 #include <string>
 #include "Core/GameServer.h"
 #include "Core/GatewayFlags.h"
+#include "SchemaUpgrade.h"
+#include "StoreFactory.h"
 #ifdef MMO_HAS_REGISTRY_CLIENT
 #include "Services/RegistryControlClient.h"
 #include <asio/ip/address.hpp>
@@ -201,6 +203,48 @@ struct SocialFlags
 int main(int argc, char** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    // C3f (R-09): `--upgrade-schema <db> --backup-dir <dir> [--backup-name N] [--db-instance-id ID]` (SQLite) or
+    // `--upgrade-schema postgres:<conninfo> --confirm-pg-backup-taken` (PostgreSQL; the flag is ONLY the operator's
+    // statement that a backup exists, nothing verifies it). Runs, then exits (0 ok, 1 refused/failed, 2 usage). A
+    // schema gate only: NOT the ownership gate (C3d / C4 remain open).
+    if (argc > 1 && !strcmp(argv[1], "--upgrade-schema"))
+    {
+        if (argc < 3)
+        {
+            printf("[UPGRADE] usage: --upgrade-schema <db> --backup-dir <dir> | --upgrade-schema postgres:<conninfo> --confirm-pg-backup-taken\n");
+            return 2;
+        }
+        mmo::persist::upgrade::SqliteUpgradeArgs ua;
+        ua.db = argv[2];
+        bool confirmPg = false;
+        for (int i = 3; i < argc; i++)
+        {
+            const bool hasValue = i + 1 < argc;
+            if (!strcmp(argv[i], "--backup-dir") && hasValue) ua.backupDir = argv[++i];
+            else if (!strcmp(argv[i], "--backup-name") && hasValue) ua.backupName = argv[++i];
+            else if (!strcmp(argv[i], "--db-instance-id") && hasValue) ua.dbInstanceId = argv[++i];
+            else if (!strcmp(argv[i], "--confirm-pg-backup-taken")) confirmPg = true;
+            else { printf("[UPGRADE] unknown or incomplete option (not echoed)\n"); return 2; }
+        }
+        const mmo::store::BackendUrl b = mmo::store::ParseBackendUrl(ua.db);
+        if (b.kind == mmo::store::BackendKind::Postgres)
+        {
+            if (!ua.backupDir.empty() || !ua.backupName.empty() || !ua.dbInstanceId.empty())
+            {
+                printf("[UPGRADE] PostgreSQL takes only --confirm-pg-backup-taken\n");
+                return 2;
+            }
+            return mmo::store::UpgradePgSchemaCli(b.target, confirmPg);
+        }
+        if (b.kind != mmo::store::BackendKind::Sqlite || confirmPg)
+        {
+            printf("[UPGRADE] invalid database url or option for SQLite\n");
+            return 2;
+        }
+        ua.db = b.target;
+        std::string backupPath, digest;
+        return mmo::persist::upgrade::RunSqliteUpgrade(ua, backupPath, digest);
+    }
     std::string dbPath = DefaultDbPath(argc > 0 ? argv[0] : nullptr);
     unsigned long port = SERVER_PORT;
     unsigned long kdf = 600000;

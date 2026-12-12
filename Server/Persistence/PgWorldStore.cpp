@@ -447,9 +447,61 @@ registration::Check registration::CheckPg(pg::Conn& c, const NodeIdentity& who)
     return Allowed(snap, who) ? Check::Ok : Check::Refused;
 }
 
-bool ApplyPgSchema(pg::Conn& c, std::string& error) { return ApplyPgSchemaUpTo(c, kPgLatest, error); }
+static_assert(kPgProductionSchemaVersion >= 0 && kPgProductionSchemaVersion <= kPgLatest, "production pin out of range");
 
-bool ApplyPgSchemaUpTo(pg::Conn& c, int target, std::string& error)
+namespace {
+const char kSchemaTooNew[] = "SchemaTooNew: database schema is newer than the production schema of this server build";
+const char kUpgradeRequired[] =
+    "SchemaUpgradeRequired: database schema is older than the production schema; take a backup, then run "
+    "MMOGameServer --upgrade-schema postgres:<conninfo> --confirm-pg-backup-taken";
+bool ApplyPgSchemaImpl(pg::Conn& c, int target, bool pinned, std::string& error);
+// Read-only: -1 = no mmo_schema_version table (fresh), else the stored version. false on query error.
+bool ProbePgVersion(pg::Conn& c, int64_t& out, std::string& error)
+{
+    out = -1;
+    auto reg = c.Exec("SELECT to_regclass('mmo_schema_version') IS NOT NULL");
+    if (!reg.Ok() || reg.Rows() != 1) { error = c.LastError(); return false; }
+    if (reg.Text(0, 0) != "t") return true;
+    auto v = c.Exec("SELECT max(version) FROM mmo_schema_version");
+    if (!v.Ok()) { error = c.LastError(); return false; }
+    out = (v.Rows() == 1 && !v.IsNull(0, 0)) ? v.I(0, 0) : 0;
+    return true;
+}
+// Production gate on a version (-1 / 0 = fresh: allowed).
+bool GateOk(int64_t v, std::string& error)
+{
+    if (v > kPgProductionSchemaVersion) { error = kSchemaTooNew; return false; }
+    if (v > 0 && v < kPgProductionSchemaVersion) { error = kUpgradeRequired; return false; }
+    return true;
+}
+}
+
+bool ApplyPgSchema(pg::Conn& c, std::string& error)
+{
+    // C3f (R-09) refusal point: read-only probe (two SELECTs, autocommit, no lock, no DDL) before any write.
+    int64_t v = -1;
+    if (!ProbePgVersion(c, v, error) || !GateOk(v, error)) return false;
+    return ApplyPgSchemaImpl(c, kPgProductionSchemaVersion, true, error);
+}
+
+bool UpgradePgSchemaExplicit(pg::Conn& c, bool confirmedBackup, int& fromVersion, std::string& error)
+{
+    fromVersion = -1;
+    if (!confirmedBackup) {
+        error = "refused: --confirm-pg-backup-taken is required (take a PostgreSQL backup first; nothing was changed)";
+        return false;
+    }
+    int64_t v = -1;
+    if (!ProbePgVersion(c, v, error)) return false;
+    fromVersion = int(v < 0 ? 0 : v);
+    if (v > kPgProductionSchemaVersion) { error = kSchemaTooNew; return false; }
+    return ApplyPgSchemaUpTo(c, kPgProductionSchemaVersion, error);
+}
+
+bool ApplyPgSchemaUpTo(pg::Conn& c, int target, std::string& error) { return ApplyPgSchemaImpl(c, target, false, error); }
+
+namespace {
+bool ApplyPgSchemaImpl(pg::Conn& c, int target, bool pinned, std::string& error)
 {
     if (target < 0 || target > kPgLatest) { error = "invalid target schema version"; return false; }
     pg::Tx t(c);
@@ -469,11 +521,14 @@ bool ApplyPgSchemaUpTo(pg::Conn& c, int target, std::string& error)
         version = int(v.I(0, 0));
     }
     if (version > kPgLatest) { error = "database schema is newer than this server build"; return false; }
+    // Race defence after the probe: the Tx rolls back, so nothing from this attempt is kept.
+    if (pinned && !GateOk(version, error)) return false;
     for (; version < target; ++version)
         if (!ApplyPgMigrationStepInTx(c, version, error)) return false;
     if (!t.Commit()) { error = c.LastError(); return false; }
     return true;
 }
+}  // namespace
 
 bool ApplyPgMigrationStepInTx(pg::Conn& c, int from, std::string& error)
 {

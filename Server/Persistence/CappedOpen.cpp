@@ -1,5 +1,6 @@
 // v15 phase 3 C1: SQLite capped opener, per-transaction cap guard, offline migrator/init seam. See CappedOpen.h.
 #include "CappedOpen.h"
+#include <cctype>
 #include "OwnershipLatch.h"
 
 #include "sqlite3.h"
@@ -144,12 +145,23 @@ bool FileExists(const std::string& path)
     return std::filesystem::exists(std::filesystem::symlink_status(p, ec)) || std::filesystem::exists(p, ec);
 }
 
-sqlite3* RawOpen(const std::string& path, bool create)
+// The single raw sqlite3_open site of this file (capped_open T-inv): `name` is a path, or a file: URI with
+// SQLITE_OPEN_URI (C3f read-only immutable verification of a backup).
+sqlite3* RawOpenFlags(const std::string& name, int flags)
 {
     sqlite3* raw = nullptr;
-    int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | (create ? SQLITE_OPEN_CREATE : 0);
-    if (sqlite3_open_v2(path.c_str(), &raw, flags, nullptr) != SQLITE_OK) {
+    if (sqlite3_open_v2(name.c_str(), &raw, flags, nullptr) != SQLITE_OK) {
         sqlite3_close_v2(raw);
+        return nullptr;
+    }
+    return raw;
+}
+
+sqlite3* RawOpen(const std::string& path, bool create)
+{
+    int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | (create ? SQLITE_OPEN_CREATE : 0);
+    sqlite3* raw = RawOpenFlags(path, flags);
+    if (!raw) {
         return nullptr;
     }
     sqlite3_busy_timeout(raw, 5000);
@@ -384,6 +396,28 @@ OfflineStatus OpenOffline(const std::string& path, const deploy::FileDeployLock&
     if (c != OfflineStatus::Ok) return c;
     if (!FileExists(path)) return OfflineStatus::Missing;
     sqlite3* raw = RawOpen(path, false);
+    if (!raw) return OfflineStatus::Io;
+    out = CapOpenAccess::Wrap(raw);
+    return OfflineStatus::Ok;
+}
+
+OfflineStatus OpenOfflineReadOnlyImmutable(const std::string& path, const deploy::FileDeployLock& lock,
+                                           std::unique_ptr<Database>& out)
+{
+    out.reset();
+    OfflineStatus c = CheckLock(path, lock);
+    if (c != OfflineStatus::Ok) return c;
+    if (!FileExists(path)) return OfflineStatus::Missing;
+    std::string p = path;
+    for (char& ch : p) if (ch == '\\') ch = '/';
+    std::string uri = p.size() && p[0] == '/' ? "file://" : "file:///";
+    static const char* hex = "0123456789ABCDEF";
+    for (unsigned char ch : p) {
+        if (std::isalnum(ch) || ch == '/' || ch == '.' || ch == '_' || ch == '-' || ch == ':') uri += char(ch);
+        else { uri += '%'; uri += hex[ch >> 4]; uri += hex[ch & 15]; }
+    }
+    uri += "?mode=ro&immutable=1";
+    sqlite3* raw = RawOpenFlags(uri, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX);
     if (!raw) return OfflineStatus::Io;
     out = CapOpenAccess::Wrap(raw);
     return OfflineStatus::Ok;

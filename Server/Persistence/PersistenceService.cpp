@@ -463,7 +463,11 @@ void PersistenceService::Run(std::mutex& openMu, std::condition_variable& openCv
         if (cfg_.opener) {
             std::string message;  // backend detail; not propagated (Start reports an Error code only)
             store = cfg_.opener(message);
-            err = store ? Error::Ok : Error::Io;
+            // C3f: keep the schema-gate refusals distinct (startup prints them; exit = the generic failure code 1).
+            err = store                                                           ? Error::Ok
+                  : message.find("SchemaUpgradeRequired") != std::string::npos ? Error::SchemaUpgradeRequired
+                  : message.find("SchemaTooNew") != std::string::npos          ? Error::SchemaTooNew
+                                                                                 : Error::Io;
         } else {
             auto sq = SqliteGameStore::Open(cfg_.dbPath, cfg_.kdfIterations);
             err = sq.error();

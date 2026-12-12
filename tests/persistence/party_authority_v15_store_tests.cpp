@@ -128,7 +128,7 @@ static void RunCases(const std::string& dir)
         if (!cur) return nullptr;
         cur->s.reset();
         cur->db.reset();
-        auto db = persist::Database::Open(cur->path);
+        auto db = persist::Database::OpenAtVersionForTest(cur->path, 15);
         if (!db.ok()) return nullptr;
         cur->db = std::move(db.value());
         h = cur->db->Handle();
@@ -253,7 +253,7 @@ static void RunMigration(const std::string& dir)
     }
     int64_t M = 0;
     {
-        auto db = persist::Database::Open(path);
+        auto db = persist::Database::OpenAtVersionForTest(path, 15);
         CHECK(db.ok() && db.value()->SchemaVersion() == 15);
         if (!db.ok()) return;
         sqlite3* h = db.value()->Handle();
@@ -293,7 +293,7 @@ static void RunMigration(const std::string& dir)
         sqlite3_close(h);
     }
     {
-        auto db = persist::Database::Open(path);
+        auto db = persist::Database::OpenAtVersionForTest(path, 15);
         CHECK(!db.ok());
     }
     {
@@ -416,7 +416,7 @@ static void RunM01(const std::string& dir)
             Clean(path);
             { auto db = persist::Database::OpenAtVersionForTest(path, v); CHECK(db.ok() && db.value()->SchemaVersion() == v); }
             for (int open = 0; open < 3; ++open) {
-                auto db = persist::Database::Open(path);
+                auto db = persist::Database::OpenAtVersionForTest(path, 15);
                 CHECK(db.ok() && db.value()->SchemaVersion() == 15);
                 if (!db.ok()) break;
                 sqlite3* h = db.value()->Handle();
@@ -476,7 +476,7 @@ static void RunM16(const std::string& dir)
             sqlite3_close(h);
             g_denyPoint = pt;
             CHECK(sqlite3_auto_extension(reinterpret_cast<void (*)(void)>(AutoDeny)) == SQLITE_OK);
-            { auto db = persist::Database::Open(path); CHECK(!db.ok()); }
+            { auto db = persist::Database::OpenAtVersionForTest(path, 15); CHECK(!db.ok()); }
             sqlite3_cancel_auto_extension(reinterpret_cast<void (*)(void)>(AutoDeny));
             g_denyPoint = 0;
             h = nullptr;
@@ -489,7 +489,7 @@ static void RunM16(const std::string& dir)
             sqlite3_close(h);
             int64_t M = 0;
             {
-                auto db = persist::Database::Open(path);  // fault removed: migrates once
+                auto db = persist::Database::OpenAtVersionForTest(path, 15);  // fault removed: migrates once
                 CHECK(db.ok() && db.value()->SchemaVersion() == 15);
                 if (!db.ok()) return;
                 sqlite3* hh = db.value()->Handle();

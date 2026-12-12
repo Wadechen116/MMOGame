@@ -584,6 +584,7 @@ static void TestUpgradeV11(const std::string& dir)
                                     nullptr) == SQLITE_OK && sqlite3_step(st) == SQLITE_DONE);
         sqlite3_finalize(st);
     }
+    { auto explicitUpgrade = Database::OpenAtVersionForTest(path, 15); }  // C3f: default open no longer upgrades
     auto up = SqliteGameStore::Open(path, 1000);
     GS_CHECK(up.ok());
     if (!up) return;

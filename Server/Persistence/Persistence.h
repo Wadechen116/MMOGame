@@ -47,7 +47,16 @@ enum class Error {
     // per-transaction guard of a capped handle saw a schema version or db identity that no longer matches the
     // CapToken (or the handle is already poisoned). Nothing was written; the process must stop using the DB.
     OwnershipLost,
+    // Production schema gate (C3f, R-09). Appended: existing values keep their numbering. Both are returned by a
+    // DEFAULT (production) open BEFORE any write (no journal-mode change, no PRAGMA/schema write, no DDL).
+    SchemaTooNew,           // kProductionSchemaVersion < schema <= build latest (a db above the build latest stays Io)
+    SchemaUpgradeRequired,  // 0 < schema < kProductionSchemaVersion: never auto-migrated; run
+                            // `MMOGameServer --upgrade-schema <db> --backup-dir <dir>` (backup + explicit migration)
 };
+
+// Production schema (C3f, R-09): a default open creates a FRESH database at this version and opens a database at
+// exactly this version; an existing older database is refused (SchemaUpgradeRequired), never silently upgraded.
+constexpr int kProductionSchemaVersion = 15;
 const char* ToString(Error e);
 
 template <typename T>
@@ -72,7 +81,10 @@ struct Unit {};
 
 class Database {
 public:
-    // Opens (creates if missing) the file, enables WAL + foreign_keys, applies migrations.
+    // Opens (creates if missing) the file, enables WAL + foreign_keys. A fresh/empty file is created at
+    // kProductionSchemaVersion; an existing file must already be at it: 0 < v < production -> SchemaUpgradeRequired,
+    // production < v <= latest -> SchemaTooNew, v > latest -> Io. Refusals happen in a header probe BEFORE
+    // sqlite3_open, so nothing is written.
     static Result<std::unique_ptr<Database>> Open(const std::string& path);
     // Tests only: like Open but applies migrations only up to schema `version` (upgrade tests build old schemas).
     static Result<std::unique_ptr<Database>> OpenAtVersionForTest(const std::string& path, int version);
@@ -89,7 +101,7 @@ public:
 private:
     friend class CapOpenAccess;  // CappedOpen.cpp: OpenCapped + offline seam construct handles directly
     explicit Database(sqlite3* db) : db_(db) {}
-    Error Migrate(int target = -1);  // -1 = latest
+    Error Migrate(int target = -1);  // -1 = production (fresh 0 -> kProductionSchemaVersion; other versions refused)
     static Result<std::unique_ptr<Database>> OpenImpl(const std::string& path, int target);
     sqlite3* db_;
 };

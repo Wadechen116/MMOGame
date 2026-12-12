@@ -23,6 +23,13 @@ struct Conc {
     int iterations = 0, ioA = 0, ioB = 0, invariantFails = 0, lockWaits = 0;
 };
 
+inline void PaExplicitUpgradeV15(const std::string& info)
+{
+    std::string e;
+    auto c = pg::Conn::Open(info, e);
+    if (c) mmo::store::ApplyPgSchemaUpTo(*c, 15, e);
+}
+
 inline int64_t Pid(pg::Conn& c)
 {
     auto r = c.Exec("SELECT pg_backend_pid()");
@@ -199,6 +206,7 @@ inline Hooks MakeHooks(Env15& e)
     };
     hk.openV15 = [&e]() -> IPartyAuthorityV15* {
         std::string err;
+        PaExplicitUpgradeV15(e.mInfo);  // C3f: explicit upgrade (default open no longer upgrades)
         e.mst = PgPartyAuthorityStore::Open(e.mInfo, err);
         if (!e.mst) std::printf("  pg openV15: %s\n", err.c_str());
         e.mig = true;
@@ -625,6 +633,7 @@ inline void Migration(const std::string& base, pg::Conn& admin, const std::strin
         };
         std::vector<std::string> before;
         for (const char* t : kPaTables) before.push_back(Dump(*c, t));
+        PaExplicitUpgradeV15(info);  // C3f: explicit upgrade (default open no longer upgrades)
         auto S = PgPartyAuthorityStore::Open(info, err);  // applies v15
         if (failCase) {
             CHECK(S == nullptr);
@@ -1210,6 +1219,7 @@ inline void PgMigrationStructure(const std::string& base, pg::Conn& admin, const
             if (ok && rich) { Hooks k = ConnHooks(*c); ok = c->Run(V14RichSql(k)); }
         }
         for (int open = 0; ok && open < (reopen ? 3 : 1); ++open) {
+            PaExplicitUpgradeV15(info);  // C3f: explicit upgrade (default open no longer upgrades)
             auto s = PgPartyAuthorityStore::Open(info, err);
             ok = s != nullptr;
             auto c = pg::Conn::Open(info, err);
@@ -1283,6 +1293,7 @@ inline void PgM16(const std::string& base, pg::Conn& admin, const std::string& s
             std::vector<std::string> before;
             for (const char* t : kPaTables) before.push_back(Dump(*c, t));
             const std::string st0 = Structure(*c);
+            PaExplicitUpgradeV15(info);  // C3f: explicit upgrade, fails under the fault
             { auto s = PgPartyAuthorityStore::Open(info, err); CHECK(s == nullptr); }
             CHECK(k.scalar("SELECT version FROM mmo_schema_version") == 14);
             bool same = true;
@@ -1290,6 +1301,7 @@ inline void PgM16(const std::string& base, pg::Conn& admin, const std::string& s
             CHECK(same && Structure(*c) == st0);
             if (pt == 1) CHECK(c->Run("DROP TRIGGER v15_m16 ON party_auth_parties"));
             else CHECK(c->Run("ALTER TABLE transfer_tickets DROP CONSTRAINT transfer_tickets_finalize_by"));
+            PaExplicitUpgradeV15(info);  // C3f: explicit upgrade, fault removed
             { auto s = PgPartyAuthorityStore::Open(info, err); CHECK(s != nullptr); }
             CHECK(k.scalar("SELECT version FROM mmo_schema_version") == 15);
             const int64_t M = CheckMigratedPopulated(k.scalar);

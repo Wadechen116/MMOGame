@@ -7,6 +7,12 @@
 #include <bitset>
 #include <cctype>
 #include <cmath>
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <vector>
 
 namespace mmo::persist {
 
@@ -39,6 +45,8 @@ const char* ToString(Error e)
     case Error::TicketExpired: return "TicketExpired";
     case Error::TicketConsumed: return "TicketConsumed";
     case Error::OwnershipLost: return "OwnershipLost";
+    case Error::SchemaTooNew: return "SchemaTooNew";
+    case Error::SchemaUpgradeRequired: return "SchemaUpgradeRequired";
     }
     return "Unknown";
 }
@@ -553,6 +561,185 @@ const char* const kMigrations[] = {
     MMO_DB_IDENTITY_DDL,
 };
 constexpr int kLatestVersion = int(sizeof(kMigrations) / sizeof(kMigrations[0]));
+static_assert(kProductionSchemaVersion >= 0 && kProductionSchemaVersion <= kLatestVersion, "production pin out of range");
+
+// C3f (R-09): pure-file probe of the EFFECTIVE schema version, with NO write of any kind: no sqlite3_open (not even
+// read-only: a read-only connection may still rebuild / rewrite the -shm wal-index), no journal, no -shm touch.
+// The main file and the -wal are read with plain std::ifstream. The -wal is parsed exactly the way SQLite's WAL
+// recovery does (walIndexRecover): 32-byte header (magic 0x377f0682/3, version 3007000, power-of-two page size,
+// header checksum), then frames of 24-byte header + page; a frame is valid while its salts equal the header salts and
+// its cumulative checksum (seeded from the header checksum) matches; the WAL content is the prefix ending at the LAST
+// valid COMMIT frame. The effective user_version is offset 60 of the latest committed page-1 frame, else of the main
+// header. A -wal whose header is invalid is ignored, as SQLite ignores it.
+struct Probe {
+    enum Kind { Fresh, Version, Corrupt } kind = Fresh;
+    int version = 0;
+    const char* why = "";
+};
+
+uint32_t Be32(const unsigned char* p) { return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]); }
+
+// Reads at most `limit` bytes of `path`; `size` = full file size (0 when absent).
+bool ReadPrefix(const std::string& path, size_t limit, std::string& out, uintmax_t& size)
+{
+    out.clear();
+    size = 0;
+    std::error_code ec;
+    const auto p = std::filesystem::u8path(path);  // sqlite paths are UTF-8
+    const bool exists = std::filesystem::exists(p, ec);
+    if (ec) return false;
+    if (!exists) return true;
+    size = std::filesystem::file_size(p, ec);
+    if (ec) return false;
+    if (size == 0 || limit == 0) return true;
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return false;
+    const size_t n = size_t(std::min<uintmax_t>(size, limit));
+    out.resize(n);
+    f.read(&out[0], std::streamsize(n));
+    out.resize(size_t(f.gcount()));
+    return !f.bad();
+}
+
+// SQLite WAL checksum (walChecksumBytes): pairs of 32-bit words, native = big-endian when magic & 1.
+void WalChecksum(bool bigEndian, const unsigned char* d, size_t n, uint32_t& s0, uint32_t& s1)
+{
+    for (size_t i = 0; i + 8 <= n; i += 8) {
+        uint32_t a, b;
+        if (bigEndian) { a = Be32(d + i); b = Be32(d + i + 4); }
+        else {
+            a = uint32_t(d[i]) | (uint32_t(d[i + 1]) << 8) | (uint32_t(d[i + 2]) << 16) | (uint32_t(d[i + 3]) << 24);
+            b = uint32_t(d[i + 4]) | (uint32_t(d[i + 5]) << 8) | (uint32_t(d[i + 6]) << 16) | (uint32_t(d[i + 7]) << 24);
+        }
+        s0 += a + s1;
+        s1 += b + s0;
+    }
+}
+
+// Streams `walPath` frame by frame (one page-sized buffer; never the whole file). Returns false on a read error.
+// `found` = the WAL holds a committed page-1 frame, then `version` is its user_version. A missing, short or invalid
+// -wal (bad magic / version / page size / header checksum) is IGNORED exactly as SQLite's recovery ignores it: the
+// main file header is then authoritative. Frames are accepted while salts and the cumulative checksum match; the
+// scan stops at the first bad frame (a torn tail or the zero-filled hole of a sparse file is never read past).
+bool WalCommittedUserVersion(const std::string& walPath, bool& found, int& version)
+{
+    found = false;
+    std::error_code ec;
+    const auto p = std::filesystem::u8path(walPath);
+    if (!std::filesystem::exists(p, ec)) return !ec;
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return false;
+    unsigned char d[32];
+    f.read(reinterpret_cast<char*>(d), 32);
+    if (f.gcount() != 32) return !f.bad();
+    const uint32_t magic = Be32(d);
+    if ((magic & 0xFFFFFFFEu) != 0x377f0682u) return true;
+    const bool be = (magic & 1) != 0;
+    const uint32_t pageSize = Be32(d + 8);
+    if (Be32(d + 4) != 3007000u || pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) != 0) return true;
+    uint32_t s0 = 0, s1 = 0;
+    WalChecksum(be, d, 24, s0, s1);
+    if (s0 != Be32(d + 24) || s1 != Be32(d + 28)) return true;
+    const uint32_t salt1 = Be32(d + 16), salt2 = Be32(d + 20);
+    std::vector<unsigned char> fr(24 + size_t(pageSize));
+    int pending = 0;
+    bool pendingSet = false;
+    for (;;) {
+        f.read(reinterpret_cast<char*>(fr.data()), std::streamsize(fr.size()));
+        if (size_t(f.gcount()) != fr.size()) return !f.bad();
+        const unsigned char* fh = fr.data();
+        const uint32_t pgno = Be32(fh);
+        if (pgno == 0 || Be32(fh + 8) != salt1 || Be32(fh + 12) != salt2) return true;
+        uint32_t c0 = s0, c1 = s1;
+        WalChecksum(be, fh, 8, c0, c1);
+        WalChecksum(be, fh + 24, pageSize, c0, c1);
+        if (c0 != Be32(fh + 16) || c1 != Be32(fh + 20)) return true;
+        s0 = c0;
+        s1 = c1;
+        if (pgno == 1) { pending = int(Be32(fh + 24 + 60)); pendingSet = true; }
+        if (Be32(fh + 4) != 0 && pendingSet) { version = pending; found = true; }  // commit frame
+    }
+}
+
+// The MAIN file is read through SQLite's own VFS (xOpen READONLY, no create, no lock taken), never with a plain
+// descriptor: POSIX fcntl locks belong to the process, so closing ANY other descriptor of the database file would
+// silently drop the locks this process's live SQLite connections hold on it. The unix VFS shares one inode record
+// per file and defers the close while locks are held, exactly for this. (The -wal carries no fcntl lock and is read
+// with a plain stream; the -journal is only stat'ed.)
+bool ReadMainHeaderViaVfs(const std::string& path, std::string& out, uintmax_t& size)
+{
+    out.clear();
+    size = 0;
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(std::filesystem::u8path(path), ec);
+    if (ec) return false;
+    if (!exists) return true;
+    sqlite3_vfs* vfs = sqlite3_vfs_find(nullptr);
+    if (!vfs) return false;
+    std::vector<char> mem(size_t(vfs->szOsFile));
+    auto* f = reinterpret_cast<sqlite3_file*>(mem.data());
+    std::vector<char> name(path.begin(), path.end());
+    name.insert(name.end(), 4, '\0');  // xOpen names are double-NUL terminated (URI parameter list)
+    int outFlags = 0;
+    if (vfs->xOpen(vfs, name.data(), f, SQLITE_OPEN_MAIN_DB | SQLITE_OPEN_READONLY, &outFlags) != SQLITE_OK) {
+        if (f->pMethods) f->pMethods->xClose(f);
+        return false;
+    }
+    sqlite3_int64 sz = 0;
+    bool ok = f->pMethods->xFileSize(f, &sz) == SQLITE_OK && sz >= 0;
+    if (ok) {
+        size = uintmax_t(sz);
+        const int n = int(std::min<sqlite3_int64>(sz, 100));
+        out.resize(size_t(n));
+        if (n > 0) ok = f->pMethods->xRead(f, &out[0], n, 0) == SQLITE_OK;
+    }
+    f->pMethods->xClose(f);
+    return ok;
+}
+
+Probe ProbeSchemaNoWrite(const std::string& path)
+{
+    Probe r;
+    if (path.empty() || path == ":memory:") return r;  // private temporary / in-memory database: always fresh
+    std::string main, journal;
+    uintmax_t mainSize = 0, jSize = 0;
+    int walVersion = 0;
+    bool walHasPage1 = false;
+    if (!ReadMainHeaderViaVfs(path, main, mainSize) || !ReadPrefix(path + "-journal", 0, journal, jSize)) {
+        r.kind = Probe::Corrupt; r.why = "cannot read the database file or a sidecar"; return r;
+    }
+    // Fast path: a main header already AT the production version cannot hide a pre-production version in its WAL
+    // (versions only move forward), so the WAL is not scanned (a busy server's WAL can be large). A WAL that moved
+    // such a file beyond production is still refused, before any write, by the in-transaction gate of Migrate (the
+    // only statement before it, PRAGMA journal_mode=WAL, is a no-op on a WAL database).
+    const bool mainAtProduction = main.size() >= 100 && std::memcmp(main.data(), "SQLite format 3", 16) == 0 &&
+                                  Be32(reinterpret_cast<const unsigned char*>(main.data()) + 60) == uint32_t(kProductionSchemaVersion);
+    const bool wok = mainAtProduction || WalCommittedUserVersion(path + "-wal", walHasPage1, walVersion);
+    if (!wok) {
+        r.kind = Probe::Corrupt; r.why = "cannot read the -wal"; return r;
+    }
+    // A hot rollback journal may roll the header back: never guess, refuse (our databases always run in WAL mode).
+    if (jSize != 0) { r.kind = Probe::Corrupt; r.why = "a non-empty rollback journal is present"; return r; }
+    if (mainSize == 0 && !walHasPage1) return r;  // FRESH: absent or 0 bytes (and no committed page 1 in a WAL)
+    if (mainSize != 0) {
+        if (main.size() < 100) { r.kind = Probe::Corrupt; r.why = "database file shorter than a SQLite header"; return r; }
+        if (std::memcmp(main.data(), "SQLite format 3", 16) != 0) { r.kind = Probe::Corrupt; r.why = "not a SQLite header"; return r; }
+    }
+    r.kind = Probe::Version;
+    r.version = walHasPage1 ? walVersion : int(Be32(reinterpret_cast<const unsigned char*>(main.data()) + 60));
+    return r;
+}
+
+// Default-open gate on an effective version of a NON-fresh database. Version 0 on a non-fresh file (tables or a
+// header exist but no schema version) is never treated as fresh.
+Error ProductionGate(int v)
+{
+    if (v < 0 || v > kLatestVersion) return Error::Io;  // newer server build (historic contract: Io)
+    if (v > kProductionSchemaVersion) return Error::SchemaTooNew;
+    if (v == 0) return Error::Io;  // non-fresh but unversioned: refuse, never initialize over it
+    if (v < kProductionSchemaVersion) return Error::SchemaUpgradeRequired;
+    return Error::Ok;
+}
 
 } // namespace
 
@@ -577,6 +764,16 @@ Result<std::unique_ptr<Database>> Database::OpenAtVersionForTest(const std::stri
 
 Result<std::unique_ptr<Database>> Database::OpenImpl(const std::string& path, int target)
 {
+    // C3f (R-09) refusal point: a default (production) open of an existing database that is not at the production
+    // schema is refused here, before sqlite3_open / PRAGMA journal_mode / any migration. Explicit targets skip this.
+    if (target < 0) {
+        const Probe pr = ProbeSchemaNoWrite(path);
+        if (pr.kind == Probe::Corrupt) return Error::Io;
+        if (pr.kind == Probe::Version) {
+            const Error gate = ProductionGate(pr.version);
+            if (gate != Error::Ok) return gate;
+        }
+    }
     sqlite3* raw = nullptr;
     int rc = sqlite3_open_v2(path.c_str(), &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr);
     std::unique_ptr<Database> db(new Database(raw));
@@ -605,13 +802,21 @@ int Database::SchemaVersion() const
 
 Error Database::Migrate(int target)
 {
-    if (target < 0) target = kLatestVersion;
+    const bool pinned = target < 0;
+    if (pinned) target = kProductionSchemaVersion;
+    bool firstStep = true;  // the gate applies to the version found at open, not to the steps of a fresh creation
     for (;;) {
         Txn t(db_);
         if (!t.begun()) return t.failure();
         int v = SchemaVersion();
         if (v < 0) return Error::Io;
         if (v > kLatestVersion) return Error::Io;  // database from a newer server build: refuse
+        // Second line of defence (the header probe in OpenImpl runs first): nothing was written in this txn.
+        if (pinned && firstStep && v != 0 && v != kProductionSchemaVersion) {
+            const Error gate = ProductionGate(v);
+            if (gate != Error::Ok) return gate;
+        }
+        firstStep = false;
         if (v >= target) return t.Commit() ? Error::Ok : Error::Io;
         if (!Exec(db_, kMigrations[v])) return Error::Io;
         std::string bump = "PRAGMA user_version = " + std::to_string(v + 1);

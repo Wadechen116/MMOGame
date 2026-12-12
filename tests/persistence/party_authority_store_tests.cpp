@@ -89,7 +89,7 @@ static void RunUpgradeV13(const std::string& dir)
         CHECK(Scalar(v13.value()->Handle(), "SELECT COUNT(*) FROM sqlite_master WHERE name = 'party_auth_counters'") == 0);
     }
     {
-        auto db = persist::Database::Open(up);
+        auto db = persist::Database::OpenAtVersionForTest(up, 15);
         CHECK(db.ok() && db.value()->SchemaVersion() == 15);
         if (db.ok()) {
             sqlite3* h = db.value()->Handle();

@@ -32,6 +32,15 @@ static std::string StoredHash(pg::Conn& c, const char* user)
     return (r.Ok() && r.Rows() == 1) ? r.Text(0, 0) : std::string();
 }
 
+// C3f (R-09): the default open no longer upgrades an old schema; tests that build an old schema upgrade it through the
+// explicit API first (same migration SQL, same advisory lock). Failure (e.g. an injected fault) leaves it unchanged.
+static void C3fExplicitUpgrade(const std::string& info)
+{
+    std::string e;
+    auto c = pg::Conn::Open(info, e);
+    if (c) mmo::store::ApplyPgSchemaUpTo(*c, 15, e);
+}
+
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -127,6 +136,7 @@ int main()
             GS_CHECK(rawc->Run("INSERT INTO characters(account_id, name, class_id) SELECT id, 'OldHero', 1 FROM accounts"));
             auto none = rawc->Exec("SELECT to_regclass('transfer_tickets') IS NULL");
             GS_CHECK(none.Ok() && none.Rows() == 1 && none.Text(0, 0) == "t");
+            C3fExplicitUpgrade(upInfo);
             auto S = PgGameStore::Open(upInfo, 1000, err);
             GS_CHECK(S != nullptr);
             if (S) {

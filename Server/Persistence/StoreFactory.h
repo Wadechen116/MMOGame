@@ -49,6 +49,12 @@ struct StoreOptions {
 // Old overloads: StoreOptions{} (enforcement OFF).
 std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, std::string& error);
 std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, const StoreOptions& options, std::string& error);
+// C3f (R-09): explicit PostgreSQL schema upgrade to the production schema (MMOGameServer --upgrade-schema
+// postgres:<conninfo> --confirm-pg-backup-taken). confirmedBackup is ONLY the operator's own statement that a backup
+// was taken; nothing verifies a backup or a restore. Same password refusal + bounded conninfo as the store openers.
+// Returns the process exit code (0 = at the production schema) and prints progress to stdout.
+int UpgradePgSchemaCli(const std::string& conninfo, bool confirmedBackup);
+
 // Game data (accounts/characters/guilds) on the same url rules: SqliteGameStore or PgGameStore.
 // kdfIterations: PBKDF2 work factor for new/rehashed passwords.
 std::unique_ptr<persist::IGameStore> OpenGameStore(const std::string& url, uint32_t kdfIterations, std::string& error);

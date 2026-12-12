@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 
 namespace mmo::store {
 
@@ -95,6 +96,39 @@ std::unique_ptr<IReadyProofPublisher> OpenReadyProofPublisher(const std::string&
     }
     error = "unknown backend url (expected a file path, sqlite:<path> or postgres:<conninfo>)";
     return nullptr;
+}
+
+int UpgradePgSchemaCli(const std::string& conninfo, bool confirmedBackup)
+{
+#ifdef MMO_HAVE_POSTGRES
+    std::string error;
+    if (ConninfoHasPassword(conninfo)) {
+        std::printf("[UPGRADE] FAILED: postgres conninfo must not contain a password (use PGPASSWORD or PGPASSFILE)\n");
+        return 1;
+    }
+    if (!confirmedBackup) {
+        std::printf("[UPGRADE] FAILED: --confirm-pg-backup-taken is required (take a PostgreSQL backup first; nothing was "
+                    "changed). The flag is only your statement; no backup is verified.\n");
+        return 1;
+    }
+    std::string bounded;
+    if (!pg::PrepareBoundedConninfo(conninfo, bounded, error)) { std::printf("[UPGRADE] FAILED: %s\n", error.c_str()); return 1; }
+    auto c = pg::Conn::Open(bounded, error);
+    if (!c) { std::printf("[UPGRADE] FAILED: cannot connect: %s\n", error.c_str()); return 1; }
+    int from = -1;
+    if (!UpgradePgSchemaExplicit(*c, confirmedBackup, from, error)) {
+        std::printf("[UPGRADE] FAILED: %s\n", error.c_str());
+        return 1;
+    }
+    std::printf("[UPGRADE] OK: PostgreSQL schema %d -> %d (backup NOT verified: operator statement only)\n", from,
+                kPgProductionSchemaVersion);
+    return 0;
+#else
+    (void)conninfo;
+    (void)confirmedBackup;
+    std::printf("[UPGRADE] FAILED: this build has no PostgreSQL backend\n");
+    return 1;
+#endif
 }
 
 std::string RedactConninfo(const std::string& conninfo)

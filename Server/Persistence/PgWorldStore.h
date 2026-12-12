@@ -54,8 +54,18 @@ private:
     int64_t LootNow(int64_t dbNowMs) const { return lootClock_ ? lootClock_() : dbNowMs; }
 };
 
-// Creates/upgrades the PG schema (mirror of SQLite v1-v3). Idempotent; serialized by an advisory lock.
+// Production schema (C3f, R-09): ApplyPgSchema creates a fresh schema at this version and accepts exactly it.
+constexpr int kPgProductionSchemaVersion = 15;
+// Default (production) schema gate. Fresh schema (no mmo_schema_version, or version 0): created up to
+// kPgProductionSchemaVersion. Exactly the production version: no change. Anything else is refused by a read-only
+// probe BEFORE any lock/DDL/DML: 0 < v < production -> error starting "SchemaUpgradeRequired" (run
+// `MMOGameServer --upgrade-schema postgres:<conninfo> --confirm-pg-backup-taken`); v > production -> refused.
 bool ApplyPgSchema(pg::Conn& c, std::string& error);
+// Explicit operator upgrade (C3f): requires confirmedBackup, which is ONLY the operator's own statement
+// (--confirm-pg-backup-taken) that a PostgreSQL backup exists; this code verifies no backup and no restore. Applies
+// ApplyPgSchemaUpTo(kPgProductionSchemaVersion) under the schema advisory lock. fromVersion = the version before.
+// Schema gate only: NOT the ownership gate (C3d / C4 remain open).
+bool UpgradePgSchemaExplicit(pg::Conn& c, bool confirmedBackup, int& fromVersion, std::string& error);
 // Tests only: applies migrations up to `target` (upgrade tests build an old schema first). Same locking.
 bool ApplyPgSchemaUpTo(pg::Conn& c, int target, std::string& error);
 // v15 phase 3 C2 (R3 §2.3, R3.1 T1): ONE migration step from -> from+1 (same SQL as ApplyPgSchemaUpTo) inside the

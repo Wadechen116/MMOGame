@@ -22,6 +22,15 @@
 
 using namespace mmo;
 
+// C3f (R-09): the default open no longer upgrades an old schema; tests that build an old schema upgrade it through the
+// explicit API first (same migration SQL, same advisory lock). Failure (e.g. an injected fault) leaves it unchanged.
+static void C3fExplicitUpgrade(const std::string& info)
+{
+    std::string e;
+    auto c = pg::Conn::Open(info, e);
+    if (c) mmo::store::ApplyPgSchemaUpTo(*c, 15, e);
+}
+
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -120,7 +129,11 @@ int main()
             };
             u.schemaVersionSql = "SELECT version FROM mmo_schema_version";
             const std::string upUrl = "postgres:" + upInfo;
-            u.openGame = [&upUrl] { std::string e2; return store::OpenGameStore(upUrl, 1000, e2); };
+            u.openGame = [&upUrl, &upInfo] {
+                C3fExplicitUpgrade(upInfo);
+                std::string e2;
+                return store::OpenGameStore(upUrl, 1000, e2);
+            };
             u.openSocial = [&upUrl] {
                 std::string e2;
                 return store::OpenSocialStore(upUrl, sstest::Config(), store::StoreOptions{}, e2);
@@ -152,7 +165,11 @@ int main()
             u.schemaVersionSql = "SELECT version FROM mmo_schema_version";
             u.blob = [](const std::string& b) { return "'\\x" + sstest::Hex(b) + "'::bytea"; };
             const std::string upUrl = "postgres:" + upInfo;
-            u.openGame = [&upUrl] { std::string e2; return store::OpenGameStore(upUrl, 1000, e2); };
+            u.openGame = [&upUrl, &upInfo] {
+                C3fExplicitUpgrade(upInfo);
+                std::string e2;
+                return store::OpenGameStore(upUrl, 1000, e2);
+            };
             u.openSocial = [&upUrl] {
                 std::string e2;
                 return store::OpenSocialStore(upUrl, sstest::Config(), store::StoreOptions{}, e2);

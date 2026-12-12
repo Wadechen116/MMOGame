@@ -268,7 +268,7 @@ static void RunUpgradeV10(const std::string& dir)
                                 "1", "0"));
     }
     {
-        auto db = persist::Database::Open(up);
+        auto db = persist::Database::OpenAtVersionForTest(up, 15);
         CHECK(db.ok() && db.value()->SchemaVersion() == 15);
         if (db.ok()) {
             WorldStore S(*db.value());

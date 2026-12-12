@@ -269,6 +269,15 @@ static void Run(PgWorldStore& A, PgWorldStore& B)
     CHECK(ver.Ok() && ver.Rows() == 1 && ver.I(0, 0) == 15);
 }
 
+// C3f (R-09): the default open no longer upgrades an old schema; tests that build an old schema upgrade it through the
+// explicit API first (same migration SQL, same advisory lock). Failure (e.g. an injected fault) leaves it unchanged.
+static void C3fExplicitUpgrade(const std::string& info)
+{
+    std::string e;
+    auto c = pg::Conn::Open(info, e);
+    if (c) mmo::store::ApplyPgSchemaUpTo(*c, 15, e);
+}
+
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -364,6 +373,7 @@ int main()
             auto t = rc.Exec("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema()"
                              " AND table_name = 'party_auth_counters'");
             CHECK(t.Ok() && t.I(0, 0) == 0);
+            C3fExplicitUpgrade(upInfo);
             auto S = PgPartyAuthorityStore::Open(upInfo, err);
             CHECK(S != nullptr);
             if (S) {
@@ -391,6 +401,7 @@ int main()
         } else {
             pg::Conn& rc = *raw;
             CHECK(hp_cases::SeedV10([&rc](const std::string& q) { return rc.Run(q); }, "true", "false"));
+            C3fExplicitUpgrade(upInfo);
             auto S = PgWorldStore::Open(upInfo, err);
             CHECK(S != nullptr);
             if (S) {
@@ -416,6 +427,7 @@ int main()
         } else {
             pg::Conn& rc = *raw;
             CHECK(loot_cases::SeedV12([&rc](const std::string& q) { return rc.Run(q); }));
+            C3fExplicitUpgrade(upInfo);
             auto S = PgWorldStore::Open(upInfo, err);
             CHECK(S != nullptr);
             if (S) {
