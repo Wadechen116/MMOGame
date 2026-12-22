@@ -1,5 +1,6 @@
 #include "VitalsCore.h"
 
+#include <cstdint>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -123,6 +124,58 @@ void ChooseRespawnPoint(const MapRespawn& m, float& x, float& y)
     else { x = m.spawnX; y = m.spawnY; }
 }
 
+namespace {
+// Shared state machine of TryRespawn / TryRespawn64. On success (ok, not duplicate) the caller sets the loss.
+bool RespawnStep(Vitals& v, const RespawnConfig& cfg, const MapRespawn& map, uint64_t nowMs, uint32_t seq, RespawnResult& r)
+{
+    if (v.hasRespawnSeq && seq == v.lastRespawnSeq)
+    {
+        r.duplicate = true;
+        r.x = v.lastRespawnX;
+        r.y = v.lastRespawnY;
+        return false;
+    }
+    if (v.hasRespawnSeq && seq < v.lastRespawnSeq) { r.refusal = VitalsRefusal::StaleRequest; return false; }
+    if (!v.dead) { r.refusal = VitalsRefusal::NotDead; return false; }
+    if (nowMs < v.deathMs || nowMs - v.deathMs < cfg.minDeadMs) { r.refusal = VitalsRefusal::TooEarly; return false; }
+    ChooseRespawnPoint(map, r.x, r.y);
+    const double hpF = Clamp01(cfg.hpFraction, 0.0), mpF = Clamp01(cfg.mpFraction, 0.0);
+    v.hp = ClampI32((int64_t)std::floor((double)v.maxHp * hpF), 1, v.maxHp);
+    v.mp = ClampI32((int64_t)std::floor((double)v.maxMp * mpF), 0, v.maxMp);
+    v.dead = false;
+    r.needSave = true;
+    v.hasRespawnSeq = true;
+    v.lastRespawnSeq = seq;
+    v.lastRespawnX = r.x;
+    v.lastRespawnY = r.y;
+    return true;
+}
+}  // namespace
+
+uint64_t PenaltyMulDiv(uint64_t a, uint32_t permille)
+{
+    // floor(a*p/1000) = (a/1000)*p + floor((a%1000)*p/1000) exactly. The tail is < p (it can exceed 1000 when
+    // p > 1000), so the bound check uses the exact tail: q*p + tail overflows iff q > (UINT64_MAX - tail) / p
+    // (Codex review build-reports/step-e-vitals/REVIEW.md).
+    const uint64_t q = a / 1000u;
+    const uint64_t tail = (a % 1000u) * (uint64_t)permille / 1000u;  // (a%1000) < 1000, p < 2^32: no overflow
+    if (permille != 0 && q > (UINT64_MAX - tail) / permille) return UINT64_MAX;
+    return q * permille + tail;
+}
+
+RespawnResult TryRespawn64(Vitals& v, const RespawnConfig& cfg, const MapRespawn& map, uint64_t nowMs, uint32_t seq,
+                           uint64_t exp, uint64_t requiredExp)
+{
+    RespawnResult r;
+    if (!RespawnStep(v, cfg, map, nowMs, seq, r)) return r;
+    uint64_t loss = std::min(PenaltyMulDiv(requiredExp, cfg.xpPenaltyPermille), exp);
+    if (cfg.xpPenaltyHook64) loss = std::min(cfg.xpPenaltyHook64(exp, requiredExp, loss), exp);
+    else if (cfg.xpPenaltyHook && exp <= UINT32_MAX && requiredExp <= UINT32_MAX)
+        loss = std::min<uint64_t>(cfg.xpPenaltyHook((uint32_t)exp, (uint32_t)requiredExp, (uint32_t)loss), exp);
+    r.xpLoss64 = loss;
+    return r;
+}
+
 RespawnResult TryRespawn(Vitals& v, const RespawnConfig& cfg, const MapRespawn& map, uint64_t nowMs, uint32_t seq,
                          uint32_t exp, uint32_t requiredExp)
 {
@@ -146,6 +199,7 @@ RespawnResult TryRespawn(Vitals& v, const RespawnConfig& cfg, const MapRespawn& 
     uint32_t loss = (uint32_t)std::min<uint64_t>((uint64_t)requiredExp * cfg.xpPenaltyPermille / 1000u, exp);
     if (cfg.xpPenaltyHook) loss = std::min(cfg.xpPenaltyHook(exp, requiredExp, loss), exp);
     r.xpLoss = loss;
+    r.xpLoss64 = loss;
     r.needSave = true;
     v.hasRespawnSeq = true;
     v.lastRespawnSeq = seq;

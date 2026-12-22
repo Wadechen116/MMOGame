@@ -76,6 +76,9 @@ static bool IsDottedIPv4(const std::string& t)
 //                     exit 2). Phased per observer; SelfAck and MotionReady.tickHz stay at the simulation rate.
 //   --required-client-build N  exact latest client build accepted by the C2S_ClientHello gate (1..2^32-1, default
 //                     ClientReleaseRules::kClientBuildId). 0 / malformed: exit 2. Any other build gets UpdateRequired.
+//   --exp-profile legacy|exp16  experience profile of the world store (default legacy). exp16 is refused at
+//                     startup (exit 2, before any store open or listener): the wide Build2 wire is not implemented.
+//                     Any other value: exit 2.
 //   --chat-scope legacy|aoi  legacy C2S_Chat say delivery: legacy = server-wide (default), aoi = sender + AOI
 //                     observers on this map. Any other value: exit 2 (the value is not echoed).
 //   --auto-respawn-ms N  server-side respawn of a dead player after N ms (0..600000, default 0 = off: C2S_Respawn only)
@@ -276,6 +279,7 @@ int main(int argc, char** argv)
     unsigned long fixtureDropItem = 0;
     unsigned long motionSnapshotInterval = 1;
     unsigned long requiredClientBuild = ClientReleaseRules::kClientBuildId;
+    mmo::store::ExperienceProfile expProfile = mmo::store::ExperienceProfile::Legacy;  // --exp-profile (schema16 E1)
     GameServer::Options::ChatScope chatScope = GameServer::Options::ChatScope::Legacy;
     bool gmCommands = false;
     std::string bindAddress;  // --bind: empty = 0.0.0.0 (unchanged default)
@@ -353,11 +357,13 @@ int main(int argc, char** argv)
             }
         }
         else if (!strcmp(argv[i], "--motion-snapshot-interval") && hasValue && isdigit((unsigned char)argv[i + 1][0]) && ParseUint(argv[i + 1], 1, 4, motionSnapshotInterval)) i++;
+        else if (!strcmp(argv[i], "--exp-profile") && hasValue && !strcmp(argv[i + 1], "legacy")) { expProfile = mmo::store::ExperienceProfile::Legacy; i++; }
+        else if (!strcmp(argv[i], "--exp-profile") && hasValue && !strcmp(argv[i + 1], "exp16")) { expProfile = mmo::store::ExperienceProfile::Exp16; i++; }
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "legacy")) { chatScope = GameServer::Options::ChatScope::Legacy; i++; }
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "aoi")) { chatScope = GameServer::Options::ChatScope::Aoi; i++; }
         else
         {
-            printf("Usage: %s [--db PATH] [--bind IPv4-only a.b.c.d, default 0.0.0.0] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--gm-commands] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
+            printf("Usage: %s [--db PATH] [--bind IPv4-only a.b.c.d, default 0.0.0.0] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--exp-profile legacy|exp16] [--gm-commands] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
             return 2;
         }
     }
@@ -472,7 +478,8 @@ int main(int argc, char** argv)
     }
     opt.fixtureDropItem = (uint32_t)fixtureDropItem;
     opt.motionSnapshotInterval = (uint32_t)motionSnapshotInterval;
-    opt.requiredClientBuild = (uint32_t)requiredClientBuild;  // Initialize also refuses 0 (exit 2)
+    opt.requiredClientBuild = (uint32_t)requiredClientBuild;
+    opt.expProfile = expProfile;  // Exp16: Initialize refuses (exit 2) until the wide Build2 wire exists  // Initialize also refuses 0 (exit 2)
     opt.chatScope = chatScope;
     opt.gmCommands = gmCommands;
     if (!bindAddress.empty() && !IsDottedIPv4(bindAddress))

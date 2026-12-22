@@ -22,7 +22,8 @@ namespace {
 // SQLite store that owns its database connection.
 class OwnedSqliteStore final : public IWorldStore {
 public:
-    explicit OwnedSqliteStore(std::unique_ptr<persist::Database> db) : db_(std::move(db)), s_(*db_) {}
+    // `s` must have been opened on *db (WorldStore::Open(*db, profile)); db is declared first, so it outlives s.
+    OwnedSqliteStore(std::unique_ptr<persist::Database> db, std::unique_ptr<WorldStore> s) : db_(std::move(db)), sp_(std::move(s)), s_(*sp_) {}
     void SetRequireRegistration(bool on) { s_.SetRequireRegistration(on); }
     WResult<Lease> Acquire(const RegionKey& r, const NodeIdentity& w, uint32_t t) override { return s_.Acquire(r, w, t); }
     WResult<Lease> Renew(const Fence& f, uint32_t t) override { return s_.Renew(f, t); }
@@ -38,7 +39,8 @@ public:
     WResult<RegionHead> ReadRegionHead(const RegionKey& r) override { return s_.ReadRegionHead(r); }
 private:
     std::unique_ptr<persist::Database> db_;
-    WorldStore s_;
+    std::unique_ptr<WorldStore> sp_;
+    WorldStore& s_;
 };
 
 class SqliteProofPublisher final : public IReadyProofPublisher {
@@ -192,7 +194,11 @@ std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, const StoreO
             error = std::string("cannot open SQLite database: ") + persist::ToString(db.error());
             return nullptr;
         }
-        auto st = std::make_unique<OwnedSqliteStore>(std::move(db.value()));
+        // Schema16 E1: the store is created only through WorldStore::Open(db, profile): a schema/profile mismatch
+        // (Legacy on schema 16, Exp16 on anything but a capped, validated v16 handle) is refused before any write.
+        std::unique_ptr<WorldStore> ws = WorldStore::Open(*db.value(), options.experienceProfile, error);
+        if (!ws) return nullptr;
+        auto st = std::make_unique<OwnedSqliteStore>(std::move(db.value()), std::move(ws));
         st->SetRequireRegistration(options.requireRegistration);
         return st;
     }
@@ -205,7 +211,7 @@ std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, const StoreO
     {
         std::string bounded;
         if (!pg::PrepareBoundedConninfo(b.target, bounded, error)) return nullptr;
-        auto st = PgWorldStore::Open(bounded, error);
+        auto st = PgWorldStore::Open(bounded, options.experienceProfile, error);  // schema16 E1: profile-validated
         if (st) st->SetRequireRegistration(options.requireRegistration);
         return st;
     }

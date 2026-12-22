@@ -31,6 +31,7 @@
 #include "Backends.h"
 #include "RegistrationGate.h"
 #include "WorldAuthority.h"
+#include "Exp16Runtime.h"  // schema16 E1: Exp16 startup refusal, committed-after apply
 #include "WorldService.h"
 #include "RegionStandby.h"  // StandbyBindRefusal
 #include "GuildCache.h"
@@ -204,6 +205,10 @@ public:
         // (exact latest build, no minimum-build policy). 0 is an invalid configuration: Initialize fails (exit 2).
         // main.cpp: --required-client-build N.
         uint32_t requiredClientBuild = ClientReleaseRules::kClientBuildId;
+        // Schema16 E1: experience profile of this server (default Legacy; main.cpp --exp-profile legacy|exp16).
+        // Given to the world store (WorldStore::Open / PgWorldStore::Open validate it; a mismatch refuses startup
+        // before any write). Exp16 is refused as a network server until the wide Build2 wire exists (no bypass).
+        mmo::store::ExperienceProfile expProfile = mmo::store::ExperienceProfile::Legacy;
         // Pre-Hello limits. helloDeadlineMs: a connection without a Hello by then gets S2C_Error 408 + drained close
         // (5000 = the frozen contract's default). Heartbeats before the Hello are not acknowledged but are counted in
         // the pre-Hello budget (preHelloMaxFrames / preHelloMaxBytes, header included); over budget: Error 429 + close.
@@ -283,6 +288,15 @@ public:
             return false;
         }
         requiredClientBuild = opt.requiredClientBuild;
+        // Schema16 E1 (Codex 055): the Exp16 network server refuses BEFORE registration, any store open, the world
+        // authority, the Hello gate or the listener: the wide Build2 wire (1050/1051/1052) is not implemented.
+        if (const char* why = mmo::core::exp16::NetworkStartRefusal(opt.expProfile))
+        {
+            printf("[EXP16] startup refused: %s\n", why);
+            startupFailureCode = 2;
+            return false;
+        }
+        expProfile = opt.expProfile;
         helloDeadlineMs = (std::max)(opt.helloDeadlineMs, 1u);
         preHelloMaxFrames = opt.preHelloMaxFrames;
         preHelloMaxBytes = opt.preHelloMaxBytes;
@@ -361,7 +375,9 @@ public:
         // Both stores come from the SAME url and the SAME StoreOptions (single call site): a mixed game/world
         // backend or enforcement setting is impossible.
         {
-            const mmo::core::BackendOpeners openers = mmo::core::MakeBackendOpeners(dbPath, kdfIterations, reg.storeOptions);
+            mmo::store::StoreOptions storeOptions = reg.storeOptions;
+            storeOptions.experienceProfile = expProfile;  // the world store is opened only through Open(profile)
+            const mmo::core::BackendOpeners openers = mmo::core::MakeBackendOpeners(dbPath, kdfIterations, storeOptions);
             cfg.opener = openers.game;
             worldOpener = openers.world;
             if (reg.registered) proofOpener = openers.proof;
@@ -809,6 +825,20 @@ private:
     std::unordered_map<uint32_t, HelloState> helloStates;
     uint32_t requiredClientBuild = ClientReleaseRules::kClientBuildId;
     uint32_t helloDeadlineMs = 5000, preHelloMaxFrames = 4, preHelloMaxBytes = 256, helloCloseDrainMs = 2000;
+    // Schema16 E1: set once by Initialize, never per request.
+    mmo::store::ExperienceProfile expProfile = mmo::store::ExperienceProfile::Legacy;
+    struct Exp16Stats {
+        uint64_t applied = 0, reloaded = 0, nothing = 0;
+        uint64_t byWhy[32] = {};
+        void Count(const mmo::core::exp16::KillApplyDecision& d)
+        {
+            if (d.action == mmo::core::exp16::KillApply::Apply) ++applied;
+            else if (d.action == mmo::core::exp16::KillApply::Reload) ++reloaded;
+            else ++nothing;
+            const size_t i = (size_t)d.why;
+            if (i < 32) ++byWhy[i];
+        }
+    } exp16Stats;
     bool capsPinned = true;  // production: capability versions pinned to the release profile
     uint64_t testHelloNowMs = 0;  // test seam (Options::testHelloNowMs); always 0 in production
     // The single monotonic clock of the Hello gate (deadline set, receipt check and pump check).
@@ -2691,7 +2721,7 @@ private:
         r.name = p.name;
         r.classId = (int32_t)p.characterClass;
         r.level = p.level;
-        r.exp = mmo::exp64::CheckedV15ExpToI64(p.exp, "MakeRecord");  // v15 DB value, unchanged
+        r.exp = ExpToRecord(p.exp);  // Legacy: v15 DB value, unchanged; Exp16: checked uint64 -> int64
         r.hp = (std::max)(0, p.hp);
         r.mp = (std::max)(0, p.mp);
         r.gold = p.gold;
@@ -2715,11 +2745,34 @@ private:
             a.inventory == b.inventory && a.equipment == b.equipment && a.dataVersion == b.dataVersion;
     }
 
+    // Schema16 E1: in-memory EXP -> signed DB value. Legacy: the unchanged v15 check. Exp16: 0..INT64_MAX, checked
+    // (a value above INT64_MAX is a broken invariant: fail loudly, never truncate).
+    int64_t ExpToRecord(uint64_t exp) const
+    {
+        if (expProfile != mmo::store::ExperienceProfile::Exp16) return mmo::exp64::CheckedV15ExpToI64(exp, "MakeRecord");
+        int64_t v = 0;
+        if (!mmo::core::exp16::ExpToDb(exp, v)) mmo::exp64::ExpNarrowFailure(exp, "MakeRecord.exp16");
+        return v;
+    }
+    // Schema16 E1: stored EXP/level domain of the profile (Legacy unchanged: level 1..65535, exp 0..UINT32_MAX;
+    // Exp16: level 1..1000, exp 0..INT64_MAX).
+    bool RecordProgressInDomain(const mmo::persist::CharacterRecord& r) const
+    {
+        if (expProfile == mmo::store::ExperienceProfile::Exp16)
+            return r.level >= 1 && r.level <= mmo::core::exp16::kMaxLevel && r.exp >= 0;
+        return r.level >= 1 && r.level <= 65535 && r.exp >= 0 && (uint64_t)r.exp <= mmo::exp64::kV15ExpCap;
+    }
+    // Required EXP of the player's level in this profile (Legacy: the legacy curve; Exp16: curve 16).
+    uint64_t RequiredExpOf(const PlayerEntity& p) const
+    {
+        return expProfile == mmo::store::ExperienceProfile::Exp16 ? mmo::core::exp16::RequiredExp(p.level) : p.GetRequiredExp();
+    }
+
     // Rejects out-of-range stored data instead of loading it.
     bool ApplyRecord(PlayerEntity& p, const mmo::persist::CharacterRecord& r, bool created)
     {
-        if (r.classId < 0 || r.classId > (int32_t)CharacterClass::Assassin || r.level < 1 || r.level > 65535 ||
-            r.exp < 0 || (uint64_t)r.exp > mmo::exp64::kV15ExpCap || r.gold < 0 || r.gold > (int64_t)UINT32_MAX)
+        if (r.classId < 0 || r.classId > (int32_t)CharacterClass::Assassin || !RecordProgressInDomain(r) ||
+            r.gold < 0 || r.gold > (int64_t)UINT32_MAX)
             return false;
         for (const auto& s : r.inventory)
             if (s.slot < 0 || s.slot >= MAX_INVENTORY_SLOTS) return false;
@@ -2731,7 +2784,7 @@ private:
         mmo::platform::CopyStr(p.name, r.name.c_str());
         p.characterClass = (CharacterClass)r.classId;
         p.level = (uint16_t)r.level;
-        p.exp = (uint64_t)r.exp;  // validated above: 0..kV15ExpCap
+        p.exp = (uint64_t)r.exp;  // validated above (RecordProgressInDomain): non-negative, within the profile
         p.gold = (uint32_t)r.gold;
         for (int i = 0; i < MAX_INVENTORY_SLOTS; i++) p.inventory[i] = InventorySlot();
         for (int i = 0; i < MAX_EQUIP_SLOTS; i++) p.equipment[i] = EquipSlot();
@@ -3919,6 +3972,8 @@ private:
             if (w::PendingKill* pk = worldLedger->FindKill(d.k.request))
             {
                 pk->leaseEpoch = fence.epoch;
+                pk->leaseNode = fence.node;  // schema16 E1: the whole posted ActorFence (Exp16 apply check)
+                pk->leaseBoot = fence.boot;
                 pk->expectedDataVersion = fence.expectedDataVersion;
             }
             if (!worldSvc->PostKill(d.k.monsterWire, std::move(d.req)))
@@ -3984,6 +4039,101 @@ private:
                "collision with an earlier process (same boot id + nonce?)\n", what,
                (unsigned long long)r.hi, (unsigned long long)r.lo);
     }
+    // Schema16 E1: inputs of exp16::DecideKillApply for a committed Exp16 kill reply (game thread).
+    mmo::core::exp16::KillApplyInput Exp16KillApplyInput(const mmo::core::world::PendingKill& k, const mmo::store::KillOutcome& o,
+        PlayerEntity*& p, uint32_t& sid)
+    {
+        namespace e16 = mmo::core::exp16;
+        e16::KillApplyInput in;
+        in.requestMatched = true;  // the caller took the pending kill by this reply's RequestId (WorldLedger::TakeKill)
+        in.pendingCharacterId = k.killerCharacterId;
+        p = FindOnlineCharacter(k.killerCharacterId, sid);
+        in.online = p != nullptr;
+        in.onlineCharacterId = p ? p->characterDbId : 0;
+        in.leaseLost = saves->IsLeaseLost(k.killerCharacterId) || characterLeases.IsLost(k.killerCharacterId);
+        in.postedSession = k.killerSession;
+        in.currentSession = p ? sid : 0;
+        mmo::store::ActorFence now;
+        in.fenceUsable = p && ActorFenceOf(*p, now);
+        if (in.fenceUsable) in.current = { now.node, now.boot, now.epoch };
+        in.posted = { k.leaseNode, k.leaseBoot, k.leaseEpoch };
+        in.held = saves->IsHeld(k.killerCharacterId);
+        in.reloadInFlight = reloads.count(k.killerCharacterId) != 0;
+        in.replayed = o.replayed;
+        in.mustReload = o.mustReload;
+        in.after = o.after;
+        in.outcomeDataVersion = o.characterDataVersion;
+        in.memVersion = p ? p->dataVersion : 0;
+        in.expectedBefore = k.expectedDataVersion;
+        // Unserialized EXP change: memory level/exp/gold must equal the last posted snapshot, and that snapshot must
+        // be of the version the kill was computed against (expectedBefore). Anything else is not provable: reload.
+        in.unserializedExpChange = true;
+        if (p)
+        {
+            auto it = lastSaved.find(sid);
+            if (it != lastSaved.end())
+            {
+                const auto& a = it->second;
+                uint64_t savedExp = 0;
+                in.unserializedExpChange = !(a.id == p->characterDbId && a.dataVersion == k.expectedDataVersion &&
+                    a.level == (int32_t)p->level && e16::ExpFromDb(a.exp, savedExp) && savedExp == p->exp &&
+                    a.gold == (int64_t)p->gold);
+            }
+        }
+        return in;
+    }
+
+    // Schema16 E1: a committed kill under the Exp16 profile. The store's committed after-values (level, exp, gold,
+    // dataVersion) are applied in memory only when exp16::DecideKillApply proves them fresh; never GainExp. Every
+    // other case holds + reloads the killer (the DB row is authoritative). The death is shown WITHOUT reward data
+    // (killer 0, exp 0, gold 0): the reward presentation is S2C 1051 / the EXP sync S2C 1050 (step E2, not here),
+    // and a replay never re-emits a historical reward.
+    void OnKillCommittedExp16(const mmo::core::world::PendingKill& k, const mmo::core::WorldService::Reply& rep)
+    {
+        namespace w = mmo::core::world;
+        namespace e16 = mmo::core::exp16;
+        worldLedger->ResolveKill(k.monsterWire);
+        if (w::MonsterLife* life = worldLedger->Monster(k.monsterWire)) life->version++;
+        BroadcastMonsterDie(k.monsterWire, 0, 0, 0);
+        PlayerEntity* p = nullptr;
+        uint32_t sid = 0;
+        const e16::KillApplyInput in = Exp16KillApplyInput(k, rep.kill, p, sid);
+        const e16::KillApplyDecision d = e16::DecideKillApply(in);
+        exp16Stats.Count(d);
+        switch (d.action)
+        {
+        case e16::KillApply::Apply:
+        {
+            e16::Progress g;
+            if (!e16::ToProgress(*rep.kill.after, g)) { saves->HoldForReload(k.killerCharacterId, p->accountDbId); break; }  // unreachable: Decide checked
+            const uint16_t previousLevel = p->level;
+            p->level = g.level;
+            p->exp = g.exp;
+            p->gold = g.gold;
+            p->dataVersion = g.dataVersion;
+            if (p->level != previousLevel)
+            {
+                p->RecalculateStats();
+                p->hp = p->currentStats.maxHp;  // as a legacy level-up
+                p->mp = p->currentStats.maxMp;
+                LevelUpVitals(sid, *p);
+                printf("[LEVELUP] Session %u: Level %u -> %u (Exp16 committed)\n", sid, previousLevel, p->level);
+                SendLevelUp(sid, *p);
+            }
+            SaveCharacter(sid, *p);  // memory == the committed row now; persists hp/mp like the Legacy path
+            break;
+        }
+        case e16::KillApply::Reload:
+            printf("[EXP16] character %lld: committed kill not applied in memory (%s): hold + authoritative reload\n",
+                (long long)k.killerCharacterId, e16::ToString(d.why));
+            saves->HoldForReload(k.killerCharacterId, p->accountDbId);
+            break;
+        case e16::KillApply::Nothing:
+            break;
+        }
+        for (const auto& dr : k.drops) ShowWorldItem(dr.entityId, 1, (uint32_t)dr.itemId, dr.x, dr.y, true, k.killerSession);
+    }
+
     void OnKillReply(const mmo::core::WorldService::Reply& rep)
     {
         namespace w = mmo::core::world;
@@ -3994,6 +4144,11 @@ private:
         {
         case w::WriteClass::Committed:
         {
+            if (expProfile == mmo::store::ExperienceProfile::Exp16)
+            {
+                OnKillCommittedExp16(k, rep);
+                break;
+            }
             worldLedger->ResolveKill(k.monsterWire);
             if (w::MonsterLife* life = worldLedger->Monster(k.monsterWire)) life->version++;
             const uint64_t killExp = mmo::exp64::CheckedV15ExpFromI64(k.exp, "OnKillReply.exp");  // ValidateKill bound
@@ -4236,7 +4391,8 @@ private:
             if (committed)
             {
                 worldLedger->ResolveKill(k.monsterWire);
-                BroadcastMonsterDie(k.monsterWire, k.killerSession, 0, 0);  // reward reaches the killer through its reload
+                // Reward reaches the killer through its reload. Exp16 (schema16 E1): the non-reward form, killer 0.
+                BroadcastMonsterDie(k.monsterWire, expProfile == mmo::store::ExperienceProfile::Exp16 ? 0 : k.killerSession, 0, 0);
                 for (const auto& d : k.drops)
                     if (w::ItemOnGroundIn(snap, d.entityId)) ShowWorldItem(d.entityId, 1, (uint32_t)d.itemId, d.x, d.y, true, k.killerSession);
             }
@@ -4618,12 +4774,16 @@ private:
     bool RespawnPlayer(uint32_t sid, PlayerEntity& p, uint32_t seq, uint64_t now)
     {
         namespace vit = mmo::core::vitals;
-        // VitalsCore's penalty API is still uint32 (v15 domain): checked narrowing, never truncation.
-        const vit::RespawnResult r = vit::TryRespawn(p.vitals, respawnCfg, MapRespawnPoint(), now, seq,
-            mmo::exp64::CheckedV15ExpU32(p.exp, "TryRespawn.exp"),
-            mmo::exp64::CheckedV15ExpU32(p.GetRequiredExp(), "TryRespawn.requiredExp"));
+        const bool wide = expProfile == mmo::store::ExperienceProfile::Exp16;
+        // Legacy: VitalsCore's uint32 penalty API (v15 domain), checked narrowing, unchanged. Exp16: the uint64 API
+        // with the curve-16 requirement (schema16 E1).
+        const vit::RespawnResult r = wide
+            ? vit::TryRespawn64(p.vitals, respawnCfg, MapRespawnPoint(), now, seq, p.exp, RequiredExpOf(p))
+            : vit::TryRespawn(p.vitals, respawnCfg, MapRespawnPoint(), now, seq,
+                  mmo::exp64::CheckedV15ExpU32(p.exp, "TryRespawn.exp"),
+                  mmo::exp64::CheckedV15ExpU32(p.GetRequiredExp(), "TryRespawn.requiredExp"));
         if (!r.ok() || r.duplicate) return false;
-        p.exp -= (std::min)(p.exp, (uint64_t)r.xpLoss);
+        p.exp -= (std::min)(p.exp, wide ? r.xpLoss64 : (uint64_t)r.xpLoss);
         p.x = r.x;
         p.y = r.y;
         p.movement.Reset(now);  // the jump is not a speed violation
@@ -4757,7 +4917,9 @@ private:
                 it = pendingRespawns.erase(it);
                 continue;
             }
-            if (RespawnBlockedByGrant(want.characterDbId)) { ++it; continue; }
+            // The intent may predate a portal transfer. Recheck its action freeze at execution time;
+            // keep the intent until the transfer cancels or the session/lease binding becomes invalid.
+            if (portalFrozen.count(sid) || RespawnBlockedByGrant(want.characterDbId)) { ++it; continue; }
             it = pendingRespawns.erase(it);
             respawnDefer.retried++;
             if (!RespawnPlayer(sid, *p, mmo::core::vitals::NextAutoSeq(p->vitals), now)) vitalsStats.respawnRefused++;
@@ -7007,6 +7169,14 @@ private:
             return;
         }
         run->second.issuing = false;  // the reply decided: no deadline fallback any more
+        // Schema16 E1: a replayed op's LastOpApplied version may predate the v16 upgrade (which bumped data_version).
+        // Exp16 never adopts it: the outcome is treated as unknown (Io), i.e. lease gone + authoritative reload.
+        if (rep.error == mmo::persist::Error::Ok && !mmo::core::exp16::AdoptOpResultVersion(expProfile, rep.transferAlreadyApplied))
+        {
+            printf("[EXP16] character %lld: replayed transfer issue reports data version %lld (possibly pre-upgrade): "
+                "not adopted, treated as unknown -> reload\n", (long long)id, (long long)rep.transferResultVersion);
+            rep.error = mmo::persist::Error::Io;
+        }
         a->OnIssueReply(rep.ticket, rep.error, rep.transferId, rep.transferSecret, rep.transferResultVersion,
             rep.transferDest, rep.transferX, rep.transferY, now);  // wipes rep.transferSecret
         if (a->state() != tr::State::Issued) { FinishPortal(id); return; }
@@ -7779,6 +7949,9 @@ private:
     {
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
         if (!player) return;
+        // Schema16 E1: Exp16 never uses the Legacy (u32) EXP packet; its sync is S2C 1050 ExpUpdate64 (step E2). No
+        // Exp16 network server can start in this build (exp16::NetworkStartRefusal), so nothing is lost here.
+        if (expProfile == mmo::store::ExperienceProfile::Exp16) return;
 
         S2C_ExpUpdate expUpdate;
         expUpdate.currentExp = mmo::exp64::CheckedV15ExpU32(player->exp, "S2C_ExpUpdate.currentExp");

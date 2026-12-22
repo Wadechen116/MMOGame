@@ -3,6 +3,7 @@
 //   sqlite:<path> or a plain path   -> SQLite WorldStore (single PC / tests)
 //   postgres:<libpq conninfo>       -> PostgreSQL (multi-PC); conninfo must not carry a password
 // Unknown scheme or a backend not compiled in -> nullptr with an error (never a silent fallback).
+#include "ExperienceProfile.h"
 #include "GameStore.h"
 #include "IWorldStore.h"
 #include "SocialStore.h"
@@ -44,6 +45,9 @@ struct StoreOptions {
     // Registration enforcement (RegistrationRules.h): region and character lease Acquire/Renew require the caller's
     // boot to be the active registration of an enabled Map node. OFF = standalone (no Registry).
     bool requireRegistration = false;
+    // Schema16 E1: experience profile of the world store, chosen once (default Legacy). Only the world store
+    // validates it (WorldStore::Open / PgWorldStore::Open); a mismatch refuses the open, nothing is written.
+    ExperienceProfile experienceProfile = ExperienceProfile::Legacy;
 };
 
 // Old overloads: StoreOptions{} (enforcement OFF).

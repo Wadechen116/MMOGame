@@ -106,6 +106,10 @@ struct RespawnConfig
     uint32_t xpPenaltyPermille = 0; // of the level requirement; never more than the current exp
     // Optional override (zone rules, newbie protection): (exp, requiredExp, defaultLoss) -> loss.
     std::function<uint32_t(uint32_t exp, uint32_t requiredExp, uint32_t defaultLoss)> xpPenaltyHook;
+    // Wide (Exp16, schema16 E1) override used only by TryRespawn64. Unset there: xpPenaltyHook is used when both
+    // inputs fit uint32 (same result as TryRespawn); above uint32 the legacy hook is not called (it cannot see the
+    // value) and the default loss applies.
+    std::function<uint64_t(uint64_t exp, uint64_t requiredExp, uint64_t defaultLoss)> xpPenaltyHook64;
 };
 
 struct MapRespawn
@@ -122,6 +126,7 @@ struct RespawnResult
     bool duplicate = false;   // same seq as the accepted request: same outcome, no state change, no save
     float x = 0.f, y = 0.f;
     uint32_t xpLoss = 0;
+    uint64_t xpLoss64 = 0;    // TryRespawn64 only (TryRespawn leaves it equal to xpLoss)
     bool needSave = false;    // true only for the request that actually respawned
     bool ok() const { return refusal == VitalsRefusal::None; }
 };
@@ -129,6 +134,14 @@ struct RespawnResult
 // sequence (monotonic per player); auto-respawn uses the next seq after the last accepted one.
 RespawnResult TryRespawn(Vitals& v, const RespawnConfig& cfg, const MapRespawn& map, uint64_t nowMs, uint32_t seq,
                          uint32_t exp, uint32_t requiredExp);
+// Exp16 (schema16 E1): same state machine and loss rule on uint64 EXP (0..INT64_MAX domain is the caller's).
+// loss = min(floor(requiredExp * permille / 1000), exp), computed without overflow for any uint64 input; the
+// result is in xpLoss64 (xpLoss = 0). For inputs <= UINT32_MAX the loss equals TryRespawn's.
+RespawnResult TryRespawn64(Vitals& v, const RespawnConfig& cfg, const MapRespawn& map, uint64_t nowMs, uint32_t seq,
+                           uint64_t exp, uint64_t requiredExp);
+// floor(a * permille / 1000) exactly for every uint64 a and uint32 permille; saturates at UINT64_MAX when the exact
+// value does not fit (only possible with permille > 1000).
+uint64_t PenaltyMulDiv(uint64_t a, uint32_t permille);
 bool AutoRespawnDue(const Vitals& v, const RespawnConfig& cfg, uint64_t nowMs);
 uint32_t NextAutoSeq(const Vitals& v);
 

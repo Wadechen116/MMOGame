@@ -222,6 +222,7 @@ struct PendingKill {
     int64_t killerCharacterId = 0;
     uint32_t killerSession = 0;
     uint64_t leaseEpoch = 0;          // killer's character lease epoch in the posted ActorFence
+    uint64_t leaseNode = 0, leaseBoot = 0;  // node / boot of the posted ActorFence (schema16 E1, Exp16 apply)
     int64_t expectedDataVersion = 0;  // ActorFence::expectedDataVersion
     int64_t exp = 0, gold = 0;
     std::vector<DropPlan> drops;
