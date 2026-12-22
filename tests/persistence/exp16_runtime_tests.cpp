@@ -193,7 +193,7 @@ static bool FreshCase(WorldStore& s, sqlite3* h, Arena& a, const std::string& na
 
 static void TestPure()
 {
-    // Candidate network gate (E3): Legacy unchanged; Exp16 needs build 2 AND SQLite AND a valid db_instance_id.
+    // Candidate network gate (E3): Legacy unchanged; Exp16 needs build 2 AND a valid db_instance_id, then a protected factory open.
     Check(e16::NetworkWireReady(ExperienceProfile::Legacy) && !e16::NetworkStartRefusal(ExperienceProfile::Legacy, 1, false, false),
           "pure/legacy-network-start-allowed");
     Check(e16::NetworkWireReady(ExperienceProfile::Exp16) && !e16::NetworkStartRefusal(ExperienceProfile::Exp16, 2, true, true),
@@ -202,7 +202,8 @@ static void TestPure()
           e16::NetworkStartRefusal(ExperienceProfile::Exp16, 3, true, true) != nullptr,
           "pure/exp16-network-start-refused-wrong-build");
     Check(e16::NetworkStartRefusal(ExperienceProfile::Exp16, 2, false, true) != nullptr, "pure/exp16-network-start-refused-no-id");
-    Check(e16::NetworkStartRefusal(ExperienceProfile::Exp16, 2, true, false) != nullptr, "pure/exp16-network-start-refused-pg");
+    Check(!e16::NetworkStartRefusal(ExperienceProfile::Exp16, 2, true, false), "pure/exp16-network-start-pg-protected-factory-required");
+    Check(e16::NetworkStartRefusal(ExperienceProfile::Exp16, 2, false, false) != nullptr, "pure/exp16-network-pg-no-id-refused");
     const auto curve = Exp16Migration::BuildNewCurve();
     bool same = (bool)curve;
     for (int64_t L = 1; L < 1000 && same; ++L) same = curve.ThresholdFor((std::size_t)L) == std::optional<uint64_t>(e16::RequiredExp(L));

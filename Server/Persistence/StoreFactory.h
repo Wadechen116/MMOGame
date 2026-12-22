@@ -45,13 +45,14 @@ struct StoreOptions {
     // Registration enforcement (RegistrationRules.h): region and character lease Acquire/Renew require the caller's
     // boot to be the active registration of an enabled Map node. OFF = standalone (no Registry).
     bool requireRegistration = false;
-    // Schema16 E1: experience profile of the world store, chosen once (default Legacy). Only the world store
-    // validates it (WorldStore::Open / PgWorldStore::Open); a mismatch refuses the open, nothing is written.
+    // Experience profile chosen once (default Legacy), shared by all consumers. Each Exp16 consumer validates
+    // its protected exact16 handle; a mismatch refuses before any runtime write.
     ExperienceProfile experienceProfile = ExperienceProfile::Legacy;
-    // Schema16 E3: Exp16 on SQLite only. The game and world stores then open the file through
+    // Schema16 E3: Exp16 requires an exact trusted identity on either backend. The game and world stores then open the file through
     // persist::OpenCappedAcquire(DbMode::V16, DbIdentity::Exact(dbInstanceId)) (shared deployment lock held by the
     // store for its lifetime) and validate it (store::ValidateExp16Handle). Empty / malformed id -> refused. Trusted
-    // config only (never learned from the DB). Ignored by Legacy and by PostgreSQL (validated read-only on open).
+    // config only (never learned from the DB). PostgreSQL uses its real exact16 capped opener with lifetime
+    // connection deployment locking and reconnect binding/identity/profile revalidation. Ignored by Legacy.
     std::string dbInstanceId;
 };
 

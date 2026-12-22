@@ -8,6 +8,7 @@
 #include "PgExp16Upgrade.h"
 #include "PgGameStore.h"
 #include "PgWorldStore.h"
+#include "StoreFactory.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -39,6 +40,18 @@ static void Check(bool ok, const std::string& name, const std::string& d = "")
 static void UnitTests()
 {
     std::string e;
+    PgTarget target;
+    const std::string valid = "host=127.0.0.1 port=6543 dbname=game user=test sslmode=require options='-csearch_path=world'";
+    Check(ParsePgRuntimeTarget(valid, "trusted_123", target, e) && target.schemas == std::vector<std::string>{"world"} &&
+          BuildConninfo(target).find("sslmode='require'") != std::string::npos && target.identity.id == "trusted_123",
+          "unit/runtime-target-preserves-tls-and-trusted-id", e);
+    for (const auto& bad : std::vector<std::string>{"", "host=127.0.0.1 dbname=game options='-csearch_path=world'",
+             "host=127.0.0.1 port=6543 dbname=game", "host=127.0.0.1 port=6543 dbname=game options='-csearch_path=a,b'",
+             "host=127.0.0.1 port=6543 dbname=game options='-csearch_path=a -csearch_path=b'",
+             "host=127.0.0.1 port=6543 dbname=game service=other options='-csearch_path=world'"})
+        Check(!ParsePgRuntimeTarget(bad, "trusted_123", target, e), "unit/runtime-target-refuses-ambiguous-config");
+    Check(!ParsePgRuntimeTarget(valid, "", target, e) && !ParsePgRuntimeTarget(valid, "bad id", target, e),
+          "unit/runtime-target-requires-valid-trusted-id");
     auto a = PgGameStore::AdoptCapped(nullptr, 1000, 16, ExperienceProfile::Exp16, e);
     Check(!a && !e.empty(), "unit/exp16-adopt-null-refused", e);
     auto b = PgGameStore::AdoptCapped(nullptr, 1000, 15, ExperienceProfile::Legacy, e);
@@ -313,6 +326,143 @@ static void TestReconnectAndAdoption()
     Check(!denied && denied.error() == Error::OwnershipLost, "pg/reconnect-invalid-profile-no-further-requests");
 }
 
+static std::string FactoryDataFingerprint(const Fx& f)
+{
+    std::string result;
+    auto names = PgExpectedRelations(16);
+    names.push_back("mmo_db_identity");
+    for (const auto& name : names) {
+        const auto rows = g_admin->Exec("SELECT row_to_json(t)::text FROM " + f.schema + "." + name +
+                                       " t ORDER BY row_to_json(t)::text");
+        if (!rows.Ok()) { Check(false, "pg/protected-factory-fingerprint-query", name); return "<failed>"; }
+        result += name + ":";
+        for (int i = 0; i < rows.Rows(); ++i) result += std::to_string(rows.Text(i, 0).size()) + ":" + rows.Text(i, 0);
+    }
+    return result;
+}
+
+static void TestProtectedFactory()
+{
+    Fx f = NewSchema("factory", true);
+    Check(UpgradeTo16(f), "pg/protected-factory-genuine-upgrade");
+    std::string e;
+    StoreOptions options;
+    options.experienceProfile = ExperienceProfile::Exp16;
+    options.dbInstanceId = f.id;
+    const std::string url = "postgres:" + f.info;
+    const std::string before = FactoryDataFingerprint(f);
+    auto game = OpenGameStore(url, 1000, options, e);
+    auto world = OpenWorldStore(url, options, e);
+    Check(game && world && game->ExpProfile() == ExperienceProfile::Exp16,
+          "pg/protected-factory-game-and-world-open", e);
+    auto proof = OpenReadyProofPublisher(url, options, e);
+    Check(proof != nullptr, "pg/protected-factory-proof-open", e);
+    social::SocialConfig socialConfig;
+    socialConfig.self = {1, 1};
+    socialConfig.world = 1;
+    Check(social::Validate(socialConfig), "pg/protected-factory-social-positive-config-valid");
+    auto social = OpenSocialStore(url, socialConfig, options, e);
+    Check(social != nullptr, "pg/protected-factory-social-open", e);
+    Check(!OpenSocialStore(url, social::SocialConfig{}, options, e) && e == "invalid social store configuration",
+          "pg/protected-factory-invalid-social-config-still-refused", e);
+    auto* actual = dynamic_cast<PgGameStore*>(game.get());
+    Check(actual && actual->Connection().Fence() && actual->Connection().Fence()->minVersion == 16 &&
+          actual->Connection().Fence()->maxVersion == 16 && actual->Connection().Fence()->id == f.id,
+          "pg/protected-factory-real-exact16-fence");
+    deploy::LockStatus lockStatus;
+    auto blocked = deploy::PgDeployLock::Acquire(f.info, f.id, deploy::LockMode::Exclusive, lockStatus, e);
+    Check(!blocked && lockStatus == deploy::LockStatus::Busy, "pg/protected-factory-runtime-holds-shared-deploy-key", e);
+    for (const std::string& id : {std::string(), std::string("bad id"), f.id + "_wrong"}) {
+        options.dbInstanceId = id;
+        const std::string expectedReason = id == f.id + "_wrong" ? "identity refused" : "exact configured db_instance_id";
+        auto badGame = OpenGameStore(url, 1000, options, e);
+        const std::string gameReason = e;
+        auto badWorld = OpenWorldStore(url, options, e);
+        const std::string worldReason = e;
+        auto badProof = OpenReadyProofPublisher(url, options, e);
+        const std::string proofReason = e;
+        auto badSocial = OpenSocialStore(url, socialConfig, options, e);
+        Check(!badGame && !badWorld && !badProof && !badSocial &&
+              gameReason.find(expectedReason) != std::string::npos && worldReason.find(expectedReason) != std::string::npos &&
+              proofReason.find(expectedReason) != std::string::npos && e.find(expectedReason) != std::string::npos,
+              "pg/protected-factory-wrong-or-missing-id-reason-preserved", e);
+    }
+    options.dbInstanceId = f.id;
+    Check(FactoryDataFingerprint(f) == before, "pg/protected-factory-all-data-unchanged-after-open-and-refusals");
+    if (actual) {
+        actual->Connection().Reset();
+        Check(actual->Connection().Healthy() && actual->Connection().Idle(), "pg/protected-factory-good-reset");
+        Check(g_admin->Exec("UPDATE " + f.schema + ".mmo_db_identity SET db_instance_id=$1", {Param::T(f.id + "_changed")}).Ok(),
+              "pg/protected-factory-identity-change-applied");
+        Check(Q1(*g_admin, "SELECT db_instance_id FROM " + f.schema + ".mmo_db_identity") == f.id + "_changed",
+              "pg/protected-factory-identity-change-observed");
+        actual->Connection().Reset();
+        Check(actual->Connection().Poisoned(), "pg/protected-factory-identity-change-reset-poisons");
+        Check(g_admin->Exec("UPDATE " + f.schema + ".mmo_db_identity SET db_instance_id=$1", {Param::T(f.id)}).Ok(),
+              "pg/protected-factory-restore-owned-identity");
+    }
+    game.reset();
+    game = OpenGameStore(url, 1000, options, e);
+    actual = dynamic_cast<PgGameStore*>(game.get());
+    Check(actual != nullptr, "pg/protected-factory-reopen-after-id-restored", e);
+    Check(g_admin->Run("ALTER TABLE " + f.schema + ".mmo_exp_profile DISABLE TRIGGER trg_mmo_exp_profile_immutable"),
+          "pg/protected-factory-profile-tamper-applied");
+    Check(Q1(*g_admin, "SELECT tgenabled FROM pg_trigger WHERE tgrelid='" + f.schema +
+              ".mmo_exp_profile'::regclass AND tgname='trg_mmo_exp_profile_immutable'") == "D",
+          "pg/protected-factory-profile-tamper-observed");
+    if (actual) {
+        actual->Connection().Reset();
+        Check(actual->Connection().Poisoned(), "pg/protected-factory-profile-change-reset-poisons");
+    }
+    Check(!OpenGameStore(url, 1000, options, e) && !OpenWorldStore(url, options, e),
+          "pg/protected-factory-invalid-profile-open-refused", e);
+    Check(g_admin->Run("ALTER TABLE " + f.schema + ".mmo_exp_profile ENABLE TRIGGER trg_mmo_exp_profile_immutable"),
+          "pg/protected-factory-restore-profile-trigger");
+    game.reset();
+    game = OpenGameStore(url, 1000, options, e);
+    actual = dynamic_cast<PgGameStore*>(game.get());
+    Check(actual != nullptr, "pg/protected-factory-reopen-after-profile-restored", e);
+    Check(g_admin->Run("UPDATE " + f.schema + ".mmo_schema_version SET version=15"), "pg/protected-factory-version-tamper-applied");
+    Check(Q1(*g_admin, "SELECT version FROM " + f.schema + ".mmo_schema_version") == "15", "pg/protected-factory-version-tamper-observed");
+    if (actual) {
+        actual->Connection().Reset();
+        Check(actual->Connection().Poisoned(), "pg/protected-factory-version-change-reset-poisons");
+    }
+    Check(g_admin->Run("UPDATE " + f.schema + ".mmo_schema_version SET version=16"), "pg/protected-factory-restore-version");
+    game.reset(); world.reset(); proof.reset(); social.reset();
+    auto available = deploy::PgDeployLock::Acquire(f.info, f.id, deploy::LockMode::Exclusive, lockStatus, e);
+    Check(available && lockStatus == deploy::LockStatus::Acquired, "pg/protected-factory-close-releases-deploy-key", e);
+    available.reset();
+    Check(g_admin->Run("DELETE FROM " + f.schema + ".mmo_db_identity"), "pg/protected-factory-remove-owned-id");
+    Check(!OpenGameStore(url, 1000, options, e) && !OpenWorldStore(url, options, e),
+          "pg/protected-factory-empty-identity-refused", e);
+    Check(Q1(*g_admin, "SELECT count(*) FROM " + f.schema + ".mmo_db_identity") == "0",
+          "pg/protected-factory-empty-identity-not-auto-created");
+    Check(g_admin->Exec("INSERT INTO " + f.schema + ".mmo_db_identity VALUES(1,$1,'factory-test')", {Param::T(f.id)}).Ok(),
+          "pg/protected-factory-reinsert-owned-id");
+    Check(g_admin->Run("DROP TABLE " + f.schema + ".mmo_db_identity"), "pg/protected-factory-drop-owned-id-table");
+    Check(!OpenGameStore(url, 1000, options, e) && !OpenWorldStore(url, options, e),
+          "pg/protected-factory-missing-identity-table-refused", e);
+    Check(Q1(*g_admin, "SELECT to_regclass('" + f.schema + ".mmo_db_identity') IS NULL") == "t",
+          "pg/protected-factory-identity-table-not-auto-created");
+    Check(g_admin->Run("CREATE TABLE " + f.schema + ".mmo_db_identity(k INTEGER PRIMARY KEY, db_instance_id TEXT, created_by TEXT)"),
+          "pg/protected-factory-own-multirow-negative-table");
+    Check(g_admin->Exec("INSERT INTO " + f.schema + ".mmo_db_identity VALUES(1,$1,'test'),(2,$1,'test')", {Param::T(f.id)}).Ok(),
+          "pg/protected-factory-multirow-applied");
+    Check(Q1(*g_admin, "SELECT count(*) FROM " + f.schema + ".mmo_db_identity") == "2", "pg/protected-factory-multirow-observed");
+    const auto multiBefore = FactoryDataFingerprint(f);
+    Check(!OpenGameStore(url, 1000, options, e) && !OpenWorldStore(url, options, e),
+          "pg/protected-factory-multirow-identity-refused", e);
+    Check(FactoryDataFingerprint(f) == multiBefore, "pg/protected-factory-multirow-all-data-unchanged");
+    Fx v15 = NewSchema("factory15", true);
+    options.dbInstanceId = v15.id;
+    Check(!OpenGameStore("postgres:" + v15.info, 1000, options, e) && !OpenWorldStore("postgres:" + v15.info, options, e),
+          "pg/protected-factory-exp16-refuses-v15", e);
+    Check(Q1(*g_admin, "SELECT version FROM " + v15.schema + ".mmo_schema_version") == "15" &&
+          Q1(*g_admin, "SELECT to_regclass('" + v15.schema + ".mmo_exp_profile') IS NULL") == "t",
+          "pg/protected-factory-v15-not-upgraded");
+}
+
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -338,6 +488,7 @@ int main()
     TestRoundTrip();
     TestRefusalsAndFences();
     TestReconnectAndAdoption();
+    TestProtectedFactory();
     int dropped = 0;
     for (const auto& s : g_schemas)
         if (g_admin->Run("DROP SCHEMA IF EXISTS " + s + " CASCADE")) ++dropped;

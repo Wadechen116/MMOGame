@@ -72,8 +72,16 @@ int main(int argc, char** argv)
     Case("--db-instance-id bad charset", with(base("2"), { "--db-instance-id", "bad id!!x" }), db, true);
     Case("--db-instance-id missing value", with(base("2"), { "--db-instance-id" }), db, true);
     Case("--exp-profile unknown", { "--db", db, "--port", "45992", "--exp-profile", "exp17" }, db, true);
-    Case("exp16 on a postgres url", { "--db", "postgres:host=127.0.0.1 port=1 dbname=none", "--port", "45992", "--exp-profile", "exp16",
-                                      "--required-client-build", "2", "--db-instance-id", goodId }, db, true);
+    // PostgreSQL is a protected Exp16 backend (normal PG lane): the gate itself no longer refuses it, so the gate
+    // conditions are still enforced first (exit 2) and an unreachable/unverifiable PG store is refused at the
+    // protected V16 open (non-zero, not 2), before the listener, with nothing created.
+    const std::string pgUrl = "postgres:host=127.0.0.1 port=1 dbname=none";
+    Case("exp16 on postgres without --db-instance-id", { "--db", pgUrl, "--port", "45992", "--exp-profile", "exp16",
+                                                         "--required-client-build", "2" }, db, true);
+    Case("exp16 on postgres with build 1", { "--db", pgUrl, "--port", "45992", "--exp-profile", "exp16",
+                                             "--required-client-build", "1", "--db-instance-id", goodId }, db, true);
+    Case("exp16 on an unreachable postgres url", { "--db", pgUrl, "--port", "45992", "--exp-profile", "exp16",
+                                                   "--required-client-build", "2", "--db-instance-id", goodId }, db, false);
     // All gate conditions hold, but no schema-16 file exists: the capped V16 store open refuses (before the listener).
     Case("exp16 gate ok, missing v16 file", with(base("2"), { "--db-instance-id", goodId }), db, false);
     for (const char* sfx : { "", "-wal", "-shm" }) std::filesystem::remove(std::filesystem::u8path(db + sfx), ec);

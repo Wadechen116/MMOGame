@@ -3,7 +3,7 @@
 // Pure decisions only (no I/O, no GameServer state), so the GameServer call sites stay thin and every rule is
 // testable against real store outcomes (tests/persistence/exp16_runtime_tests.cpp).
 //
-//   NetworkStartRefusal : E3 candidate gate: Exp16 starts only with build 2 + SQLite + a valid db_instance_id
+//   NetworkStartRefusal : E3 candidate gate: Exp16 starts only with build 2 + protected backend + a valid db_instance_id
 //                         (store open then checks the exact id/profile/v16). Checked before the listener.
 //   DecideKillApply     : a committed Exp16 kill reply is applied in memory ONLY from the store's committed
 //                         after-values, and only when every freshness condition holds; otherwise hold + reload (or
@@ -37,19 +37,17 @@ inline bool NetworkWireReady(store::ExperienceProfile profile)
 // is NOT DONE). An explicit Exp16 network start is allowed only when ALL hold, checked before any store open, the
 // world authority, the Hello gate or the listener:
 //   - required client build is exactly 2 (also RequiredBuildRefusal);
-//   - the backend is SQLite (PostgreSQL: the db_instance_id is not yet verified by the PG Exp16 open -> refused);
+//   - both normal factory backends enforce an exact configured identity through the real V16 capped opener;
 //   - a syntactically valid db_instance_id is configured (main.cpp --db-instance-id). The store open then requires
 //     the EXACT id, the approved Exp16 profile row and the full v16 contract (WorldStore / SqliteGameStore), so a
 //     wrong id, a v15 file or a wrong profile still refuses startup before the listener.
 // No test mode, no override parameter, no listener bypass. Legacy is unchanged (always nullptr here).
 inline const char* NetworkStartRefusal(store::ExperienceProfile profile, uint32_t requiredClientBuild,
-                                       bool dbInstanceIdValid, bool sqliteBackend)
+                                       bool dbInstanceIdValid, bool /*sqliteBackend*/)
 {
     if (profile == store::ExperienceProfile::Legacy) return nullptr;
     if (!NetworkWireReady(profile)) return "unknown experience profile";
     if (requiredClientBuild != kWideBuild) return "Exp16 profile refused: the required client build must be exactly 2 (wide Build2 wire)";
-    if (!sqliteBackend)
-        return "Exp16 profile refused: PostgreSQL Exp16 network start is not enabled (db_instance_id not verified by the PG open)";
     if (!dbInstanceIdValid) return "Exp16 profile refused: --db-instance-id (exact id of the schema-16 database) is required";
     return nullptr;
 }

@@ -4,7 +4,11 @@
 
 #include "PgWorldStore.h"  // ApplyPgMigrationStepInTx, PgLatestSchemaVersion
 
+#include <libpq-fe.h>
+
 #include <cctype>
+#include <map>
+#include <sstream>
 #include <cstring>
 #include <mutex>
 #include <set>
@@ -187,6 +191,10 @@ OpenRefusal VersionVerdict(DbMode mode, int v)
 {
     if (v < 0) return OpenRefusal::Io;
     if (v > store::PgLatestSchemaVersion()) return OpenRefusal::NewerThanBuild;
+    if (mode == DbMode::V16) {
+        if (v > store::kPgExp16SchemaVersion) return OpenRefusal::AboveCap;
+        return v < store::kPgExp16SchemaVersion ? OpenRefusal::BelowRequired : OpenRefusal::None;
+    }
     // v16 gate (schema16 step C): v16 is known to this build but NOT production; no capped open accepts or
     // migrates it until the EXP16 runtime (steps D/E) is sealed. Same verdict as an unknown newer schema.
     if (v > store::kPgProductionSchemaVersion) return OpenRefusal::NewerThanBuild;
@@ -203,7 +211,7 @@ OpenRefusal VersionVerdict(DbMode mode, int v)
 bool operator==(const PgTarget& a, const PgTarget& b)
 {
     return a.host == b.host && a.port == b.port && a.dbname == b.dbname && a.user == b.user && a.schemas == b.schemas &&
-           SameIdentity(a.identity, b.identity);
+           SameIdentity(a.identity, b.identity) && a.runtimeConninfo == b.runtimeConninfo;
 }
 
 bool operator==(const PgBinding& a, const PgBinding& b) { return a.db == b.db && a.addr == b.addr && a.port == b.port; }
@@ -282,8 +290,46 @@ bool ParsePgTarget(const std::string& spec, PgTarget& out, std::string& error)
     return true;
 }
 
+bool ParsePgRuntimeTarget(const std::string& conninfo, const std::string& expectedId, PgTarget& out, std::string& error)
+{
+    out = PgTarget{};
+    if (!ValidDbInstanceId(expectedId)) { error = "Exp16 PostgreSQL needs an exact configured db_instance_id"; return false; }
+    std::string bounded;
+    if (!pg::PrepareBoundedConninfo(conninfo, bounded, error)) return false;
+    char* diagnostic = nullptr;
+    std::unique_ptr<PQconninfoOption, decltype(&PQconninfoFree)> parsed(PQconninfoParse(conninfo.c_str(), &diagnostic), &PQconninfoFree);
+    if (diagnostic) PQfreemem(diagnostic);
+    if (!parsed) { error = "invalid PostgreSQL runtime configuration"; return false; }
+    std::map<std::string, std::string> values;
+    for (const PQconninfoOption* p = parsed.get(); p->keyword; ++p)
+        if (p->val) values[p->keyword] = p->val;
+    if (values.count("service")) { error = "Exp16 PostgreSQL requires an explicit endpoint, not a service"; return false; }
+    std::string schema, token;
+    std::istringstream options(values["options"]);
+    while (options >> token) {
+        if (token == "-c") { if (!(options >> token)) { error = "invalid PostgreSQL startup options"; return false; } }
+        else if (token.rfind("-c", 0) == 0) token.erase(0, 2);
+        else continue;
+        if (token.rfind("search_path=", 0) != 0) continue;
+        if (!schema.empty()) { error = "duplicate PostgreSQL search_path"; return false; }
+        std::vector<std::string> names;
+        if (!ParseSearchPath(token.substr(12), names) || names.size() != 1) {
+            error = "Exp16 PostgreSQL requires one explicit authoritative schema"; return false;
+        }
+        schema = names[0];
+    }
+    if (schema.empty()) { error = "Exp16 PostgreSQL requires one explicit search_path"; return false; }
+    std::string spec = "host=" + values["host"] + " port=" + values["port"] + " dbname=" + values["dbname"] +
+                       " schema=" + schema + " identity=" + expectedId;
+    if (values.count("user")) spec += " user=" + values["user"];
+    if (!ParsePgTarget(spec, out, error)) return false;
+    out.runtimeConninfo = std::move(bounded);
+    return true;
+}
+
 std::string BuildConninfo(const PgTarget& t)
 {
+    if (!t.runtimeConninfo.empty()) return t.runtimeConninfo;
     std::string s = "host=" + Quote(t.host) + " port=" + Quote(std::to_string(t.port)) + " dbname=" + Quote(t.dbname);
     if (t.user) s += " user=" + Quote(*t.user);
     std::string path;
@@ -472,10 +518,9 @@ std::unique_ptr<pg::Conn> OpenCappedPg(DeploymentSession& session, const PgTarge
     why = OpenRefusal::Config;
     detail.clear();
     // 0. Policy / target (before any connection).
-    // Fail closed on any mode this opener does not implement (schema16: V16 is reached only by the explicit
-    // EXP16 upgrade, PgExp16Upgrade.h; no capped PG mode accepts v16 yet).
-    if (policy.mode != DbMode::V1 && policy.mode != DbMode::V15) { detail = "mode not supported by the PostgreSQL opener"; return nullptr; }
-    if (policy.mode == DbMode::V15 && policy.expected.legacy) { detail = "V15 requires an exact db_instance_id"; return nullptr; }
+    // V16 is an explicit exact16 read-only open; creation/migration remain exclusive to their offline tools.
+    if (policy.mode != DbMode::V1 && policy.mode != DbMode::V15 && policy.mode != DbMode::V16) { detail = "mode not supported by the PostgreSQL opener"; return nullptr; }
+    if ((policy.mode == DbMode::V15 || policy.mode == DbMode::V16) && policy.expected.legacy) { detail = "V15/V16 requires an exact db_instance_id"; return nullptr; }
     if (!policy.expected.legacy && !ValidDbInstanceId(policy.expected.id)) { detail = "malformed db_instance_id"; return nullptr; }
     if (policy.allowCreate && !(policy.mode == DbMode::V1 && policy.expected.legacy)) {
         detail = "create is allowed only in V1 with legacy identity";
@@ -541,7 +586,7 @@ std::unique_ptr<pg::Conn> OpenCappedPg(DeploymentSession& session, const PgTarge
         if (p.versionBad) { why = OpenRefusal::Config; detail = "corrupt schema version table"; return nullptr; }
         if (OpenRefusal r = VersionVerdict(mode, p.version); r != OpenRefusal::None) { why = r; detail = "schema version outside the cap"; return nullptr; }
         if (!p.missing.empty()) { why = OpenRefusal::Config; detail = "schema incomplete for its version: " + p.missing.front(); return nullptr; }
-        if (mode == DbMode::V15 && p.identity == PgIdentityState::Absent) { why = OpenRefusal::IdentityMissing; detail = "identity table missing"; return nullptr; }
+        if ((mode == DbMode::V15 || mode == DbMode::V16) && p.identity == PgIdentityState::Absent) { why = OpenRefusal::IdentityMissing; detail = "identity table missing"; return nullptr; }
         if (OpenRefusal r = IdentityVerdict(policy.expected, p); r != OpenRefusal::None) { why = r; detail = "identity refused"; return nullptr; }
         from = p.version;
     }
@@ -569,18 +614,21 @@ std::unique_ptr<pg::Conn> OpenCappedPg(DeploymentSession& session, const PgTarge
     pg::CapFence fence;
     fence.deployKey = key;
     fence.schema = schema;
-    fence.minVersion = mode == DbMode::V1 ? kV1SchemaCap : kV15Schema;
+    fence.minVersion = mode == DbMode::V1 ? kV1SchemaCap : (mode == DbMode::V16 ? store::kPgExp16SchemaVersion : kV15Schema);
     fence.maxVersion = fence.minVersion;
     fence.legacy = policy.expected.legacy;
     fence.id = policy.expected.id;
     {
-        if (!c->Run("BEGIN ISOLATION LEVEL READ COMMITTED")) { why = OpenRefusal::Io; return io("guard BEGIN failed"); }
+        if (!c->Run(mode == DbMode::V16 ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN ISOLATION LEVEL READ COMMITTED")) {
+            why = OpenRefusal::Io; return io("guard BEGIN failed");
+        }
         bool ok = true;
         if (keyFence) ok = One(*c, "SELECT pg_try_advisory_xact_lock_shared($1::int8)", {pg::Param::I(key)}, v) && v == "t";
         ok = ok && c->Exec("SELECT pg_advisory_xact_lock_shared($1::int8)", {pg::Param::I(pg::kSchemaSerializerKey)}).Ok();
         PgProbe g;
         ok = ok && ProbeStateInTx(*c, schema, g) == ProbeStatus::Ok && g.versionTable && !g.versionBad &&
              g.version == fence.minVersion && g.missing.empty() && IdentityVerdict(policy.expected, g) == OpenRefusal::None;
+        if (ok && mode == DbMode::V16) ok = store::ValidatePgExp16SchemaInTx(*c, detail);
         if (!ok || !Commit(*c)) { Rollback(*c); why = c->Healthy() ? OpenRefusal::Config : OpenRefusal::Io; detail = "final guard refused"; return nullptr; }
     }
     // 7. Release S (session); K stays for the connection lifetime.
@@ -603,12 +651,27 @@ std::unique_ptr<pg::Conn> OpenCappedPg(DeploymentSession& session, const PgTarge
                 return false;
             }
         }
-        if (!conn.Run("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY")) { e = "identity recheck failed"; return false; }
+        const bool v16 = fence.minVersion == store::kPgExp16SchemaVersion;
+        // Take serializer protection before the validation snapshot. Failure poisons/closes this connection,
+        // releasing its session grants; successful reconnect explicitly releases S after the readonly commit.
+        if (v16 && !conn.Exec("SELECT pg_advisory_lock_shared($1::int8)", {pg::Param::I(pg::kSchemaSerializerKey)}).Ok()) {
+            e = "schema serializer recheck failed"; return false;
+        }
+        if (!conn.Run(v16 ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY")) {
+            e = "identity recheck failed"; return false;
+        }
         PgProbe pr;
         DbIdentity want = fence.legacy ? DbIdentity::Legacy() : DbIdentity::Exact(fence.id);
-        const bool ok = ProbeStateInTx(conn, fence.schema, pr) == ProbeStatus::Ok && IdentityVerdict(want, pr) == OpenRefusal::None;
+        bool ok = ProbeStateInTx(conn, fence.schema, pr) == ProbeStatus::Ok && IdentityVerdict(want, pr) == OpenRefusal::None;
+        if (ok && fence.minVersion == store::kPgExp16SchemaVersion) {
+            ok = pr.versionTable && !pr.versionBad && pr.version == fence.minVersion && pr.missing.empty() &&
+                 store::ValidatePgExp16SchemaInTx(conn, e);
+        }
         if (!Commit(conn)) { e = "identity recheck failed"; return false; }
-        if (!ok) e = "identity changed";
+        if (v16 && (!One(conn, "SELECT pg_advisory_unlock_shared($1::int8)", {pg::Param::I(pg::kSchemaSerializerKey)}, got) || got != "t")) {
+            e = "schema serializer release failed"; return false;
+        }
+        if (!ok) e = "identity or schema/profile changed";
         return ok;
     });
     why = OpenRefusal::None;

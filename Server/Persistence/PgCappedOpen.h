@@ -2,7 +2,7 @@
 // v15 phase 3, commit C2: PostgreSQL capped opener (plans: .claude/proposals/v15-phase3-opencapped-plan-R2.md §3/§4,
 // -R3-pg-addendum.md §2/§3, -R3.1-pg.md T1-T3 + reviewer acceptance conditions of review-r3.1-final.json).
 // Mirrors the C1 SQLite API (CappedOpen.h: DbMode / DbIdentity / CapPolicy / OpenRefusal).
-// NOT wired into any server, factory or tool (C3/C4/C5). PG migrate-v15 stays DISABLED (exit 9). V1 caps at 14.
+// Explicit Exp16 normal factories use V16 with a trusted exact identity. PG migrate-v15 stays DISABLED (exit 9). V1 caps at 14.
 //
 // Contract summary:
 //  - PgTarget is typed and strictly parsed: no free options / service / URI / password. Exactly ONE authoritative
@@ -40,6 +40,8 @@ struct PgTarget {
     std::string dbname;                // exact bytes [A-Za-z0-9_.-]{1,63}
     std::optional<std::string> user;   // exact bytes [A-Za-z0-9_.-]{1,63}; absent -> libpq default
     std::vector<std::string> schemas;  // exactly 1 (the authoritative schema), ^[a-z_][a-z0-9_]{0,62}$
+    // Normal runtime conninfo, normalized and bounded by ParsePgRuntimeTarget. Empty for strict operator targets.
+    std::string runtimeConninfo;
     DbIdentity identity;               // legacy or an exact db_instance_id
 };
 bool operator==(const PgTarget& a, const PgTarget& b);  // field-wise on the canonical form, schemas order-sensitive
@@ -58,6 +60,9 @@ inline constexpr const char* kPgNullServerEndpoint = "server address/port is NUL
 bool IsUnixSocketHost(const std::string& host);
 
 bool ParsePgTarget(const std::string& spec, PgTarget& out, std::string& error);
+// Normal factory conninfo: preserve TLS/transport settings, require explicit TCP endpoint/database and one
+// explicit search_path. Expected identity is trusted configuration, never read from the database.
+bool ParsePgRuntimeTarget(const std::string& conninfo, const std::string& expectedId, PgTarget& out, std::string& error);
 
 // The ONLY conninfo builder for capped connections (lock session and stores): host, port, dbname, user?,
 // connect_timeout='5', options='-csearch_path=<schema> -cstatement_timeout=5000 -clock_timeout=3000'. No password.
@@ -134,7 +139,8 @@ ProbeStatus ProbeStateInTx(pg::Conn& c, const std::string& schema, PgProbe& out)
 
 // ---------------------------------------------------------------- open
 // Capped PG open (R3 §2.2 order). `session` must be held and its Target() must equal `target`; policy.expected
-// must equal target.identity; V15 + legacy, allowCreate outside V1 + legacy, or a bad id -> Config.
+// must equal target.identity; V15/V16 + legacy, allowCreate outside V1 + legacy, or a bad id -> Config.
+// V16 never creates/migrates: exact schema16 plus approved profile, serializer-protected readonly checks.
 // policy.allowCreate == the explicit "create schema state" flag: only from an actually EMPTY authoritative schema.
 // Refusals mirror C1 (CappedOpen.h). Returns the capped connection (fence + OnConnect hook installed) or nullptr.
 std::unique_ptr<pg::Conn> OpenCappedPg(DeploymentSession& session, const PgTarget& target, const CapPolicy& policy,

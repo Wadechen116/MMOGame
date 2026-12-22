@@ -7,6 +7,7 @@
 #include "SqliteSocialStore.h"
 #include "WorldStore.h"
 #ifdef MMO_HAVE_POSTGRES
+#include "PgCappedOpen.h"
 #include "PgGameStore.h"
 #include "PgRegistryStore.h"
 #include "PgSocialStore.h"
@@ -61,6 +62,22 @@ private:
 };
 
 #ifdef MMO_HAVE_POSTGRES
+// Each returned store connection holds shared deployment K itself, with qualified transaction fencing and
+// reconnect binding/identity/profile checks. The temporary dedicated lock session can close after open.
+std::unique_ptr<pg::Conn> OpenExp16Pg(const std::string& conninfo, const StoreOptions& options, std::string& error)
+{
+    persist::PgTarget target;
+    if (!persist::ParsePgRuntimeTarget(conninfo, options.dbInstanceId, target, error)) return nullptr;
+    deploy::LockStatus status;
+    auto session = persist::DeploymentSession::Acquire(target, deploy::LockMode::Shared, status, error);
+    if (!session) return nullptr;
+    persist::OpenRefusal why = persist::OpenRefusal::None;
+    auto connection = persist::OpenCappedPg(*session, target,
+        persist::CapPolicy{persist::DbMode::V16, persist::DbIdentity::Exact(options.dbInstanceId), false}, why, error);
+    if (!connection) error = std::string("Exp16 PostgreSQL open refused: ") + persist::ToString(why) + " (" + error + ")";
+    return connection;
+}
+
 class PgProofPublisher final : public IReadyProofPublisher {
 public:
     explicit PgProofPublisher(std::unique_ptr<PgRegistryStore> r) : r_(std::move(r)) {}
@@ -130,7 +147,12 @@ std::unique_ptr<IReadyProofPublisher> OpenReadyProofPublisher(const std::string&
         }
         std::string bounded;
         if (!pg::PrepareBoundedConninfo(b.target, bounded, error)) return nullptr;
-        auto r = PgRegistryStore::Open(bounded, options.experienceProfile, error);
+        std::unique_ptr<PgRegistryStore> r;
+        if (options.experienceProfile == ExperienceProfile::Exp16) {
+            auto connection = OpenExp16Pg(bounded, options, error);
+            if (!connection) return nullptr;  // retain the actual opener refusal, not a null-adoption diagnosis
+            r = PgRegistryStore::AdoptCapped(std::move(connection), options.experienceProfile, error);
+        } else r = PgRegistryStore::Open(bounded, options.experienceProfile, error);
         if (!r) return nullptr;
         return std::make_unique<PgProofPublisher>(std::move(r));
     }
@@ -266,7 +288,12 @@ std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, const StoreO
     {
         std::string bounded;
         if (!pg::PrepareBoundedConninfo(b.target, bounded, error)) return nullptr;
-        auto st = PgWorldStore::Open(bounded, options.experienceProfile, error);  // schema16 E1: profile-validated
+        std::unique_ptr<PgWorldStore> st;
+        if (options.experienceProfile == ExperienceProfile::Exp16) {
+            auto connection = OpenExp16Pg(bounded, options, error);
+            if (!connection) return nullptr;
+            st = PgWorldStore::AdoptCapped(std::move(connection), options.experienceProfile, error);
+        } else st = PgWorldStore::Open(bounded, options.experienceProfile, error);  // schema16 E1: profile-validated
         if (st) st->SetRequireRegistration(options.requireRegistration);
         return st;
     }
@@ -320,7 +347,12 @@ std::unique_ptr<persist::IGameStore> OpenGameStore(const std::string& url, uint3
     {
         std::string bounded;
         if (!pg::PrepareBoundedConninfo(b.target, bounded, error)) return nullptr;
-        auto st = PgGameStore::Open(bounded, kdfIterations, options.experienceProfile, error);  // schema16 E3: profile-validated
+        std::unique_ptr<PgGameStore> st;
+        if (options.experienceProfile == ExperienceProfile::Exp16) {
+            auto connection = OpenExp16Pg(bounded, options, error);
+            if (!connection) return nullptr;
+            st = PgGameStore::AdoptCapped(std::move(connection), kdfIterations, 16, options.experienceProfile, error);
+        } else st = PgGameStore::Open(bounded, kdfIterations, options.experienceProfile, error);  // schema16 E3: profile-validated
         if (st) st->SetRequireRegistration(options.requireRegistration);
         return st;
     }
@@ -365,6 +397,11 @@ std::unique_ptr<social::ISocialStore> OpenSocialStore(const std::string& url, co
         }
         std::string bounded;
         if (!pg::PrepareBoundedConninfo(b.target, bounded, error)) return nullptr;
+        if (options.experienceProfile == ExperienceProfile::Exp16) {
+            auto connection = OpenExp16Pg(bounded, options, error);
+            if (!connection) return nullptr;
+            return PgSocialStore::AdoptCapped(std::move(connection), options.experienceProfile, cfg, error);
+        }
         return PgSocialStore::Open(bounded, options.experienceProfile, cfg, error);
     }
 #else
