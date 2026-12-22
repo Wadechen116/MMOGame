@@ -27,6 +27,7 @@ static int g_fail = 0, g_pass = 0;
 #define CHECK(c) do { if (c) ++g_pass; else { ++g_fail; std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
 #include "world_expire_cases.h"
+#include "world_lease_expiry.h"
 #include "world_actor_cases.h"
 #include "pg_party_authority_v15_block.h"
 #include "world_hp_cases.h"
@@ -68,14 +69,18 @@ static void Run(PgWorldStore& A, PgWorldStore& B)
     const NodeIdentity nA{100, 1}, nB{200, 1};
 
     // leases
-    auto la = A.Acquire(R, nA, 1500);
+    // Long valid windows; expiry forced by the DB clock (lease_expiry::ExpireNow), no wall-clock margins.
+    constexpr uint32_t kTtl = lease_expiry::kLongTtlMs;
+    auto la = A.Acquire(R, nA, kTtl);
     CHECK(Ok(la) && V(la).epoch == 1 && V(la).committedSeq == 0);
-    CHECK(Err(B.Acquire(R, nB, 1500)) == WErr::LeaseHeld);
-    CHECK(Ok(A.Acquire(R, nA, 1500)) && V(A.Acquire(R, nA, 1500)).epoch == 1);
+    CHECK(Ok(la) && V(la).expiresAtMs == V(la).dbNowMs + kTtl);
+    CHECK(Err(B.Acquire(R, nB, kTtl)) == WErr::LeaseHeld);
+    CHECK(Ok(A.Acquire(R, nA, kTtl)) && V(A.Acquire(R, nA, kTtl)).epoch == 1);
     Fence fA{R, nA, 1};
-    CHECK(Ok(A.Renew(fA, 1500)));
-    CHECK(Err(B.Renew(Fence{R, nB, 1}, 1500)) == WErr::NotOwner);
-    CHECK(Err(A.Renew(Fence{R, nA, 9}, 1500)) == WErr::StaleEpoch);
+    auto rn = A.Renew(fA, kTtl);
+    CHECK(Ok(rn) && V(rn).expiresAtMs == V(rn).dbNowMs + kTtl);
+    CHECK(Err(B.Renew(Fence{R, nB, 1}, kTtl)) == WErr::NotOwner);
+    CHECK(Err(A.Renew(Fence{R, nA, 9}, kTtl)) == WErr::StaleEpoch);
 
     // append / idempotency / regression
     EntityState mob{5001, 2, 1, 1, true, "hp=100"};
@@ -156,8 +161,9 @@ static void Run(PgWorldStore& A, PgWorldStore& B)
     }
 
     // failover by DB clock
-    std::this_thread::sleep_for(std::chrono::milliseconds(1700));
-    auto lb = B.Acquire(R, nB, 5000);
+    CHECK(Err(B.Acquire(R, nB, kTtl)) == WErr::LeaseHeld);  // still valid right before the forced expiry
+    CHECK(lease_expiry::ExpireNow(A, fA));
+    auto lb = B.Acquire(R, nB, kTtl);
     CHECK(Ok(lb) && V(lb).epoch == 2 && V(lb).committedSeq == 10);
     CHECK(Err(A.Append(fA, {1, 6}, 10, {{0, 0, 13, "zombie"}}, {})) == WErr::NotOwner);
     auto snap = B.LoadRegion(R);
@@ -169,18 +175,18 @@ static void Run(PgWorldStore& A, PgWorldStore& B)
 
     // expired owner without successor; restart new boot; release
     const RegionKey R2{1, 1, 8};
-    CHECK(Ok(A.Acquire(R2, nA, 200)));
-    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    CHECK(Ok(A.Acquire(R2, nA, kTtl)));
+    CHECK(lease_expiry::ExpireNow(A, Fence{R2, nA, 1}));
     CHECK(Err(A.Append(Fence{R2, nA, 1}, {4, 1}, 0, {{0, 0, 1, "late"}}, {})) == WErr::ExpiredLease);
-    CHECK(Err(A.Renew(Fence{R2, nA, 1}, 200)) == WErr::ExpiredLease);
-    auto re = A.Acquire(R2, {100, 2}, 200);
+    CHECK(Err(A.Renew(Fence{R2, nA, 1}, kTtl)) == WErr::ExpiredLease);
+    auto re = A.Acquire(R2, {100, 2}, kTtl);
     CHECK(Ok(re) && V(re).epoch == 2);
     CHECK(Ok(A.Release(Fence{R2, {100, 2}, 2})));
-    auto after = B.Acquire(R2, nB, 1000);
+    auto after = B.Acquire(R2, nB, kTtl);
     CHECK(Ok(after) && V(after).epoch == 3);
 
     // ground item expiry + drop positions (same cases as world_store_tests)
-    expire_cases::Run(A, B, rival, 1500);
+    expire_cases::Run(A, B, rival, lease_expiry::kLongTtlMs);
 
     // durable monster HP checkpoint (schema v8; same cases as world_store_tests)
     {
@@ -191,7 +197,7 @@ static void Run(PgWorldStore& A, PgWorldStore& B)
                         c.Run("CREATE TRIGGER hp_expire AFTER UPDATE ON world_entities FOR EACH ROW EXECUTE FUNCTION hp_expire_fn()")
                       : c.Run("DROP TRIGGER hp_expire ON world_entities");
         };
-        hp_cases::Run(A, B, hk, hero, 1500);
+        hp_cases::Run(A, B, hk, hero, lease_expiry::kLongTtlMs);
     }
 
     // ReadRegionHead (hot standby tail read; same cases as world_store_tests)
@@ -205,7 +211,7 @@ static void Run(PgWorldStore& A, PgWorldStore& B)
             if (locked) fn();
             return c.Run("ROLLBACK") && locked;
         };
-        head_cases::Run(A, B, hk, 1500);
+        head_cases::Run(A, B, hk, lease_expiry::kLongTtlMs);
     }
 
     // actor (character lease) fence of CommitKill / CommitPickup (same cases as world_store_tests)

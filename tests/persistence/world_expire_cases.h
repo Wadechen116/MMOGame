@@ -2,6 +2,7 @@
 // Shared ExpireGroundItems + drop position contract cases (owner: Claude). Run against SQLite (world_store_tests) and
 // PostgreSQL (pg_world_store_tests) with identical expectations. The including file defines CHECK.
 #include "IWorldStore.h"
+#include "world_lease_expiry.h"
 
 #include <chrono>
 #include <cmath>
@@ -34,7 +35,7 @@ inline const GroundItem* FindItem(const RegionSnapshot& s, uint64_t id)
 }
 
 // A and B: two independent connections/stores on the same database. hero: an existing character id.
-// ttlMs: lease TTL used for the zombie case (the case sleeps ttlMs + 300 ms).
+// ttlMs: a LONG lease TTL (lease_expiry::kLongTtlMs); the zombie case forces expiry by the DB clock (ExpireNow).
 inline void Run(IWorldStore& A, IWorldStore& B, int64_t hero, uint32_t ttlMs)
 {
     const RegionKey R{1, 1, 9}, R4{1, 1, 10};
@@ -125,8 +126,8 @@ inline void Run(IWorldStore& A, IWorldStore& B, int64_t hero, uint32_t ttlMs)
     CHECK(IsOk(s1) && std::get<RegionSnapshot>(s1).items.size() == 1 && std::get<RegionSnapshot>(s1).items[0].entityId == 9503);
 
     // zombie: A's lease expires, B takes over; A's old fence is refused, B expires the rest
-    std::this_thread::sleep_for(std::chrono::milliseconds(ttlMs + 300));
-    auto lb = B.Acquire(R, nB, 5000);
+    CHECK(lease_expiry::ExpireNow(A, fA));
+    auto lb = B.Acquire(R, nB, lease_expiry::kLongTtlMs);
     CHECK(IsOk(lb) && std::get<Lease>(lb).epoch == fA.epoch + 1 && std::get<Lease>(lb).committedSeq == seq);
     CHECK(ErrOf(A.ExpireGroundItems(fA, {73, 10}, seq, {{9503, 1}})) == WErr::NotOwner);
     CHECK(ErrOf(B.ExpireGroundItems(Fence{R, nB, fA.epoch}, {73, 11}, seq, {{9503, 1}})) == WErr::StaleEpoch);

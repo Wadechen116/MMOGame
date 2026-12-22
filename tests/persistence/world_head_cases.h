@@ -2,6 +2,7 @@
 // Shared ReadRegionHead contract cases (hot standby tail read, owner: Claude). Run against SQLite (world_store_tests)
 // and PostgreSQL (pg_world_store_tests) with identical expectations. The including file defines CHECK.
 #include "IWorldStore.h"
+#include "world_lease_expiry.h"
 
 #include <chrono>
 #include <functional>
@@ -26,7 +27,8 @@ inline bool SameAsSnapshot(const RegionHead& h, const RegionSnapshot& s)
            h.leaseExpiresDbMs == s.lease.expiresAtMs && h.committedSeq == s.lease.committedSeq;
 }
 
-// A writes, B reads (another connection). ttlMs: short lease (a few hundred ms).
+// A writes, B reads (another connection). ttlMs: a LONG lease (lease_expiry::kLongTtlMs); expiry is forced through
+// lease_expiry::ExpireNow (DB clock), never by sleeping past a short TTL.
 inline void Run(IWorldStore& A, IWorldStore& B, const Hooks& hk, uint32_t ttlMs)
 {
     const RegionKey R{1, 9, 4242};
@@ -78,7 +80,7 @@ inline void Run(IWorldStore& A, IWorldStore& B, const Hooks& hk, uint32_t ttlMs)
     CHECK(IsOk(B.ReadRegionHead(R)) && std::get<WErr>(B.Acquire(R, nB, ttlMs)) == WErr::LeaseHeld);
 
     // Expiry by the DB clock is visible in the head (standby trigger).
-    std::this_thread::sleep_for(std::chrono::milliseconds(ttlMs + 100));
+    CHECK(lease_expiry::ExpireNow(A, Fence{R, nA, l.epoch}));
     auto h4 = B.ReadRegionHead(R);
     CHECK(IsOk(h4) && Get(h4).leaseExpiresDbMs <= Get(h4).dbNowMs && Get(h4).owner.node == nA.node);
     auto lb = B.Acquire(R, nB, ttlMs);

@@ -2,6 +2,7 @@
 // Shared CheckpointMonsterHp contract cases (schema v8 HP + v11 position, owner: Claude). Run against SQLite (world_store_tests) and
 // PostgreSQL (pg_world_store_tests) with identical expectations. The including file defines CHECK.
 #include "IWorldStore.h"
+#include "world_lease_expiry.h"
 
 #include <chrono>
 #include <cmath>
@@ -54,13 +55,13 @@ inline bool NoPos(const WResult<RegionSnapshot>& r, uint64_t id)
 }
 
 // A and B: two independent connections/stores on the same database (fixture flag AllowUnfencedActorsForTests on
-// A). hero: an existing character id. ttlMs: short lease TTL for the expired-lease case (sleeps ttlMs + 300 ms).
+// A). hero: an existing character id. ttlMs: a LONG lease TTL (lease_expiry::kLongTtlMs); the expired-lease case forces expiry by the DB clock.
 inline void Run(IWorldStore& A, IWorldStore& B, const Hooks& hk, int64_t hero, uint32_t ttlMs)
 {
     const RegionKey R{2, 1, 1}, R2{2, 1, 2}, R3{2, 1, 3};
     const NodeIdentity nA{500, 1}, nB{600, 1};
-    auto la = A.Acquire(R, nA, 10000);
-    auto lb = B.Acquire(R2, nB, 10000);
+    auto la = A.Acquire(R, nA, ttlMs);
+    auto lb = B.Acquire(R2, nB, ttlMs);
     CHECK(IsOk(la) && IsOk(lb));
     if (!IsOk(la) || !IsOk(lb)) return;
     const Fence fA{R, nA, Get(la).epoch}, fB{R2, nB, Get(lb).epoch};
@@ -180,7 +181,7 @@ inline void Run(IWorldStore& A, IWorldStore& B, const Hooks& hk, int64_t hero, u
         if (IsOk(l3)) {
             const Fence f3{R3, nA, Get(l3).epoch};
             CHECK(IsOk(A.Append(f3, {80, 6}, Get(l3).committedSeq, {{0, 0, 10, "spawn"}}, {EntityState{8206, 2, 1, 1, true, "m6"}})));
-            std::this_thread::sleep_for(std::chrono::milliseconds(ttlMs + 300));
+            CHECK(lease_expiry::ExpireNow(A, f3));
             CHECK(ErrOf(A.CheckpointMonsterHp(f3, {{8206, 1, 3}})) == WErr::ExpiredLease);
             auto s8 = B.LoadRegion(R3);
             CHECK(HpOf(s8, 8206) == 0);
@@ -223,7 +224,7 @@ inline void CheckAfterV11Upgrade(IWorldStore& S)
     CHECK(HpOf(s0, 8301) == 25 && NoPos(s0, 8301));
     CHECK(HpOf(s0, 8302) == 0 && NoPos(s0, 8302));
     CHECK(HpOf(s0, 8303) == 0 && NoPos(s0, 8303));
-    auto l = S.Acquire(R, n, 10000);
+    auto l = S.Acquire(R, n, lease_expiry::kLongTtlMs);
     CHECK(IsOk(l));
     if (!IsOk(l)) return;
     const Fence f{R, n, Get(l).epoch};

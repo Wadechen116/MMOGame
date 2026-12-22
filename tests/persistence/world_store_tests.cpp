@@ -17,6 +17,7 @@ static int g_fail = 0, g_pass = 0;
 #include "world_actor_cases.h"
 #include "world_hp_cases.h"
 #include "world_head_cases.h"
+#include "world_lease_expiry.h"
 #include "sqlite3.h"
 
 template <typename T> static bool Ok(const WResult<T>& r) { return std::holds_alternative<T>(r); }
@@ -50,17 +51,22 @@ static void Run(const std::string& dir)
     const RegionKey R{1, 1, 7};
     const NodeIdentity nA{100, 1}, nB{200, 1};
 
-    // --- leases
-    auto la = A.Acquire(R, nA, 300);
+    // --- leases. "Valid" windows use a long TTL; expiry is forced by the DB clock (lease_expiry::ExpireNow), so no
+    // check depends on how fast this process is scheduled (world_store_tests was flaky under ctest -j8 on WSL).
+    constexpr uint32_t kTtl = lease_expiry::kLongTtlMs;
+    auto la = A.Acquire(R, nA, kTtl);
     CHECK(Ok(la) && V(la).epoch == 1 && V(la).committedSeq == 0);
-    CHECK(Err(B.Acquire(R, nB, 300)) == WErr::LeaseHeld);          // valid lease of another node
-    auto again = A.Acquire(R, nA, 300);
+    CHECK(Ok(la) && V(la).expiresAtMs == V(la).dbNowMs + kTtl);        // expiry = DB clock + TTL, exactly
+    CHECK(Err(B.Acquire(R, nB, kTtl)) == WErr::LeaseHeld);         // valid lease of another node
+    auto again = A.Acquire(R, nA, kTtl);
     CHECK(Ok(again) && V(again).epoch == 1);                         // idempotent re-acquire
+    CHECK(Ok(again) && Ok(la) && V(again).expiresAtMs == V(la).expiresAtMs);  // ... lease unchanged
     Fence fA{R, nA, 1};
-    CHECK(Ok(A.Renew(fA, 300)));
-    CHECK(Err(B.Renew(Fence{R, nB, 1}, 300)) == WErr::NotOwner);
-    CHECK(Err(A.Renew(Fence{R, nA, 9}, 300)) == WErr::StaleEpoch);
-    CHECK(Err(A.Acquire(R, {0, 1}, 300)) == WErr::InvalidInput);
+    auto rn = A.Renew(fA, kTtl);
+    CHECK(Ok(rn) && V(rn).expiresAtMs == V(rn).dbNowMs + kTtl);
+    CHECK(Err(B.Renew(Fence{R, nB, 1}, kTtl)) == WErr::NotOwner);
+    CHECK(Err(A.Renew(Fence{R, nA, 9}, kTtl)) == WErr::StaleEpoch);
+    CHECK(Err(A.Acquire(R, {0, 1}, kTtl)) == WErr::InvalidInput);
 
     // --- append, sequence, idempotent retry, no regression
     EntityState mob{5001, 2, 1, 1, true, "hp=100"};
@@ -157,12 +163,13 @@ static void Run(const std::string& dir)
     CHECK(Err(A.CommitPickup(fA, 10, PickupRequest{{3, 60}, 9003, 1, hero, 257, ""})) == WErr::InvalidInput);
 
     // --- failover: lease expires by DB clock, B takes over with epoch 2, A is fenced
-    std::this_thread::sleep_for(std::chrono::milliseconds(400));
-    auto lb = B.Acquire(R, nB, 5000);
+    CHECK(Err(B.Acquire(R, nB, kTtl)) == WErr::LeaseHeld);          // still valid right before the forced expiry
+    CHECK(lease_expiry::ExpireNow(A, fA));
+    auto lb = B.Acquire(R, nB, kTtl);
     CHECK(Ok(lb) && V(lb).epoch == 2 && V(lb).committedSeq >= 6);
     const uint64_t seqB = V(lb).committedSeq;
     CHECK(Err(A.Append(fA, {1, 6}, seqB, {{0, 0, 13, "zombie"}}, {})) == WErr::NotOwner);
-    CHECK(Err(A.Renew(fA, 300)) == WErr::NotOwner);
+    CHECK(Err(A.Renew(fA, kTtl)) == WErr::NotOwner);
     auto snap = B.LoadRegion(R);
     CHECK(Ok(snap) && V(snap).lease.epoch == 2 && V(snap).entities.size() == 2 && V(snap).entities[0].entityId == 5001 &&
           !V(snap).entities[0].alive && V(snap).entities[0].generation == 3 && V(snap).entities[0].state == "hp=0");
@@ -173,23 +180,24 @@ static void Run(const std::string& dir)
 
     // --- an expired owner stops (fail-stop) even without a new owner
     const RegionKey R2{1, 1, 8};
-    CHECK(Ok(A.Acquire(R2, nA, 100)));
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(Ok(A.Acquire(R2, nA, kTtl)));
     Fence fA2{R2, nA, 1};
-    CHECK(Err(A.Append(fA2, {4, 1}, 0, {{0, 0, 1, "late"}}, {})) == WErr::ExpiredLease);
-    CHECK(Err(A.Renew(fA2, 100)) == WErr::ExpiredLease);
-    auto re = A.Acquire(R2, {100, 2}, 100);                          // restarted node (new boot): new epoch
+    CHECK(Ok(A.Append(fA2, {4, 2}, 0, {{0, 0, 1, "early"}}, {})));   // control: valid before the forced expiry
+    CHECK(lease_expiry::ExpireNow(A, fA2));
+    CHECK(Err(A.Append(fA2, {4, 1}, 1, {{0, 0, 1, "late"}}, {})) == WErr::ExpiredLease);
+    CHECK(Err(A.Renew(fA2, kTtl)) == WErr::ExpiredLease);
+    auto re = A.Acquire(R2, {100, 2}, kTtl);                         // restarted node (new boot): new epoch
     CHECK(Ok(re) && V(re).epoch == 2);
     CHECK(Ok(A.Release(Fence{R2, {100, 2}, 2})));
-    auto after = B.Acquire(R2, nB, 100);
+    auto after = B.Acquire(R2, nB, kTtl);
     CHECK(Ok(after) && V(after).epoch == 3);                          // released lease is immediately available
 
     // --- entity owned by another region cannot be written from here
-    CHECK(Ok(B.Append(Fence{R2, nB, 3}, {5, 1}, 0, {{0, 0, 1, "e"}}, {EntityState{7777, 2, 1, 1, true, ""}})));
+    CHECK(Ok(B.Append(Fence{R2, nB, 3}, {5, 1}, 1, {{0, 0, 1, "e"}}, {EntityState{7777, 2, 1, 1, true, ""}})));
     CHECK(Err(B.Append(fB, {5, 2}, seqB + 1, {{0, 0, 1, "steal"}}, {EntityState{7777, 2, 1, 2, true, ""}})) == WErr::NotOwner);
 
     // --- ground item expiry + drop positions (same cases as pg_world_store_tests)
-    expire_cases::Run(A, B, rival, 300);
+    expire_cases::Run(A, B, rival, kTtl);
 
     // --- durable monster HP checkpoint (schema v8; same cases as pg_world_store_tests)
     {
@@ -201,7 +209,7 @@ static void Run(const std::string& dir)
                                  : "DROP TRIGGER temp.hp_expire";
             return sqlite3_exec(h, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
         };
-        hp_cases::Run(A, B, hk, hero, 300);
+        hp_cases::Run(A, B, hk, hero, kTtl);
     }
 
     // --- ReadRegionHead (hot standby tail read; same cases as pg_world_store_tests)
@@ -213,7 +221,7 @@ static void Run(const std::string& dir)
             fn();
             return sqlite3_exec(h, "ROLLBACK", nullptr, nullptr, nullptr) == SQLITE_OK;
         };
-        head_cases::Run(A, B, hk, 300);
+        head_cases::Run(A, B, hk, kTtl);
     }
 
     // --- actor (character lease) fence of CommitKill / CommitPickup (same cases as pg_world_store_tests)
