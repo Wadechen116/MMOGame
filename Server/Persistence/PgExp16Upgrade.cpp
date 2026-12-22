@@ -1,4 +1,5 @@
 #include "PgExp16Upgrade.h"
+#include "PgParty17Upgrade.h"
 
 #include "DeployLock.h"
 #include "PgCappedOpen.h"
@@ -469,6 +470,139 @@ bool UpgradePgSchemaExplicitOnConn(pg::Conn& c, persist::DeploymentSession& sess
     if (cleanOk) error.clear();
     else error = "exp16 upgrade COMMITTED (schema 16); cleanup failed: schema serializer release uncertain, the "
                  "connection was poisoned (its session locks are freed by the disconnect); do not reuse it";
+    return true;
+}
+
+// ---------------------------------------------------------------- schema17 (party award) 16 -> 17
+namespace {
+PgExp16Outcome ReprobeParty17(persist::DeploymentSession& session, std::string& detail)
+{
+    const persist::PgTarget& t = session.Target();
+    const std::string& S = t.schemas[0];
+    std::string e;
+    auto c = pg::Conn::Open(persist::BuildConninfo(t), e);
+    if (!c) { detail = "re-probe: cannot connect"; return PgExp16Outcome::Unknown; }
+    if (!persist::VerifyBinding(*c, t, session.Binding(), e)) { detail = "re-probe: binding " + e; return PgExp16Outcome::Unknown; }
+    PgExp16Outcome out = PgExp16Outcome::Unknown;
+    {
+        SessionS sguard(*c, /*exclusive=*/false);
+        if (!sguard.held()) { detail = "re-probe: schema serializer not granted"; return PgExp16Outcome::Unknown; }
+        if (!c->Run("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")) { detail = "re-probe: BEGIN"; return PgExp16Outcome::Unknown; }
+        auto v = c->Exec("SELECT version FROM " + S + ".mmo_schema_version");
+        auto p = c->Exec("SELECT to_regclass($1) IS NOT NULL", {Param::T(S + ".mmo_party17")});
+        if (v.Ok() && v.Rows() == 1 && !v.IsNull(0, 0) && p.Ok() && p.Rows() == 1) {
+            if (v.I(0, 0) == 16 && p.Text(0, 0) == "f") out = PgExp16Outcome::NotCommitted;
+            else if (v.I(0, 0) == 17 && p.Text(0, 0) == "t") out = PgExp16Outcome::Committed;
+        }
+        auto rb = c->Exec("ROLLBACK");
+        if (!rb.Ok() || !c->Idle()) { detail = "re-probe: ROLLBACK failed"; return PgExp16Outcome::Unknown; }
+        if (!sguard.Release()) { detail = "re-probe: serializer release failed"; return PgExp16Outcome::Unknown; }
+    }
+    if (out == PgExp16Outcome::Unknown) detail = "re-probe could not decide";
+    return out;
+}
+}  // namespace
+
+bool UpgradePgParty17Explicit(persist::DeploymentSession& session, bool operatorConfirmedBackup, PgParty17Report& rep,
+                              std::string& error)
+{
+    rep = PgParty17Report{};
+    auto refuse = [&](const std::string& msg) {
+        rep.outcome = PgExp16Outcome::NotCommitted;
+        error = "party17 upgrade refused: " + msg + "; not committed, nothing was changed";
+        return false;
+    };
+    if (!operatorConfirmedBackup) return refuse("--confirm-pg-backup-taken is required (take a PostgreSQL backup first)");
+    if (session.Mode() != deploy::LockMode::Exclusive) return refuse("the deployment session must be EXCLUSIVE");
+    const persist::PgTarget& t = session.Target();
+    if (t.schemas.size() != 1 || !persist::ValidPgSchemaName(t.schemas[0])) return refuse("exactly one valid target schema is required");
+    const std::string& S = t.schemas[0];
+    std::string e;
+    auto conn = pg::Conn::Open(persist::BuildConninfo(t), e);
+    if (!conn) return refuse("cannot connect");
+    pg::Conn& c = *conn;
+    auto io = [&](const std::string& what) {
+        rep.outcome = PgExp16Outcome::NotCommitted;
+        error = "party17 upgrade failed (" + what + "): " + c.LastError() + "; COMMIT was not sent, not committed";
+        return false;
+    };
+    std::string bwhy;
+    if (!session.CheckHealthy(bwhy)) return refuse("deployment lock session lost");
+    if (!persist::VerifyBinding(c, t, session.Binding(), bwhy)) return refuse("binding: " + bwhy);
+    SessionS sguard(c, /*exclusive=*/true);
+    if (!sguard.held()) {
+        rep.connectionPoisoned = sguard.poisoned();
+        return io("schema serializer (session S)");
+    }
+    SerTx tx(c);
+    if (!tx.begun()) return io("BEGIN");
+    if (!c.Run("LOCK TABLE " + S + ".mmo_schema_version, " + S + ".world_kills, " + S + ".characters IN ACCESS EXCLUSIVE MODE"))
+        return io("table locks");
+    if (!SchemaBoundInTx(c, S)) return refuse("schema binding changed (search_path / current_schemas)");
+    for (const char* rel : {"mmo_schema_version", "characters", "world_kills"}) {
+        auto r = c.Exec("SELECT n.nspname FROM pg_class k JOIN pg_namespace n ON n.oid = k.relnamespace WHERE k.oid = to_regclass($1)",
+                        {Param::T(S + "." + rel)});
+        if (!r.Ok()) return io("relation probe");
+        if (r.Rows() != 1 || r.Text(0, 0) != S) return refuse(std::string("relation ") + rel + " not in the target schema");
+    }
+    auto lk = c.Exec("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND mode = 'ExclusiveLock' AND granted"
+                     " AND pid = $2 AND objsubid = 1 AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+                     " AND classid::bigint = (($1::bigint >> 32) & 4294967295) AND objid::bigint = ($1::bigint & 4294967295)",
+                     {Param::I(session.Key()), Param::I(session.LockBackendPid())});
+    if (!lk.Ok() || lk.Rows() != 1) return io("deploy lock query");
+    if (lk.I(0, 0) != 1) return refuse("exclusive deployment lock not granted to the session");
+    {
+        auto r = c.Exec("SELECT db_instance_id FROM " + S + ".mmo_db_identity WHERE k = 1");
+        if (!r.Ok()) return io("identity read");
+        if (t.identity.legacy || r.Rows() != 1 || r.IsNull(0, 0) || r.Text(0, 0) != t.identity.id)
+            return refuse("db_instance_id does not match the target");
+    }
+    auto v = c.Exec("SELECT version FROM " + S + ".mmo_schema_version");
+    if (!v.Ok()) return io("version read");
+    if (v.Rows() != 1 || v.IsNull(0, 0)) return refuse("mmo_schema_version must hold exactly one row");
+    rep.fromVersion = int(v.I(0, 0));
+    if (rep.fromVersion == kPgParty17SchemaVersion) {
+        std::string why;
+        const bool genuine = ValidatePgParty17SchemaInTx(c, why);
+        if (!c.Healthy()) return io("v17 contract check");
+        if (!genuine) return refuse("schema version is 17 but NOT a genuine v17: " + why);
+        if (!c.Run("ROLLBACK") || !c.Idle()) return io("already verification rollback");
+        if (!sguard.Release()) { rep.connectionPoisoned = true; return io("already verification serializer release"); }
+        rep.alreadyVerified = true;
+        return refuse("schema version is 17 (genuine v17 contract verified)");
+    }
+    if (rep.fromVersion != kPgExp16SchemaVersion) return refuse("schema version is " + std::to_string(rep.fromVersion) + ", exactly 16 is required");
+    {
+        std::string why;
+        if (!ValidatePgExp16SchemaInTx(c, why)) return c.Healthy() ? refuse("not a genuine v16: " + why) : io("v16 contract check");
+    }
+    if (!detail17::RunPgParty17DdlInTx(c, S, e)) return io("v17 DDL: " + e);
+    auto mk = c.Exec("INSERT INTO " + S + ".mmo_party17(k, schema_version, backup_evidence, migrated_by, migrated_db_ms)"
+                     " VALUES (1, 17, 'pg-operator-confirmed', 'party17-upgrade', " + std::string(kNow16) + ")");
+    if (!mk.Ok() || mk.Affected() != 1) return io("marker insert");
+    auto up = c.Exec("UPDATE " + S + ".mmo_schema_version SET version = 17 WHERE version = 16");
+    if (!up.Ok() || up.Affected() != 1) return io("version update");
+    {
+        std::string why;
+        if (!ValidatePgParty17SchemaInTx(c, why)) return io("post-DDL v17 validation: " + why);
+    }
+    const CommitResult cr = tx.Commit();
+    const bool cleanOk = sguard.Release();
+    if (cr == CommitResult::RolledBack) return io("COMMIT answered ROLLBACK");
+    if (cr == CommitResult::Unknown) {
+        std::string d;
+        const PgExp16Outcome o = ReprobeParty17(session, d);
+        if (o != PgExp16Outcome::Committed) {
+            rep.outcome = o;
+            error = o == PgExp16Outcome::NotCommitted ? "party17 upgrade: COMMIT ack lost; re-probe found 16: not committed"
+                                                      : "party17 upgrade: COMMIT OUTCOME UNKNOWN (" + d + "); check " + S + ".mmo_schema_version";
+            return false;
+        }
+        rep.committedByReprobe = true;
+    }
+    rep.outcome = PgExp16Outcome::Committed;
+    rep.connectionPoisoned = !cleanOk;
+    error = cleanOk ? "" : "party17 upgrade COMMITTED; serializer release uncertain, connection poisoned";
     return true;
 }
 

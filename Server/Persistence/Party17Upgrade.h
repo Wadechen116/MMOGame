@@ -1,0 +1,36 @@
+#pragma once
+// Schema17 (party award) explicit offline SQLite upgrade 16 -> 17 with a verified backup. Library entry point (the
+// tests drive it in-process); NOT wired into MMOGameServer or any default open. Mirrors the Exp16 SQLite path
+// (Server/Tools/Exp16UpgradeCli.cpp SqliteUpgrade) and reuses its durable backup primitive
+// (exp16cli::CreateVerifiedSqliteBackup):
+//   1. EXCLUSIVE deployment lock on the source (a running server holds it SHARED -> LockBusy, nothing touched);
+//   2. offline open + state: 17 -> read-only genuine-v17 verdict (AlreadyMigrated, no backup, nothing written);
+//      anything but a genuine v16 (VerifyExp16) -> NotChanged;
+//   3. wal_checkpoint(TRUNCATE) + close; no -wal/-journal may remain;
+//   4. create-new backup, fsync, byte-compare, locked immutable reopen at the same schema/identity, SHA-256;
+//   5. offline::MigrateV16ToV17 with that digest (one transaction, additive DDL + marker + user_version 17).
+// Operational rule (approved defaults): restore only before reopening the servers; after reopen, fix forward.
+#include <cstdint>
+#include <string>
+
+namespace mmo::persist::party17upgrade {
+
+enum ExitCode : int {
+    kOk = 0,               // upgraded to 17
+    kUsage = 2,            // bad arguments (missing db, backup exists / same path, empty migratedBy)
+    kLockBusy = 3,         // exclusive deployment lock held elsewhere
+    kBackupFailed = 4,     // backup could not be created / verified: NOT migrated
+    kAlreadyMigrated = 10, // genuine v17: nothing changed
+    kNotChanged = 50,      // refused / failed before commit: still 16 (or not a genuine v16 / v17)
+};
+
+struct Result {
+    int code = kNotChanged;
+    std::string backupSha256;
+    std::uint64_t backupBytes = 0;
+    std::string detail;
+};
+
+Result RunSqliteParty17Upgrade(const std::string& db, const std::string& backupOut, const std::string& migratedBy);
+
+}  // namespace mmo::persist::party17upgrade

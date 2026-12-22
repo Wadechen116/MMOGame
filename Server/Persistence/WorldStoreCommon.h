@@ -4,6 +4,7 @@
 #include "IWorldStore.h"
 #include "CharacterLeaseRules.h"
 #include "RepoRules.h"
+#include "PartyAwardPlan17.h"
 
 #include <cstdint>
 #include <cstring>
@@ -21,6 +22,7 @@ constexpr int64_t kMaxStack = persist::rules::kMaxItemStack;  // one bound for s
 constexpr int kMaxSlots = 256;                   // same bound as CharacterRepo::Save
 constexpr uint32_t kMaxTtlMs = 600000;
 enum : int { kReqPickup = 1, kReqKill = 2, kReqAppend = 3, kReqExpire = 4 };
+constexpr int kReqKillParty = 5;  // schema17 CommitKillParty16 (own kind: a RequestId never crosses kinds)
 constexpr size_t kMaxExpireItems = 4096;
 constexpr size_t kMaxHpBatch = 1024;  // CheckpointMonsterHp entries per call
 constexpr float kMaxCoord = 1.0e7f;  // drop positions: finite, |v| <= kMaxCoord
@@ -241,6 +243,77 @@ inline std::string ExpirePayload(const std::vector<ItemKey>& sorted, const std::
         p.b.push_back(char(outcomes[i]));
     }
     return std::move(p.b);
+}
+
+// ---------------------------------------------------------------- schema17 party award (shared by both backends)
+// One participant of a party kill: the killer and every recipient, each exactly once, ascending CharId.
+struct PartyParticipant {
+    int64_t characterId = 0;
+    ActorFence fence;
+    uint8_t role = 0;           // PartyAwardRole
+    int64_t level = 0;          // recipient: frozen own level (checked against the locked row); killer-only: 0
+    int64_t expIntended = 0, goldIntended = 0;
+};
+
+inline bool SameFence(const ActorFence& a, const ActorFence& b)
+{
+    return a.characterId == b.characterId && a.node == b.node && a.boot == b.boot && a.epoch == b.epoch &&
+           a.expectedDataVersion == b.expectedDataVersion;
+}
+
+// Validates a LocalRoster request (the caller has already answered Durable with Unsupported), recomputes the award
+// plan from the frozen inputs (party17::BuildPlan == ComposeApproved per recipient + equal gold split + killer
+// fallback) and refuses any line that differs, and builds the canonical fingerprint:
+//   KillFp(base, EXP domain INT64_MAX) + "PRTY17" + mode + partyId + expectedPartyGeneration + monsterLevel +
+//   eligibleN + count + per line (characterId, level, expIntended, goldIntended).
+// Fences are NOT fingerprinted (same rule as KillRequest::actor): a replay returns the stored outcome.
+inline WErr KillPartyFp(const Fence& f, const KillPartyRequest& p, bool allowUnfenced, std::string& out,
+                        std::vector<PartyParticipant>& parts)
+{
+    parts.clear();
+    if (p.mode != uint8_t(PartyAwardMode::LocalRoster)) return WErr::InvalidInput;
+    if (p.partyId != 0 || p.expectedPartyGeneration != 0) return WErr::InvalidInput;
+    if (p.awards.size() > party17::kMaxRecipients || size_t(p.eligibleN) != p.awards.size()) return WErr::InvalidInput;
+    std::string base;
+    if (WErr e = KillFp(f, p.base, base, (std::numeric_limits<int64_t>::max)()); e != WErr::Ok) return e;
+    const int64_t killer = p.base.killerCharacterId;
+    if (WErr e = ValidateActor(p.base.actor, killer, allowUnfenced); e != WErr::Ok) return e;
+    std::vector<party17::Member> members;
+    members.reserve(p.awards.size());
+    for (const auto& l : p.awards) {
+        if (WErr e = ValidateActor(l.fence, l.characterId, allowUnfenced); e != WErr::Ok) return e;
+        if (l.characterId == killer && !SameFence(l.fence, p.base.actor)) return WErr::InvalidInput;
+        members.push_back({l.characterId, l.level});
+    }
+    const party17::Plan plan = party17::BuildPlan(p.base.expReward, p.base.goldReward, p.monsterLevel, members);
+    if (!plan || plan.lines.size() != p.awards.size()) return WErr::InvalidInput;
+    for (size_t i = 0; i < plan.lines.size(); ++i) {
+        const auto& a = plan.lines[i];
+        const auto& l = p.awards[i];
+        if (a.characterId != l.characterId || a.level != l.level || a.expIntended != l.expIntended ||
+            a.goldIntended != l.goldIntended)
+            return WErr::InvalidInput;
+    }
+    Fp fp;
+    fp.b = std::move(base);
+    fp.U64(0x373159545250ull);  // "PRTY17"
+    fp.U64(p.mode).I64(p.partyId).U64(p.expectedPartyGeneration).I64(p.monsterLevel).U64(p.eligibleN).U64(p.awards.size());
+    for (const auto& l : p.awards) fp.I64(l.characterId).I64(l.level).I64(l.expIntended).I64(l.goldIntended);
+    // Participants: killer U recipients, ascending CharId, each once.
+    bool killerIsRecipient = false;
+    for (const auto& l : p.awards) {
+        if (l.characterId == killer) killerIsRecipient = true;
+        parts.push_back({l.characterId, l.fence, uint8_t(PartyAwardRole::Recipient), l.level, l.expIntended, l.goldIntended});
+    }
+    if (!killerIsRecipient) {
+        const bool fallback = p.awards.empty();
+        parts.push_back({killer, p.base.actor,
+                         uint8_t(fallback ? PartyAwardRole::KillerFallbackGold : PartyAwardRole::KillerOnly), 0, 0,
+                         fallback ? plan.killerFallbackGold : 0});
+    }
+    std::sort(parts.begin(), parts.end(), [](const PartyParticipant& a, const PartyParticipant& b) { return a.characterId < b.characterId; });
+    out = std::move(fp.b);
+    return WErr::Ok;
 }
 
 } // namespace mmo::store::detail

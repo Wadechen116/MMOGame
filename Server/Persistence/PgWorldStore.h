@@ -38,6 +38,13 @@ public:
     static std::unique_ptr<PgWorldStore> Open(const std::string& conninfo, ExperienceProfile profile, std::string& error);
     static std::unique_ptr<PgWorldStore> AdoptCapped(std::unique_ptr<pg::Conn> c, ExperienceProfile profile, std::string& error);
     ExperienceProfile Profile() const { return profile_; }
+    // Schema17 (party award): Exp16 profile on a schema at EXACTLY 17 that passes ValidatePgParty17Schema (read-only;
+    // the v16 checks except the version, plus the mmo_party17 marker and the party17 tables/constraints/triggers).
+    // Open(Exp16) still requires exactly 16 and Open(Legacy) exactly 15 (unchanged): a v17 schema is refused there.
+    static std::unique_ptr<PgWorldStore> OpenParty17(const std::string& conninfo, std::string& error);
+    bool Party17() const { return party17_; }
+    // FIXTURES ONLY: observes CommitKillParty16's participant lock order ('c' characters row, 'l' lease row).
+    void SetLockTraceForTests(std::function<void(char, int64_t)> f) { lockTrace_ = std::move(f); }
 
     WResult<Lease> Acquire(const RegionKey& r, const NodeIdentity& who, uint32_t ttlMs) override;
     WResult<Lease> Renew(const Fence& f, uint32_t ttlMs) override;
@@ -49,6 +56,10 @@ public:
     WResult<uint64_t> ExpireGroundItems(const Fence& f, const RequestId& request, uint64_t expectedSeq,
                                         const std::vector<ItemKey>& items) override;  // same contract as WorldStore
     WResult<uint32_t> CheckpointMonsterHp(const Fence& f, const std::vector<MonsterHp>& batch) override;  // as WorldStore
+    // Schema17 party kill: same contract as WorldStore::CommitKillParty16. Locks: region FOR UPDATE -> entity FOR UPDATE
+    // -> all participants' characters rows in ONE `FOR UPDATE ... ORDER BY id` -> all their leases in ONE
+    // `FOR UPDATE ... ORDER BY character_id` -> fresh clock; final region + lease re-check with fresh clocks.
+    WResult<KillPartyOutcome> CommitKillParty16(const Fence& f, uint64_t expectedSeq, const KillPartyRequest& p) override;
     WResult<RegionSnapshot> LoadRegion(const RegionKey& r) override;
     WResult<std::vector<Event>> ReadEvents(const RegionKey& r, uint64_t afterSeq, uint32_t max) override;
     WResult<RegionHead> ReadRegionHead(const RegionKey& r) override;
@@ -75,6 +86,8 @@ private:
     const std::optional<ExperienceProgressionRules::Curve> curve16_;  // set iff Exp16 (immutable after open)
     bool requireRegistration_ = false;
     bool allowUnfencedActors_ = false;
+    bool party17_ = false;
+    std::function<void(char, int64_t)> lockTrace_;
     std::function<int64_t()> lootClock_;
     int64_t LootNow(int64_t dbNowMs) const { return lootClock_ ? lootClock_() : dbNowMs; }
 };
@@ -107,6 +120,13 @@ int PgLatestSchemaVersion();
 bool ValidatePgExp16Schema(pg::Conn& c, std::string& error);
 // Same checks inside the caller's open transaction (search_path bound to the target schema); never ends it.
 bool ValidatePgExp16SchemaInTx(pg::Conn& c, std::string& error);
+// Schema17 (party award): additive, explicit-only (PgParty17Upgrade.h). Never in kPgMigrations / ApplyPgSchema*.
+constexpr int kPgParty17SchemaVersion = 17;
+bool ValidatePgParty17SchemaInTx(pg::Conn& c, std::string& error);
+bool ValidatePgParty17Schema(pg::Conn& c, std::string& error);  // own read-only REPEATABLE READ transaction
+namespace detail17 {
+bool RunPgParty17DdlInTx(pg::Conn& c, const std::string& schema, std::string& error);  // caller's open transaction
+}  // namespace detail17
 namespace detail16 {
 // Schema16 step C internals (callers: PgExp16Upgrade.cpp only): kPgMigrations[15] / kPgExp16Finalize, every relation
 // qualified with `schema`, inside the caller's open transaction.

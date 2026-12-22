@@ -24,7 +24,12 @@ constexpr int kV16Schema = kExp64SchemaVersion;  // schema16 step B: V16 (EXP64)
 
 // V16 (schema16 step B, appended): SQLite only. Exact identity like V15, schema exactly 16 and the approved
 // mmo_exp_profile row; never migrates. NOT wired into any server or CLI (steps E/F). The PostgreSQL opener refuses it.
-enum class DbMode : uint8_t { V1, V15, V16 };
+// V17 (schema17 party award, appended): SQLite only. Everything V16 checks (identity, approved profile, canonical v16
+// contract, characters on curve 16) PLUS schema exactly 17 and the canonical party17 contract (mmo_party17 marker row,
+// world_kill_party, world_kill_awards). Version-gated both ways: V16 refuses a v17 file (NewerThanBuild: 17 is above
+// the migration list), V17 refuses a v16 file (BelowRequired). Never migrates; only offline::MigrateV16ToV17 writes 17.
+constexpr int kV17Schema = kV16Schema + 1;
+enum class DbMode : uint8_t { V1, V15, V16, V17 };
 
 // Expected identity, from TRUSTED CONFIG only (never learned from the DB). legacy == "expect NO identity row"
 // (plan R2 §7, Q-I1): valid only in V1 mode; an identified DB needs the exact id.
@@ -97,6 +102,12 @@ Exp16CharacterDomainStatus ValidateExp16CharacterDomain(sqlite3* h);
 // world_kills / characters: of handle h (in the caller's txn), and of the canonical v16 schema (private :memory:).
 bool Exp16ContractDump(sqlite3* h, std::string& out);
 bool Exp16CanonicalContractDump(std::string& out);
+// Schema17: the same normalized dump of every object on mmo_party17 / world_kill_party / world_kill_awards, of a
+// handle and of the canonical v17 DDL (private :memory:); the marker row check; the v17 DDL text.
+bool Party17ContractDump(sqlite3* h, std::string& out);
+bool Party17CanonicalContractDump(std::string& out);
+bool Party17MarkerOk(sqlite3* h, bool& ok);
+const char* Party17Ddl();
 }  // namespace detail
 
 namespace offline {
@@ -222,6 +233,18 @@ enum class IdentityWritePolicy { LegacyDefault, QuiescentExistingV15 };
 OfflineStatus WriteIdentity(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
                             const std::string& id, const std::string& createdBy,
                             IdentityWritePolicy policy = IdentityWritePolicy::LegacyDefault);
+
+// 3c. Schema17 (party award): atomic, ADDITIVE 16 -> 17. Same lock + handle checks as MigrateV15ToV16. Requires a
+//     genuine v16 (VerifyExp16 rules: identity row, approved profile, canonical v16 contract, characters on curve 16).
+//     ONE BEGIN IMMEDIATE transaction: v17 DDL (three new tables + immutability triggers; no existing table, column or
+//     row is changed), the mmo_party17 marker row with backupSha256, user_version = 17, then COMMIT and
+//     wal_checkpoint(TRUNCATE). backupSha256: REQUIRED 64 lowercase hex of a verified backup of THIS v16 file (the
+//     caller writes and verifies it; see Party17Upgrade.h). Rerun on a genuine v17 -> AlreadyMigrated (read-only);
+//     a v17 tag whose contract/marker differs -> WrongVersion. Any other status: nothing committed (file stays 16).
+OfflineStatus MigrateV16ToV17(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
+                              const std::string& migratedBy, const std::string& backupSha256, std::string* detail = nullptr);
+// Read-only genuine-v17 check on the held maintenance handle/lock: Ok, WrongVersion, or a lock/handle/Io status.
+OfflineStatus VerifyParty17(Database& db, const std::string& path, const deploy::FileDeployLock& lock);
 
 namespace exp16 {
 // Pure parts of MigrateV15ToV16 (no DB), exposed for tests.

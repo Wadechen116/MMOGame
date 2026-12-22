@@ -708,6 +708,251 @@ WResult<KillOutcome> WorldStore::CommitKill16(const Fence& f, uint64_t expectedS
     return out;
 }
 
+// ---------------------------------------------------------------- schema17 party award (SQLite)
+namespace {
+// Read-only v17 validation (one rolled-back read transaction): cap mode V17, schema exactly 17, the approved exp
+// profile, the canonical v16 contract, characters on curve 16, the mmo_party17 marker and the canonical party17 contract.
+bool ValidateParty17Handle(persist::Database& db, std::string& error)
+{
+    error.clear();
+    sqlite3* h = db.Handle();
+    if (!h || !sqlite3_get_autocommit(h)) { error = "Party17 validation needs an idle handle"; return false; }
+    persist::DbMode mode = persist::DbMode::V1;
+    if (!persist::detail::CapModeOf(h, mode) || mode != persist::DbMode::V17) {
+        error = "Party17 refused: the handle is not from OpenCapped(DbMode::V17)";
+        return false;
+    }
+    std::string c16, c17;
+    if (!persist::detail::Exp16CanonicalContractDump(c16) || !persist::detail::Party17CanonicalContractDump(c17)) {
+        error = "Party17 refused: canonical schema unavailable";
+        return false;
+    }
+    if (sqlite3_exec(h, "BEGIN", nullptr, nullptr, nullptr) != SQLITE_OK) { error = "Party17 validation: BEGIN failed"; return false; }
+    struct End {
+        sqlite3* h;
+        bool active = true;
+        ~End() { if (active) sqlite3_exec(h, "ROLLBACK", nullptr, nullptr, nullptr); }
+    } end{h};
+    if (!persist::detail::CapGuardCheck(h)) { error = "Party17 refused: cap guard"; return false; }
+    {
+        Q v(h, "PRAGMA user_version");
+        if (v.Step() != SQLITE_ROW) { error = "Party17 validation: read failed"; return false; }
+        if (v.I(0) != persist::kV17Schema) { error = "Party17 refused: schema " + std::to_string(v.I(0)); return false; }
+    }
+    bool profileOk = false, markerOk = false;
+    std::string d16, d17;
+    if (!persist::detail::Exp16ProfileRowOk(h, profileOk) || !persist::detail::Party17MarkerOk(h, markerOk) ||
+        !persist::detail::Exp16ContractDump(h, d16) || !persist::detail::Party17ContractDump(h, d17)) {
+        error = "Party17 validation: read failed";
+        return false;
+    }
+    if (!profileOk || !markerOk || d16 != c16 || d17 != c17) { error = "Party17 refused: profile / marker / contract differ"; return false; }
+    if (persist::detail::ValidateExp16CharacterDomain(h) != persist::detail::Exp16CharacterDomainStatus::Ok) {
+        error = "Party17 refused: characters outside curve 16";
+        return false;
+    }
+    if (sqlite3_exec(h, "ROLLBACK", nullptr, nullptr, nullptr) != SQLITE_OK || !sqlite3_get_autocommit(h)) {
+        error = "Party17 validation: ROLLBACK failed";
+        return false;
+    }
+    end.active = false;
+    return true;
+}
+
+KillPartyOutcome PartyStatus(PartyKillStatus st)
+{
+    KillPartyOutcome o;
+    o.status = st;
+    return o;
+}
+KillPartyOutcome PartyFenceFailed(int64_t id, WErr why)
+{
+    KillPartyOutcome o;
+    o.status = PartyKillStatus::FenceFailed;
+    o.failedCharacterId = id;
+    o.failure = why;
+    return o;
+}
+}  // namespace
+
+std::unique_ptr<WorldStore> WorldStore::OpenParty17(persist::Database& db, std::string& error)
+{
+    if (!ValidateParty17Handle(db, error)) return nullptr;
+    std::unique_ptr<WorldStore> s(new WorldStore(db, ExperienceProfile::Exp16));
+    s->party17_ = true;
+    return s;
+}
+
+WResult<KillPartyOutcome> WorldStore::CommitKillParty16(const Fence& f, uint64_t expectedSeq, const KillPartyRequest& p)
+{
+    namespace KR = Exp16KillReceipt;
+    if (p.mode == uint8_t(PartyAwardMode::Durable)) return PartyStatus(PartyKillStatus::Unsupported);  // fail closed
+    if (!party17_ || !curve16_) return PartyStatus(PartyKillStatus::Unsupported);
+    std::string fpb;
+    std::vector<PartyParticipant> parts;
+    if (WErr e = KillPartyFp(f, p, allowUnfencedActors_, fpb, parts); e != WErr::Ok) return e;
+    const KillRequest& k = p.base;
+    sqlite3* db = db_.Handle();
+    WriteTxn t(db);
+    if (!t.begun()) return t.failure();
+
+    // 1. Replay by the ORIGINAL RequestId (own request kind). Never re-keyed; never returns after-values to apply.
+    uint64_t prevSeq = 0;
+    int unusedSlot = 0;
+    WErr r = LookupRequest(db, k.request, kReqKillParty, k.entityId, fpb, prevSeq, unusedSlot);
+    if (r == WErr::Conflict) return PartyStatus(PartyKillStatus::Conflict);
+    if (r == WErr::Ok) {
+        KillPartyOutcome out = PartyStatus(PartyKillStatus::Replayed);
+        out.seq = prevSeq;
+        out.mustReload = true;
+        Q rc(db, "SELECT character_id, role, exp_intended, exp_applied, gold_intended, gold_applied, level_after, exp_after,"
+                 " gold_after, data_version_after FROM world_kill_awards WHERE world_id=?1 AND entity_id=?2 AND generation=?3"
+                 " ORDER BY character_id");
+        if (!rc.ok()) return WErr::Io;
+        rc.B(1, S(f.region.world)).B(2, S(k.entityId)).B(3, S(k.generation));
+        int st;
+        while ((st = rc.Step()) == SQLITE_ROW) {
+            PartyAwardApplied a;
+            a.characterId = rc.I(0); a.role = uint8_t(rc.I(1)); a.expIntended = rc.I(2); a.expApplied = rc.I(3);
+            a.goldIntended = rc.I(4); a.goldApplied = rc.I(5);
+            a.after.levelAfter = rc.I(6); a.after.expAfter = rc.I(7); a.after.expApplied = rc.I(3);
+            a.after.expCapped = rc.I(3) != rc.I(2) ? 1 : 0; a.after.goldAfter = rc.I(8); a.after.dataVersionAfter = rc.I(9);
+            out.historical.push_back(a);
+        }
+        if (st != SQLITE_DONE) return WErr::Io;
+        return out;  // read-only transaction rolled back; the caller reloads every participant
+    }
+    if (r != WErr::NotFound) return r;
+
+    // 2. Region fence, entity/life row.
+    RegionRow row;
+    if (WErr e = CheckFence(db, f, expectedSeq, row); e != WErr::Ok) return e;
+    const bool owned = !k.lootEligible.empty();
+    const int64_t created = owned ? LootNow(row.now) : 0;
+    if (owned && !detail::LootWindowsFit(created, k.lootPublicMs)) return WErr::Io;
+    Q ent(db, "SELECT generation, alive, version, map_id, region_id, kind FROM world_entities WHERE world_id=?1 AND entity_id=?2");
+    if (!ent.ok()) return WErr::Io;
+    ent.B(1, S(f.region.world)).B(2, S(k.entityId));
+    if (WErr e = RowOr(ent.Step()); e != WErr::Ok) return e;
+    if (ent.I(5) != 2) return WErr::InvalidInput;
+    if (U(ent.I(3)) != f.region.map || U(ent.I(4)) != f.region.region) return WErr::NotOwner;
+    if (U(ent.I(0)) != k.generation || ent.I(1) == 0) return WErr::Conflict;
+    const uint64_t version = U(ent.I(2)) + 1;
+
+    // 3. Every participant's characters row (ascending CharId), THEN every lease (same order). BEGIN IMMEDIATE holds
+    //    the write lock already; the reads keep the documented grouped order (no character/lease interleaving).
+    std::vector<KR::PreKill> pre(parts.size());
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (lockTrace_) lockTrace_('c', parts[i].characterId);
+        Q cur(db, "SELECT level, exp, gold, data_version, typeof(level) = 'integer' AND typeof(exp) = 'integer'"
+                  " AND typeof(gold) = 'integer' AND typeof(data_version) = 'integer' FROM characters WHERE id=?1");
+        if (!cur.ok()) return WErr::Io;
+        cur.B(1, parts[i].characterId);
+        const int st = cur.Step();
+        if (st == SQLITE_DONE) return PartyFenceFailed(parts[i].characterId, WErr::NotFound);
+        if (st != SQLITE_ROW) return WErr::Io;
+        if (cur.I(4) != 1) return PartyFenceFailed(parts[i].characterId, WErr::Conflict);
+        pre[i] = KR::PreKill{cur.I(0), cur.I(1), cur.I(2), cur.I(3)};
+    }
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (lockTrace_) lockTrace_('l', parts[i].characterId);
+        const ActorFence& af = parts[i].fence;
+        if (WErr e = CheckActorAndVersion(db, af, pre[i].dataVersion); e != WErr::Ok) return PartyFenceFailed(parts[i].characterId, e);
+        // The frozen own level must still be the row's level (a level change also bumps data_version; belt and braces).
+        if (parts[i].role == uint8_t(PartyAwardRole::Recipient) && pre[i].level != parts[i].level)
+            return PartyFenceFailed(parts[i].characterId, WErr::ActorVersionMismatch);
+    }
+
+    // 4. After-values per participant (curve 16, gold capped at UINT32_MAX), all before any write.
+    KillPartyOutcome out = PartyStatus(PartyKillStatus::Committed);
+    size_t killerIdx = parts.size();
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const KR::Result rec = KR::Compute(*curve16_, pre[i], parts[i].expIntended, parts[i].goldIntended);
+        if (!rec) return PartyFenceFailed(parts[i].characterId, WErr::Conflict);
+        if (!KR::SatisfiesCheck(KR::ToStoredRow(rec.after))) return WErr::Io;
+        PartyAwardApplied a;
+        a.characterId = parts[i].characterId;
+        a.role = parts[i].role;
+        a.expIntended = parts[i].expIntended;
+        a.expApplied = rec.after.expApplied;
+        a.goldIntended = parts[i].goldIntended;
+        a.goldApplied = rec.after.goldAfter - pre[i].gold;
+        a.after = KillAfter{rec.after.levelAfter, rec.after.expAfter, rec.after.expApplied, rec.after.expCapped,
+                            rec.after.goldAfter, rec.after.dataVersionAfter};
+        if (parts[i].characterId == k.killerCharacterId) killerIdx = i;
+        out.lines.push_back(a);
+    }
+    if (killerIdx == parts.size()) return WErr::Io;  // unreachable: the killer is always a participant
+    const KillAfter& ka = out.lines[killerIdx].after;
+
+    // 5. Receipts, characters (each once), entity, drops, event, request.
+    const uint64_t seq = expectedSeq + 1;
+    Q kill(db, "INSERT INTO world_kills(world_id, entity_id, generation, killer_character_id, request_hi, request_lo, seq,"
+               " legacy_v15, level_after, exp_after, exp_applied, exp_capped, gold_after, data_version_after)"
+               " VALUES(?1,?2,?3,?4,?5,?6,?7,0,?8,?9,?10,?11,?12,?13)");
+    if (!kill.ok()) return WErr::Io;
+    kill.B(1, S(f.region.world)).B(2, S(k.entityId)).B(3, S(k.generation)).B(4, k.killerCharacterId)
+        .B(5, S(k.request.hi)).B(6, S(k.request.lo)).B(7, S(seq)).B(8, ka.levelAfter).B(9, ka.expAfter).B(10, ka.expApplied)
+        .B(11, ka.expCapped).B(12, ka.goldAfter).B(13, ka.dataVersionAfter);
+    if (kill.Step() != SQLITE_DONE) return WriteFail(db);
+    Q hdr(db, "INSERT INTO world_kill_party(world_id, entity_id, generation, award_mode, party_id, party_generation, eligible_n,"
+              " monster_level, base_exp, base_gold, participants) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)");
+    if (!hdr.ok()) return WErr::Io;
+    hdr.B(1, S(f.region.world)).B(2, S(k.entityId)).B(3, S(k.generation)).B(4, p.mode).B(5, p.partyId)
+        .B(6, S(p.expectedPartyGeneration)).B(7, p.eligibleN).B(8, p.monsterLevel).B(9, k.expReward).B(10, k.goldReward)
+        .B(11, int64_t(parts.size()));
+    if (hdr.Step() != SQLITE_DONE) return WriteFail(db);
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const PartyAwardApplied& a = out.lines[i];
+        Q aw(db, "INSERT INTO world_kill_awards(world_id, entity_id, generation, character_id, role, exp_intended, exp_applied,"
+                 " gold_intended, gold_applied, level_after, exp_after, gold_after, data_version_after)"
+                 " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)");
+        if (!aw.ok()) return WErr::Io;
+        aw.B(1, S(f.region.world)).B(2, S(k.entityId)).B(3, S(k.generation)).B(4, a.characterId).B(5, a.role)
+            .B(6, a.expIntended).B(7, a.expApplied).B(8, a.goldIntended).B(9, a.goldApplied).B(10, a.after.levelAfter)
+            .B(11, a.after.expAfter).B(12, a.after.goldAfter).B(13, a.after.dataVersionAfter);
+        if (aw.Step() != SQLITE_DONE) return WriteFail(db);
+        Q up(db, "UPDATE characters SET level=?2, exp=?3, gold=?4, data_version = data_version + 1 WHERE id=?1 AND data_version=?5");
+        if (!up.ok()) return WErr::Io;
+        up.B(1, a.characterId).B(2, a.after.levelAfter).B(3, a.after.expAfter).B(4, a.after.goldAfter).B(5, pre[i].dataVersion);
+        if (up.Step() != SQLITE_DONE) return WriteFail(db);
+        if (sqlite3_changes(db) != 1) return PartyFenceFailed(a.characterId, WErr::ActorVersionMismatch);
+    }
+    Q dead(db, "UPDATE world_entities SET alive=0, version=?3, state=?4 WHERE world_id=?1 AND entity_id=?2");
+    if (!dead.ok()) return WErr::Io;
+    dead.B(1, S(f.region.world)).B(2, S(k.entityId)).B(3, S(version)).Blob(4, k.finalState);
+    if (dead.Step() != SQLITE_DONE) return WErr::Io;
+    for (const auto& d : k.drops) {
+        bool used = false;
+        if (WErr e = IdInUse(db, f.region.world, d.entityId, used); e != WErr::Ok) return e;
+        if (used) return WErr::Conflict;
+        Q q(db, "INSERT INTO world_ground_items(world_id, entity_id, generation, map_id, region_id, item_id, count, x, y,"
+                " loot_owner, loot_created_db_ms, loot_owner_until_db_ms, loot_public_at_db_ms)"
+                " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)");
+        if (!q.ok()) return WErr::Io;
+        q.B(1, S(f.region.world)).B(2, S(d.entityId)).B(3, S(d.generation)).B(4, S(f.region.map)).B(5, S(f.region.region))
+            .B(6, d.itemId).B(7, d.count).D(8, d.x).D(9, d.y).B(10, owned ? k.killerCharacterId : 0).B(11, created)
+            .B(12, owned ? created + k.lootOwnerMs : 0).B(13, owned ? created + k.lootPublicMs : 0);
+        if (q.Step() != SQLITE_DONE) return WriteFail(db);
+        for (const int64_t c : k.lootEligible) {
+            Q el(db, "INSERT INTO world_ground_item_loot(world_id, entity_id, generation, character_id) VALUES(?1,?2,?3,?4)");
+            if (!el.ok()) return WErr::Io;
+            el.B(1, S(f.region.world)).B(2, S(d.entityId)).B(3, S(d.generation)).B(4, c);
+            if (el.Step() != SQLITE_DONE) return WriteFail(db);
+        }
+    }
+    if (!InsertEvent(db, f.region, seq, f.epoch, kEventKill, k.eventPayload)) return WErr::Io;
+    if (!RecordRequest(db, k.request, kReqKillParty, k.entityId, fpb, seq, -1)) return WErr::Io;
+
+    // 6. Fresh DB clock before COMMIT: region fence (AdvanceSeq re-reads it) and EVERY participant's lease.
+    if (WErr e = AdvanceSeq(db, f, expectedSeq, seq); e != WErr::Ok) return e;
+    for (const auto& pp : parts)
+        if (WErr e = CheckActorIn(db, pp.fence); e != WErr::Ok) return PartyFenceFailed(pp.characterId, e);
+    if (!t.Commit()) return WErr::Io;
+    out.seq = seq;
+    return out;
+}
+
 WResult<PickupOutcome> WorldStore::CommitPickup(const Fence& f, uint64_t expectedSeq, const PickupRequest& p)
 {
     std::string fpb;

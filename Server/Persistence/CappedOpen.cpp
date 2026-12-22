@@ -138,6 +138,11 @@ OpenRefusal IdentityVerdict(const DbIdentity& want, const GuardRead& g)
 OpenRefusal VersionVerdict(DbMode mode, int v)
 {
     if (v < 0) return OpenRefusal::Io;
+    if (mode == DbMode::V17) {  // schema17: exactly 17 (above the migration list; only MigrateV16ToV17 writes it)
+        if (v > kV17Schema) return OpenRefusal::NewerThanBuild;
+        if (v < kV17Schema) return OpenRefusal::BelowRequired;
+        return OpenRefusal::None;
+    }
     if (v > detail::LatestSchemaVersion()) return OpenRefusal::NewerThanBuild;
     if (mode == DbMode::V1 && v > kV1SchemaCap) return OpenRefusal::AboveCap;
     if (mode == DbMode::V15 && v > kV15Schema) return OpenRefusal::AboveCap;
@@ -403,6 +408,105 @@ bool Exp16CanonicalContractDump(std::string& out)
     return !out.empty();
 }
 
+// Schema17 DDL (additive: three new tables + immutability triggers; nothing existing changes). Receipts are
+// insert-only. CHECKs pin the domains (INT64 by STRICT INTEGER; gold UINT32; applied <= intended).
+const char* Party17Ddl()
+{
+    return "CREATE TABLE mmo_party17 ("
+           "  k INTEGER PRIMARY KEY CHECK (k = 1),"
+           "  schema_version INTEGER NOT NULL CHECK (schema_version = 17),"
+           "  backup_sha256 TEXT CHECK (backup_sha256 IS NULL OR (length(backup_sha256) = 64 AND backup_sha256 NOT GLOB '*[^0-9a-f]*')),"
+           "  migrated_by TEXT NOT NULL CHECK (length(migrated_by) BETWEEN 1 AND 200),"
+           "  migrated_db_ms INTEGER NOT NULL CHECK (migrated_db_ms > 0)) STRICT;"
+           "CREATE TRIGGER mmo_party17_no_insert BEFORE INSERT ON mmo_party17"
+           "  WHEN (SELECT count(*) FROM mmo_party17) > 0 BEGIN SELECT RAISE(ABORT, 'party17 marker immutable'); END;"
+           "CREATE TRIGGER mmo_party17_no_update BEFORE UPDATE ON mmo_party17"
+           "  BEGIN SELECT RAISE(ABORT, 'party17 marker immutable'); END;"
+           "CREATE TRIGGER mmo_party17_no_delete BEFORE DELETE ON mmo_party17"
+           "  BEGIN SELECT RAISE(ABORT, 'party17 marker immutable'); END;"
+           "CREATE TABLE world_kill_party ("
+           "  world_id INTEGER NOT NULL, entity_id INTEGER NOT NULL, generation INTEGER NOT NULL,"
+           "  award_mode INTEGER NOT NULL CHECK (award_mode = 1),"
+           "  party_id INTEGER NOT NULL CHECK (party_id = 0),"
+           "  party_generation INTEGER NOT NULL CHECK (party_generation = 0),"
+           "  eligible_n INTEGER NOT NULL CHECK (eligible_n BETWEEN 0 AND 7),"
+           "  monster_level INTEGER NOT NULL CHECK (monster_level BETWEEN 1 AND 65535),"
+           "  base_exp INTEGER NOT NULL CHECK (base_exp >= 0),"
+           "  base_gold INTEGER NOT NULL CHECK (base_gold BETWEEN 0 AND 4294967295),"
+           "  participants INTEGER NOT NULL CHECK (participants BETWEEN 1 AND 8),"
+           "  PRIMARY KEY (world_id, entity_id, generation)) STRICT;"
+           "CREATE TRIGGER world_kill_party_no_update BEFORE UPDATE ON world_kill_party"
+           "  BEGIN SELECT RAISE(ABORT, 'party kill receipt immutable'); END;"
+           "CREATE TRIGGER world_kill_party_no_delete BEFORE DELETE ON world_kill_party"
+           "  BEGIN SELECT RAISE(ABORT, 'party kill receipt immutable'); END;"
+           "CREATE TABLE world_kill_awards ("
+           "  world_id INTEGER NOT NULL, entity_id INTEGER NOT NULL, generation INTEGER NOT NULL,"
+           "  character_id INTEGER NOT NULL CHECK (character_id > 0),"
+           "  role INTEGER NOT NULL CHECK (role IN (1, 2, 3)),"
+           "  exp_intended INTEGER NOT NULL CHECK (exp_intended >= 0),"
+           "  exp_applied INTEGER NOT NULL CHECK (exp_applied >= 0 AND exp_applied <= exp_intended),"
+           "  gold_intended INTEGER NOT NULL CHECK (gold_intended BETWEEN 0 AND 4294967295),"
+           "  gold_applied INTEGER NOT NULL CHECK (gold_applied >= 0 AND gold_applied <= gold_intended),"
+           "  level_after INTEGER NOT NULL CHECK (level_after BETWEEN 1 AND 1000),"
+           "  exp_after INTEGER NOT NULL CHECK (exp_after >= 0),"
+           "  gold_after INTEGER NOT NULL CHECK (gold_after BETWEEN 0 AND 4294967295),"
+           "  data_version_after INTEGER NOT NULL CHECK (data_version_after > 0),"
+           "  CHECK (role = 1 OR exp_intended = 0),"
+           "  CHECK (role <> 2 OR gold_intended = 0),"
+           "  PRIMARY KEY (world_id, entity_id, generation, character_id)) STRICT;"
+           "CREATE TRIGGER world_kill_awards_no_update BEFORE UPDATE ON world_kill_awards"
+           "  BEGIN SELECT RAISE(ABORT, 'party award receipt immutable'); END;"
+           "CREATE TRIGGER world_kill_awards_no_delete BEFORE DELETE ON world_kill_awards"
+           "  BEGIN SELECT RAISE(ABORT, 'party award receipt immutable'); END;";
+}
+
+bool Party17ContractDump(sqlite3* h, std::string& out)
+{
+    out.clear();
+    Stmt s(h, "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE tbl_name IN"
+              " ('mmo_party17', 'world_kill_party', 'world_kill_awards') ORDER BY type, name");
+    if (!s.valid()) return false;
+    int rc;
+    while ((rc = s.Step()) == SQLITE_ROW) out += s.Text(0) + "|" + s.Text(1) + "|" + s.Text(2) + "|" + s.Text(3) + "\n";
+    return rc == SQLITE_DONE;
+}
+
+bool Party17CanonicalContractDump(std::string& out)
+{
+    static const std::string cached = [] {
+        std::string r;
+        sqlite3* m = RawOpenFlags(":memory:", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MEMORY);
+        if (!m) return r;
+        if (!Exec(m, "BEGIN") || !Exec(m, Party17Ddl()) || !Party17ContractDump(m, r)) r.clear();
+        Exec(m, "ROLLBACK");
+        sqlite3_close_v2(m);
+        return r;
+    }();
+    out = cached;
+    return !out.empty();
+}
+
+// Exactly one marker row, schema_version 17, a valid 64-hex backup digest, k = 1 (the CHECKs pin the rest).
+bool Party17MarkerOk(sqlite3* h, bool& ok)
+{
+    ok = false;
+    {
+        Stmt t(h, "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'mmo_party17'");
+        if (t.Step() != SQLITE_ROW) return false;
+        if (t.Int(0) == 0) return true;
+    }
+    Stmt s(h, "SELECT k, schema_version, length(backup_sha256), typeof(backup_sha256) FROM mmo_party17");
+    if (!s.valid()) return false;
+    int rows = 0;
+    bool rowOk = false;
+    int rc;
+    while ((rc = s.Step()) == SQLITE_ROW)
+        if (++rows == 1) rowOk = s.Int(0) == 1 && s.Int(1) == kV17Schema && s.Int(2) == 64 && s.Text(3) == "text";
+    if (rc != SQLITE_DONE) return false;
+    ok = rows == 1 && rowOk;
+    return true;
+}
+
 bool CapOwnershipLost(sqlite3* h)
 {
     auto* st = static_cast<CapState*>(sqlite3_get_clientdata(h, kCapKey));
@@ -422,9 +526,13 @@ std::unique_ptr<Database> OpenCapped(const std::string& path, const CapPolicy& p
     detailMsg.clear();
     if (sqlite3_libversion_number() < kStrictMinVersion) { detailMsg = "SQLite < 3.37 (STRICT)"; return nullptr; }
     if (path.empty() || path == ":memory:" || path.rfind("file:", 0) == 0) { detailMsg = "invalid path"; return nullptr; }
-    if (policy.mode != DbMode::V1 && policy.mode != DbMode::V15 && policy.mode != DbMode::V16) { detailMsg = "unknown mode"; return nullptr; }
+    if (policy.mode != DbMode::V1 && policy.mode != DbMode::V15 && policy.mode != DbMode::V16 && policy.mode != DbMode::V17) {
+        detailMsg = "unknown mode";
+        return nullptr;
+    }
     if (policy.mode == DbMode::V15 && policy.expected.legacy) { detailMsg = "V15 requires an exact db_instance_id"; return nullptr; }
     if (policy.mode == DbMode::V16 && policy.expected.legacy) { detailMsg = "V16 requires an exact db_instance_id"; return nullptr; }
+    if (policy.mode == DbMode::V17 && policy.expected.legacy) { detailMsg = "V17 requires an exact db_instance_id"; return nullptr; }
     if (!policy.expected.legacy && !ValidDbInstanceId(policy.expected.id)) { detailMsg = "malformed db_instance_id"; return nullptr; }
     if (policy.allowCreate && (policy.mode != DbMode::V1 || !policy.expected.legacy)) {
         detailMsg = "allowCreate only for V1 + legacy";
@@ -454,7 +562,7 @@ std::unique_ptr<Database> OpenCapped(const std::string& path, const CapPolicy& p
             detailMsg = "schema " + std::to_string(g.version) + ": " + ToString(r);
             return nullptr;  // ~ImmediateTx rolls back; nothing was written
         }
-        if (policy.mode == DbMode::V16) {
+        if (policy.mode == DbMode::V16 || policy.mode == DbMode::V17) {
             bool profileOk = false;
             if (!ReadProfileOk(raw, profileOk)) { why = OpenRefusal::Io; detailMsg = "profile read failed"; return nullptr; }
             if (!profileOk) { why = OpenRefusal::ProfileMismatch; detailMsg = "mmo_exp_profile missing or not approved"; return nullptr; }
@@ -472,6 +580,17 @@ std::unique_ptr<Database> OpenCapped(const std::string& path, const CapPolicy& p
             }
             if (domain != detail::Exp16CharacterDomainStatus::Ok) {
                 why = OpenRefusal::ProfileMismatch; detailMsg = "characters outside approved v16 domain"; return nullptr;
+            }
+        }
+        if (policy.mode == DbMode::V17) {
+            bool markerOk = false;
+            std::string actual, canonical;
+            if (!detail::Party17MarkerOk(raw, markerOk) || !detail::Party17ContractDump(raw, actual) ||
+                !detail::Party17CanonicalContractDump(canonical)) {
+                why = OpenRefusal::Io; detailMsg = "v17 contract read failed"; return nullptr;
+            }
+            if (!markerOk || actual != canonical) {
+                why = OpenRefusal::ProfileMismatch; detailMsg = "v17 party contract / marker differs from approved schema"; return nullptr;
             }
         }
         if (policy.mode == DbMode::V1 && g.version < kV1SchemaCap) {
@@ -1211,6 +1330,92 @@ OfflineStatus MigrateV15ToV16(Database& db, const std::string& path, const deplo
     if (exp16::FaultFires(exp16::Fault::AfterCommitCleanup) || !SetForeignKeys(h, true)) {
         rep.detail = "upgrade committed (schema 16) but foreign_keys could not be restored; discard this connection";
         return OfflineStatus::CommittedCleanupFailed;
+    }
+    Exec(h, "PRAGMA wal_checkpoint(TRUNCATE)");  // best effort; the commit above is already durable
+    return OfflineStatus::Ok;
+}
+
+// ---------------- schema17 (party award): additive 16 -> 17 ----------------
+namespace {
+// Genuine v17: identity row, approved exp profile, canonical v16 contract, characters on curve 16, marker row and the
+// canonical party17 contract. Caller holds a transaction. Ok / WrongVersion / Io.
+OfflineStatus VerifyParty17InTx(sqlite3* h)
+{
+    if (sqlite3_get_autocommit(h)) return OfflineStatus::Io;
+    GuardRead g;
+    bool profileOk = false, markerOk = false;
+    std::string a16, c16, a17, c17;
+    if (!ReadGuard(h, g) || !ReadProfileOk(h, profileOk) || !detail::Party17MarkerOk(h, markerOk) ||
+        !detail::Exp16ContractDump(h, a16) || !detail::Exp16CanonicalContractDump(c16) ||
+        !detail::Party17ContractDump(h, a17) || !detail::Party17CanonicalContractDump(c17))
+        return OfflineStatus::Io;
+    if (g.version != kV17Schema || g.rows != 1 || !g.rowValid || !ValidDbInstanceId(g.id) || !profileOk || !markerOk ||
+        a16 != c16 || a17 != c17)
+        return OfflineStatus::WrongVersion;
+    const auto domain = detail::ValidateExp16CharacterDomain(h);
+    if (domain == detail::Exp16CharacterDomainStatus::Io) return OfflineStatus::Io;
+    return domain == detail::Exp16CharacterDomainStatus::Ok ? OfflineStatus::Ok : OfflineStatus::WrongVersion;
+}
+bool LowerHex64(const std::string& v)
+{
+    if (v.size() != 64) return false;
+    for (char ch : v)
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
+    return true;
+}
+}  // namespace
+
+OfflineStatus VerifyParty17(Database& db, const std::string& path, const deploy::FileDeployLock& lock)
+{
+    const OfflineStatus c = CheckLockAndHandle(db, path, lock);
+    if (c != OfflineStatus::Ok) return c;
+    sqlite3* h = db.Handle();
+    if (!sqlite3_get_autocommit(h) || !Exec(h, "BEGIN")) return OfflineStatus::Io;
+    const OfflineStatus result = VerifyParty17InTx(h);
+    if (!Exec(h, "ROLLBACK") || !sqlite3_get_autocommit(h)) return OfflineStatus::Io;
+    return result;
+}
+
+OfflineStatus MigrateV16ToV17(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
+                              const std::string& migratedBy, const std::string& backupSha256, std::string* detailOut)
+{
+    std::string localDetail;
+    std::string& why = detailOut ? *detailOut : localDetail;
+    why.clear();
+    const OfflineStatus c = CheckLockAndHandle(db, path, lock);
+    if (c != OfflineStatus::Ok) return c;
+    if (migratedBy.empty() || migratedBy.size() > 200 || !LowerHex64(backupSha256)) return OfflineStatus::InvalidId;
+    sqlite3* h = db.Handle();
+    if (!sqlite3_get_autocommit(h)) return OfflineStatus::Io;
+    {
+        ImmediateTx t(h);
+        if (!t.begun()) return OfflineStatus::Io;
+        GuardRead g;
+        if (!ReadGuard(h, g)) return OfflineStatus::Io;
+        if (g.version == kV17Schema) {  // rerun: read-only genuine-v17 verdict, nothing written
+            const OfflineStatus verified = VerifyParty17InTx(h);
+            if (!t.Rollback()) return OfflineStatus::Io;
+            if (verified != OfflineStatus::Ok) why = "schema 17 tag without the genuine v17 contract";
+            return verified == OfflineStatus::Ok ? OfflineStatus::AlreadyMigrated : verified;
+        }
+        if (g.version > kV17Schema) return OfflineStatus::NewerThanBuild;
+        if (g.version != kV16Schema) { why = "schema " + std::to_string(g.version) + " is not 16"; return OfflineStatus::WrongVersion; }
+        if (g.rows != 1 || !g.rowValid || !ValidDbInstanceId(g.id)) return OfflineStatus::IdentityMismatch;
+        const OfflineStatus v16 = VerifyExp16InTx(h);  // genuine v16 only (profile, contract, curve-16 domain)
+        if (v16 != OfflineStatus::Ok) { why = "not a genuine v16 database"; return v16; }
+        if (!Exec(h, detail::Party17Ddl())) { why = std::string("v17 DDL failed: ") + sqlite3_errmsg(h); return OfflineStatus::Io; }
+        {
+            Stmt ins(h, "INSERT INTO mmo_party17(k, schema_version, backup_sha256, migrated_by, migrated_db_ms)"
+                        " VALUES (1, 17, ?1, ?2, CAST(unixepoch('subsec') * 1000 AS INTEGER))");
+            if (!ins.valid()) return OfflineStatus::Io;
+            ins.Bind(1, backupSha256);
+            ins.Bind(2, migratedBy);
+            if (ins.Step() != SQLITE_DONE) { why = std::string("marker insert failed: ") + sqlite3_errmsg(h); return OfflineStatus::Io; }
+        }
+        if (!Exec(h, "PRAGMA user_version = 17")) return OfflineStatus::Io;
+        // Same transaction: the result must already be a genuine v17 before COMMIT.
+        if (VerifyParty17InTx(h) != OfflineStatus::Ok) { why = "post-DDL v17 verification failed"; return OfflineStatus::Io; }
+        if (!t.Commit()) return OfflineStatus::Io;
     }
     Exec(h, "PRAGMA wal_checkpoint(TRUNCATE)");  // best effort; the commit above is already durable
     return OfflineStatus::Ok;

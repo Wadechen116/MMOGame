@@ -36,6 +36,13 @@ public:
     // world_kills / characters incl. their triggers and CHECKs). Any mismatch: nullptr + error, nothing written.
     static std::unique_ptr<WorldStore> Open(persist::Database& db, ExperienceProfile profile, std::string& error);
     ExperienceProfile Profile() const { return profile_; }
+    // Schema17 (party award): Exp16 profile on a handle from OpenCapped(DbMode::V17) that passes the read-only v17
+    // validation (everything Open(Exp16) checks except the version, which must be exactly 17, plus the mmo_party17
+    // marker and the canonical party17 contract). Open(Exp16) itself still requires exactly 16 (unchanged).
+    static std::unique_ptr<WorldStore> OpenParty17(persist::Database& db, std::string& error);
+    bool Party17() const { return party17_; }
+    // FIXTURES ONLY: observes CommitKillParty16's participant lock order ('c' characters row, 'l' character_leases row).
+    void SetLockTraceForTests(std::function<void(char, int64_t)> f) { lockTrace_ = std::move(f); }
 
     // Distributed enforcement (default OFF = standalone fixture). When ON, Acquire/Renew first require, inside the
     // same transaction, that the caller's boot is the ACTIVE registration of an enabled Map node in registry_nodes /
@@ -97,6 +104,13 @@ public:
     // is InvalidInput), written with the HP into cx/cy under the same rules; LoadRegion reports it as
     // checkpointX/Y (hasCheckpointPos) only together with a valid checkpointHp of the same life.
     WResult<uint32_t> CheckpointMonsterHp(const Fence& f, const std::vector<MonsterHp>& batch) override;
+    // Schema17 party kill (IWorldStore.h KillPartyRequest). Unsupported unless opened by OpenParty17, and for Durable.
+    // One BEGIN IMMEDIATE transaction: replay lookup by the ORIGINAL RequestId (Replayed / Conflict, never re-keyed) ->
+    // region fence -> entity -> every participant's characters row (ascending CharId) -> every participant's lease
+    // (same order) -> per-participant data_version / level / lease checks (any refusal: FenceFailed, all rolled back)
+    // -> receipts + one UPDATE per character -> drops / event / request -> region fence and every participant lease
+    // re-checked with a fresh DB clock -> COMMIT.
+    WResult<KillPartyOutcome> CommitKillParty16(const Fence& f, uint64_t expectedSeq, const KillPartyRequest& p) override;
     WResult<RegionSnapshot> LoadRegion(const RegionKey& r) override;
     WResult<std::vector<Event>> ReadEvents(const RegionKey& r, uint64_t afterSeq, uint32_t max) override;
     WResult<RegionHead> ReadRegionHead(const RegionKey& r) override;
@@ -109,6 +123,8 @@ private:
     const std::optional<ExperienceProgressionRules::Curve> curve16_;  // set iff Exp16
     bool requireRegistration_ = false;
     bool allowUnfencedActors_ = false;
+    bool party17_ = false;
+    std::function<void(char, int64_t)> lockTrace_;
     std::function<int64_t()> lootClock_;
     int64_t LootNow(int64_t dbNowMs) const { return lootClock_ ? lootClock_() : dbNowMs; }
 };

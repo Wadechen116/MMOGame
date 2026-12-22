@@ -197,6 +197,52 @@ struct KillOutcome {
     std::optional<KillAfter> after;
     bool mustReload = false;
 };
+// Schema17 (party EXP/gold award, build-reports/party-share-design/DESIGN-v2.md). One kill, one transaction, every
+// eligible recipient of the death-time roster + the killer. EXP per recipient: Shared/LevelDifferenceExpRules.h
+// ComposeApproved(base, eligibleN, monsterLevel, recipient's own level) (one floor, min 1 for base > 0). Gold:
+// base/n each, the first base%n recipients by CharId +1; nobody eligible -> the killer gets the gold (user decision
+// 2026-12-22). Store-side capping (gold UINT32_MAX, EXP curve 16 / INT64_MAX) is recorded per line, never moved.
+enum class PartyAwardMode : uint8_t { LocalRoster = 1, Durable = 2 };  // Durable: not wired -> Unsupported
+struct PartyAwardLine {
+    int64_t characterId = 0;     // permanent CharacterId; lines strictly ascending by it
+    int64_t level = 0;           // recipient's OWN level frozen at death (must equal the locked characters row)
+    int64_t expIntended = 0;     // == ComposeApproved(...) (the store recomputes and refuses a mismatch)
+    int64_t goldIntended = 0;    // == the equal split share (recomputed likewise)
+    ActorFence fence;            // this recipient's character lease + expected data_version (killer: == base.actor)
+};
+struct KillPartyRequest {
+    KillRequest base;            // base.expReward / goldReward = the MONSTER's values; base.actor = the killer's fence
+    uint8_t mode = uint8_t(PartyAwardMode::LocalRoster);
+    int64_t partyId = 0;                   // Durable only (must be 0 for LocalRoster)
+    uint64_t expectedPartyGeneration = 0;  // Durable only (must be 0 for LocalRoster)
+    int64_t monsterLevel = 0;              // 1..65535, frozen at death
+    uint8_t eligibleN = 0;                 // frozen N == awards.size() (0 = explicit empty eligible set)
+    std::vector<PartyAwardLine> awards;    // 0..7 lines
+};
+enum class PartyKillStatus : uint8_t {
+    Committed,    // lines = the applied values of this commit (apply them, then reload is not needed)
+    Replayed,     // same RequestId + same fingerprint already committed: mustReload; `historical` is diagnostics only
+    Conflict,     // same RequestId, different content (or a different request kind): nothing written; NEVER re-key
+    FenceFailed,  // one participant's lease / version / row refused: the whole transaction rolled back
+    Unsupported,  // Durable mode, or a store/schema without schema 17: nothing written (fail closed)
+};
+enum class PartyAwardRole : uint8_t { Recipient = 1, KillerOnly = 2, KillerFallbackGold = 3 };
+struct PartyAwardApplied {
+    int64_t characterId = 0;
+    uint8_t role = 0;  // PartyAwardRole
+    int64_t expIntended = 0, expApplied = 0, goldIntended = 0, goldApplied = 0;
+    KillAfter after;
+};
+struct KillPartyOutcome {
+    PartyKillStatus status = PartyKillStatus::Unsupported;
+    uint64_t seq = 0;
+    std::vector<PartyAwardApplied> lines;       // Committed only, ascending CharId (killer included)
+    std::vector<PartyAwardApplied> historical;  // Replayed only: stored receipts; NEVER to be applied
+    bool mustReload = false;                    // Replayed: reload every participant
+    int64_t failedCharacterId = 0;              // FenceFailed: the refused participant
+    WErr failure = WErr::Ok;                    // FenceFailed: ActorNotOwner / ActorLeaseExpired / ActorVersionMismatch / NotFound
+};
+
 struct PickupRequest {
     RequestId request;
     uint64_t entityId = 0, generation = 0;
@@ -249,6 +295,12 @@ public:
                                                 const std::vector<ItemKey>& items) = 0;
     // Durable monster HP + position checkpoint (schema v8/v11; see WorldStore.h). Returns the number of rows updated.
     virtual WResult<uint32_t> CheckpointMonsterHp(const Fence& f, const std::vector<MonsterHp>& batch) = 0;
+    // Schema17 party award (see KillPartyRequest). Default: Unsupported (fail closed) for every store that was not
+    // opened on a validated schema 17 (WorldStore::OpenParty17 / PgWorldStore::OpenParty17).
+    virtual WResult<KillPartyOutcome> CommitKillParty16(const Fence&, uint64_t, const KillPartyRequest&)
+    {
+        return KillPartyOutcome{};
+    }
 };
 
 } // namespace mmo::store

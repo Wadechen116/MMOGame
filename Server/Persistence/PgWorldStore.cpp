@@ -665,7 +665,16 @@ std::unique_ptr<PgWorldStore> PgWorldStore::Open(const std::string& conninfo, st
 
 // The read-only v16 contract checks, inside the caller's open transaction (unqualified names: the caller guarantees
 // search_path resolves to the target schema). Never writes, never ends the transaction.
-bool ValidatePgExp16SchemaInTx(pg::Conn& c, std::string& error)
+namespace {
+bool ValidateExp16ContractInTx(pg::Conn& c, int expectedVersion, std::string& error);
+}
+// Public v16 check: unchanged contract (exactly version 16).
+bool ValidatePgExp16SchemaInTx(pg::Conn& c, std::string& error) { return ValidateExp16ContractInTx(c, kPgExp16SchemaVersion, error); }
+
+namespace {
+// The v16 contract at `expectedVersion` (16 for Exp16; 17 for the additive party17 schema, whose v16 objects are
+// untouched). Only the version predicate differs.
+bool ValidateExp16ContractInTx(pg::Conn& c, int expectedVersion, std::string& error)
 {
     if (!c.Healthy() || c.Idle()) { error = "Exp16 validation requires an active transaction"; return false; }
     auto fail = [&](const std::string& why) {
@@ -678,8 +687,8 @@ bool ValidatePgExp16SchemaInTx(pg::Conn& c, std::string& error)
     if (reg.Text(0, 0) != "t") return fail("no schema (fresh database): Exp16 requires an upgraded schema 16");
     auto v = c.Exec("SELECT version FROM mmo_schema_version");
     if (!v.Ok()) return fail("version read failed");
-    if (v.Rows() != 1 || v.IsNull(0, 0) || v.I(0, 0) != kPgExp16SchemaVersion)
-        return fail("schema version is not exactly 16 (" + (v.Rows() == 1 && !v.IsNull(0, 0) ? std::to_string(v.I(0, 0)) : std::string("?")) + ")");
+    if (v.Rows() != 1 || v.IsNull(0, 0) || v.I(0, 0) != expectedVersion)
+        return fail("schema version is not exactly " + std::to_string(expectedVersion) + " (" + (v.Rows() == 1 && !v.IsNull(0, 0) ? std::to_string(v.I(0, 0)) : std::string("?")) + ")");
     if (reg.Text(0, 1) != "t" || reg.Text(0, 2) != "t") return fail("profile / audit table missing");
     auto p = c.Exec("SELECT id, curve_version, old_curve, old_max_level, old_curve_fnv64, new_curve, new_max_level, new_curve_fnv64,"
                     " from_schema, migrated_rows, backup_evidence, migrated_db_ms FROM mmo_exp_profile");
@@ -712,6 +721,114 @@ bool ValidatePgExp16SchemaInTx(pg::Conn& c, std::string& error)
     if (!ck.Ok() || ck.Rows() != 1) return fail("column probe failed");
     if (ck.I(0, 0) != 1) return fail("characters.exp_curve_version must default to 16");
     return true;
+}
+}  // namespace
+
+// ---------------------------------------------------------------- schema17 (party award)
+namespace {
+// Additive: three new tables + one trigger function + immutability triggers; nothing existing changes.
+const char kPgParty17Ddl[] =
+    "CREATE FUNCTION @S.mmo_party17_immutable() RETURNS trigger LANGUAGE plpgsql AS $f$"
+    " BEGIN RAISE EXCEPTION 'party17: % is immutable', TG_TABLE_NAME USING ERRCODE = 'restrict_violation'; END $f$;"
+    "CREATE TABLE @S.mmo_party17 (k SMALLINT PRIMARY KEY CHECK (k = 1),"
+    "  schema_version INTEGER NOT NULL CHECK (schema_version = 17),"
+    "  backup_evidence TEXT NOT NULL CHECK (backup_evidence = 'pg-operator-confirmed'),"
+    "  migrated_by TEXT NOT NULL CHECK (length(migrated_by) BETWEEN 1 AND 200),"
+    "  migrated_db_ms BIGINT NOT NULL CHECK (migrated_db_ms > 0));"
+    "CREATE TABLE @S.world_kill_party (world_id BIGINT NOT NULL, entity_id BIGINT NOT NULL, generation BIGINT NOT NULL,"
+    "  award_mode SMALLINT NOT NULL CHECK (award_mode = 1),"
+    "  party_id BIGINT NOT NULL CHECK (party_id = 0),"
+    "  party_generation BIGINT NOT NULL CHECK (party_generation = 0),"
+    "  eligible_n SMALLINT NOT NULL CHECK (eligible_n BETWEEN 0 AND 7),"
+    "  monster_level INTEGER NOT NULL CHECK (monster_level BETWEEN 1 AND 65535),"
+    "  base_exp BIGINT NOT NULL CHECK (base_exp >= 0),"
+    "  base_gold BIGINT NOT NULL CHECK (base_gold BETWEEN 0 AND 4294967295),"
+    "  participants SMALLINT NOT NULL CHECK (participants BETWEEN 1 AND 8),"
+    "  PRIMARY KEY (world_id, entity_id, generation));"
+    "CREATE TABLE @S.world_kill_awards (world_id BIGINT NOT NULL, entity_id BIGINT NOT NULL, generation BIGINT NOT NULL,"
+    "  character_id BIGINT NOT NULL CHECK (character_id > 0),"
+    "  role SMALLINT NOT NULL CHECK (role IN (1, 2, 3)),"
+    "  exp_intended BIGINT NOT NULL CHECK (exp_intended >= 0),"
+    "  exp_applied BIGINT NOT NULL CHECK (exp_applied >= 0 AND exp_applied <= exp_intended),"
+    "  gold_intended BIGINT NOT NULL CHECK (gold_intended BETWEEN 0 AND 4294967295),"
+    "  gold_applied BIGINT NOT NULL CHECK (gold_applied >= 0 AND gold_applied <= gold_intended),"
+    "  level_after INTEGER NOT NULL CHECK (level_after BETWEEN 1 AND 1000),"
+    "  exp_after BIGINT NOT NULL CHECK (exp_after >= 0),"
+    "  gold_after BIGINT NOT NULL CHECK (gold_after BETWEEN 0 AND 4294967295),"
+    "  data_version_after BIGINT NOT NULL CHECK (data_version_after > 0),"
+    "  CONSTRAINT world_kill_awards_role_exp CHECK (role = 1 OR exp_intended = 0),"
+    "  CONSTRAINT world_kill_awards_role_gold CHECK (role <> 2 OR gold_intended = 0),"
+    "  PRIMARY KEY (world_id, entity_id, generation, character_id));"
+    "CREATE TRIGGER trg_mmo_party17_immutable BEFORE UPDATE OR DELETE ON @S.mmo_party17"
+    "  FOR EACH ROW EXECUTE FUNCTION @S.mmo_party17_immutable();"
+    "CREATE TRIGGER trg_world_kill_party_immutable BEFORE UPDATE OR DELETE ON @S.world_kill_party"
+    "  FOR EACH ROW EXECUTE FUNCTION @S.mmo_party17_immutable();"
+    "CREATE TRIGGER trg_world_kill_awards_immutable BEFORE UPDATE OR DELETE ON @S.world_kill_awards"
+    "  FOR EACH ROW EXECUTE FUNCTION @S.mmo_party17_immutable();";
+constexpr int kPgParty17Checks = 5 + 8 + 12;  // validated CHECK constraints on the three tables
+}  // namespace
+
+bool ValidatePgParty17SchemaInTx(pg::Conn& c, std::string& error)
+{
+    if (!ValidateExp16ContractInTx(c, kPgParty17SchemaVersion, error)) return false;
+    auto fail = [&](const std::string& why) {
+        error = "Party17 refused: " + why;
+        return false;
+    };
+    auto reg = c.Exec("SELECT to_regclass('mmo_party17') IS NOT NULL AND to_regclass('world_kill_party') IS NOT NULL"
+                      " AND to_regclass('world_kill_awards') IS NOT NULL");
+    if (!reg.Ok() || reg.Rows() != 1) return fail("catalog probe failed");
+    if (reg.Text(0, 0) != "t") return fail("party17 tables missing");
+    auto m = c.Exec("SELECT k, schema_version, backup_evidence FROM mmo_party17");
+    if (!m.Ok()) return fail("marker read failed");
+    if (m.Rows() != 1 || m.I(0, 0) != 1 || m.I(0, 1) != kPgParty17SchemaVersion || m.Text(0, 2) != "pg-operator-confirmed")
+        return fail("mmo_party17 must hold exactly the approved marker row");
+    auto k = c.Exec("SELECT count(*) FROM pg_constraint WHERE contype = 'c' AND convalidated AND conrelid IN"
+                    " (to_regclass('mmo_party17'), to_regclass('world_kill_party'), to_regclass('world_kill_awards'))");
+    if (!k.Ok() || k.Rows() != 1) return fail("constraint probe failed");
+    if (k.I(0, 0) != kPgParty17Checks) return fail("party17 CHECK constraints differ (" + std::to_string(k.I(0, 0)) + ")");
+    auto t = c.Exec("SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal AND tgenabled = 'O' AND tgrelid IN"
+                    " (to_regclass('mmo_party17'), to_regclass('world_kill_party'), to_regclass('world_kill_awards'))");
+    if (!t.Ok() || t.Rows() != 1) return fail("trigger probe failed");
+    if (t.I(0, 0) != 3) return fail("party17 immutability triggers missing or disabled");
+    return true;
+}
+
+bool ValidatePgParty17Schema(pg::Conn& c, std::string& error)
+{
+    if (!c.Healthy() || !c.Idle()) { error = "Party17 validation requires an idle connection"; return false; }
+    if (!c.Run("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")) { error = "Party17 validation: BEGIN failed"; return false; }
+    auto rollback = [&] { if (c.Healthy() && !c.Idle()) c.Run("ROLLBACK"); return false; };
+    if (!ValidatePgParty17SchemaInTx(c, error)) return rollback();
+    auto e = c.Exec("COMMIT");
+    if (!e.Ok() || !c.Idle()) { error = "Party17 refused: validation COMMIT failed"; return rollback(); }
+    return true;
+}
+
+namespace detail17 {
+bool RunPgParty17DdlInTx(pg::Conn& c, const std::string& schema, std::string& error)
+{
+    if (c.Idle() || !c.Healthy() || c.InFailedTx()) { error = "party17 DDL requires the caller's open transaction"; return false; }
+    if (schema.empty() || schema.size() > 63 || (schema[0] >= '0' && schema[0] <= '9')) { error = "party17 DDL: invalid schema"; return false; }
+    for (char ch : schema)
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')) { error = "party17 DDL: invalid schema"; return false; }
+    std::string q = kPgParty17Ddl;
+    for (std::size_t at = q.find("@S."); at != std::string::npos; at = q.find("@S.", at + schema.size() + 1))
+        q.replace(at, 2, schema);
+    if (!c.Run(q)) { error = c.LastError(); return false; }
+    return true;
+}
+}  // namespace detail17
+
+std::unique_ptr<PgWorldStore> PgWorldStore::OpenParty17(const std::string& conninfo, std::string& error)
+{
+    auto c = pg::Conn::Open(conninfo, error);
+    if (!c) return nullptr;
+    if (!ValidatePgParty17Schema(*c, error)) return nullptr;  // read-only; never any schema work
+    c->ChainOnConnect([](pg::Conn& reopened, std::string& why) { return ValidatePgParty17Schema(reopened, why); });
+    std::unique_ptr<PgWorldStore> s(new PgWorldStore(std::move(c), ExperienceProfile::Exp16));
+    s->party17_ = true;
+    return s;
 }
 
 bool ValidatePgExp16Schema(pg::Conn& c, std::string& error)
@@ -1101,6 +1218,216 @@ WResult<KillOutcome> PgWorldStore::CommitKill16(const Fence& f, uint64_t expecte
     KillOutcome out{false, seq, a.dataVersionAfter};
     out.after = KillAfter{a.levelAfter, a.expAfter, a.expApplied, a.expCapped, a.goldAfter, a.dataVersionAfter};
     out.mustReload = false;
+    return out;
+}
+
+// ---------------------------------------------------------------- schema17 party kill (PG)
+namespace {
+KillPartyOutcome PgPartyStatus(PartyKillStatus st)
+{
+    KillPartyOutcome o;
+    o.status = st;
+    return o;
+}
+KillPartyOutcome PgPartyFenceFailed(int64_t id, WErr why)
+{
+    KillPartyOutcome o;
+    o.status = PartyKillStatus::FenceFailed;
+    o.failedCharacterId = id;
+    o.failure = why;
+    return o;
+}
+std::string IdArray(const std::vector<PartyParticipant>& parts)
+{
+    std::string a = "{";
+    for (size_t i = 0; i < parts.size(); ++i) a += (i ? "," : "") + std::to_string(parts[i].characterId);
+    return a + "}";
+}
+}  // namespace
+
+WResult<KillPartyOutcome> PgWorldStore::CommitKillParty16(const Fence& f, uint64_t expectedSeq, const KillPartyRequest& p)
+{
+    namespace KR = Exp16KillReceipt;
+    if (p.mode == uint8_t(PartyAwardMode::Durable)) return PgPartyStatus(PartyKillStatus::Unsupported);  // fail closed
+    if (!party17_ || !curve16_) return PgPartyStatus(PartyKillStatus::Unsupported);
+    std::string fpb;
+    std::vector<PartyParticipant> parts;
+    if (WErr e = KillPartyFp(f, p, allowUnfencedActors_, fpb, parts); e != WErr::Ok) return e;
+    const KillRequest& k = p.base;
+    pg::Conn& c = *conn_;
+    pg::Tx t(c);
+    if (!t.begun()) return c.OwnershipLost() ? WErr::OwnershipLost : WErr::Io;
+    RegionRow row;
+    if (WErr e = LockRegion(c, f.region, row); e != WErr::Ok) return e;
+
+    // 1. Replay by the ORIGINAL RequestId (own kind). Conflict is final: never re-keyed.
+    uint64_t prevSeq = 0;
+    int unusedSlot = 0;
+    WErr r = LookupRequest(c, k.request, kReqKillParty, k.entityId, fpb, prevSeq, unusedSlot);
+    if (r == WErr::Conflict) return PgPartyStatus(PartyKillStatus::Conflict);
+    if (r == WErr::Ok) {
+        KillPartyOutcome out = PgPartyStatus(PartyKillStatus::Replayed);
+        out.seq = prevSeq;
+        out.mustReload = true;
+        auto rc = c.Exec("SELECT character_id, role, exp_intended, exp_applied, gold_intended, gold_applied, level_after, exp_after,"
+                         " gold_after, data_version_after FROM world_kill_awards WHERE world_id=$1 AND entity_id=$2 AND generation=$3"
+                         " ORDER BY character_id",
+                         {Param::I(S(f.region.world)), Param::I(S(k.entityId)), Param::I(S(k.generation))});
+        if (!rc.Ok()) return WErr::Io;
+        for (int i = 0; i < rc.Rows(); ++i) {
+            PartyAwardApplied a;
+            a.characterId = rc.I(i, 0); a.role = uint8_t(rc.I(i, 1)); a.expIntended = rc.I(i, 2); a.expApplied = rc.I(i, 3);
+            a.goldIntended = rc.I(i, 4); a.goldApplied = rc.I(i, 5);
+            a.after = KillAfter{rc.I(i, 6), rc.I(i, 7), rc.I(i, 3), rc.I(i, 3) != rc.I(i, 2) ? 1 : 0, rc.I(i, 8), rc.I(i, 9)};
+            out.historical.push_back(a);
+        }
+        return out;  // the transaction rolls back; the caller reloads every participant
+    }
+    if (r != WErr::NotFound) return r;
+
+    // 2. Region fence + entity.
+    if (WErr e = CheckFence(c, f, expectedSeq, row); e != WErr::Ok) return e;
+    const bool owned = !k.lootEligible.empty();
+    const int64_t created = owned ? LootNow(row.now) : 0;
+    if (owned && !detail::LootWindowsFit(created, k.lootPublicMs)) return WErr::Io;
+    auto ent = c.Exec("SELECT generation, alive, version, map_id, region_id, kind FROM world_entities"
+                      " WHERE world_id=$1 AND entity_id=$2 FOR UPDATE",
+                      {Param::I(S(f.region.world)), Param::I(S(k.entityId))});
+    if (!ent.Ok()) return WErr::Io;
+    if (ent.Rows() == 0) return WErr::NotFound;
+    if (ent.I(0, 5) != 2) return WErr::InvalidInput;
+    if (U(ent.I(0, 3)) != f.region.map || U(ent.I(0, 4)) != f.region.region) return WErr::NotOwner;
+    if (U(ent.I(0, 0)) != k.generation || ent.Text(0, 1) == "f") return WErr::Conflict;
+    const uint64_t version = U(ent.I(0, 2)) + 1;
+
+    // 3. All characters rows in ONE ordered locking statement, then all leases in ONE ordered locking statement
+    //    (grouped; ascending CharId; never interleaved), then a fresh DB clock after every lock wait.
+    const std::string ids = IdArray(parts);
+    auto ch = c.Exec("SELECT id, level, exp, gold, data_version FROM characters WHERE id = ANY($1::bigint[]) ORDER BY id FOR UPDATE",
+                     {Param::T(ids)});
+    if (!ch.Ok()) return WErr::Io;
+    if (lockTrace_) for (const auto& pp : parts) lockTrace_('c', pp.characterId);
+    std::vector<KR::PreKill> pre(parts.size());
+    {
+        int row2 = 0;
+        for (size_t i = 0; i < parts.size(); ++i) {
+            if (row2 >= ch.Rows() || ch.I(row2, 0) != parts[i].characterId) return PgPartyFenceFailed(parts[i].characterId, WErr::NotFound);
+            pre[i] = KR::PreKill{ch.I(row2, 1), ch.I(row2, 2), ch.I(row2, 3), ch.I(row2, 4)};
+            ++row2;
+        }
+    }
+    auto ls = c.Exec("SELECT character_id, owner_node, owner_boot, epoch, expires_db_ms FROM character_leases"
+                     " WHERE character_id = ANY($1::bigint[]) ORDER BY character_id FOR UPDATE",
+                     {Param::T(ids)});
+    if (!ls.Ok()) return WErr::Io;
+    if (lockTrace_) for (const auto& pp : parts) lockTrace_('l', pp.characterId);
+    auto now = c.Exec(std::string("SELECT ") + kNow);
+    if (!now.Ok() || now.Rows() != 1) return WErr::Io;
+    const int64_t nowMs = now.I(0, 0);
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const ActorFence& af = parts[i].fence;
+        if (!af.Empty()) {
+            persist::lease::Row lr;
+            for (int j = 0; j < ls.Rows(); ++j)
+                if (ls.I(j, 0) == parts[i].characterId) {
+                    lr.exists = true;
+                    lr.node = U(ls.I(j, 1)); lr.boot = U(ls.I(j, 2)); lr.epoch = U(ls.I(j, 3)); lr.expiresDbMs = ls.I(j, 4);
+                }
+            if (WErr e = CheckActorLease(af, lr, nowMs); e != WErr::Ok) return PgPartyFenceFailed(parts[i].characterId, e);
+            if (pre[i].dataVersion != af.expectedDataVersion) return PgPartyFenceFailed(parts[i].characterId, WErr::ActorVersionMismatch);
+        }
+        if (parts[i].role == uint8_t(PartyAwardRole::Recipient) && pre[i].level != parts[i].level)
+            return PgPartyFenceFailed(parts[i].characterId, WErr::ActorVersionMismatch);
+    }
+
+    // 4. After-values (curve 16, gold capped at UINT32_MAX) before any write.
+    KillPartyOutcome out = PgPartyStatus(PartyKillStatus::Committed);
+    size_t killerIdx = parts.size();
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const KR::Result rec = KR::Compute(*curve16_, pre[i], parts[i].expIntended, parts[i].goldIntended);
+        if (!rec) return PgPartyFenceFailed(parts[i].characterId, WErr::Conflict);
+        if (!KR::SatisfiesCheck(KR::ToStoredRow(rec.after))) return WErr::Io;
+        PartyAwardApplied a;
+        a.characterId = parts[i].characterId;
+        a.role = parts[i].role;
+        a.expIntended = parts[i].expIntended;
+        a.expApplied = rec.after.expApplied;
+        a.goldIntended = parts[i].goldIntended;
+        a.goldApplied = rec.after.goldAfter - pre[i].gold;
+        a.after = KillAfter{rec.after.levelAfter, rec.after.expAfter, rec.after.expApplied, rec.after.expCapped,
+                            rec.after.goldAfter, rec.after.dataVersionAfter};
+        if (parts[i].characterId == k.killerCharacterId) killerIdx = i;
+        out.lines.push_back(a);
+    }
+    if (killerIdx == parts.size()) return WErr::Io;
+    const KillAfter& ka = out.lines[killerIdx].after;
+    const uint64_t seq = expectedSeq + 1;
+
+    // 5. Writes.
+    auto kill = c.Exec("INSERT INTO world_kills(world_id, entity_id, generation, killer_character_id, request_hi, request_lo, seq,"
+                       " legacy_v15, level_after, exp_after, exp_applied, exp_capped, gold_after, data_version_after)"
+                       " VALUES($1,$2,$3,$4,$5,$6,$7,0,$8,$9,$10,$11,$12,$13)",
+                       {Param::I(S(f.region.world)), Param::I(S(k.entityId)), Param::I(S(k.generation)),
+                        Param::I(k.killerCharacterId), Param::I(S(k.request.hi)), Param::I(S(k.request.lo)), Param::I(S(seq)),
+                        Param::I(ka.levelAfter), Param::I(ka.expAfter), Param::I(ka.expApplied), Param::I(ka.expCapped),
+                        Param::I(ka.goldAfter), Param::I(ka.dataVersionAfter)});
+    if (!kill.Ok()) return Fail(kill);
+    auto hdr = c.Exec("INSERT INTO world_kill_party(world_id, entity_id, generation, award_mode, party_id, party_generation, eligible_n,"
+                      " monster_level, base_exp, base_gold, participants) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+                      {Param::I(S(f.region.world)), Param::I(S(k.entityId)), Param::I(S(k.generation)), Param::I(p.mode),
+                       Param::I(p.partyId), Param::I(S(p.expectedPartyGeneration)), Param::I(p.eligibleN), Param::I(p.monsterLevel),
+                       Param::I(k.expReward), Param::I(k.goldReward), Param::I(int64_t(parts.size()))});
+    if (!hdr.Ok()) return Fail(hdr);
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const PartyAwardApplied& a = out.lines[i];
+        auto aw = c.Exec("INSERT INTO world_kill_awards(world_id, entity_id, generation, character_id, role, exp_intended, exp_applied,"
+                         " gold_intended, gold_applied, level_after, exp_after, gold_after, data_version_after)"
+                         " VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+                         {Param::I(S(f.region.world)), Param::I(S(k.entityId)), Param::I(S(k.generation)), Param::I(a.characterId),
+                          Param::I(a.role), Param::I(a.expIntended), Param::I(a.expApplied), Param::I(a.goldIntended),
+                          Param::I(a.goldApplied), Param::I(a.after.levelAfter), Param::I(a.after.expAfter),
+                          Param::I(a.after.goldAfter), Param::I(a.after.dataVersionAfter)});
+        if (!aw.Ok()) return Fail(aw);
+        auto up = c.Exec("UPDATE characters SET level=$2, exp=$3, gold=$4, data_version = data_version + 1"
+                         " WHERE id=$1 AND data_version=$5 RETURNING level, exp, gold, data_version",
+                         {Param::I(a.characterId), Param::I(a.after.levelAfter), Param::I(a.after.expAfter),
+                          Param::I(a.after.goldAfter), Param::I(pre[i].dataVersion)});
+        if (!up.Ok()) return Fail(up);
+        if (up.Rows() != 1) return PgPartyFenceFailed(a.characterId, WErr::ActorVersionMismatch);
+        if (up.I(0, 0) != a.after.levelAfter || up.I(0, 1) != a.after.expAfter || up.I(0, 2) != a.after.goldAfter ||
+            up.I(0, 3) != a.after.dataVersionAfter)
+            return WErr::Io;
+    }
+    if (!c.Exec("UPDATE world_entities SET alive=false, version=$3, state=$4 WHERE world_id=$1 AND entity_id=$2",
+                {Param::I(S(f.region.world)), Param::I(S(k.entityId)), Param::I(S(version)), Param::B(k.finalState)}).Ok())
+        return WErr::Io;
+    for (const auto& d : k.drops) {
+        bool used = false;
+        if (WErr e = IdInUse(c, f.region.world, d.entityId, used); e != WErr::Ok) return e;
+        if (used) return WErr::Conflict;
+        auto ins = c.Exec("INSERT INTO world_ground_items(world_id, entity_id, generation, map_id, region_id, item_id, count, x, y,"
+                          " loot_owner, loot_created_db_ms, loot_owner_until_db_ms, loot_public_at_db_ms)"
+                          " VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+                          {Param::I(S(f.region.world)), Param::I(S(d.entityId)), Param::I(S(d.generation)),
+                           Param::I(S(f.region.map)), Param::I(S(f.region.region)), Param::I(d.itemId), Param::I(d.count),
+                           D(double(d.x)), D(double(d.y)), Param::I(owned ? k.killerCharacterId : 0), Param::I(created),
+                           Param::I(owned ? created + k.lootOwnerMs : 0), Param::I(owned ? created + k.lootPublicMs : 0)});
+        if (!ins.Ok()) return Fail(ins);
+        for (const int64_t cid : k.lootEligible) {
+            auto el = c.Exec("INSERT INTO world_ground_item_loot(world_id, entity_id, generation, character_id) VALUES($1,$2,$3,$4)",
+                             {Param::I(S(f.region.world)), Param::I(S(d.entityId)), Param::I(S(d.generation)), Param::I(cid)});
+            if (!el.Ok()) return Fail(el);
+        }
+    }
+    if (!InsertEvent(c, f.region, seq, f.epoch, kEventKill, k.eventPayload)) return WErr::Io;
+    if (!RecordRequest(c, k.request, kReqKillParty, k.entityId, fpb, seq, -1)) return WErr::Io;
+
+    // 6. Fresh DB clock before COMMIT: region (AdvanceSeq) and every participant's lease (CheckActorIn reads a new clock).
+    if (WErr e = AdvanceSeq(c, f, expectedSeq, seq); e != WErr::Ok) return e;
+    for (const auto& pp : parts)
+        if (WErr e = CheckActorIn(c, pp.fence); e != WErr::Ok) return PgPartyFenceFailed(pp.characterId, e);
+    if (!t.Commit()) return WErr::Io;
+    out.seq = seq;
     return out;
 }
 
