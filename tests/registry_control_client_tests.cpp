@@ -3,6 +3,8 @@
 #include "RegistryDaemonTlsFixture.h"
 
 #include <atomic>
+#include <chrono>
+#include <string>
 #include <cstdio>
 #include <future>
 #include <mutex>
@@ -571,13 +573,62 @@ void WholeRpcDeadlineAndInvalidConfiguration(Fixtures& fixtures)
     }
     daemon->Stop(); ++checks;
 }
+// hb-io-bound: RegistrationHeartbeat::Stop() is bounded only because every
+// RegistryControlClient I/O carries the whole-RPC deadline. A registry that
+// accepts the Heartbeat and never replies must not hold Stop() past
+// rpcTimeoutMs (+ margin). Mutant: Exchange without its deadline -> fails.
+void StopIsBoundedWhileHeartbeatIsStalled(Fixtures& fixtures)
+{
+    constexpr uint32_t kRpcTimeoutMs = 300;
+    constexpr int64_t kMarginMs = 700; // scheduling/TLS teardown slack on a loaded Windows host
+    auto tls = fixtures.Tls(1); tls.expectedPeerNode = 2;
+    NodeListener listener(tls); CHECK(listener.Listen()); const auto port = listener.BoundPort();
+    std::promise<void> heartbeatSeen, release;
+    auto seen = heartbeatSeen.get_future();
+    auto released = release.get_future().share();
+    auto server = std::async(std::launch::async,[&] {
+        auto channel = listener.Accept(); CHECK(channel); Handshake(*channel);
+        static_cast<void>(Read(*channel,ControlType::Heartbeat));
+        heartbeatSeen.set_value();
+        // Never reply: hold the connection open until the test has measured Stop().
+        released.wait_for(std::chrono::seconds(70));
+        channel->Close();
+    });
+    auto config = Config(fixtures,port,801); config.rpcTimeoutMs = kRpcTimeoutMs;
+    auto client = std::make_shared<RegistryControlClient>(config);
+    const auto registered = client->Register(2,200,{"127.0.0.1",9002},100);
+    CHECK(registered.status == mmo::core::RegStatus::Ok && registered.freshnessReferenceMs);
+    mmo::core::RegistrationHeartbeat::Config heartbeatConfig;
+    heartbeatConfig.registrar = client;
+    heartbeatConfig.intervalMs = 20;
+    heartbeatConfig.failAfterMs = 120000; // health must not end the worker; only Stop() may
+    heartbeatConfig.initialReferenceMs = registered.freshnessReferenceMs;
+    auto worker = mmo::core::RegistrationHeartbeat::Start(heartbeatConfig); CHECK(worker);
+    CHECK(seen.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20)); // worker is now blocked inside ReceiveFrame
+    const auto began = Clock::now();
+    worker->Stop();
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - began).count();
+    std::printf("hb-stop-bound: Stop() returned in %lld ms (rpcTimeoutMs=%u, limit=%lld ms)\n",
+        static_cast<long long>(elapsedMs), kRpcTimeoutMs, static_cast<long long>(kRpcTimeoutMs + kMarginMs));
+    release.set_value(); server.get();
+    CHECK(elapsedMs < static_cast<int64_t>(kRpcTimeoutMs) + kMarginMs);
+    std::string reason; CHECK(!worker->ShouldFailStop(reason));
+    client->Close(); ++checks;
+}
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     try
     {
         Fixtures fixtures;
+        if (argc > 1 && std::string(argv[1]) == "--only-stop-bound")
+        {
+            StopIsBoundedWhileHeartbeatIsStalled(fixtures);
+            std::printf("registry_control_client_tests: stop-bound passed\n");
+            return 0;
+        }
         PersistentFlowAndCoreAdapter(fixtures);
         StickyRevocationAndEpochPin(fixtures);
         PendingHeartbeatIsImmutable(fixtures);
@@ -588,6 +639,7 @@ int main()
         RealDaemonIdleClosureUsesFastHeartbeatRetry(fixtures);
         CorrelationAndMalformedProviderReplies(fixtures);
         WholeRpcDeadlineAndInvalidConfiguration(fixtures);
+        StopIsBoundedWhileHeartbeatIsStalled(fixtures);
         std::printf("registry_control_client_tests: %u scenario groups passed (actual mTLS/daemon, mock authority; no DB/HA)\n",checks);
         return 0;
     }
