@@ -439,3 +439,88 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   endif()
   add_test(NAME exp16_kill_receipt_tests COMMAND exp16_kill_receipt_tests)
 endif()
+
+# Schema16 step F: offline operator CLI mmo_exp16_upgrade (Server/Tools). The logic lives in a library so the tests
+# drive it in-process (incl. the TEST-ONLY backup-copy hook and the MigrateV15ToV16 fault seam).
+# MMO_EXP16_CLI_MUTANT (tests only, default 0): builds a deliberately broken CLI; exp16_upgrade_cli_tests must fail.
+set(MMO_EXP16_CLI_MUTANT "0" CACHE STRING "Mutation control for exp16_upgrade_cli_tests (0 = production)")
+add_library(mmo_exp16_cli STATIC ${MMO_ROOT}/Server/Tools/Exp16UpgradeCli.cpp ${MMO_ROOT}/Server/Tools/Sha256Stream.cpp)
+if(WIN32)
+  target_link_libraries(mmo_exp16_cli PRIVATE bcrypt)
+else()
+  target_link_libraries(mmo_exp16_cli PRIVATE OpenSSL::Crypto)
+endif()
+target_include_directories(mmo_exp16_cli PUBLIC ${MMO_ROOT}/Server/Tools)
+target_link_libraries(mmo_exp16_cli PUBLIC mmo_persistence mmo_sqlite)
+target_compile_definitions(mmo_exp16_cli PRIVATE MMO_EXP16_CLI_MUTANT=${MMO_EXP16_CLI_MUTANT})
+if(NOT MMO_EXP16_CLI_MUTANT STREQUAL "0")
+  # Persistence-side mutants (11-13, 16, 17: VerifyExp16 / MigrateV15ToV16 v16 branch); production builds never set it.
+  set_source_files_properties(CappedOpen.cpp PROPERTIES COMPILE_DEFINITIONS MMO_EXP16_CLI_MUTANT=${MMO_EXP16_CLI_MUTANT})
+endif()
+if(MMO_HAVE_POSTGRES)
+  target_link_libraries(mmo_exp16_cli PUBLIC mmo_pg_capped)
+  target_compile_definitions(mmo_exp16_cli PRIVATE MMO_EXP16_CLI_HAVE_PG=1)
+endif()
+add_executable(mmo_exp16_upgrade ${MMO_ROOT}/Server/Tools/mmo_exp16_upgrade.cpp)
+target_link_libraries(mmo_exp16_upgrade PRIVATE mmo_exp16_cli)
+foreach(_t mmo_exp16_cli mmo_exp16_upgrade)
+  if(MSVC)
+    target_compile_options(${_t} PRIVATE /W4 /WX /utf-8)
+  else()
+    target_compile_options(${_t} PRIVATE -Wall -Wextra -Werror)
+  endif()
+endforeach()
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  # Real files + real deployment locks: run on Windows (or a local Linux FS), not /mnt/c 9p.
+  add_executable(exp16_upgrade_cli_tests ${MMO_ROOT}/tests/persistence/exp16_upgrade_cli_tests.cpp)
+  target_link_libraries(exp16_upgrade_cli_tests PRIVATE mmo_exp16_cli mmo_persistence mmo_sqlite)
+  if(MSVC)
+    target_compile_options(exp16_upgrade_cli_tests PRIVATE /W4 /WX /utf-8)
+  else()
+    target_compile_options(exp16_upgrade_cli_tests PRIVATE -Wall -Wextra -Werror)
+  endif()
+  add_test(NAME exp16_upgrade_cli_tests COMMAND exp16_upgrade_cli_tests ${CMAKE_CURRENT_BINARY_DIR})
+  set_tests_properties(exp16_upgrade_cli_tests PROPERTIES TIMEOUT 300)
+  # The real executable refuses without a target and confirmation (exit 2, nothing touched).
+  # The wrapper checks the exact exit code AND the text; the two controls (wrong code / wrong text) must FAIL.
+  set(_exp16_chk ${MMO_ROOT}/tests/persistence/exp16_cli_exit_check.cmake)
+  set(_exp16_args "--backend|sqlite|--db|nonexistent.db|--backup-out|x.bak")
+  set(_exp16_re "RESULT USAGE \\(exit 2\\): refused: confirm with --i-have-stopped-all-servers")
+  add_test(NAME mmo_exp16_upgrade_refuses_unconfirmed
+           COMMAND ${CMAKE_COMMAND} "-DEXE=$<TARGET_FILE:mmo_exp16_upgrade>" "-DARGS=${_exp16_args}" -DEXPECT_RC=2
+                   "-DEXPECT_RE=${_exp16_re}" -P ${_exp16_chk})
+  add_test(NAME mmo_exp16_upgrade_exit_check_control_wrong_code
+           COMMAND ${CMAKE_COMMAND} "-DEXE=$<TARGET_FILE:mmo_exp16_upgrade>" "-DARGS=${_exp16_args}" -DEXPECT_RC=3
+                   "-DEXPECT_RE=${_exp16_re}" -P ${_exp16_chk})
+  add_test(NAME mmo_exp16_upgrade_exit_check_control_wrong_text
+           COMMAND ${CMAKE_COMMAND} "-DEXE=$<TARGET_FILE:mmo_exp16_upgrade>" "-DARGS=${_exp16_args}" -DEXPECT_RC=2
+                   "-DEXPECT_RE=RESULT OK" -P ${_exp16_chk})
+  # Third control (Codex v2): a program that prints the exact refusal text but exits 0 must be rejected by the wrapper.
+  add_executable(exp16_cli_wrong_exit_control ${MMO_ROOT}/tests/persistence/exp16_cli_wrong_exit_control.cpp)
+  add_test(NAME mmo_exp16_upgrade_wrong_exit_control
+           COMMAND ${CMAKE_COMMAND} "-DEXE=$<TARGET_FILE:exp16_cli_wrong_exit_control>" "-DARGS=${_exp16_args}" -DEXPECT_RC=2
+                   "-DEXPECT_RE=${_exp16_re}" -P ${_exp16_chk})
+  set_tests_properties(mmo_exp16_upgrade_exit_check_control_wrong_code mmo_exp16_upgrade_exit_check_control_wrong_text
+                       mmo_exp16_upgrade_wrong_exit_control PROPERTIES WILL_FAIL TRUE)
+  if(MMO_HAVE_POSTGRES)
+    # PG end to end: skips with 77 (NOT TESTED) unless MMO_EXP16_CLI_PG_TARGET + MMO_EXP16_CLI_PG_BACKUP name a
+    # disposable v15 fixture (see the test header). Never run against a shared schema.
+    add_executable(exp16_upgrade_cli_pg_tests ${MMO_ROOT}/tests/persistence/exp16_upgrade_cli_pg_tests.cpp)
+    target_link_libraries(exp16_upgrade_cli_pg_tests PRIVATE mmo_exp16_cli)
+    if(MSVC)
+      target_compile_options(exp16_upgrade_cli_pg_tests PRIVATE /W4 /WX /utf-8)
+    else()
+      target_compile_options(exp16_upgrade_cli_pg_tests PRIVATE -Wall -Wextra -Werror)
+    endif()
+    add_test(NAME exp16_upgrade_cli_pg_tests COMMAND exp16_upgrade_cli_pg_tests)
+    set_tests_properties(exp16_upgrade_cli_pg_tests PROPERTIES SKIP_RETURN_CODE 77)
+    if(WIN32)
+      set_tests_properties(exp16_upgrade_cli_pg_tests PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_mmo_pq_root}/bin")
+    endif()
+  endif()
+  if(WIN32 AND MMO_HAVE_POSTGRES)
+    set_tests_properties(exp16_upgrade_cli_tests mmo_exp16_upgrade_refuses_unconfirmed
+                         mmo_exp16_upgrade_exit_check_control_wrong_code mmo_exp16_upgrade_exit_check_control_wrong_text
+                         mmo_exp16_upgrade_wrong_exit_control PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_mmo_pq_root}/bin")
+  endif()
+endif()

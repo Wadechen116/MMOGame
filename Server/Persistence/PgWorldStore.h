@@ -105,6 +105,8 @@ int PgLatestSchemaVersion();
 // mmo_exp_profile row, validated v16 constraints, immutability triggers, legacy_v15 without default). Uses the
 // connection's own search_path (the same resolution as every store statement). false + error on any mismatch.
 bool ValidatePgExp16Schema(pg::Conn& c, std::string& error);
+// Same checks inside the caller's open transaction (search_path bound to the target schema); never ends it.
+bool ValidatePgExp16SchemaInTx(pg::Conn& c, std::string& error);
 namespace detail16 {
 // Schema16 step C internals (callers: PgExp16Upgrade.cpp only): kPgMigrations[15] / kPgExp16Finalize, every relation
 // qualified with `schema`, inside the caller's open transaction.

@@ -297,6 +297,20 @@ bool UpgradePgSchemaExplicitOnConn(pg::Conn& c, persist::DeploymentSession& sess
     if (!v.Ok()) return io("version read");
     if (v.Rows() != 1 || v.IsNull(0, 0)) return refuse(PgExp16Refusal::WrongVersion, "mmo_schema_version must hold exactly one row");
     rep.fromVersion = int(v.I(0, 0));
+    if (rep.fromVersion == kPgExp16SchemaVersion) {
+        // Already 16? Only a genuine v16 counts: read-only contract check in THIS transaction (search_path is bound to
+        // S above), still under session S and the exclusive deployment lock. Nothing is written either way.
+        std::string why;
+        const bool genuine = ValidatePgExp16SchemaInTx(c, why);
+        if (!c.Healthy()) return io("v16 contract check");
+        if (!genuine) return refuse(PgExp16Refusal::WrongVersion, "schema version is 16 but NOT a genuine v16: " + why);
+        // End the read-only verification explicitly before releasing the serializer; no DDL/DML was sent.
+        if (!c.Run("ROLLBACK") || !c.Idle()) return io("already verification rollback");
+        if (!sguard.Release()) { rep.connectionPoisoned = true; return io("already verification serializer release"); }
+        if (!session.CheckHealthy(why)) return refuse(PgExp16Refusal::DeployLockNotHeld, "deployment session lost during verification");
+        rep.alreadyVerified = true;
+        return refuse(PgExp16Refusal::WrongVersion, "schema version is 16 (genuine v16 contract verified)");
+    }
     if (rep.fromVersion != kPgProductionSchemaVersion)
         return refuse(PgExp16Refusal::WrongVersion, "schema version is " + std::to_string(rep.fromVersion) + ", exactly 15 is required");
 

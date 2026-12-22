@@ -663,13 +663,13 @@ std::unique_ptr<PgWorldStore> PgWorldStore::Open(const std::string& conninfo, st
     return std::unique_ptr<PgWorldStore>(new PgWorldStore(std::move(c)));
 }
 
-bool ValidatePgExp16Schema(pg::Conn& c, std::string& error)
+// The read-only v16 contract checks, inside the caller's open transaction (unqualified names: the caller guarantees
+// search_path resolves to the target schema). Never writes, never ends the transaction.
+bool ValidatePgExp16SchemaInTx(pg::Conn& c, std::string& error)
 {
-    if (!c.Healthy() || !c.Idle()) { error = "Exp16 validation requires an idle connection"; return false; }
-    if (!c.Run("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")) { error = "Exp16 validation: BEGIN failed"; return false; }
+    if (!c.Healthy() || c.Idle()) { error = "Exp16 validation requires an active transaction"; return false; }
     auto fail = [&](const std::string& why) {
         error = "Exp16 profile refused: " + why;
-        if (c.Healthy() && !c.Idle()) c.Run("ROLLBACK");
         return false;
     };
     auto reg = c.Exec("SELECT to_regclass('mmo_schema_version') IS NOT NULL, to_regclass('mmo_exp_profile') IS NOT NULL,"
@@ -711,8 +711,17 @@ bool ValidatePgExp16Schema(pg::Conn& c, std::string& error)
                      " AND pg_get_expr(x.adbin, x.adrelid) = '16'");
     if (!ck.Ok() || ck.Rows() != 1) return fail("column probe failed");
     if (ck.I(0, 0) != 1) return fail("characters.exp_curve_version must default to 16");
+    return true;
+}
+
+bool ValidatePgExp16Schema(pg::Conn& c, std::string& error)
+{
+    if (!c.Healthy() || !c.Idle()) { error = "Exp16 validation requires an idle connection"; return false; }
+    if (!c.Run("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")) { error = "Exp16 validation: BEGIN failed"; return false; }
+    auto rollback = [&] { if (c.Healthy() && !c.Idle()) c.Run("ROLLBACK"); return false; };
+    if (!ValidatePgExp16SchemaInTx(c, error)) return rollback();
     auto e = c.Exec("COMMIT");
-    if (!e.Ok() || !c.Idle()) return fail("validation COMMIT failed");
+    if (!e.Ok() || !c.Idle()) { error = "Exp16 profile refused: validation COMMIT failed"; return rollback(); }
     return true;
 }
 

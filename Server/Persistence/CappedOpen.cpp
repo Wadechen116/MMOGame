@@ -64,6 +64,17 @@ public:
     explicit ImmediateTx(sqlite3* db) : db_(db), active_(sqlite3_get_autocommit(db) && Exec(db, "BEGIN IMMEDIATE")) {}
     ~ImmediateTx() { if (active_) Exec(db_, "ROLLBACK"); }
     bool begun() const { return active_; }
+    bool Rollback()
+    {
+#if MMO_EXP16_CLI_MUTANT == 13
+        const bool rolledBack = active_;  // mutant: claims the rollback without sending it (the transaction stays open)
+#else
+        const bool rolledBack = active_ && Exec(db_, "ROLLBACK") && sqlite3_get_autocommit(db_);
+#endif
+        if (!rolledBack) return false;
+        active_ = false;
+        return true;
+    }
     bool Commit()
     {
         if (!active_ || !Exec(db_, "COMMIT")) return false;
@@ -589,6 +600,42 @@ OfflineStatus ReadState(Database& db, const std::string& path, const deploy::Fil
     return out.version > detail::LatestSchemaVersion() ? OfflineStatus::NewerThanBuild : OfflineStatus::Ok;
 }
 
+namespace {
+// Only SELECT/PRAGMA reads; the caller owns the transaction and the maintenance lock/handle checks.
+OfflineStatus VerifyExp16InTx(sqlite3* h)
+{
+    if (sqlite3_get_autocommit(h)) return OfflineStatus::Io;
+    GuardRead g;
+    bool profileOk = false;
+    std::string actual, canonical;
+    if (!ReadGuard(h, g) || !ReadProfileOk(h, profileOk) ||
+        !detail::Exp16ContractDump(h, actual) || !detail::Exp16CanonicalContractDump(canonical)) return OfflineStatus::Io;
+#if MMO_EXP16_CLI_MUTANT == 16
+    actual = canonical;  // mutant: contract comparison skipped
+#endif
+    if (g.version != kV16Schema || !profileOk || actual != canonical) return OfflineStatus::WrongVersion;
+    Stmt rows(h, "SELECT count(*) FROM characters WHERE exp_curve_version IS NOT 16 OR level NOT BETWEEN 1 AND 1000");
+    if (rows.Step() != SQLITE_ROW) return OfflineStatus::Io;
+#if MMO_EXP16_CLI_MUTANT == 17
+    return OfflineStatus::Ok;  // mutant: characters-on-curve-16 check skipped
+#endif
+    return rows.Int(0) == 0 ? OfflineStatus::Ok : OfflineStatus::WrongVersion;
+}
+}  // namespace
+
+OfflineStatus VerifyExp16(Database& db, const std::string& path, const deploy::FileDeployLock& lock)
+{
+    const OfflineStatus c = CheckLockAndHandle(db, path, lock);
+    if (c != OfflineStatus::Ok) return c;
+    sqlite3* h = db.Handle();
+    if (!sqlite3_get_autocommit(h) || !Exec(h, "BEGIN")) return OfflineStatus::Io;
+    const OfflineStatus result = VerifyExp16InTx(h);
+#if MMO_EXP16_CLI_MUTANT != 12  // mutant 12: read transaction left open (no ROLLBACK, autocommit not restored)
+    if (!Exec(h, "ROLLBACK") || !sqlite3_get_autocommit(h)) return OfflineStatus::Io;
+#endif
+    return result;
+}
+
 OfflineStatus WriteIdentity(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
                             const std::string& id, const std::string& createdBy)
 {
@@ -833,9 +880,14 @@ OfflineStatus MigrateV15ToV16(Database& db, const std::string& path, const deplo
         if (!ReadGuard(h, g)) return OfflineStatus::Io;
         if (g.version > detail::LatestSchemaVersion()) return OfflineStatus::NewerThanBuild;
         if (g.version == kV16Schema) {
-            bool profileOk = false;
+#if MMO_EXP16_CLI_MUTANT == 11
+            bool profileOk = false;  // mutant: the pre-fix tag + profile-row-only check on the direct API
             if (!ReadProfileOk(h, profileOk)) return OfflineStatus::Io;
             return profileOk ? OfflineStatus::AlreadyMigrated : OfflineStatus::WrongVersion;
+#endif
+            const OfflineStatus verified = VerifyExp16InTx(h);
+            if (!t.Rollback()) return OfflineStatus::Io;
+            return verified == OfflineStatus::Ok ? OfflineStatus::AlreadyMigrated : verified;
         }
         if (g.version != kV15Schema) return OfflineStatus::WrongVersion;
         if (g.rows != 1 || !g.rowValid || !ValidDbInstanceId(g.id)) return OfflineStatus::IdentityMismatch;

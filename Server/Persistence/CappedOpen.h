@@ -144,6 +144,8 @@ OfflineStatus OpenOfflineReadOnlyImmutable(const std::string& path, const deploy
                                            std::unique_ptr<Database>& out);
 // 2. Read schema version + identity in one read transaction.
 OfflineStatus ReadState(Database& db, const std::string& path, const deploy::FileDeployLock& lock, DbState& out);
+// Read-only approved profile + canonical v16 contract validation on the held maintenance handle/lock.
+OfflineStatus VerifyExp16(Database& db, const std::string& path, const deploy::FileDeployLock& lock);
 // 3. Atomic 14 -> 15: ONE BEGIN IMMEDIATE transaction runs the 14->15 migration (creates mmo_db_identity), inserts
 //    the identity row (unless an equal row already exists from local-init), sets user_version = 15, commits, then
 //    wal_checkpoint(TRUNCATE). Any failure rolls back completely (schema stays 14, no identity row).

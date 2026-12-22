@@ -1,0 +1,15 @@
+# Runs EXE with ARGS (a |-separated list: ctest would split a ;-list) and requires BOTH the exact exit code EXPECT_RC and stdout+stderr matching EXPECT_RE.
+# Used by ctest for mmo_exp16_upgrade (PASS_REGULAR_EXPRESSION alone ignores the exit code). Fails with FATAL_ERROR.
+if(NOT DEFINED EXE OR NOT DEFINED EXPECT_RC OR NOT DEFINED EXPECT_RE)
+  message(FATAL_ERROR "usage: cmake -DEXE=.. -DARGS=a|b -DEXPECT_RC=n -DEXPECT_RE=regex -P exp16_cli_exit_check.cmake")
+endif()
+string(REPLACE "|" ";" _args "${ARGS}")
+execute_process(COMMAND "${EXE}" ${_args} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+message("exit=${rc}\n${out}${err}")
+if(NOT rc STREQUAL "${EXPECT_RC}")
+  message(FATAL_ERROR "exit code ${rc}, expected exactly ${EXPECT_RC}")
+endif()
+if(NOT "${out}${err}" MATCHES "${EXPECT_RE}")
+  message(FATAL_ERROR "output does not match: ${EXPECT_RE}")
+endif()
+message("OK: exit ${rc} and text matched")

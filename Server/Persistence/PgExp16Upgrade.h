@@ -60,6 +60,10 @@ struct PgExp16Report {
     bool committedByReprobe = false;
     bool connectionPoisoned = false;  // S state became uncertain on the upgrade connection; it was Poison()ed  // Committed decided by the re-probe after a lost COMMIT acknowledgement
     int fromVersion = -1;
+    // fromVersion 16 only: the full v16 contract (approved profile row, constraints, triggers, columns) verified
+    // read-only in the same transaction / session S / deployment lock, then ROLLBACK + idle, clean serializer release
+    // and a healthy deployment session confirmed. false = a v16 tag that is NOT verified genuine (reason in error).
+    bool alreadyVerified = false;
     int64_t rows = 0;     // characters migrated
     int64_t atFull = 0;   // rows at 100% progress (kept at the same level)
     std::vector<Exp16Migration::RowError> rowErrors;  // BadRow: every refused row
