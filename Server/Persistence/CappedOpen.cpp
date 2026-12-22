@@ -2,10 +2,14 @@
 #include "CappedOpen.h"
 #include <cctype>
 #include "OwnershipLatch.h"
+#include "Crypto.h"
 
 #include "sqlite3.h"
 
+#include <atomic>
 #include <filesystem>
+#include <limits>
+#include <set>
 
 namespace mmo::persist {
 
@@ -13,6 +17,8 @@ namespace detail {
 const char* MigrationSql(int fromVersion);  // Persistence.cpp
 int LatestSchemaVersion();
 const char* IdentityDdl();
+const char* Exp16CurveSha256();        // Persistence.cpp (pinned in the v16 DDL CHECKs)
+const char* Exp16LegacyCurveSha256();
 }  // namespace detail
 
 namespace {
@@ -45,6 +51,8 @@ public:
         return p ? std::string(p, size_t(sqlite3_column_bytes(s_, c))) : std::string();
     }
     void Bind(int i, const std::string& v) { sqlite3_bind_text(s_, i, v.data(), int(v.size()), SQLITE_TRANSIENT); }
+    void Bind(int i, int64_t v) { sqlite3_bind_int64(s_, i, v); }
+    sqlite3_stmt* get() const { return s_; }
 
 private:
     sqlite3_stmt* s_ = nullptr;
@@ -123,7 +131,37 @@ OpenRefusal VersionVerdict(DbMode mode, int v)
     if (mode == DbMode::V1 && v > kV1SchemaCap) return OpenRefusal::AboveCap;
     if (mode == DbMode::V15 && v > kV15Schema) return OpenRefusal::AboveCap;
     if (mode == DbMode::V15 && v < kV15Schema) return OpenRefusal::BelowRequired;
+    if (mode == DbMode::V16 && v > kV16Schema) return OpenRefusal::AboveCap;
+    if (mode == DbMode::V16 && v < kV16Schema) return OpenRefusal::BelowRequired;
+    if (mode != DbMode::V1 && mode != DbMode::V15 && mode != DbMode::V16) return OpenRefusal::Config;  // fail closed
     return OpenRefusal::None;
+}
+
+// Schema16 step B: the single approved mmo_exp_profile row (the table CHECKs pin every value; this re-reads them so a
+// DB whose profile table was dropped/recreated by hand is still refused). false = a read failed.
+bool ReadProfileOk(sqlite3* h, bool& ok)
+{
+    ok = false;
+    {
+        Stmt t(h, "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'mmo_exp_profile'");
+        if (t.Step() != SQLITE_ROW) return false;
+        if (t.Int(0) == 0) return true;
+    }
+    Stmt s(h, "SELECT k, exp_curve_version, max_level, exp_cap, curve_sha256, legacy_max_level, legacy_curve_sha256"
+              " FROM mmo_exp_profile");
+    if (!s.valid()) return false;
+    int rows = 0;
+    bool rowOk = false;
+    int rc;
+    while ((rc = s.Step()) == SQLITE_ROW) {
+        if (++rows == 1)
+            rowOk = s.Int(0) == 1 && s.Int(1) == kV16Schema && s.Int(2) == ExperienceProgressionRules::ApprovedCubicMaxLevel &&
+                    s.Int(3) == (std::numeric_limits<int64_t>::max)() && s.Text(4) == detail::Exp16CurveSha256() &&
+                    s.Int(5) == int64_t(Exp16Migration::LegacyMaxLevel) && s.Text(6) == detail::Exp16LegacyCurveSha256();
+    }
+    if (rc != SQLITE_DONE) return false;
+    ok = rows == 1 && rowOk;
+    return true;
 }
 
 bool LockFor(const std::string& path, const deploy::FileDeployLock& lock, std::string& err)
@@ -199,6 +237,49 @@ bool InsertIdentity(sqlite3* h, const std::string& id, const std::string& create
     return s.Step() == SQLITE_DONE && sqlite3_changes(h) == 1;
 }
 
+// ---- schema16 step B helpers ----
+
+// Connection-local; only valid outside a transaction (SQLite ignores it inside one), so it is verified by reading back.
+bool SetForeignKeys(sqlite3* h, bool on)
+{
+    if (!sqlite3_get_autocommit(h)) return false;
+    if (!Exec(h, on ? "PRAGMA foreign_keys = ON" : "PRAGMA foreign_keys = OFF")) return false;
+    Stmt s(h, "PRAGMA foreign_keys");
+    return s.Step() == SQLITE_ROW && s.Int(0) == (on ? 1 : 0);
+}
+
+bool ForeignKeyCheckEmpty(sqlite3* h)
+{
+    Stmt s(h, "PRAGMA foreign_key_check");
+    return s.valid() && s.Step() == SQLITE_DONE;
+}
+
+bool InsertExpProfile(sqlite3* h, const std::string& migratedBy, const std::string& backupSha256)
+{
+    Stmt s(h, "INSERT INTO mmo_exp_profile(k, exp_curve_version, max_level, exp_cap, curve_sha256, legacy_max_level,"
+              " legacy_curve_sha256, backup_sha256, migrated_by, migrated_db_ms)"
+              " VALUES(1, 16, 1000, 9223372036854775807, ?1, 100, ?2, ?3, ?4, CAST(unixepoch('subsec') * 1000 AS INTEGER))");
+    if (!s.valid()) return false;
+    s.Bind(1, std::string(detail::Exp16CurveSha256()));
+    s.Bind(2, std::string(detail::Exp16LegacyCurveSha256()));
+    if (backupSha256.empty()) sqlite3_bind_null(s.get(), 3);
+    else s.Bind(3, backupSha256);
+    s.Bind(4, migratedBy);
+    return s.Step() == SQLITE_DONE && sqlite3_changes(h) == 1;
+}
+
+void RemoveDbFiles(const std::string& path)
+{
+    std::error_code ec;
+    for (const char* sfx : {"", "-journal", "-wal", "-shm"}) {
+#if defined(_WIN32)
+        std::filesystem::remove(std::filesystem::u8path(path + sfx), ec);
+#else
+        std::filesystem::remove(std::filesystem::path(path + sfx), ec);
+#endif
+    }
+}
+
 }  // namespace
 
 // Construction access for Database (private ctor).
@@ -232,6 +313,7 @@ const char* ToString(OpenRefusal r)
     case OpenRefusal::OwnershipLost: return "OwnershipLost";
     case OpenRefusal::Io: return "Io";
     case OpenRefusal::Config: return "Config";
+    case OpenRefusal::ProfileMismatch: return "ProfileMismatch";
     }
     return "Unknown";
 }
@@ -256,6 +338,50 @@ bool CapGuardCheck(sqlite3* h)
     return true;
 }
 
+// Schema16 step D (WorldStore Exp16 open): the cap mode of a handle (false = uncapped) and the approved profile row.
+bool CapModeOf(sqlite3* h, DbMode& mode)
+{
+    auto* st = static_cast<CapState*>(sqlite3_get_clientdata(h, kCapKey));
+    if (!st || st->lost) return false;
+    mode = st->token.mode;
+    return true;
+}
+bool Exp16ProfileRowOk(sqlite3* h, bool& ok) { return ReadProfileOk(h, ok); }
+
+// Normalized definitions (type|name|tbl_name|sql, ordered) of every schema object on the v16 contract tables.
+bool Exp16ContractDump(sqlite3* h, std::string& out)
+{
+    out.clear();
+    Stmt s(h, "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE tbl_name IN"
+              " ('mmo_exp_profile', 'mmo_exp16_migration', 'world_kills', 'characters') ORDER BY type, name");
+    if (!s.valid()) return false;
+    int rc;
+    while ((rc = s.Step()) == SQLITE_ROW) out += s.Text(0) + "|" + s.Text(1) + "|" + s.Text(2) + "|" + s.Text(3) + "\n";
+    return rc == SQLITE_DONE;
+}
+
+// The same dump of the canonical schema: migrations 0..16 applied to a private in-memory database (computed once).
+bool Exp16CanonicalContractDump(std::string& out)
+{
+    static const std::string cached = [] {
+        std::string r;
+        sqlite3* m = RawOpenFlags(":memory:", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MEMORY);
+        if (!m) return r;
+        bool ok = Exec(m, "BEGIN");
+        for (int v = 0; ok && v < kV16Schema; ++v) {
+            const char* sql = detail::MigrationSql(v);
+            ok = sql && Exec(m, sql);
+        }
+        if (ok && !Exp16ContractDump(m, r)) r.clear();
+        if (!ok) r.clear();
+        Exec(m, "ROLLBACK");
+        sqlite3_close_v2(m);
+        return r;
+    }();
+    out = cached;
+    return !out.empty();
+}
+
 bool CapOwnershipLost(sqlite3* h)
 {
     auto* st = static_cast<CapState*>(sqlite3_get_clientdata(h, kCapKey));
@@ -275,7 +401,9 @@ std::unique_ptr<Database> OpenCapped(const std::string& path, const CapPolicy& p
     detailMsg.clear();
     if (sqlite3_libversion_number() < kStrictMinVersion) { detailMsg = "SQLite < 3.37 (STRICT)"; return nullptr; }
     if (path.empty() || path == ":memory:" || path.rfind("file:", 0) == 0) { detailMsg = "invalid path"; return nullptr; }
+    if (policy.mode != DbMode::V1 && policy.mode != DbMode::V15 && policy.mode != DbMode::V16) { detailMsg = "unknown mode"; return nullptr; }
     if (policy.mode == DbMode::V15 && policy.expected.legacy) { detailMsg = "V15 requires an exact db_instance_id"; return nullptr; }
+    if (policy.mode == DbMode::V16 && policy.expected.legacy) { detailMsg = "V16 requires an exact db_instance_id"; return nullptr; }
     if (!policy.expected.legacy && !ValidDbInstanceId(policy.expected.id)) { detailMsg = "malformed db_instance_id"; return nullptr; }
     if (policy.allowCreate && (policy.mode != DbMode::V1 || !policy.expected.legacy)) {
         detailMsg = "allowCreate only for V1 + legacy";
@@ -304,6 +432,11 @@ std::unique_ptr<Database> OpenCapped(const std::string& path, const CapPolicy& p
             why = r;
             detailMsg = "schema " + std::to_string(g.version) + ": " + ToString(r);
             return nullptr;  // ~ImmediateTx rolls back; nothing was written
+        }
+        if (policy.mode == DbMode::V16) {
+            bool profileOk = false;
+            if (!ReadProfileOk(raw, profileOk)) { why = OpenRefusal::Io; detailMsg = "profile read failed"; return nullptr; }
+            if (!profileOk) { why = OpenRefusal::ProfileMismatch; detailMsg = "mmo_exp_profile missing or not approved"; return nullptr; }
         }
         if (policy.mode == DbMode::V1 && g.version < kV1SchemaCap) {
             if (!MigrateInTx(raw, g.version, kV1SchemaCap)) { why = OpenRefusal::Io; detailMsg = "migration failed"; return nullptr; }
@@ -358,6 +491,8 @@ const char* ToString(OfflineStatus s)
     case OfflineStatus::NewerThanBuild: return "NewerThanBuild";
     case OfflineStatus::Io: return "Io";
     case OfflineStatus::HandleMismatch: return "HandleMismatch";
+    case OfflineStatus::Exp16Refused: return "Exp16Refused";
+    case OfflineStatus::CommittedCleanupFailed: return "CommittedCleanupFailed";
     }
     return "Unknown";
 }
@@ -505,13 +640,16 @@ OfflineStatus InitFresh(const std::string& path, const deploy::FileDeployLock& l
     out.reset();
     OfflineStatus c = CheckLock(path, lock);
     if (c != OfflineStatus::Ok) return c;
-    if (version != kV1SchemaCap && version != kV15Schema) return OfflineStatus::WrongVersion;
-    if (version == kV15Schema && identity.legacy) return OfflineStatus::InvalidId;
+    if (version != kV1SchemaCap && version != kV15Schema && version != kV16Schema) return OfflineStatus::WrongVersion;
+    if (version >= kV15Schema && identity.legacy) return OfflineStatus::InvalidId;
+    if (version == kV16Schema && (createdBy.empty() || createdBy.size() > 200)) return OfflineStatus::InvalidId;
     if (!identity.legacy && (!ValidDbInstanceId(identity.id) || createdBy.empty())) return OfflineStatus::InvalidId;
     if (FileExists(path)) return OfflineStatus::Exists;
     sqlite3* raw = RawOpen(path, true);
     if (!raw) return OfflineStatus::Io;
     std::unique_ptr<Database> db = CapOpenAccess::Wrap(raw);
+    // v16: the characters rebuild of the v16 DDL needs foreign_keys OFF (connection setting, outside the transaction).
+    if (version == kV16Schema && !SetForeignKeys(raw, false)) { db.reset(); RemoveDbFiles(path); return OfflineStatus::Io; }
     // A failed init removes the file it created (we hold the exclusive lock, so nobody else can be using it).
     struct Cleanup {
         std::unique_ptr<Database>& db;
@@ -547,11 +685,274 @@ OfflineStatus InitFresh(const std::string& path, const deploy::FileDeployLock& l
         if (!identity.legacy) {
             if (!Exec(raw, detail::IdentityDdl()) || !InsertIdentity(raw, identity.id, createdBy)) return OfflineStatus::Io;
         }
+        if (version == kV16Schema && (!InsertExpProfile(raw, createdBy, std::string()) || !ForeignKeyCheckEmpty(raw)))
+            return OfflineStatus::Io;
         if (!t.Commit()) return OfflineStatus::Io;
     }
+    if (version == kV16Schema && !SetForeignKeys(raw, true)) return OfflineStatus::Io;
     if (!SetWal(raw)) return OfflineStatus::Io;
     cleanup.armed = false;
     out = std::move(db);
+    return OfflineStatus::Ok;
+}
+
+// ---------------- schema16 step B: 15 -> 16 ----------------
+
+namespace exp16 {
+
+namespace {
+std::atomic<int> g_fault{0};
+std::atomic<std::size_t> g_faultRows{0};
+
+bool FaultFires(Fault f, std::size_t rowsDone = 0)
+{
+    if (g_fault.load() != int(f)) return false;
+    if (f == Fault::AfterRows && rowsDone != g_faultRows.load()) return false;
+    g_fault.store(int(Fault::None));
+    return true;
+}
+
+std::string CurveSha256Hex(const ExperienceProgressionRules::Curve& c)
+{
+    std::vector<uint8_t> buf;
+    buf.reserve(size_t(c.MaxLevel()) * 8);
+    for (std::size_t l = 1; l <= c.MaxLevel(); ++l) {
+        const uint64_t t = *c.ThresholdFor(l);
+        for (int i = 7; i >= 0; --i) buf.push_back(uint8_t(t >> (8 * i)));
+    }
+    const crypto::Bytes d = crypto::Sha256(buf.data(), buf.size());
+    return crypto::ToHex(d.data(), d.size());
+}
+}  // namespace
+
+void SetFaultForTest(Fault f, std::size_t afterRows)
+{
+    g_faultRows.store(afterRows);
+    g_fault.store(int(f));
+}
+
+bool ApprovedCurves(const ExperienceProgressionRules::Curve& oldCurve, const ExperienceProgressionRules::Curve& newCurve,
+                    std::string& why)
+{
+    if (!oldCurve || oldCurve.MaxLevel() != Exp16Migration::LegacyMaxLevel || !oldCurve.HasCappedThresholds()) {
+        why = "old curve is not the approved legacy capped curve (max level 100)";
+        return false;
+    }
+    if (!newCurve || newCurve.MaxLevel() != ExperienceProgressionRules::ApprovedCubicMaxLevel || newCurve.HasCappedThresholds()) {
+        why = "new curve is not the approved cubic curve (max level 1000)";
+        return false;
+    }
+    for (std::size_t l = 1; l <= newCurve.MaxLevel(); ++l) {
+        const uint64_t v = uint64_t(l);
+        if (*newCurve.ThresholdFor(l) != 10 * v * v * v) { why = "cubic threshold differs from 10*L^3 at L=" + std::to_string(l); return false; }
+    }
+    try {
+        if (CurveSha256Hex(oldCurve) != detail::Exp16LegacyCurveSha256()) { why = "legacy curve digest differs from the approved profile"; return false; }
+        if (CurveSha256Hex(newCurve) != detail::Exp16CurveSha256()) { why = "cubic curve digest differs from the approved profile"; return false; }
+    } catch (const crypto::CryptoError&) {
+        why = "SHA-256 backend failure";
+        return false;
+    }
+    return true;
+}
+
+UpgradePlan PlanUpgrade(const std::vector<ScannedRow>& rows, const ExperienceProgressionRules::Curve& oldCurve,
+                        const ExperienceProgressionRules::Curve& newCurve)
+{
+    UpgradePlan out;
+    if (!ApprovedCurves(oldCurve, newCurve, out.detail)) return out;
+    std::set<int64_t> ids;
+    std::vector<Exp16Migration::Row> in;
+    in.reserve(rows.size());
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const ScannedRow& r = rows[i];
+        if (!r.allInteger) { out.detail = "row " + std::to_string(i) + " (id " + std::to_string(r.id) + "): non-integer column"; return out; }
+        if (!ids.insert(r.id).second) { out.detail = "duplicate character id " + std::to_string(r.id); return out; }
+        if (r.dataVersion < 0) { out.detail = "character " + std::to_string(r.id) + ": negative data_version"; return out; }
+        in.push_back(Exp16Migration::Row{r.id, r.level, r.exp});
+    }
+    Exp16Migration::PlanAllResult pa = Exp16Migration::PlanAll(in, oldCurve, newCurve);
+    if (!pa) {
+        out.planErrors = pa.errors;
+        const auto& e = pa.errors.front();
+        out.detail = std::to_string(pa.errors.size()) + " row(s) refused; first: character " + std::to_string(e.id) + " " +
+                     Exp16Migration::StatusName(e.status);
+        return out;
+    }
+    if (pa.plans.size() != rows.size()) { out.detail = "planner returned a partial plan"; return out; }
+    for (std::size_t i = 0; i < pa.plans.size(); ++i) {
+        const auto& pl = pa.plans[i];
+        if (pl.id != rows[i].id || int64_t(pl.level) != rows[i].level || pl.oldExp != uint64_t(rows[i].exp) ||
+            pl.newExp > uint64_t((std::numeric_limits<int64_t>::max)())) {
+            out.detail = "planner output does not match the scanned row " + std::to_string(rows[i].id);
+            return out;
+        }
+        if (rows[i].dataVersion == (std::numeric_limits<int64_t>::max)()) {  // every row is bumped
+            out.detail = "character " + std::to_string(rows[i].id) + ": data_version overflow";
+            return out;
+        }
+        if (pl.newExp != pl.oldExp) ++out.changed;
+    }
+    out.plans = std::move(pa.plans);
+    out.oldDataVersion.reserve(rows.size());
+    for (const auto& r : rows) out.oldDataVersion.push_back(r.dataVersion);
+    out.ok = true;
+    return out;
+}
+
+}  // namespace exp16
+
+OfflineStatus MigrateV15ToV16(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
+                              const std::string& migratedBy, const std::string& backupSha256, Exp16UpgradeReport* report)
+{
+    Exp16UpgradeReport local;
+    Exp16UpgradeReport& rep = report ? *report : local;
+    rep = Exp16UpgradeReport{};
+    OfflineStatus c = CheckLockAndHandle(db, path, lock);
+    if (c != OfflineStatus::Ok) return c;
+    if (migratedBy.empty() || migratedBy.size() > 200) return OfflineStatus::InvalidId;
+    if (backupSha256.size() != 64) return OfflineStatus::InvalidId;  // backup evidence is mandatory (header contract)
+    for (char ch : backupSha256)
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return OfflineStatus::InvalidId;
+    const auto oldCurve = Exp16Migration::BuildOldCurve();
+    const auto newCurve = Exp16Migration::BuildNewCurve();
+    if (!exp16::ApprovedCurves(oldCurve, newCurve, rep.detail)) return OfflineStatus::Exp16Refused;  // before any statement
+
+    sqlite3* h = db.Handle();
+    if (!sqlite3_get_autocommit(h)) return OfflineStatus::Io;
+    // Restores foreign_keys = ON on every exit (the handle stays usable as an ordinary FK-enforcing connection).
+    struct FkRestore {
+        sqlite3* h;
+        ~FkRestore() { if (sqlite3_get_autocommit(h)) Exec(h, "PRAGMA foreign_keys = ON"); }
+    } fkRestore{h};
+    if (!SetForeignKeys(h, false)) return OfflineStatus::Io;
+    {
+        ImmediateTx t(h);
+        if (!t.begun()) return OfflineStatus::Io;
+        GuardRead g;
+        if (!ReadGuard(h, g)) return OfflineStatus::Io;
+        if (g.version > detail::LatestSchemaVersion()) return OfflineStatus::NewerThanBuild;
+        if (g.version == kV16Schema) {
+            bool profileOk = false;
+            if (!ReadProfileOk(h, profileOk)) return OfflineStatus::Io;
+            return profileOk ? OfflineStatus::AlreadyMigrated : OfflineStatus::WrongVersion;
+        }
+        if (g.version != kV15Schema) return OfflineStatus::WrongVersion;
+        if (g.rows != 1 || !g.rowValid || !ValidDbInstanceId(g.id)) return OfflineStatus::IdentityMismatch;
+        // (0) No map transfer in flight: a claimed (unfinalized) ticket, or an issued one not yet expired by the DB
+        //     clock, carries the pre-upgrade result_data_version and old-curve state. ClaimTransferTicket would refuse
+        //     it after the bump anyway (data_version != issued result version), but that strands the player until
+        //     a normal login; refusing here makes the operator drain transfers first.
+        //     Active character leases are refused too (Codex 039): a lease whose DB-clock expiry is still in the
+        //     future (same clock expression as SqliteGameStore kDbNowSql). A valid lease is never modified here; the
+        //     operator releases it or waits for it to expire.
+        {
+            Stmt ls(h, "SELECT count(*) FROM character_leases WHERE expires_db_ms > CAST(unixepoch('subsec') * 1000 AS INTEGER)");
+            if (ls.Step() != SQLITE_ROW) return OfflineStatus::Io;
+            if (ls.Int(0) != 0) {
+                rep.detail = std::to_string(ls.Int(0)) + " active character lease(s) (DB clock); release them or wait for expiry";
+                return OfflineStatus::Exp16Refused;
+            }
+        }
+        {
+            Stmt tk(h, "SELECT count(*) FROM transfer_tickets WHERE state = 1"
+                       " OR (state = 0 AND expires_db_ms > CAST(unixepoch('subsec') * 1000 AS INTEGER))");
+            if (tk.Step() != SQLITE_ROW) return OfflineStatus::Io;
+            if (tk.Int(0) != 0) {
+                rep.detail = std::to_string(tk.Int(0)) + " transfer ticket(s) in flight (issued and unexpired, or claimed)";
+                return OfflineStatus::Exp16Refused;
+            }
+        }
+
+        // (1) DDL.
+        const char* ddl = detail::MigrationSql(kV15Schema);
+        if (!ddl || !Exec(h, ddl)) { rep.detail = std::string("v16 DDL failed: ") + sqlite3_errmsg(h); return OfflineStatus::Io; }
+        if (exp16::FaultFires(exp16::Fault::AfterDdl)) { rep.detail = "fault injected after DDL"; return OfflineStatus::Io; }
+
+        // (2) Fresh scan inside the transaction.
+        std::vector<exp16::ScannedRow> rows;
+        {
+            Stmt s(h, "SELECT id, level, exp, data_version, typeof(id) = 'integer' AND typeof(level) = 'integer'"
+                      " AND typeof(exp) = 'integer' AND typeof(data_version) = 'integer' FROM characters ORDER BY id");
+            if (!s.valid()) return OfflineStatus::Io;
+            int rc;
+            while ((rc = s.Step()) == SQLITE_ROW)
+                rows.push_back(exp16::ScannedRow{s.Int(0), s.Int(1), s.Int(2), s.Int(3), s.Int(4) == 1});
+            if (rc != SQLITE_DONE) return OfflineStatus::Io;
+        }
+        rep.rows = rows.size();
+        exp16::UpgradePlan plan = exp16::PlanUpgrade(rows, oldCurve, newCurve);
+        if (!plan.ok) {
+            rep.planErrors = plan.planErrors;
+            rep.detail = plan.detail;
+            return OfflineStatus::Exp16Refused;
+        }
+
+        // (3) EVERY row: guarded UPDATE with data_version + 1 (overflow already refused by PlanUpgrade; the SQL
+        //     guard repeats it so SQLite's integer overflow -> REAL can never happen).
+        {
+            Stmt u(h, "UPDATE characters SET exp = ?2, data_version = data_version + 1"
+                      " WHERE id = ?1 AND level = ?3 AND exp = ?4 AND data_version = ?5 AND data_version < 9223372036854775807");
+            if (!u.valid()) return OfflineStatus::Io;
+            std::size_t done = 0;
+            for (std::size_t i = 0; i < plan.plans.size(); ++i) {
+                const auto& pl = plan.plans[i];
+                sqlite3_reset(u.get());
+                u.Bind(1, pl.id);
+                u.Bind(2, int64_t(pl.newExp));
+                u.Bind(3, int64_t(pl.level));
+                u.Bind(4, int64_t(pl.oldExp));
+                u.Bind(5, plan.oldDataVersion[i]);
+                if (u.Step() != SQLITE_DONE || sqlite3_changes(h) != 1) {
+                    rep.detail = "guarded UPDATE of character " + std::to_string(pl.id) + " did not change exactly one row";
+                    return OfflineStatus::Exp16Refused;
+                }
+                ++done;
+                if (exp16::FaultFires(exp16::Fault::AfterRows, done)) { rep.detail = "fault injected after rows"; return OfflineStatus::Io; }
+            }
+            rep.changed = plan.changed;
+            if (done != plan.plans.size()) return OfflineStatus::Io;
+        }
+
+        // (4) Audit rows + profile row; FK check (the rebuild ran with foreign_keys OFF).
+        {
+            Stmt a(h, "INSERT INTO mmo_exp16_migration(character_id, level, old_exp, new_exp, old_threshold, new_threshold,"
+                      " remainder, at_full, old_data_version, new_data_version) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)");
+            if (!a.valid()) return OfflineStatus::Io;
+            for (std::size_t i = 0; i < plan.plans.size(); ++i) {
+                const auto& pl = plan.plans[i];
+                const int64_t dv = plan.oldDataVersion[i];
+                sqlite3_reset(a.get());
+                a.Bind(1, pl.id);
+                a.Bind(2, int64_t(pl.level));
+                a.Bind(3, int64_t(pl.oldExp));
+                a.Bind(4, int64_t(pl.newExp));
+                a.Bind(5, int64_t(pl.oldT));
+                a.Bind(6, int64_t(pl.newT));
+                a.Bind(7, int64_t(pl.remainder));
+                a.Bind(8, int64_t(pl.atFull ? 1 : 0));
+                a.Bind(9, dv);
+                a.Bind(10, dv + 1);
+                if (a.Step() != SQLITE_DONE || sqlite3_changes(h) != 1) {
+                    rep.detail = std::string("audit insert failed: ") + sqlite3_errmsg(h);
+                    return OfflineStatus::Io;
+                }
+            }
+        }
+        if (!InsertExpProfile(h, migratedBy, backupSha256)) { rep.detail = std::string("profile insert failed: ") + sqlite3_errmsg(h); return OfflineStatus::Io; }
+        if (!ForeignKeyCheckEmpty(h)) { rep.detail = "foreign_key_check not empty after the rebuild"; return OfflineStatus::Io; }
+
+        // (5) Version bump, then commit.
+        if (!Exec(h, "PRAGMA user_version = 16")) return OfflineStatus::Io;
+        if (exp16::FaultFires(exp16::Fault::BeforeCommit)) { rep.detail = "fault injected before commit"; return OfflineStatus::Io; }
+        if (!t.Commit()) return OfflineStatus::Io;
+    }
+    // Committed: from here a failure must NOT look like a rolled-back refusal.
+    if (exp16::FaultFires(exp16::Fault::AfterCommitCleanup) || !SetForeignKeys(h, true)) {
+        rep.detail = "upgrade committed (schema 16) but foreign_keys could not be restored; discard this connection";
+        return OfflineStatus::CommittedCleanupFailed;
+    }
+    Exec(h, "PRAGMA wal_checkpoint(TRUNCATE)");  // best effort; the commit above is already durable
     return OfflineStatus::Ok;
 }
 

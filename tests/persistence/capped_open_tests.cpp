@@ -232,9 +232,12 @@ static void TestOpenCapped()
     // NewerThanBuild: user_version = latest + 1.
     {
         const std::string p = MakeAt("future", 15);
-        { Raw r(p); r.Exec("PRAGMA user_version = 16"); }
+        { Raw r(p); r.Exec("PRAGMA user_version = 17"); }  // schema16 step B: the build latest is now 16
         ExpectRefused("T-cap-future/V1", p, V1(), OpenRefusal::NewerThanBuild);
         ExpectRefused("T-cap-future/V15", p, V15(), OpenRefusal::NewerThanBuild);
+        { Raw r(p); r.Exec("PRAGMA user_version = 16"); }  // known to the build, but above both caps
+        ExpectRefused("T-cap-16/V1", p, V1(), OpenRefusal::AboveCap);
+        ExpectRefused("T-cap-16/V15", p, V15(), OpenRefusal::AboveCap);
     }
     // BelowRequired + no auto-upgrade.
     {

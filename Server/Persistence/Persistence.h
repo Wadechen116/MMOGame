@@ -57,6 +57,12 @@ enum class Error {
 // Production schema (C3f, R-09): a default open creates a FRESH database at this version and opens a database at
 // exactly this version; an existing older database is refused (SchemaUpgradeRequired), never silently upgraded.
 constexpr int kProductionSchemaVersion = 15;
+// Schema16 step B: the EXP64 schema (mmo_exp_profile, mmo_exp16_migration, characters.exp_curve_version + level
+// 1..1000, world_kills after-values + legacy_v15 marker). The build KNOWS it (latest = 16) but never reaches it by
+// itself: Database::Open / Migrate / OpenAtVersionForTest stop at kProductionSchemaVersion and refuse a v16 file
+// (SchemaTooNew). Only the explicit offline seam (CappedOpen.h offline::MigrateV15ToV16 / InitFresh(16)) writes 16.
+constexpr int kExp64SchemaVersion = 16;
+static_assert(kExp64SchemaVersion == kProductionSchemaVersion + 1, "EXP64 schema is the step after production");
 const char* ToString(Error e);
 
 template <typename T>
@@ -87,6 +93,7 @@ public:
     // sqlite3_open, so nothing is written.
     static Result<std::unique_ptr<Database>> Open(const std::string& path);
     // Tests only: like Open but applies migrations only up to schema `version` (upgrade tests build old schemas).
+    // version <= kProductionSchemaVersion (16 -> InvalidInput); an existing file above production -> SchemaTooNew.
     static Result<std::unique_ptr<Database>> OpenAtVersionForTest(const std::string& path, int version);
     ~Database();
     Database(const Database&) = delete;
@@ -101,7 +108,9 @@ public:
 private:
     friend class CapOpenAccess;  // CappedOpen.cpp: OpenCapped + offline seam construct handles directly
     explicit Database(sqlite3* db) : db_(db) {}
-    Error Migrate(int target = -1);  // -1 = production (fresh 0 -> kProductionSchemaVersion; other versions refused)
+    // -1 = production (fresh 0 -> kProductionSchemaVersion; other versions refused). An explicit target above
+    // kProductionSchemaVersion is InvalidInput and a file above it is SchemaTooNew: Migrate NEVER writes schema 16.
+    Error Migrate(int target = -1);
     static Result<std::unique_ptr<Database>> OpenImpl(const std::string& path, int target);
     sqlite3* db_;
 };

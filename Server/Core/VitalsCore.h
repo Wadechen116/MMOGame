@@ -71,6 +71,9 @@ struct Vitals
     bool hasRespawnSeq = false;
     uint32_t lastRespawnSeq = 0;
     float lastRespawnX = 0.f, lastRespawnY = 0.f;   // cached accepted outcome for duplicate requests
+    // Death generation: +1 on every alive -> dead transition (ApplyHp, and Init of a dead row). A deferred respawn
+    // intent is bound to the generation it was made for and never applies to a later death.
+    uint32_t deathGen = 0;
 };
 
 // Builds a consistent Vitals (max >= 1 for hp, >= 0 for mp; values clamped). hp == 0 -> dead at nowMs/(x,y).

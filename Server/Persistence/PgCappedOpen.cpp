@@ -187,6 +187,9 @@ OpenRefusal VersionVerdict(DbMode mode, int v)
 {
     if (v < 0) return OpenRefusal::Io;
     if (v > store::PgLatestSchemaVersion()) return OpenRefusal::NewerThanBuild;
+    // v16 gate (schema16 step C): v16 is known to this build but NOT production; no capped open accepts or
+    // migrates it until the EXP16 runtime (steps D/E) is sealed. Same verdict as an unknown newer schema.
+    if (v > store::kPgProductionSchemaVersion) return OpenRefusal::NewerThanBuild;
     if (mode == DbMode::V1 && v > kV1SchemaCap) return OpenRefusal::AboveCap;
     if (mode == DbMode::V15 && v > kV15Schema) return OpenRefusal::AboveCap;
     if (mode == DbMode::V15 && v < kV15Schema) return OpenRefusal::BelowRequired;
@@ -375,7 +378,8 @@ std::unique_ptr<DeploymentSession> DeploymentSession::Acquire(const PgTarget& ta
 
 std::vector<std::string> PgExpectedRelations(int version)
 {
-    // Tables created by kPgMigrations[v-1] (PgWorldStore.cpp); v15 only alters/rebuilds existing tables.
+    // Tables created by kPgMigrations[v-1] (PgWorldStore.cpp); v15 only alters/rebuilds existing tables; v16 (EXP16,
+    // explicit upgrade only) adds the profile and audit tables.
     static const std::vector<std::pair<int, const char*>> kIntro = {
         {0, "mmo_schema_version"},
         {1, "accounts"}, {1, "characters"}, {1, "inventory"}, {1, "equipment"},
@@ -394,6 +398,7 @@ std::vector<std::string> PgExpectedRelations(int version)
         {14, "party_auth_counters"}, {14, "party_auth_parties"}, {14, "party_auth_members"},
         {14, "party_auth_invites"}, {14, "party_auth_presence"}, {14, "party_auth_sessions"},
         {14, "party_auth_requests"},
+        {16, "mmo_exp_profile"}, {16, "mmo_exp16_migration"},
     };
     std::vector<std::string> out;
     for (const auto& [v, name] : kIntro)
@@ -467,6 +472,9 @@ std::unique_ptr<pg::Conn> OpenCappedPg(DeploymentSession& session, const PgTarge
     why = OpenRefusal::Config;
     detail.clear();
     // 0. Policy / target (before any connection).
+    // Fail closed on any mode this opener does not implement (schema16: V16 is reached only by the explicit
+    // EXP16 upgrade, PgExp16Upgrade.h; no capped PG mode accepts v16 yet).
+    if (policy.mode != DbMode::V1 && policy.mode != DbMode::V15) { detail = "mode not supported by the PostgreSQL opener"; return nullptr; }
     if (policy.mode == DbMode::V15 && policy.expected.legacy) { detail = "V15 requires an exact db_instance_id"; return nullptr; }
     if (!policy.expected.legacy && !ValidDbInstanceId(policy.expected.id)) { detail = "malformed db_instance_id"; return nullptr; }
     if (policy.allowCreate && !(policy.mode == DbMode::V1 && policy.expected.legacy)) {

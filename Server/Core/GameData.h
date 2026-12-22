@@ -79,10 +79,14 @@ inline uint64_t LegacyRequiredExp(uint32_t level)
 }
 // Kill-reward addition, identical to the world store's committed sum (exp-store-memory-fix): CommitKill writes
 // characters.exp = min(cap, cur + reward) (WorldStoreCommon.h CheckedCappedRewardSum, bound-before-add), and
-// OnKillReply applies the reward in memory only when the in-memory row is the one the store summed
-// (DecideGrantApply: same session/epoch, dataVersion == expectedBefore). So this must be the SAME capped sum,
-// never the historical uint32 wrap (which made memory, and then the save, disagree with the committed row:
-// L1, exp UINT32_MAX-5, +10 gave exp 4 in memory while the DB held UINT32_MAX).
+// OnKillReply applies the same reward in memory (DecideGrantApply InMemory). This is the SAME capped sum, never
+// the historical uint32 wrap (which made memory, and then the save, disagree with the committed row: L1, exp
+// UINT32_MAX-5, +10 gave exp 4 in memory while the DB held UINT32_MAX). Scope: this fixes the arithmetic only.
+// It does NOT make memory equal the committed row in general: memVersion == expectedBefore does not prove memory
+// still holds the row CommitKill summed (RespawnPlayer deducts exp and saves without bumping dataVersion, and the
+// respawn path had no WorldGrantBusy refusal). That race is fixed by ordering (r3, Codex 047 fix A): a respawn waits
+// until the published grant and its reload complete (GameServer RespawnBlockedByGrant; gameserver_combat_tests
+// RunRespawnRace, hard-checked).
 // Inputs outside the v15 domain are refused loudly (never capped), like the store refuses out-of-profile rows.
 inline uint64_t V15CappedRewardSum(uint64_t current, uint64_t amount)
 {

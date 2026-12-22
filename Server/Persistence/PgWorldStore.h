@@ -4,14 +4,26 @@
 // - DB clock = clock_timestamp() (milliseconds), re-read at the end of each write for the final fence,
 // - shared validation + canonical fingerprints from WorldStoreCommon.h.
 // One instance = one connection = one thread.
+#include "Exp16KillReceipt.h"
+#include "Exp16Migration.h"
+#include "ExperienceProfile.h"
 #include "IWorldStore.h"
 #include "PgConn.h"
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace mmo::store {
+
+// Schema16 (Codex 041): the experience profile of a store, chosen ONCE at Open / AdoptCapped, never per request.
+//   Legacy : the existing behaviour (schema 15, u32 exp cap); the default everywhere; byte-identical V15 path.
+//   Exp16  : requires schema 16 AND the exact approved mmo_exp_profile row (curve 16 = 10*L^3, max level 1000) AND
+//            the validated v16 constraints; any mismatch refuses the open before any write. CommitKill then
+//            normalizes with curve 16 and writes the world_kills after-values (Exp16KillReceipt.h) in the kill's
+//            transaction; every replay returns mustReload = true.
+// enum class ExperienceProfile { Legacy, Exp16 } is declared in ExperienceProfile.h (shared with the SQLite WorldStore).
 
 class PgWorldStore final : public IWorldStore {
 public:
@@ -20,6 +32,12 @@ public:
     // v15 phase 3 C2: wraps a connection returned by store::OpenCappedPg (must carry the cap fence; else nullptr).
     // No schema work. Not wired into any server yet.
     static std::unique_ptr<PgWorldStore> AdoptCapped(std::unique_ptr<pg::Conn> c);
+    // Schema16: explicit profile. Legacy == the overloads above. Exp16: Open validates (read-only, no schema work) and
+    // refuses on any mismatch (error set, nullptr). AdoptCapped(Exp16) refuses while no capped mode admits schema 16
+    // (the fence's maxVersion must cover 16 and the same validation must pass).
+    static std::unique_ptr<PgWorldStore> Open(const std::string& conninfo, ExperienceProfile profile, std::string& error);
+    static std::unique_ptr<PgWorldStore> AdoptCapped(std::unique_ptr<pg::Conn> c, ExperienceProfile profile, std::string& error);
+    ExperienceProfile Profile() const { return profile_; }
 
     WResult<Lease> Acquire(const RegionKey& r, const NodeIdentity& who, uint32_t ttlMs) override;
     WResult<Lease> Renew(const Fence& f, uint32_t ttlMs) override;
@@ -47,7 +65,14 @@ public:
 
 private:
     explicit PgWorldStore(std::unique_ptr<pg::Conn> c) : conn_(std::move(c)) {}
+    PgWorldStore(std::unique_ptr<pg::Conn> c, ExperienceProfile p)
+        : conn_(std::move(c)), profile_(p),
+          curve16_(p == ExperienceProfile::Exp16 ? std::optional<ExperienceProgressionRules::Curve>(Exp16Migration::BuildNewCurve())
+                                                 : std::nullopt) {}
+    WResult<KillOutcome> CommitKill16(const Fence& f, uint64_t expectedSeq, const KillRequest& k);
     std::unique_ptr<pg::Conn> conn_;
+    const ExperienceProfile profile_ = ExperienceProfile::Legacy;
+    const std::optional<ExperienceProgressionRules::Curve> curve16_;  // set iff Exp16 (immutable after open)
     bool requireRegistration_ = false;
     bool allowUnfencedActors_ = false;
     std::function<int64_t()> lootClock_;
@@ -56,6 +81,9 @@ private:
 
 // Production schema (C3f, R-09): ApplyPgSchema creates a fresh schema at this version and accepts exactly it.
 constexpr int kPgProductionSchemaVersion = 15;
+// Schema16 step C: v16 (EXP16 profile) exists in kPgMigrations but is NOT production. ApplyPgSchema / ApplyPgSchemaUpTo /
+// ApplyPgMigrationStepInTx never reach it; only UpgradePgSchemaExplicit(to = 16) in PgExp16Upgrade.h does.
+constexpr int kPgExp16SchemaVersion = 16;
 // Default (production) schema gate. Fresh schema (no mmo_schema_version, or version 0): created up to
 // kPgProductionSchemaVersion. Exactly the production version: no change. Anything else is refused by a read-only
 // probe BEFORE any lock/DDL/DML: 0 < v < production -> error starting "SchemaUpgradeRequired" (run
@@ -73,5 +101,15 @@ bool ApplyPgSchemaUpTo(pg::Conn& c, int target, std::string& error);
 // `WHERE version = from` and must affect exactly one row.
 bool ApplyPgMigrationStepInTx(pg::Conn& c, int from, std::string& error);
 int PgLatestSchemaVersion();
+// Schema16: read-only validation of a schema for the Exp16 profile (version exactly 16, the exact approved
+// mmo_exp_profile row, validated v16 constraints, immutability triggers, legacy_v15 without default). Uses the
+// connection's own search_path (the same resolution as every store statement). false + error on any mismatch.
+bool ValidatePgExp16Schema(pg::Conn& c, std::string& error);
+namespace detail16 {
+// Schema16 step C internals (callers: PgExp16Upgrade.cpp only): kPgMigrations[15] / kPgExp16Finalize, every relation
+// qualified with `schema`, inside the caller's open transaction.
+bool RunPgExp16DdlInTx(pg::Conn& c, const std::string& schema, std::string& error);
+bool RunPgExp16FinalizeInTx(pg::Conn& c, const std::string& schema, std::string& error);
+}  // namespace detail16
 
 } // namespace mmo::store

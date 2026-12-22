@@ -57,6 +57,7 @@ Vitals Init(int64_t hp, int64_t maxHp, int64_t mp, int64_t maxMp, uint64_t nowMs
     if (v.hp == 0)
     {
         v.dead = true;
+        v.deathGen++;
         v.deathMs = nowMs;
         v.deathX = x;
         v.deathY = y;
@@ -78,6 +79,7 @@ Delta ApplyHp(Vitals& v, int64_t delta, uint64_t nowMs, float x, float y)
         v.deathMs = nowMs;
         v.deathX = x;
         v.deathY = y;
+        v.deathGen++;
         d.died = true;
     }
     return d;

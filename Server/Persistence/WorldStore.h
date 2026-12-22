@@ -8,7 +8,13 @@
 //
 // Backends: SQLite (this file's implementation; single host, dev/tests; NOT multi-PC HA) and PostgreSQL (same
 // semantics, next step). Callers must treat RetryLater/Io as "outcome unknown" and retry with the same RequestId.
+#include "ExperienceProfile.h"
+#include "../../Shared/ExperienceProgressionRules.h"
 #include "IWorldStore.h"
+
+#include <memory>
+#include <optional>
+#include <string>
 
 #include <functional>
 
@@ -17,7 +23,13 @@ namespace mmo::store {
 class WorldStore final : public IWorldStore {
 public:
     // Uses db's connection (one store per connection; one thread). db must outlive the store.
-    explicit WorldStore(persist::Database& db) : db_(db) {}
+    explicit WorldStore(persist::Database& db) : db_(db) {}  // Legacy profile (unchanged)
+    // Schema16: explicit profile, chosen once. Legacy: the handle's schema must be <= 15 (a v16 file is refused).
+    // Exp16: the handle must come from OpenCapped(DbMode::V16) and pass the read-only validation (schema 16, the exact
+    // approved mmo_exp_profile row, and the canonical v16 definitions of mmo_exp_profile / mmo_exp16_migration /
+    // world_kills / characters incl. their triggers and CHECKs). Any mismatch: nullptr + error, nothing written.
+    static std::unique_ptr<WorldStore> Open(persist::Database& db, ExperienceProfile profile, std::string& error);
+    ExperienceProfile Profile() const { return profile_; }
 
     // Distributed enforcement (default OFF = standalone fixture). When ON, Acquire/Renew first require, inside the
     // same transaction, that the caller's boot is the ACTIVE registration of an enabled Map node in registry_nodes /
@@ -84,7 +96,11 @@ public:
     WResult<RegionHead> ReadRegionHead(const RegionKey& r) override;
 
 private:
+    WorldStore(persist::Database& db, ExperienceProfile p);
+    WResult<KillOutcome> CommitKill16(const Fence& f, uint64_t expectedSeq, const KillRequest& k);
     persist::Database& db_;
+    const ExperienceProfile profile_ = ExperienceProfile::Legacy;
+    const std::optional<ExperienceProgressionRules::Curve> curve16_;  // set iff Exp16
     bool requireRegistration_ = false;
     bool allowUnfencedActors_ = false;
     std::function<int64_t()> lootClock_;

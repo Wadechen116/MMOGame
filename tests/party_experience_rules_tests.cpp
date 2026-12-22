@@ -192,6 +192,35 @@ void InvalidInputsAndOverflow()
     EmptyOnError(exp::Calculate(0,{1,2},MissingPolicy{}),exp::Status::Unconfigured);
 }
 
+void EveryRosterOrder()
+{
+    // Exhaust every permutation at the actual fixed capacity, checking both
+    // public paths against ascending permanent IDs and untouched empty tails.
+    unsigned permutations = 0;
+    for (std::size_t count = 1; count <= exp::MaxMembers; ++count) {
+        std::vector<int64_t> ids(count);
+        std::iota(ids.begin(),ids.end(),1);
+        do {
+            ++permutations;
+            const auto plan = exp::Calculate(10000,ids);
+            std::vector<exp::MemberSnapshot> roster;
+            for (const int64_t id : ids) roster.push_back({id,1,true,true,0,0});
+            const auto eligible = exp::FilterEligible({1,0,0},roster);
+            CHECK(plan && eligible && plan.memberCount == count && eligible.memberCount == count);
+            for (std::size_t i = 0; i < count; ++i) {
+                CHECK(plan.shares[i].characterId == static_cast<int64_t>(i + 1));
+                CHECK(eligible.ids[i] == static_cast<int64_t>(i + 1));
+                CHECK(plan.shares[i].experience == 10000 - static_cast<int64_t>(500 * (count - 1)));
+            }
+            for (std::size_t i = count; i < exp::MaxMembers; ++i) {
+                CHECK(plan.shares[i].characterId == 0 && plan.shares[i].experience == 0);
+                CHECK(eligible.ids[i] == 0);
+            }
+        } while (std::next_permutation(ids.begin(),ids.end()));
+    }
+    CHECK(permutations == 5913);
+}
+
 void IndependentProductOracle()
 {
     std::mt19937_64 rng(0x455850504f4f4cULL);
@@ -223,6 +252,6 @@ void IndependentProductOracle()
 int main()
 {
     KillTimeEligibility(); EligibilitySquaredDistanceOracle(); ApprovedRatesEveryEligiblePopulation();
-    PerMemberOverrideAndOrder(); InvalidInputsAndOverflow(); IndependentProductOracle();
+    PerMemberOverrideAndOrder(); InvalidInputsAndOverflow(); EveryRosterOrder(); IndependentProductOracle();
     std::printf("PASS party experience rules %u checks\n",checks);
 }

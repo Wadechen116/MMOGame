@@ -12,6 +12,7 @@
 #include "Persistence.h"  // persist::Unit
 
 #include <cstdint>
+#include <optional>
 #include <variant>
 #include <string>
 #include <vector>
@@ -171,12 +172,30 @@ struct KillRequest {
 };
 constexpr size_t kMaxLootEligible = 7;             // party cap (PartyRules)
 constexpr int64_t kMaxLootWindowMs = 3600000;      // sanity bound of a loot window length
+// Schema16: one kill receipt's after-values (world_kills columns of the same names), as committed with the kill.
+struct KillAfter {
+    int64_t levelAfter = 0, expAfter = 0, expApplied = 0, expCapped = 0, goldAfter = 0, dataVersionAfter = 0;
+};
 struct KillOutcome {
+    // Constructors keep every existing `KillOutcome{replayed, seq, characterDataVersion}` call site valid (and
+    // -Wmissing-field-initializers clean) after the schema16 fields were appended.
+    KillOutcome() = default;
+    KillOutcome(bool replayed_, uint64_t seq_, int64_t characterDataVersion_)
+        : replayed(replayed_), seq(seq_), characterDataVersion(characterDataVersion_) {}
     bool replayed = false;             // true: this kill was already committed by the same RequestId
     uint64_t seq = 0;                  // event sequence of the kill
     // Killer's characters.data_version right after this commit (the grant's before-version is this - 1).
     // 0 on replay (historical outcome; the current version is unknown -> caller reloads).
     int64_t characterDataVersion = 0;
+    // Schema16 (appended; the fields above and their meaning are unchanged; only a V16-profile store sets these):
+    //   after      : the receipt's after-values (world_kills legacy_v15 = 0). Fresh V16 commit: always present and
+    //                validated against the world_kills_after_v16 CHECK; mustReload = false. Replay: diagnostics only.
+    //                A legacy (v15) receipt: nullopt (never fabricated, never read as 0).
+    //   mustReload : every V16 replay (legacy receipt included) sets it; it takes precedence over `after`: the caller
+    //                applies NO after-value and reloads the current authoritative character state.
+    // A legacy-profile (V15) store leaves both at their defaults (byte-identical behaviour).
+    std::optional<KillAfter> after;
+    bool mustReload = false;
 };
 struct PickupRequest {
     RequestId request;

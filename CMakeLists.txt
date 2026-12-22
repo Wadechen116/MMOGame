@@ -1,9 +1,12 @@
 cmake_minimum_required(VERSION 3.16)
 project(MMOGame LANGUAGES C CXX)
+# Subdirectories register process tests while they are configured. Define the
+# server switch before entering them so fresh and cached builds see it alike.
+option(MMO_BUILD_SERVER "Build the current Windows Winsock server adapter" ${WIN32})
 include(CTest)
 add_subdirectory(ClientCore)
 if(BUILD_TESTING)
-    foreach(suite IN ITEMS monster_attack_rules skill_attack_rules monster_aggro_rules party_experience_rules experience_progression_rules unsigned_ratio_rules level_difference_exp_rules)
+    foreach(suite IN ITEMS monster_attack_rules skill_attack_rules monster_aggro_rules party_experience_rules experience_progression_rules unsigned_ratio_rules level_difference_exp_rules gameplay_v2_wire)
         if(NOT TARGET ${suite}_tests)
             add_executable(${suite}_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/${suite}_tests.cpp)
             set_target_properties(${suite}_tests PROPERTIES AUTOMOC OFF
@@ -329,7 +332,6 @@ if(MMO_BUILD_ASIO)
     endif()
 endif()
 
-option(MMO_BUILD_SERVER "Build the current Windows Winsock server adapter" ${WIN32})
 set(MMO_NETWORK_BACKEND "legacy" CACHE STRING "Server transport: legacy or asio")
 set_property(CACHE MMO_NETWORK_BACKEND PROPERTY STRINGS legacy asio)
 if(MMO_BUILD_SERVER)

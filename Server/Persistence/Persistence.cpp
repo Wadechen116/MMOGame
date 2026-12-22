@@ -69,6 +69,12 @@ const char* ToString(Error e)
     "CREATE TRIGGER IF NOT EXISTS mmo_db_identity_no_delete BEFORE DELETE ON mmo_db_identity" \
     "  BEGIN SELECT RAISE(ABORT, 'identity immutable'); END;"
 
+// Schema16 step B: SHA-256 over the big-endian u64 thresholds of the approved curves, derived independently of the C++
+// builders (exact integer arithmetic: 10*L^3 for L = 1..1000; floor(100*3^(L-1)/2^(L-1)) for L = 1..100, every value
+// from the first one above UINT32_MAX on replaced by UINT32_MAX). Re-checked against the builders before any upgrade.
+#define MMO_EXP16_CURVE_SHA256 "7f2f113f66a56440c5ff10bb1392fdffb6e3ff45e1cd52bb53ab40553c9aeec5"
+#define MMO_EXP16_LEGACY_CURVE_SHA256 "80182f3756fc87607a00233b91dd11a15a9b67fd3161cba32aeb1bab8834cc9c"
+
 static_assert(SQLITE_VERSION_NUMBER >= 3037000, "mmo_db_identity uses STRICT (SQLite >= 3.37)");
 
 namespace {
@@ -559,9 +565,106 @@ const char* const kMigrations[] = {
     // v15 phase 3 C1 (plan R2 §5): the database identity table, created EMPTY. Only the offline migrator / local
     // init (CappedOpen.h, under the EXCLUSIVE deployment lock) inserts its single row.
     MMO_DB_IDENTITY_DDL,
+    // v16 (schema16 step B, plan build-reports/schema16-plan/plan.md + Revision 1): the EXP64 profile. NEVER applied by
+    // Database::Migrate (see kExp64SchemaVersion); only by the offline seam, which runs it with foreign_keys OFF
+    // (set outside the transaction: the characters rebuild must not cascade) and checks foreign_key_check before
+    // COMMIT. Same transaction as the row migration, the audit rows, the profile row and user_version = 16.
+    //  - mmo_exp_profile: singleton (k = 1), every value pinned by CHECK to the approved profile (cubic 10*L^3,
+    //    max level 1000, cap INT64_MAX; legacy capped reference curve, max level 100; SHA-256 of the big-endian u64
+    //    thresholds). Immutable like mmo_db_identity (insert-once / no update / no delete triggers).
+    //  - mmo_exp16_migration: one immutable audit row per character planned by Exp16Migration (KeepLevelProgressRatio).
+    //  - characters rebuilt (v15 pattern): level 1..1000, exp_curve_version = 16. The AUTOINCREMENT high-water is
+    //    carried over (a dropped table loses its sqlite_sequence row), the index and the guild trigger are recreated.
+    //  - world_kills rebuilt: after-values level_after / exp_after / exp_applied / exp_capped / gold_after (0..UINT32_MAX) /
+    //    data_version_after (>= 0) (same contract as PG step C). legacy_v15 = 1 marks a
+    //    receipt written by v15 (after-values NULL, never fabricated, never read as 0); legacy_v15 = 0 requires all
+    //    four. No DEFAULT: a writer must state which kind it writes.
+    "CREATE TABLE mmo_exp_profile ("
+    "  k INTEGER PRIMARY KEY CHECK (k = 1),"
+    "  exp_curve_version INTEGER NOT NULL CHECK (exp_curve_version = 16),"
+    "  max_level INTEGER NOT NULL CHECK (max_level = 1000),"
+    "  exp_cap INTEGER NOT NULL CHECK (exp_cap = 9223372036854775807),"
+    "  curve_sha256 TEXT NOT NULL CHECK (curve_sha256 = '" MMO_EXP16_CURVE_SHA256 "'),"
+    "  legacy_max_level INTEGER NOT NULL CHECK (legacy_max_level = 100),"
+    "  legacy_curve_sha256 TEXT NOT NULL CHECK (legacy_curve_sha256 = '" MMO_EXP16_LEGACY_CURVE_SHA256 "'),"
+    "  backup_sha256 TEXT CHECK (backup_sha256 IS NULL OR (length(backup_sha256) = 64 AND backup_sha256 NOT GLOB '*[^0-9a-f]*')),"
+    "  migrated_by TEXT NOT NULL CHECK (length(migrated_by) BETWEEN 1 AND 200),"
+    "  migrated_db_ms INTEGER NOT NULL CHECK (migrated_db_ms > 0)) STRICT;"
+    "CREATE TRIGGER mmo_exp_profile_no_insert BEFORE INSERT ON mmo_exp_profile"
+    "  WHEN (SELECT count(*) FROM mmo_exp_profile) > 0 BEGIN SELECT RAISE(ABORT, 'exp profile immutable'); END;"
+    "CREATE TRIGGER mmo_exp_profile_no_update BEFORE UPDATE ON mmo_exp_profile"
+    "  BEGIN SELECT RAISE(ABORT, 'exp profile immutable'); END;"
+    "CREATE TRIGGER mmo_exp_profile_no_delete BEFORE DELETE ON mmo_exp_profile"
+    "  BEGIN SELECT RAISE(ABORT, 'exp profile immutable'); END;"
+    "CREATE TABLE mmo_exp16_migration ("
+    "  character_id INTEGER PRIMARY KEY CHECK (character_id > 0),"
+    "  level INTEGER NOT NULL CHECK (level BETWEEN 1 AND 100),"
+    "  old_exp INTEGER NOT NULL CHECK (old_exp >= 0),"
+    "  new_exp INTEGER NOT NULL CHECK (new_exp >= 0),"
+    "  old_threshold INTEGER NOT NULL CHECK (old_threshold > 0 AND old_exp <= old_threshold),"
+    "  new_threshold INTEGER NOT NULL CHECK (new_threshold > 0 AND new_exp <= new_threshold),"
+    "  remainder INTEGER NOT NULL CHECK (remainder >= 0 AND remainder < old_threshold),"
+    "  at_full INTEGER NOT NULL CHECK (at_full IN (0, 1) AND (at_full = 1) = (new_exp = new_threshold)),"
+    "  old_data_version INTEGER NOT NULL CHECK (old_data_version >= 0 AND old_data_version < 9223372036854775807),"
+    "  new_data_version INTEGER NOT NULL CHECK (new_data_version = old_data_version + 1)) STRICT;"
+    "CREATE TRIGGER mmo_exp16_migration_no_update BEFORE UPDATE ON mmo_exp16_migration"
+    "  BEGIN SELECT RAISE(ABORT, 'exp16 audit immutable'); END;"
+    "CREATE TRIGGER mmo_exp16_migration_no_delete BEFORE DELETE ON mmo_exp16_migration"
+    "  BEGIN SELECT RAISE(ABORT, 'exp16 audit immutable'); END;"
+    "CREATE TEMP TABLE exp16_char_seq AS SELECT seq FROM sqlite_sequence WHERE name = 'characters';"
+    "CREATE TABLE characters_v16 ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,"
+    "  name TEXT NOT NULL UNIQUE COLLATE NOCASE,"
+    "  class_id INTEGER NOT NULL CHECK (class_id BETWEEN 0 AND 15),"
+    "  level INTEGER NOT NULL DEFAULT 1 CHECK (level BETWEEN 1 AND 1000),"
+    "  exp INTEGER NOT NULL DEFAULT 0 CHECK (exp >= 0),"
+    "  hp INTEGER NOT NULL DEFAULT 0, mp INTEGER NOT NULL DEFAULT 0,"
+    "  gold INTEGER NOT NULL DEFAULT 0 CHECK (gold >= 0),"
+    "  map_id INTEGER NOT NULL DEFAULT 0, x REAL NOT NULL DEFAULT 0, y REAL NOT NULL DEFAULT 0,"
+    "  str INTEGER NOT NULL DEFAULT 0, dex INTEGER NOT NULL DEFAULT 0,"
+    "  intel INTEGER NOT NULL DEFAULT 0, vit INTEGER NOT NULL DEFAULT 0,"
+    "  data_version INTEGER NOT NULL DEFAULT 0,"
+    "  exp_curve_version INTEGER NOT NULL DEFAULT 16 CHECK (exp_curve_version = 16)"
+    ");"
+    "INSERT INTO characters_v16(id, account_id, name, class_id, level, exp, hp, mp, gold, map_id, x, y, str, dex, intel, vit, data_version, exp_curve_version)"
+    "  SELECT id, account_id, name, class_id, level, exp, hp, mp, gold, map_id, x, y, str, dex, intel, vit, data_version, 16 FROM characters;"
+    "DROP TABLE characters;"
+    "ALTER TABLE characters_v16 RENAME TO characters;"
+    "CREATE INDEX idx_characters_account ON characters(account_id);"
+    "CREATE TRIGGER trg_guild_leader_deleted BEFORE DELETE ON characters "
+    "BEGIN DELETE FROM guilds WHERE leader_id = OLD.id; END;"
+    "INSERT INTO sqlite_sequence(name, seq) SELECT 'characters', seq FROM temp.exp16_char_seq"
+    "  WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'characters');"
+    "UPDATE sqlite_sequence SET seq = (SELECT seq FROM temp.exp16_char_seq)"
+    "  WHERE name = 'characters' AND seq < (SELECT seq FROM temp.exp16_char_seq);"
+    "DROP TABLE temp.exp16_char_seq;"
+    "CREATE TABLE world_kills_v16 ("
+    "  world_id INTEGER NOT NULL, entity_id INTEGER NOT NULL, generation INTEGER NOT NULL,"
+    "  killer_character_id INTEGER NOT NULL, request_hi INTEGER NOT NULL, request_lo INTEGER NOT NULL,"
+    "  seq INTEGER NOT NULL,"
+    "  legacy_v15 INTEGER NOT NULL CHECK (legacy_v15 IN (0, 1)),"
+    "  level_after INTEGER CHECK (level_after BETWEEN 1 AND 1000),"
+    "  exp_after INTEGER CHECK (exp_after >= 0),"
+    "  exp_applied INTEGER CHECK (exp_applied >= 0),"
+    "  exp_capped INTEGER CHECK (exp_capped IN (0, 1)),"
+    "  gold_after INTEGER CHECK (gold_after BETWEEN 0 AND 4294967295),"
+    "  data_version_after INTEGER CHECK (data_version_after >= 0),"
+    "  CHECK (CASE legacy_v15"
+    "    WHEN 1 THEN level_after IS NULL AND exp_after IS NULL AND exp_applied IS NULL AND exp_capped IS NULL"
+    "      AND gold_after IS NULL AND data_version_after IS NULL"
+    "    ELSE level_after IS NOT NULL AND exp_after IS NOT NULL AND exp_applied IS NOT NULL AND exp_capped IS NOT NULL"
+    "      AND gold_after IS NOT NULL AND data_version_after IS NOT NULL END),"
+    "  PRIMARY KEY (world_id, entity_id, generation)"
+    ");"
+    "INSERT INTO world_kills_v16(world_id, entity_id, generation, killer_character_id, request_hi, request_lo, seq, legacy_v15)"
+    "  SELECT world_id, entity_id, generation, killer_character_id, request_hi, request_lo, seq, 1 FROM world_kills;"
+    "DROP TABLE world_kills;"
+    "ALTER TABLE world_kills_v16 RENAME TO world_kills;",
 };
 constexpr int kLatestVersion = int(sizeof(kMigrations) / sizeof(kMigrations[0]));
 static_assert(kProductionSchemaVersion >= 0 && kProductionSchemaVersion <= kLatestVersion, "production pin out of range");
+static_assert(kLatestVersion == kExp64SchemaVersion, "the v16 step is the last migration this build knows");
 
 // C3f (R-09): pure-file probe of the EFFECTIVE schema version, with NO write of any kind: no sqlite3_open (not even
 // read-only: a read-only connection may still rebuild / rewrite the -shm wal-index), no journal, no -shm touch.
@@ -746,6 +849,8 @@ const char* MigrationSql(int fromVersion)
 }
 int LatestSchemaVersion() { return kLatestVersion; }
 const char* IdentityDdl() { return MMO_DB_IDENTITY_DDL; }
+const char* Exp16CurveSha256() { return MMO_EXP16_CURVE_SHA256; }
+const char* Exp16LegacyCurveSha256() { return MMO_EXP16_LEGACY_CURVE_SHA256; }
 }  // namespace detail
 
 // ---------------- Database ----------------
@@ -754,7 +859,7 @@ Result<std::unique_ptr<Database>> Database::Open(const std::string& path) { retu
 
 Result<std::unique_ptr<Database>> Database::OpenAtVersionForTest(const std::string& path, int version)
 {
-    if (version < 0 || version > kLatestVersion) return Error::InvalidInput;
+    if (version < 0 || version > kProductionSchemaVersion) return Error::InvalidInput;  // never 16 (kExp64SchemaVersion)
     return OpenImpl(path, version);
 }
 
@@ -800,6 +905,7 @@ Error Database::Migrate(int target)
 {
     const bool pinned = target < 0;
     if (pinned) target = kProductionSchemaVersion;
+    if (target > kProductionSchemaVersion) return Error::InvalidInput;  // schema16: Migrate never writes 16
     bool firstStep = true;  // the gate applies to the version found at open, not to the steps of a fresh creation
     for (;;) {
         Txn t(db_);
@@ -807,6 +913,7 @@ Error Database::Migrate(int target)
         int v = SchemaVersion();
         if (v < 0) return Error::Io;
         if (v > kLatestVersion) return Error::Io;  // database from a newer server build: refuse
+        if (v > kProductionSchemaVersion) return Error::SchemaTooNew;  // e.g. 16: explicit targets too, nothing written
         // Second line of defence (the header probe in OpenImpl runs first): nothing was written in this txn.
         if (pinned && firstStep && v != 0 && v != kProductionSchemaVersion) {
             const Error gate = ProductionGate(v);

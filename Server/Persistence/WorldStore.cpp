@@ -4,6 +4,9 @@
 #include "WorldStore.h"
 #include "WorldStoreCommon.h"
 #include "RegistrationRules.h"
+#include "CappedOpen.h"
+#include "Exp16KillReceipt.h"
+#include "Exp16Migration.h"
 
 #include "sqlite3.h"
 
@@ -403,8 +406,63 @@ WResult<uint64_t> WorldStore::Append(const Fence& f, const RequestId& request, u
     return seq;
 }
 
+// ---------------- schema16: profile + V16 kill ----------------
+
+WorldStore::WorldStore(persist::Database& db, ExperienceProfile p)
+    : db_(db), profile_(p),
+      curve16_(p == ExperienceProfile::Exp16 ? std::optional<ExperienceProgressionRules::Curve>(Exp16Migration::BuildNewCurve())
+                                             : std::nullopt)
+{
+}
+
+std::unique_ptr<WorldStore> WorldStore::Open(persist::Database& db, ExperienceProfile profile, std::string& error)
+{
+    error.clear();
+    sqlite3* h = db.Handle();
+    if (!h || !sqlite3_get_autocommit(h)) { error = "WorldStore::Open needs an idle handle"; return nullptr; }
+    if (profile == ExperienceProfile::Legacy) {
+        const int v = db.SchemaVersion();
+        if (v < 0 || v > persist::kProductionSchemaVersion) { error = "Legacy profile refused on schema " + std::to_string(v); return nullptr; }
+        return std::unique_ptr<WorldStore>(new WorldStore(db, ExperienceProfile::Legacy));
+    }
+    if (profile != ExperienceProfile::Exp16) { error = "unknown profile"; return nullptr; }
+    persist::DbMode mode = persist::DbMode::V1;
+    if (!persist::detail::CapModeOf(h, mode) || mode != persist::DbMode::V16) {
+        error = "Exp16 profile refused: the handle is not from OpenCapped(DbMode::V16)";
+        return nullptr;
+    }
+    const auto curve = Exp16Migration::BuildNewCurve();
+    if (!curve || curve.MaxLevel() != Exp16KillReceipt::kMaxLevel) { error = "Exp16 profile refused: curve 16 invalid"; return nullptr; }
+    std::string canon;
+    if (!persist::detail::Exp16CanonicalContractDump(canon)) { error = "Exp16 profile refused: canonical schema unavailable"; return nullptr; }
+    // Read-only validation in one read transaction (DEFERRED BEGIN; the cap guard runs on it as for every top txn).
+    if (sqlite3_exec(h, "BEGIN", nullptr, nullptr, nullptr) != SQLITE_OK) { error = "Exp16 validation: BEGIN failed"; return nullptr; }
+    struct End { sqlite3* h; ~End() { sqlite3_exec(h, "ROLLBACK", nullptr, nullptr, nullptr); } } end{h};
+    if (!persist::detail::CapGuardCheck(h)) { error = "Exp16 profile refused: cap guard"; return nullptr; }
+    int version = -1;
+    {
+        Q v(h, "PRAGMA user_version");
+        if (v.Step() != SQLITE_ROW) { error = "Exp16 validation: read failed"; return nullptr; }
+        version = int(v.I(0));
+    }
+    if (version != persist::kExp64SchemaVersion) { error = "Exp16 profile refused: schema " + std::to_string(version); return nullptr; }
+    bool profileOk = false;
+    if (!persist::detail::Exp16ProfileRowOk(h, profileOk)) { error = "Exp16 validation: profile read failed"; return nullptr; }
+    if (!profileOk) { error = "Exp16 profile refused: mmo_exp_profile missing or not the approved row"; return nullptr; }
+    std::string dump;
+    if (!persist::detail::Exp16ContractDump(h, dump)) { error = "Exp16 validation: schema read failed"; return nullptr; }
+    if (dump != canon) { error = "Exp16 profile refused: v16 contract tables/triggers/CHECKs differ from the canonical schema"; return nullptr; }
+    {
+        Q c(h, "SELECT count(*) FROM characters WHERE exp_curve_version IS NOT 16 OR level NOT BETWEEN 1 AND 1000");
+        if (c.Step() != SQLITE_ROW) { error = "Exp16 validation: characters read failed"; return nullptr; }
+        if (c.I(0) != 0) { error = "Exp16 profile refused: characters outside curve 16"; return nullptr; }
+    }
+    return std::unique_ptr<WorldStore>(new WorldStore(db, ExperienceProfile::Exp16));
+}
+
 WResult<KillOutcome> WorldStore::CommitKill(const Fence& f, uint64_t expectedSeq, const KillRequest& k)
 {
+    if (profile_ == ExperienceProfile::Exp16) return CommitKill16(f, expectedSeq, k);  // Legacy path below unchanged
     std::string fpb;
     if (WErr e = detail::KillFp(f, k, fpb); e != WErr::Ok) return e;
     if (WErr e = ValidateActor(k.actor, k.killerCharacterId, allowUnfencedActors_); e != WErr::Ok) return e;
@@ -492,6 +550,138 @@ WResult<KillOutcome> WorldStore::CommitKill(const Fence& f, uint64_t expectedSeq
     if (WErr e = CheckActorIn(db, k.actor); e != WErr::Ok) return e;  // final actor check right before COMMIT
     if (!t.Commit()) return WErr::Io;
     return KillOutcome{false, seq, dataVersion + 1};
+}
+
+// Schema16 V16 kill (Exp16 profile only; mirrors PgWorldStore::CommitKill16, Codex 041). Same transaction, replay-first
+// lookup, fence, locks (BEGIN IMMEDIATE), drops, event and request record as the Legacy CommitKill above; differences:
+//   - the killer row is read with its level; Exp16KillReceipt::Compute yields the after-values BEFORE any write; a
+//     request-side refusal (negative award / gold reward) is InvalidInput, a stored-state refusal is Conflict;
+//   - world_kills gets legacy_v15 = 0 and the six after-values; characters gets level / exp / gold and data_version + 1
+//     guarded by WHERE data_version = <read>; the row re-read in the same transaction must equal the receipt (else Io,
+//     rollback; an AFTER trigger or any other writer that changes it is caught);
+//   - replay: the idempotent result with mustReload = true; after-values only for a v16 receipt that satisfies the
+//     CHECK predicate; a legacy_v15 = 1 receipt or a missing row gives after = nullopt.
+WResult<KillOutcome> WorldStore::CommitKill16(const Fence& f, uint64_t expectedSeq, const KillRequest& k)
+{
+    namespace KR = Exp16KillReceipt;
+    std::string fpb;
+    // Wide EXP domain (Codex 046): 0..INT64_MAX; gold stays 0..UINT32_MAX (KillFp default). Legacy CommitKill unchanged.
+    if (WErr e = detail::KillFp(f, k, fpb, KR::kI64Max); e != WErr::Ok) return e;
+    if (WErr e = ValidateActor(k.actor, k.killerCharacterId, allowUnfencedActors_); e != WErr::Ok) return e;
+    if (!curve16_) return WErr::Io;  // unreachable: an Exp16 store always holds curve 16
+    sqlite3* db = db_.Handle();
+    WriteTxn t(db);
+    if (!t.begun()) return t.failure();
+    uint64_t prevSeq = 0;
+    int unusedSlot = 0;
+    WErr r = LookupRequest(db, k.request, kReqKill, k.entityId, fpb, prevSeq, unusedSlot);
+    if (r == WErr::Ok) {
+        KillOutcome out{true, prevSeq, 0};
+        out.mustReload = true;
+        Q rc(db, "SELECT legacy_v15, level_after, exp_after, exp_applied, exp_capped, gold_after, data_version_after"
+                 " FROM world_kills WHERE world_id=?1 AND entity_id=?2 AND request_hi=?3 AND request_lo=?4");
+        if (!rc.ok()) return WErr::Io;
+        rc.B(1, S(f.region.world)).B(2, S(k.entityId)).B(3, S(k.request.hi)).B(4, S(k.request.lo));
+        const int st = rc.Step();
+        if (st != SQLITE_ROW && st != SQLITE_DONE) return WErr::Io;
+        if (st == SQLITE_ROW && !rc.Null(0) && rc.I(0) == 0) {
+            KR::StoredRow sr;
+            sr.legacyV15 = 0;
+            std::optional<int64_t>* cols[] = {&sr.levelAfter, &sr.expAfter, &sr.expApplied, &sr.expCapped, &sr.goldAfter, &sr.dataVersionAfter};
+            for (int i = 0; i < 6; ++i)
+                if (!rc.Null(i + 1)) *cols[i] = rc.I(i + 1);
+            if (KR::SatisfiesCheck(sr))
+                out.after = KillAfter{*sr.levelAfter, *sr.expAfter, *sr.expApplied, *sr.expCapped, *sr.goldAfter, *sr.dataVersionAfter};
+        }
+        return out;  // mustReload takes precedence: the caller applies nothing and reloads (read-only txn rolled back)
+    }
+    if (r != WErr::NotFound) return r;
+    RegionRow row;
+    if (WErr e = CheckFence(db, f, expectedSeq, row); e != WErr::Ok) return e;
+    const bool owned = !k.lootEligible.empty();
+    const int64_t created = owned ? LootNow(row.now) : 0;
+    if (owned && !detail::LootWindowsFit(created, k.lootPublicMs)) return WErr::Io;
+
+    Q ent(db, "SELECT generation, alive, version, map_id, region_id, kind FROM world_entities WHERE world_id=?1 AND entity_id=?2");
+    if (!ent.ok()) return WErr::Io;
+    ent.B(1, S(f.region.world)).B(2, S(k.entityId));
+    if (WErr e = RowOr(ent.Step()); e != WErr::Ok) return e;
+    if (ent.I(5) != 2) return WErr::InvalidInput;
+    if (U(ent.I(3)) != f.region.map || U(ent.I(4)) != f.region.region) return WErr::NotOwner;
+    if (U(ent.I(0)) != k.generation || ent.I(1) == 0) return WErr::Conflict;
+    const uint64_t version = U(ent.I(2)) + 1;
+
+    Q cur(db, "SELECT level, exp, gold, data_version, typeof(level) = 'integer' AND typeof(exp) = 'integer'"
+              " AND typeof(gold) = 'integer' AND typeof(data_version) = 'integer' FROM characters WHERE id=?1");
+    if (!cur.ok()) return WErr::Io;
+    cur.B(1, k.killerCharacterId);
+    if (WErr e = RowOr(cur.Step()); e != WErr::Ok) return e;
+    if (cur.I(4) != 1) return WErr::Conflict;  // stored state outside the integer domain
+    const KR::PreKill pre{cur.I(0), cur.I(1), cur.I(2), cur.I(3)};
+    if (WErr e = CheckActorAndVersion(db, k.actor, pre.dataVersion); e != WErr::Ok) return e;
+    const KR::Result rec = KR::Compute(*curve16_, pre, k.expReward, k.goldReward);
+    if (!rec) return (rec.status == KR::Status::InvalidAward || rec.status == KR::Status::InvalidGoldReward) ? WErr::InvalidInput : WErr::Conflict;
+    const KR::After& a = rec.after;
+    if (!KR::SatisfiesCheck(KR::ToStoredRow(a))) return WErr::Io;  // defensive; the table CHECK enforces it too
+
+    const uint64_t seq = expectedSeq + 1;
+    Q kill(db, "INSERT INTO world_kills(world_id, entity_id, generation, killer_character_id, request_hi, request_lo, seq,"
+               " legacy_v15, level_after, exp_after, exp_applied, exp_capped, gold_after, data_version_after)"
+               " VALUES(?1,?2,?3,?4,?5,?6,?7,0,?8,?9,?10,?11,?12,?13)");
+    if (!kill.ok()) return WErr::Io;
+    kill.B(1, S(f.region.world)).B(2, S(k.entityId)).B(3, S(k.generation)).B(4, k.killerCharacterId)
+        .B(5, S(k.request.hi)).B(6, S(k.request.lo)).B(7, S(seq)).B(8, a.levelAfter).B(9, a.expAfter).B(10, a.expApplied)
+        .B(11, a.expCapped).B(12, a.goldAfter).B(13, a.dataVersionAfter);
+    if (kill.Step() != SQLITE_DONE) return WriteFail(db);
+
+    Q dead(db, "UPDATE world_entities SET alive=0, version=?3, state=?4 WHERE world_id=?1 AND entity_id=?2");
+    if (!dead.ok()) return WErr::Io;
+    dead.B(1, S(f.region.world)).B(2, S(k.entityId)).B(3, S(version)).Blob(4, k.finalState);
+    if (dead.Step() != SQLITE_DONE) return WErr::Io;
+
+    {
+        Q up(db, "UPDATE characters SET level=?2, exp=?3, gold=?4, data_version = data_version + 1 WHERE id=?1 AND data_version=?5");
+        if (!up.ok()) return WErr::Io;
+        up.B(1, k.killerCharacterId).B(2, a.levelAfter).B(3, a.expAfter).B(4, a.goldAfter).B(5, pre.dataVersion);
+        if (up.Step() != SQLITE_DONE) return WriteFail(db);
+        if (sqlite3_changes(db) != 1) return WErr::Io;
+        // The receipt must equal the characters row of this same transaction.
+        Q chk(db, "SELECT level, exp, gold, data_version FROM characters WHERE id=?1");
+        if (!chk.ok()) return WErr::Io;
+        chk.B(1, k.killerCharacterId);
+        if (chk.Step() != SQLITE_ROW || chk.I(0) != a.levelAfter || chk.I(1) != a.expAfter || chk.I(2) != a.goldAfter ||
+            chk.I(3) != a.dataVersionAfter)
+            return WErr::Io;
+    }
+
+    for (const auto& d : k.drops) {
+        bool used = false;
+        if (WErr e = IdInUse(db, f.region.world, d.entityId, used); e != WErr::Ok) return e;
+        if (used) return WErr::Conflict;
+        Q q(db, "INSERT INTO world_ground_items(world_id, entity_id, generation, map_id, region_id, item_id, count, x, y,"
+                " loot_owner, loot_created_db_ms, loot_owner_until_db_ms, loot_public_at_db_ms)"
+                " VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)");
+        if (!q.ok()) return WErr::Io;
+        q.B(1, S(f.region.world)).B(2, S(d.entityId)).B(3, S(d.generation)).B(4, S(f.region.map)).B(5, S(f.region.region))
+            .B(6, d.itemId).B(7, d.count).D(8, d.x).D(9, d.y).B(10, owned ? k.killerCharacterId : 0).B(11, created)
+            .B(12, owned ? created + k.lootOwnerMs : 0).B(13, owned ? created + k.lootPublicMs : 0);
+        if (q.Step() != SQLITE_DONE) return WriteFail(db);
+        for (const int64_t c : k.lootEligible) {
+            Q el(db, "INSERT INTO world_ground_item_loot(world_id, entity_id, generation, character_id) VALUES(?1,?2,?3,?4)");
+            if (!el.ok()) return WErr::Io;
+            el.B(1, S(f.region.world)).B(2, S(d.entityId)).B(3, S(d.generation)).B(4, c);
+            if (el.Step() != SQLITE_DONE) return WriteFail(db);
+        }
+    }
+    if (!InsertEvent(db, f.region, seq, f.epoch, kEventKill, k.eventPayload)) return WErr::Io;
+    if (!RecordRequest(db, k.request, kReqKill, k.entityId, fpb, seq, -1)) return WErr::Io;
+    if (WErr e = AdvanceSeq(db, f, expectedSeq, seq); e != WErr::Ok) return e;
+    if (WErr e = CheckActorIn(db, k.actor); e != WErr::Ok) return e;
+    if (!t.Commit()) return WErr::Io;
+    KillOutcome out{false, seq, a.dataVersionAfter};
+    out.after = KillAfter{a.levelAfter, a.expAfter, a.expApplied, a.expCapped, a.goldAfter, a.dataVersionAfter};
+    out.mustReload = false;
+    return out;
 }
 
 WResult<PickupOutcome> WorldStore::CommitPickup(const Fence& f, uint64_t expectedSeq, const PickupRequest& p)

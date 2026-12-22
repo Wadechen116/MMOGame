@@ -1,5 +1,6 @@
 #include "ExpiryClock.h"
 #include "PgWorldStore.h"
+#include "Exp16Profile.h"
 #include "RegistrationRules.h"
 
 #include "WorldStoreCommon.h"
@@ -283,7 +284,72 @@ const char* const kPgMigrations[] = {
     "ALTER TABLE transfer_tickets ADD COLUMN finalize_by_db_ms BIGINT NOT NULL DEFAULT 0;"
     "UPDATE transfer_tickets SET finalize_by_db_ms = CASE WHEN claimed_db_ms > 9223372036854775807 - 30000 THEN 9223372036854775807 ELSE claimed_db_ms + 30000 END WHERE state = 1 OR claimed_db_ms <> 0;"
     "ALTER TABLE transfer_tickets ADD CONSTRAINT transfer_tickets_finalize_by CHECK (state <> 1 OR finalize_by_db_ms <> 0);",
+    // v16 (schema16 step C, build-reports/schema16-plan/plan.md Revision 1): EXP16 profile. NEVER reached by
+    // ApplyPgSchemaUpTo / ApplyPgMigrationStepInTx: only UpgradePgSchemaExplicit(to = 16) (PgExp16Upgrade.cpp) runs
+    // it, inside its SERIALIZABLE transaction, BEFORE rewriting every character row; kPgExp16Finalize then validates.
+    // Every relation / function is schema-qualified: "@S." is replaced by the bound, validated schema name
+    // (detail16::RunPgExp16DdlInTx); the text is never run unsubstituted.
+    // mmo_exp_profile: the persisted curve identity (one row, immutable). mmo_exp16_migration: per-character audit
+    // (immutable). characters.exp_curve_version: DEFAULT 15 while rows are rewritten one by one to 16, constraints
+    // NOT VALID (they still check every rewritten row), VALIDATE in kPgExp16Finalize.
+    // world_kills (same column contract as SQLite v16): legacy_v15 (1 = receipt written by v15, every after-column
+    // NULL, never fabricated, never read as 0; 0 = every after-column NOT NULL and in range), level_after, exp_after,
+    // exp_applied, exp_capped, gold_after (u32 cap), data_version_after (>= 0).
+    "CREATE FUNCTION @S.mmo_exp16_immutable() RETURNS trigger LANGUAGE plpgsql AS $f$"
+    " BEGIN RAISE EXCEPTION 'exp16: % is immutable', TG_TABLE_NAME USING ERRCODE = 'restrict_violation'; END $f$;"
+    "CREATE TABLE @S.mmo_exp_profile (id SMALLINT PRIMARY KEY CHECK (id = 1),"
+    "  curve_version INTEGER NOT NULL CHECK (curve_version = 16),"
+    "  old_curve TEXT NOT NULL CHECK (old_curve = 'legacy-reference-capped-u32'),"
+    "  old_max_level INTEGER NOT NULL CHECK (old_max_level = 100),"
+    "  old_curve_fnv64 TEXT NOT NULL CHECK (old_curve_fnv64 = 'cd927b4a7a94a259'),"
+    "  new_curve TEXT NOT NULL CHECK (new_curve = 'cubic-10L3'),"
+    "  new_max_level INTEGER NOT NULL CHECK (new_max_level = 1000),"
+    "  new_curve_fnv64 TEXT NOT NULL CHECK (new_curve_fnv64 = '2955800d4ccce413'),"
+    "  from_schema INTEGER NOT NULL CHECK (from_schema = 15),"
+    "  migrated_rows BIGINT NOT NULL CHECK (migrated_rows >= 0),"
+    "  backup_evidence TEXT NOT NULL CHECK (backup_evidence = 'pg-operator-confirmed'),"
+    "  migrated_db_ms BIGINT NOT NULL CHECK (migrated_db_ms > 0));"
+    "CREATE TABLE @S.mmo_exp16_migration (character_id BIGINT PRIMARY KEY CHECK (character_id > 0),"
+    "  level INTEGER NOT NULL CHECK (level BETWEEN 1 AND 100),"
+    "  old_exp BIGINT NOT NULL CHECK (old_exp >= 0), new_exp BIGINT NOT NULL CHECK (new_exp >= 0),"
+    "  old_threshold BIGINT NOT NULL CHECK (old_threshold > 0), new_threshold BIGINT NOT NULL CHECK (new_threshold > 0),"
+    "  remainder BIGINT NOT NULL CHECK (remainder >= 0 AND remainder < old_threshold),"
+    "  at_full SMALLINT NOT NULL CHECK (at_full IN (0, 1)),"
+    "  old_data_version BIGINT NOT NULL CHECK (old_data_version >= 0), new_data_version BIGINT NOT NULL,"
+    "  CHECK (old_exp <= old_threshold AND new_exp <= new_threshold AND new_data_version = old_data_version + 1),"
+    "  CHECK ((at_full = 1) = (old_exp = old_threshold AND new_exp = new_threshold)));"
+    "CREATE TRIGGER trg_mmo_exp_profile_immutable BEFORE UPDATE OR DELETE ON @S.mmo_exp_profile"
+    "  FOR EACH ROW EXECUTE FUNCTION @S.mmo_exp16_immutable();"
+    "CREATE TRIGGER trg_mmo_exp_profile_no_truncate BEFORE TRUNCATE ON @S.mmo_exp_profile"
+    "  FOR EACH STATEMENT EXECUTE FUNCTION @S.mmo_exp16_immutable();"
+    "CREATE TRIGGER trg_mmo_exp16_migration_immutable BEFORE UPDATE OR DELETE ON @S.mmo_exp16_migration"
+    "  FOR EACH ROW EXECUTE FUNCTION @S.mmo_exp16_immutable();"
+    "CREATE TRIGGER trg_mmo_exp16_migration_no_truncate BEFORE TRUNCATE ON @S.mmo_exp16_migration"
+    "  FOR EACH STATEMENT EXECUTE FUNCTION @S.mmo_exp16_immutable();"
+    "ALTER TABLE @S.characters ADD COLUMN exp_curve_version INTEGER NOT NULL DEFAULT 15;"
+    "ALTER TABLE @S.characters ADD CONSTRAINT characters_exp_curve_v16 CHECK (exp_curve_version = 16) NOT VALID;"
+    "ALTER TABLE @S.characters ADD CONSTRAINT characters_level_v16 CHECK (level BETWEEN 1 AND 1000) NOT VALID;"
+    "ALTER TABLE @S.world_kills ADD COLUMN legacy_v15 INTEGER NOT NULL DEFAULT 1,"
+    "  ADD COLUMN level_after INTEGER, ADD COLUMN exp_after BIGINT, ADD COLUMN exp_applied BIGINT,"
+    "  ADD COLUMN exp_capped INTEGER, ADD COLUMN gold_after BIGINT, ADD COLUMN data_version_after BIGINT;"
+    "ALTER TABLE @S.world_kills ADD CONSTRAINT world_kills_after_v16 CHECK (CASE legacy_v15"
+    "  WHEN 1 THEN level_after IS NULL AND exp_after IS NULL AND exp_applied IS NULL AND exp_capped IS NULL"
+    "    AND gold_after IS NULL AND data_version_after IS NULL"
+    "  WHEN 0 THEN level_after IS NOT NULL AND exp_after IS NOT NULL AND exp_applied IS NOT NULL AND exp_capped IS NOT NULL"
+    "    AND gold_after IS NOT NULL AND data_version_after IS NOT NULL"
+    "    AND level_after BETWEEN 1 AND 1000 AND exp_after >= 0 AND exp_applied >= 0 AND exp_capped IN (0, 1)"
+    "    AND gold_after BETWEEN 0 AND 4294967295 AND data_version_after >= 0"
+    "  ELSE FALSE END) NOT VALID;",
 };
+
+// v16 finalize (same transaction, after every character row was rewritten): new rows default to curve 16, every
+// NOT VALID constraint is validated against all rows, and new kill receipts must state legacy_v15 explicitly.
+const char kPgExp16Finalize[] =
+    "ALTER TABLE @S.characters ALTER COLUMN exp_curve_version SET DEFAULT 16;"
+    "ALTER TABLE @S.characters VALIDATE CONSTRAINT characters_exp_curve_v16;"
+    "ALTER TABLE @S.characters VALIDATE CONSTRAINT characters_level_v16;"
+    "ALTER TABLE @S.world_kills ALTER COLUMN legacy_v15 DROP DEFAULT;"
+    "ALTER TABLE @S.world_kills VALIDATE CONSTRAINT world_kills_after_v16;";
 constexpr int kPgLatest = int(sizeof(kPgMigrations) / sizeof(kPgMigrations[0]));
 
 std::vector<Param> RegionParams(const RegionKey& r) { return {Param::I(S(r.world)), Param::I(S(r.map)), Param::I(S(r.region))}; }
@@ -448,6 +514,43 @@ registration::Check registration::CheckPg(pg::Conn& c, const NodeIdentity& who)
 }
 
 static_assert(kPgProductionSchemaVersion >= 0 && kPgProductionSchemaVersion <= kPgLatest, "production pin out of range");
+static_assert(kPgLatest == kPgExp16SchemaVersion && kPgProductionSchemaVersion == kPgExp16SchemaVersion - 1,
+              "v16 is reachable only through the explicit EXP16 upgrade");
+
+namespace detail16 {
+namespace {
+// Substitutes "@S." with "<schema>." (schema validated by the caller: ^[a-z_][a-z0-9_]{0,62}$). Refuses a text
+// with no placeholder or a schema outside the identifier charset (defence in depth).
+bool Qualify(const char* sql, const std::string& schema, std::string& out)
+{
+    if (schema.empty() || schema.size() > 63) return false;
+    for (char ch : schema)
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')) return false;
+    if (schema[0] >= '0' && schema[0] <= '9') return false;
+    out = sql;
+    std::size_t n = 0;
+    for (std::size_t at = out.find("@S."); at != std::string::npos; at = out.find("@S.", at + schema.size() + 1), ++n)
+        out.replace(at, 2, schema);
+    return n > 0;
+}
+bool RunQualified(pg::Conn& c, const char* sql, const std::string& schema, std::string& error)
+{
+    if (c.Idle() || !c.Healthy() || c.InFailedTx()) { error = "exp16 DDL requires the caller's open transaction"; return false; }
+    std::string q;
+    if (!Qualify(sql, schema, q)) { error = "exp16 DDL: invalid schema"; return false; }
+    if (!c.Run(q)) { error = c.LastError(); return false; }
+    return true;
+}
+}  // namespace
+bool RunPgExp16DdlInTx(pg::Conn& c, const std::string& schema, std::string& error)
+{
+    return RunQualified(c, kPgMigrations[kPgExp16SchemaVersion - 1], schema, error);
+}
+bool RunPgExp16FinalizeInTx(pg::Conn& c, const std::string& schema, std::string& error)
+{
+    return RunQualified(c, kPgExp16Finalize, schema, error);
+}
+}  // namespace detail16
 
 namespace {
 const char kSchemaTooNew[] = "SchemaTooNew: database schema is newer than the production schema of this server build";
@@ -504,6 +607,8 @@ namespace {
 bool ApplyPgSchemaImpl(pg::Conn& c, int target, bool pinned, std::string& error)
 {
     if (target < 0 || target > kPgLatest) { error = "invalid target schema version"; return false; }
+    // v16 (EXP16) changes character data: only UpgradePgSchemaExplicit(to = 16) may reach it.
+    if (target > kPgProductionSchemaVersion) { error = "v16 requires the explicit EXP16 upgrade"; return false; }
     pg::Tx t(c);
     if (!t.begun()) { error = c.LastError(); return false; }
     // Serialize concurrent first starts of several nodes against the same database.
@@ -535,6 +640,7 @@ bool ApplyPgMigrationStepInTx(pg::Conn& c, int from, std::string& error)
     // The caller owns the transaction boundary (ApplyPgSchemaUpTo's Tx, or OpenCappedPg's MigrationTx).
     if (c.Idle() || !c.Healthy() || c.InFailedTx()) { error = "migration step requires the caller's open transaction"; return false; }
     if (from < 0 || from >= kPgLatest) { error = "invalid migration step"; return false; }
+    if (from >= kPgProductionSchemaVersion) { error = "v16 requires the explicit EXP16 upgrade"; return false; }
     if (!c.Run(kPgMigrations[from])) { error = c.LastError(); return false; }
     auto u = c.Exec("UPDATE mmo_schema_version SET version=$1 WHERE version=$2", {Param::I(from + 1), Param::I(from)});
     if (!u.Ok() || u.Affected() != 1) { error = u.Ok() ? "schema version row changed" : c.LastError(); return false; }
@@ -555,6 +661,84 @@ std::unique_ptr<PgWorldStore> PgWorldStore::Open(const std::string& conninfo, st
     if (!c) return nullptr;
     if (!ApplyPgSchema(*c, error)) return nullptr;
     return std::unique_ptr<PgWorldStore>(new PgWorldStore(std::move(c)));
+}
+
+bool ValidatePgExp16Schema(pg::Conn& c, std::string& error)
+{
+    if (!c.Healthy() || !c.Idle()) { error = "Exp16 validation requires an idle connection"; return false; }
+    if (!c.Run("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")) { error = "Exp16 validation: BEGIN failed"; return false; }
+    auto fail = [&](const std::string& why) {
+        error = "Exp16 profile refused: " + why;
+        if (c.Healthy() && !c.Idle()) c.Run("ROLLBACK");
+        return false;
+    };
+    auto reg = c.Exec("SELECT to_regclass('mmo_schema_version') IS NOT NULL, to_regclass('mmo_exp_profile') IS NOT NULL,"
+                      " to_regclass('mmo_exp16_migration') IS NOT NULL");
+    if (!reg.Ok() || reg.Rows() != 1) return fail("catalog probe failed");
+    if (reg.Text(0, 0) != "t") return fail("no schema (fresh database): Exp16 requires an upgraded schema 16");
+    auto v = c.Exec("SELECT version FROM mmo_schema_version");
+    if (!v.Ok()) return fail("version read failed");
+    if (v.Rows() != 1 || v.IsNull(0, 0) || v.I(0, 0) != kPgExp16SchemaVersion)
+        return fail("schema version is not exactly 16 (" + (v.Rows() == 1 && !v.IsNull(0, 0) ? std::to_string(v.I(0, 0)) : std::string("?")) + ")");
+    if (reg.Text(0, 1) != "t" || reg.Text(0, 2) != "t") return fail("profile / audit table missing");
+    auto p = c.Exec("SELECT id, curve_version, old_curve, old_max_level, old_curve_fnv64, new_curve, new_max_level, new_curve_fnv64,"
+                    " from_schema, migrated_rows, backup_evidence, migrated_db_ms FROM mmo_exp_profile");
+    if (!p.Ok()) return fail("profile read failed");
+    if (p.Rows() != 1) return fail("profile must hold exactly one row");
+    for (int col = 0; col < 12; ++col)
+        if (p.IsNull(0, col)) return fail("profile has NULL columns");
+    Exp16ProfileRow row;
+    row.id = p.I(0, 0); row.curveVersion = p.I(0, 1); row.oldCurve = p.Text(0, 2); row.oldMaxLevel = p.I(0, 3);
+    row.oldCurveFnv64 = p.Text(0, 4); row.newCurve = p.Text(0, 5); row.newMaxLevel = p.I(0, 6); row.newCurveFnv64 = p.Text(0, 7);
+    row.fromSchema = p.I(0, 8); row.migratedRows = p.I(0, 9); row.backupEvidence = p.Text(0, 10); row.migratedDbMs = p.I(0, 11);
+    std::string why;
+    if (!Exp16ProfileRowApproved(row, why)) return fail("profile not the approved profile (" + why + ")");
+    auto k = c.Exec("SELECT count(*) FROM pg_constraint WHERE convalidated AND ((conrelid = to_regclass('characters') AND conname IN"
+                    " ('characters_exp_curve_v16', 'characters_level_v16')) OR (conrelid = to_regclass('world_kills') AND"
+                    " conname = 'world_kills_after_v16'))");
+    if (!k.Ok() || k.Rows() != 1) return fail("constraint probe failed");
+    if (k.I(0, 0) != 3) return fail("v16 constraints missing or not validated");
+    auto t = c.Exec("SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal AND tgenabled = 'O' AND tgrelid IN"
+                    " (to_regclass('mmo_exp_profile'), to_regclass('mmo_exp16_migration'))");
+    if (!t.Ok() || t.Rows() != 1) return fail("trigger probe failed");
+    if (t.I(0, 0) != 4) return fail("immutability triggers missing or disabled");
+    auto d = c.Exec("SELECT count(*) FROM pg_attribute a LEFT JOIN pg_attrdef x ON x.adrelid = a.attrelid AND x.adnum = a.attnum"
+                    " WHERE a.attrelid = to_regclass('world_kills') AND a.attname = 'legacy_v15' AND a.attnotnull AND x.oid IS NULL");
+    if (!d.Ok() || d.Rows() != 1) return fail("column probe failed");
+    if (d.I(0, 0) != 1) return fail("world_kills.legacy_v15 must be NOT NULL without a default");
+    auto ck = c.Exec("SELECT count(*) FROM pg_attribute a JOIN pg_attrdef x ON x.adrelid = a.attrelid AND x.adnum = a.attnum"
+                     " WHERE a.attrelid = to_regclass('characters') AND a.attname = 'exp_curve_version' AND a.attnotnull"
+                     " AND pg_get_expr(x.adbin, x.adrelid) = '16'");
+    if (!ck.Ok() || ck.Rows() != 1) return fail("column probe failed");
+    if (ck.I(0, 0) != 1) return fail("characters.exp_curve_version must default to 16");
+    auto e = c.Exec("COMMIT");
+    if (!e.Ok() || !c.Idle()) return fail("validation COMMIT failed");
+    return true;
+}
+
+std::unique_ptr<PgWorldStore> PgWorldStore::Open(const std::string& conninfo, ExperienceProfile profile, std::string& error)
+{
+    if (profile == ExperienceProfile::Legacy) return Open(conninfo, error);
+    auto c = pg::Conn::Open(conninfo, error);
+    if (!c) return nullptr;
+    if (!ValidatePgExp16Schema(*c, error)) return nullptr;  // read-only; no schema work in Exp16 mode
+    return std::unique_ptr<PgWorldStore>(new PgWorldStore(std::move(c), ExperienceProfile::Exp16));
+}
+
+std::unique_ptr<PgWorldStore> PgWorldStore::AdoptCapped(std::unique_ptr<pg::Conn> c, ExperienceProfile profile, std::string& error)
+{
+    if (profile == ExperienceProfile::Legacy) {
+        auto s = AdoptCapped(std::move(c));
+        if (!s) error = "AdoptCapped: connection without a cap fence";
+        return s;
+    }
+    if (!c || !c->Fence()) { error = "AdoptCapped: connection without a cap fence"; return nullptr; }
+    if (c->Fence()->minVersion > kPgExp16SchemaVersion || c->Fence()->maxVersion < kPgExp16SchemaVersion) {
+        error = "Exp16 profile refused: the capped connection's fence does not admit schema 16";
+        return nullptr;
+    }
+    if (!ValidatePgExp16Schema(*c, error)) return nullptr;
+    return std::unique_ptr<PgWorldStore>(new PgWorldStore(std::move(c), ExperienceProfile::Exp16));
 }
 
 WResult<Lease> PgWorldStore::Acquire(const RegionKey& r, const NodeIdentity& who, uint32_t ttlMs)
@@ -701,6 +885,7 @@ WResult<uint64_t> PgWorldStore::Append(const Fence& f, const RequestId& request,
 
 WResult<KillOutcome> PgWorldStore::CommitKill(const Fence& f, uint64_t expectedSeq, const KillRequest& k)
 {
+    if (profile_ == ExperienceProfile::Exp16) return CommitKill16(f, expectedSeq, k);  // Legacy path below unchanged
     std::string fpb;
     if (WErr e = KillFp(f, k, fpb); e != WErr::Ok) return e;
     if (WErr e = ValidateActor(k.actor, k.killerCharacterId, allowUnfencedActors_); e != WErr::Ok) return e;
@@ -781,6 +966,129 @@ WResult<KillOutcome> PgWorldStore::CommitKill(const Fence& f, uint64_t expectedS
     if (WErr e = CheckActorIn(c, k.actor); e != WErr::Ok) return e;  // final actor check right before COMMIT
     if (!t.Commit()) return WErr::Io;
     return KillOutcome{false, seq, dataVersion + 1};
+}
+
+// Schema16 V16 kill (Exp16 profile only; Codex 041). Same transaction shape, locks, fences, drops, event and request
+// record as the Legacy CommitKill above; differences:
+//   - the killer row is read with its level; Exp16KillReceipt::Compute (curve 16 Normalize, INT64_MAX exp cap,
+//     u32 gold cap, data_version + 1) yields the after-values BEFORE any write; a request-side refusal (negative
+//     award / gold reward) is InvalidInput, a stored-state refusal (level / exp / gold / data_version outside the
+//     domain) is Conflict; nothing is written in either case;
+//   - world_kills gets legacy_v15 = 0 and the six after-values; characters gets level/exp/gold and data_version + 1
+//     (compare-and-set on the read data_version) and its RETURNING row must equal the receipt (else Io, rollback);
+//   - replay: the idempotent result (original seq) with mustReload = true; the stored after-values are returned for
+//     diagnostics only when the receipt is a v16 one and satisfies the CHECK; a legacy_v15 = 1 receipt has
+//     after = nullopt (never fabricated, never read as 0).
+WResult<KillOutcome> PgWorldStore::CommitKill16(const Fence& f, uint64_t expectedSeq, const KillRequest& k)
+{
+    namespace KR = Exp16KillReceipt;
+    std::string fpb;
+    // V16 EXP domain 0..INT64_MAX (profile_ is the store's immutable validated profile); gold stays 0..UINT32_MAX.
+    if (WErr e = KillFp(f, k, fpb, KR::kI64Max); e != WErr::Ok) return e;
+    if (WErr e = ValidateActor(k.actor, k.killerCharacterId, allowUnfencedActors_); e != WErr::Ok) return e;
+    if (!curve16_) return WErr::Io;  // unreachable: an Exp16 store always holds curve 16
+    pg::Conn& c = *conn_;
+    pg::Tx t(c);
+    if (!t.begun()) return c.OwnershipLost() ? WErr::OwnershipLost : WErr::Io;
+    RegionRow row;
+    if (WErr e = LockRegion(c, f.region, row); e != WErr::Ok) return e;
+    uint64_t prevSeq = 0;
+    int unusedSlot = 0;
+    WErr r = LookupRequest(c, k.request, kReqKill, k.entityId, fpb, prevSeq, unusedSlot);
+    if (r == WErr::Ok) {
+        KillOutcome out{true, prevSeq, 0};
+        out.mustReload = true;
+        auto rc = c.Exec("SELECT legacy_v15, level_after, exp_after, exp_applied, exp_capped, gold_after, data_version_after"
+                         " FROM world_kills WHERE world_id=$1 AND entity_id=$2 AND request_hi=$3 AND request_lo=$4",
+                         {Param::I(S(f.region.world)), Param::I(S(k.entityId)), Param::I(S(k.request.hi)), Param::I(S(k.request.lo))});
+        if (!rc.Ok()) return WErr::Io;
+        if (rc.Rows() == 1 && !rc.IsNull(0, 0) && rc.I(0, 0) == 0) {
+            KR::StoredRow sr;
+            sr.legacyV15 = 0;
+            std::optional<int64_t>* cols[] = {&sr.levelAfter, &sr.expAfter, &sr.expApplied, &sr.expCapped, &sr.goldAfter, &sr.dataVersionAfter};
+            for (int i = 0; i < 6; ++i)
+                if (!rc.IsNull(0, i + 1)) *cols[i] = rc.I(0, i + 1);
+            if (KR::SatisfiesCheck(sr))
+                out.after = KillAfter{*sr.levelAfter, *sr.expAfter, *sr.expApplied, *sr.expCapped, *sr.goldAfter, *sr.dataVersionAfter};
+        }
+        return out;  // mustReload takes precedence: the caller applies nothing and reloads
+    }
+    if (r != WErr::NotFound) return r;
+    if (WErr e = CheckFence(c, f, expectedSeq, row); e != WErr::Ok) return e;
+    const bool owned = !k.lootEligible.empty();
+    const int64_t created = owned ? LootNow(row.now) : 0;
+    if (owned && !detail::LootWindowsFit(created, k.lootPublicMs)) return WErr::Io;
+
+    auto ent = c.Exec("SELECT generation, alive, version, map_id, region_id, kind FROM world_entities"
+                      " WHERE world_id=$1 AND entity_id=$2 FOR UPDATE",
+                      {Param::I(S(f.region.world)), Param::I(S(k.entityId))});
+    if (!ent.Ok()) return WErr::Io;
+    if (ent.Rows() == 0) return WErr::NotFound;
+    if (ent.I(0, 5) != 2) return WErr::InvalidInput;
+    if (U(ent.I(0, 3)) != f.region.map || U(ent.I(0, 4)) != f.region.region) return WErr::NotOwner;
+    if (U(ent.I(0, 0)) != k.generation || ent.Text(0, 1) == "f") return WErr::Conflict;
+    const uint64_t version = U(ent.I(0, 2)) + 1;
+    const uint64_t seq = expectedSeq + 1;
+
+    // Lock order: region -> entity -> characters -> character_leases (actor fence), all before any write.
+    auto cur = c.Exec("SELECT level, exp, gold, data_version FROM characters WHERE id=$1 FOR UPDATE", {Param::I(k.killerCharacterId)});
+    if (!cur.Ok()) return WErr::Io;
+    if (cur.Rows() == 0) return WErr::NotFound;
+    const KR::PreKill pre{cur.I(0, 0), cur.I(0, 1), cur.I(0, 2), cur.I(0, 3)};
+    if (WErr e = CheckActorAndVersion(c, k.actor, pre.dataVersion); e != WErr::Ok) return e;
+    const KR::Result rec = KR::Compute(*curve16_, pre, k.expReward, k.goldReward);
+    if (!rec) return (rec.status == KR::Status::InvalidAward || rec.status == KR::Status::InvalidGoldReward) ? WErr::InvalidInput : WErr::Conflict;
+    const KR::After& a = rec.after;
+    if (!KR::SatisfiesCheck(KR::ToStoredRow(a))) return WErr::Io;  // defensive; the DB CHECK enforces it too
+
+    auto kill = c.Exec("INSERT INTO world_kills(world_id, entity_id, generation, killer_character_id, request_hi, request_lo, seq,"
+                       " legacy_v15, level_after, exp_after, exp_applied, exp_capped, gold_after, data_version_after)"
+                       " VALUES($1,$2,$3,$4,$5,$6,$7,0,$8,$9,$10,$11,$12,$13)",
+                       {Param::I(S(f.region.world)), Param::I(S(k.entityId)), Param::I(S(k.generation)),
+                        Param::I(k.killerCharacterId), Param::I(S(k.request.hi)), Param::I(S(k.request.lo)), Param::I(S(seq)),
+                        Param::I(a.levelAfter), Param::I(a.expAfter), Param::I(a.expApplied), Param::I(a.expCapped),
+                        Param::I(a.goldAfter), Param::I(a.dataVersionAfter)});
+    if (!kill.Ok()) return Fail(kill);
+    if (!c.Exec("UPDATE world_entities SET alive=false, version=$3, state=$4 WHERE world_id=$1 AND entity_id=$2",
+                {Param::I(S(f.region.world)), Param::I(S(k.entityId)), Param::I(S(version)), Param::B(k.finalState)}).Ok())
+        return WErr::Io;
+    auto up = c.Exec("UPDATE characters SET level=$2, exp=$3, gold=$4, data_version = data_version + 1"
+                     " WHERE id=$1 AND data_version=$5 RETURNING level, exp, gold, data_version",
+                     {Param::I(k.killerCharacterId), Param::I(a.levelAfter), Param::I(a.expAfter), Param::I(a.goldAfter),
+                      Param::I(pre.dataVersion)});
+    if (!up.Ok()) return Fail(up);
+    // The receipt must equal the committed characters row of this same transaction.
+    if (up.Rows() != 1 || up.I(0, 0) != a.levelAfter || up.I(0, 1) != a.expAfter || up.I(0, 2) != a.goldAfter ||
+        up.I(0, 3) != a.dataVersionAfter)
+        return WErr::Io;
+
+    for (const auto& d : k.drops) {
+        bool used = false;
+        if (WErr e = IdInUse(c, f.region.world, d.entityId, used); e != WErr::Ok) return e;
+        if (used) return WErr::Conflict;
+        auto ins = c.Exec("INSERT INTO world_ground_items(world_id, entity_id, generation, map_id, region_id, item_id, count, x, y,"
+                          " loot_owner, loot_created_db_ms, loot_owner_until_db_ms, loot_public_at_db_ms)"
+                          " VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+                          {Param::I(S(f.region.world)), Param::I(S(d.entityId)), Param::I(S(d.generation)),
+                           Param::I(S(f.region.map)), Param::I(S(f.region.region)), Param::I(d.itemId), Param::I(d.count),
+                           D(double(d.x)), D(double(d.y)), Param::I(owned ? k.killerCharacterId : 0), Param::I(created),
+                           Param::I(owned ? created + k.lootOwnerMs : 0), Param::I(owned ? created + k.lootPublicMs : 0)});
+        if (!ins.Ok()) return Fail(ins);
+        for (const int64_t ch : k.lootEligible) {
+            auto el = c.Exec("INSERT INTO world_ground_item_loot(world_id, entity_id, generation, character_id) VALUES($1,$2,$3,$4)",
+                             {Param::I(S(f.region.world)), Param::I(S(d.entityId)), Param::I(S(d.generation)), Param::I(ch)});
+            if (!el.Ok()) return Fail(el);
+        }
+    }
+    if (!InsertEvent(c, f.region, seq, f.epoch, kEventKill, k.eventPayload)) return WErr::Io;
+    if (!RecordRequest(c, k.request, kReqKill, k.entityId, fpb, seq, -1)) return WErr::Io;
+    if (WErr e = AdvanceSeq(c, f, expectedSeq, seq); e != WErr::Ok) return e;
+    if (WErr e = CheckActorIn(c, k.actor); e != WErr::Ok) return e;
+    if (!t.Commit()) return WErr::Io;
+    KillOutcome out{false, seq, a.dataVersionAfter};
+    out.after = KillAfter{a.levelAfter, a.expAfter, a.expApplied, a.expCapped, a.goldAfter, a.dataVersionAfter};
+    out.mustReload = false;
+    return out;
 }
 
 WResult<PickupOutcome> PgWorldStore::CommitPickup(const Fence& f, uint64_t expectedSeq, const PickupRequest& p)

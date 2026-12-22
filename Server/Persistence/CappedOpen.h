@@ -9,17 +9,22 @@
 // Neither path ever needs Database::OpenAtVersionForTest or the default-latest Database::Open.
 #include "DeployLock.h"
 #include "Persistence.h"
+#include "Exp16Migration.h"
 
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace mmo::persist {
 
 constexpr int kV1SchemaCap = 14;  // V1 server: schema <= 14 (migrates older DBs up to 14, never to 15)
 constexpr int kV15Schema = 15;    // V15 server: schema exactly 15, never migrates
+constexpr int kV16Schema = kExp64SchemaVersion;  // schema16 step B: V16 (EXP64) opener: exactly 16, never migrates
 
-enum class DbMode : uint8_t { V1, V15 };
+// V16 (schema16 step B, appended): SQLite only. Exact identity like V15, schema exactly 16 and the approved
+// mmo_exp_profile row; never migrates. NOT wired into any server or CLI (steps E/F). The PostgreSQL opener refuses it.
+enum class DbMode : uint8_t { V1, V15, V16 };
 
 // Expected identity, from TRUSTED CONFIG only (never learned from the DB). legacy == "expect NO identity row"
 // (plan R2 §7, Q-I1): valid only in V1 mode; an identified DB needs the exact id.
@@ -51,6 +56,8 @@ enum class OpenRefusal : uint8_t {
     OwnershipLost,     // per-transaction guard mismatch after open (see Error::OwnershipLost)
     Io,
     Config,            // bad policy (V15+legacy, malformed id, allowCreate outside V1+legacy), lock for another DB
+    // schema16 step B (appended): V16 open of a schema-16 DB whose mmo_exp_profile is missing / not the approved row.
+    ProfileMismatch,
 };
 const char* ToString(OpenRefusal r);
 
@@ -77,6 +84,17 @@ std::unique_ptr<Database> OpenCappedAcquire(const std::string& path, const CapPo
                                             std::unique_ptr<deploy::FileDeployLock>& lockOut, OpenRefusal& why,
                                             std::string& detail);
 
+namespace detail {
+// Schema16 step D (WorldStore::Open(Exp16)): cap mode of a handle (false = uncapped or poisoned), and the read-only
+// approved-profile check (false = read failed; ok = exactly one approved mmo_exp_profile row). Caller holds a txn.
+bool CapModeOf(sqlite3* h, DbMode& mode);
+bool Exp16ProfileRowOk(sqlite3* h, bool& ok);
+// Normalized definitions of every object (tables, indexes, triggers) on mmo_exp_profile / mmo_exp16_migration /
+// world_kills / characters: of handle h (in the caller's txn), and of the canonical v16 schema (private :memory:).
+bool Exp16ContractDump(sqlite3* h, std::string& out);
+bool Exp16CanonicalContractDump(std::string& out);
+}  // namespace detail
+
 namespace offline {
 
 // OFFLINE seam for mmoctl migrate-v15 / local-init (reviewer-owned tools/, C5). Every function REQUIRES `lock` to be
@@ -100,6 +118,13 @@ enum class OfflineStatus : uint8_t {
     // (sqlite3_db_filename "main", canonicalized like the deploy lock) is not the supplied path's resource AND the
     // held lock's resource, or is in-memory / unnamed. Checked before any statement: nothing was read or changed.
     HandleMismatch,
+    // schema16 step B (appended). MigrateV15ToV16: the approved curves/profile failed their independent check, a row
+    // failed the scan/plan (non-integer column, duplicate id, Exp16Migration refusal, data_version overflow), or a
+    // planned UPDATE did not change exactly one row. Everything was rolled back: the file is still v15.
+    Exp16Refused,
+    // MigrateV15ToV16: the upgrade COMMITTED (the file is at 16 with its profile) but restoring foreign_keys = ON on
+    // this connection failed. Do NOT reuse this handle; close it and reopen through OpenCapped(V16).
+    CommittedCleanupFailed,
 };
 const char* ToString(OfflineStatus s);
 
@@ -124,7 +149,35 @@ OfflineStatus ReadState(Database& db, const std::string& path, const deploy::Fil
 //    wal_checkpoint(TRUNCATE). Any failure rolls back completely (schema stays 14, no identity row).
 OfflineStatus MigrateV14ToV15(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
                               const std::string& id, const std::string& createdBy);
-// 4. Fresh init: the file must NOT exist. Creates it, migrates 0 -> version (14 or 15) in ONE transaction, sets WAL.
+// 3b. Schema16 step B: atomic 15 -> 16 (EXP64). Same lock + handle checks as MigrateV14ToV15. Requires an approved
+//     identity row at 15. With foreign_keys OFF on this connection (set before BEGIN, restored after), ONE BEGIN
+//     IMMEDIATE transaction runs: (0) refuse (Exp16Refused) if any character lease is active (expires_db_ms > DB
+//     now; never modified here) or any transfer ticket is in flight (claimed, or issued and unexpired by the DB
+//     clock); (1) the v16 DDL; (2) a fresh scan of characters planned by Exp16Migration::PlanAll
+//     with the independently re-checked approved curves (any error, non-integer column, duplicate id, negative
+//     data_version -> refuse all); (3) per changed row UPDATE .. WHERE id AND level AND exp AND data_version, with
+//     data_version + 1 on EVERY character (curve 15 -> 16 is itself a canonical state change, so every pre-upgrade
+//     snapshot becomes stale; data_version = INT64_MAX on any row refuses the batch), changes() == 1 asserted;
+//     (4) one audit row per character and the profile row; foreign_key_check must be empty; (5) user_version = 16.
+//     Then COMMIT, restore foreign_keys = ON, wal_checkpoint(TRUNCATE).
+//     Outcomes: any status other than Ok / CommittedCleanupFailed / AlreadyMigrated means nothing was committed (the
+//     file stays at 15). CommittedCleanupFailed: the upgrade IS committed (file at 16) but the connection could not be
+//     restored; discard the handle. Version 16 with a profile -> AlreadyMigrated.
+//     backupSha256 CONTRACT: REQUIRED, exactly 64 lowercase hex = the SHA-256 of a backup of THIS v15 file that the
+//     CALLER has already written and verified (e.g. re-hashed after a read-only reopen). This function records it in
+//     mmo_exp_profile.backup_sha256 but cannot verify it; empty / malformed -> InvalidId. Only InitFresh(16) (no prior
+//     data) stores NULL.
+struct Exp16UpgradeReport {
+    std::size_t rows = 0;     // characters scanned
+    std::size_t changed = 0;  // rows whose exp value changed (every row's data_version is bumped)
+    std::vector<Exp16Migration::RowError> planErrors;  // Exp16Migration refusals (input order = id order)
+    std::string detail;       // human-readable reason of a refusal
+};
+OfflineStatus MigrateV15ToV16(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
+                              const std::string& migratedBy, const std::string& backupSha256,
+                              Exp16UpgradeReport* report = nullptr);
+// 4. Fresh init: the file must NOT exist. Creates it, migrates 0 -> version (14, 15 or 16) in ONE transaction, sets WAL.
+//    version 16: the 0 -> 15 steps, then the same v16 DDL + profile row as MigrateV15ToV16 (foreign_keys OFF).
 //    version 15: identity must be Exact (row written in the same transaction). version 14: Exact writes the table +
 //    row in the same transaction; Legacy leaves no identity table (a legacy dev DB). On Ok `out` is set.
 OfflineStatus InitFresh(const std::string& path, const deploy::FileDeployLock& lock, int version,
@@ -134,6 +187,33 @@ OfflineStatus InitFresh(const std::string& path, const deploy::FileDeployLock& l
 // assigning an id to a legacy 14 DB.
 OfflineStatus WriteIdentity(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
                             const std::string& id, const std::string& createdBy);
+
+namespace exp16 {
+// Pure parts of MigrateV15ToV16 (no DB), exposed for tests.
+struct ScannedRow {
+    int64_t id = 0, level = 0, exp = 0, dataVersion = 0;
+    bool allInteger = true;  // typeof(id/level/exp/data_version) were all 'integer'
+};
+struct UpgradePlan {
+    std::vector<Exp16Migration::RowPlan> plans;  // input order; empty when !ok
+    std::vector<int64_t> oldDataVersion;         // parallel to plans
+    std::vector<Exp16Migration::RowError> planErrors;
+    std::size_t changed = 0;  // rows whose exp value changes (data_version is bumped on every row)
+    bool ok = false;
+    std::string detail;
+};
+// Independent check of the two curves against the approved profile: max levels 100 / 1000, legacy capped flag, and
+// the SHA-256 of their big-endian thresholds equal to the constants pinned in the v16 DDL. Also re-derives every
+// cubic threshold as 10*L^3. false + why on any difference.
+bool ApprovedCurves(const ExperienceProgressionRules::Curve& oldCurve, const ExperienceProgressionRules::Curve& newCurve,
+                    std::string& why);
+// Validates the scan (integer types, unique ids, data_version in 0..INT64_MAX-1 on every row) and runs PlanAll.
+UpgradePlan PlanUpgrade(const std::vector<ScannedRow>& rows, const ExperienceProgressionRules::Curve& oldCurve,
+                        const ExperienceProgressionRules::Curve& newCurve);
+// TEST ONLY fault injection for MigrateV15ToV16 (process-global, reset to None after it fires once).
+enum class Fault : uint8_t { None, AfterDdl, AfterRows, BeforeCommit, AfterCommitCleanup };
+void SetFaultForTest(Fault f, std::size_t afterRows = 0);
+}  // namespace exp16
 
 }  // namespace offline
 

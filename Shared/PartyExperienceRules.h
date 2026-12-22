@@ -17,6 +17,24 @@ namespace PartyExperienceRules {
 inline constexpr std::size_t MaxMembers = 7;
 inline constexpr uint32_t BasisPoints = 10000;
 
+namespace detail {
+// At most seven IDs: a bounded insertion sort avoids the generic sort's
+// sixteen-element fast path and GCC15's array-bounds warning for this array.
+// Callers have already checked that count does not exceed MaxMembers.
+inline void SortIdPrefix(std::array<int64_t, MaxMembers>& ids, std::size_t count)
+{
+    for (std::size_t i = 1; i < count; ++i) {
+        const int64_t id = ids[i];
+        std::size_t j = i;
+        while (j > 0 && id < ids[j - 1]) {
+            ids[j] = ids[j - 1];
+            --j;
+        }
+        ids[j] = id;
+    }
+}
+} // namespace detail
+
 // USER-approved per-recipient rates: 1=100%, 2=95%, ... 7=70%.
 // This is NOT a whole-party pool. Invalid population sizes have no rate.
 inline std::optional<uint32_t> ApprovedPerMemberRate(std::size_t members)
@@ -121,7 +139,7 @@ inline Eligibility FilterEligible(const KillSnapshot& kill,const std::vector<Mem
             std::hypot(dx / scale, dy / scale) > radius / scale) continue;
         eligible.ids[eligible.memberCount++] = member.characterId;
     }
-    std::sort(eligible.ids.begin(), eligible.ids.begin() + eligible.memberCount);
+    detail::SortIdPrefix(eligible.ids, eligible.memberCount);
     return eligible;
 }
 
@@ -166,7 +184,7 @@ inline Plan Calculate(int64_t baseExperience,const std::vector<int64_t>& eligibl
         ids[count++] = id;
     }
     if (count == 0) return refused(Status::NoEligibleCharacters);
-    std::sort(ids.begin(),ids.begin() + count);
+    detail::SortIdPrefix(ids,count);
     const auto rate = policy.PerMemberBasisPoints(count);
     static_assert(std::is_same<decltype(rate),const std::optional<uint32_t>>::value,
                   "PerMemberBasisPoints must return optional<uint32_t> for bounded arithmetic");

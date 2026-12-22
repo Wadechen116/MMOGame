@@ -220,6 +220,20 @@ static std::mutex g_rowMu;
 static DbRow g_committedRow;
 static int g_replayedSeen = 0;
 static mmo::store::RequestId g_lost{};
+// Respawn-race latch (Codex 042): holds the NEXT CommitKill either before the store call (Before) or after the
+// commit with the reply withheld (After). Bounded wait: a forgotten Open() fails instead of hanging.
+enum class Gate { None, Before, After };
+static std::mutex g_gateMu;
+static std::condition_variable g_gateCv;
+static Gate g_gate = Gate::None;
+static bool g_gateClosed = false, g_gateReached = false, g_gateTimeout = false;
+static void GateWait()
+{
+    std::unique_lock<std::mutex> l(g_gateMu);
+    g_gateReached = true;
+    g_gateCv.notify_all();
+    if (!g_gateCv.wait_for(l, std::chrono::seconds(30), [] { return !g_gateClosed; })) g_gateTimeout = true;
+}
 static bool g_lostValid = false;
 static DbRow ReadRow(int64_t characterId)
 {
@@ -260,7 +274,14 @@ public:
             if (g_lostValid && k.request.hi == g_lost.hi && k.request.lo == g_lost.lo) return mmo::store::WErr::Io;
         }
         const KillMode mode = (KillMode)g_killMode.exchange((int)KillMode::Pass);
+        Gate gate;
+        { std::lock_guard<std::mutex> l(g_gateMu); gate = g_gate; g_gate = Gate::None; }
+        if (gate == Gate::Before) GateWait();
         auto r = in_->CommitKill(f, s, k);
+        if (gate == Gate::After) {
+            { std::lock_guard<std::mutex> l(g_rowMu); g_committedRow = ReadRow(k.killerCharacterId); }
+            GateWait();
+        }
         if (!std::holds_alternative<mmo::store::KillOutcome>(r)) return r;
         { std::lock_guard<std::mutex> l(g_rowMu); g_committedRow = ReadRow(k.killerCharacterId); }
         if (mode == KillMode::Unknown) {
@@ -357,6 +378,17 @@ struct GameServerTestPeer {
     static bool SavesPending(int64_t id) { return gs().saves->HasPending(id); }
     static void RespawnDue(MonsterEntity& m) { gs().OnRespawnDue(m); }
     static bool KillPending(uint32_t wire) { return gs().MonsterDeathPending(wire); }
+    static void SetPenalty(uint32_t permille, uint64_t minDeadMs) { gs().respawnCfg.xpPenaltyPermille = permille; gs().respawnCfg.minDeadMs = minDeadMs; }
+    static void Die(uint32_t sid) { auto* p = Player(sid); gs().OnMonsterHitPlayer(sid, *p, p->vitals.hp + 1000000, mmo::platform::NowMs(), 0); }
+    static void RespawnRequest(uint32_t sid) { gs().HandleRespawnRequest(NetworkManager::GetInstance().GetSession(sid)); }
+    static void FlushPersistence() { gs().persistence->Flush(); }
+    static PlayerEntity* Player(uint32_t sid) { return PlayerManager::GetInstance().GetPlayer(sid); }
+    static size_t PendingCount() { return gs().pendingRespawns.size(); }
+    static GameServer::RespawnDeferStats Defer() { return gs().respawnDefer; }
+    static uint64_t Respawns() { return gs().vitalsStats.respawns; }
+    static void SetAuto(uint64_t ms) { gs().respawnCfg.autoRespawnMs = ms; }
+    static void AutoDue(uint64_t now) { gs().AutoRespawnDue(now); }
+    static void Disconnect(uint32_t sid) { gs().OnDisconnect(NetworkManager::GetInstance().GetSession(sid)); }
 };
 using P = GameServerTestPeer;
 
@@ -1148,7 +1180,8 @@ static void RunExp64Prep()
 // Invariants (v15 domain: cap UINT32_MAX, MAX_LEVEL 100, legacy capped curve):
 //   I1 the committed row C is (L0, min(cap, E0 + award)) (the store's cap; level untouched by the store);
 //   I2 InMemory reply: memory == LevelUp(C) (the committed exp, then the unchanged legacy level-up loop; no wrap,
-//      no second add after commit), data_version == C.data_version;
+//      no second add after commit), data_version == C.data_version. Holds here because nothing else changes the
+//      character while the kill is in flight; it is NOT a general store/memory equality (see RunRespawnRace);
 //   I3 after save + reload, memory == DB row == LevelUp(C) (what memory had is what is durable);
 //   Replay (duplicate RequestId answered from world_requests): first reply for this posting -> same as I2/I3.
 //   I4 Unknown (reply lost, every retry lost): nothing applied in memory; hold + reload, memory == DB row == C
@@ -1303,6 +1336,195 @@ static void RunExpStoreMemoryOracle()
     std::printf("[EXPFIX] oracle: %d/%d cases passed\n", total - failed, total);
 }
 
+// ---- Respawn vs in-flight kill grant (Codex 042 bug, Codex 047 fix A): HARD-checked ----
+// Defined order: the published kill grant completes first (reply, and the authoritative reload it may require),
+// then the whole respawn runs against the latest authoritative version; the penalty comes from the level and
+// requiredExp at the moment of the respawn. Oracle (no hard-coded value):
+//   C  = committed row (L0, min(cap, E0 + award))                 (the store's cap discards the excess)
+//   K  = state after the grant: LevelUp(C) for an in-memory apply (Pass / Replay), C for an Unknown (reload only)
+//   loss = min(LegacyRequiredExp(K.level) * permille / 1000, K.exp)    (VitalsCore TryRespawn)
+//   final = (K.level, K.exp - loss), durable (save + reload), exactly one respawn.
+namespace expfix {
+enum class Scn { Normal, ReloadWhileDeferred, Disconnect, StaleGen };
+static const char* ScnName(Scn s)
+{
+    return s == Scn::Normal ? "normal" : s == Scn::ReloadWhileDeferred ? "reload-while-deferred" : s == Scn::Disconnect ? "disconnect" : "stale-death-gen";
+}
+static uint64_t PenaltyOf(const Mem& k, uint32_t permille)
+{
+    const uint64_t req = mmo::exp64::LegacyRequiredExp(k.level);
+    return (std::min)(req * permille / 1000u, k.exp);
+}
+static int g_raceN = 0;
+static bool RespawnCase(const char* name, Gate where, KillMode mode, Scn scn, uint16_t L0, uint64_t E0, uint64_t award, uint32_t permille)
+{
+    g_caseFail = 0;
+    char user[32], cname[32];
+    std::snprintf(user, sizeof(user), "rrace%d", ++g_raceN);
+    std::snprintf(cname, sizeof(cname), "RRace%d", g_raceN);
+    const uint32_t sid = Join(user, cname);
+    PlayerEntity* p = Player(sid);
+    OCHECK(p != nullptr && p->characterCreated);
+    if (!p) return false;
+    const int64_t id = p->characterDbId;
+    P::SetPenalty(permille, 0);
+    const uint64_t cap = mmo::exp64::kV15ExpCap;
+    p->level = L0; p->exp = E0; p->RecalculateStats();
+    P::Save(sid);
+    SettleUntilIdle(id);
+    const DbRow before = ReadRow(id);
+    OCHECK(before.ok && before.level == L0 && (uint64_t)before.exp == E0);
+    MonsterEntity* t = AliveMonster();
+    OCHECK(t != nullptr);
+    if (!t) return false;
+    t->expReward = award; t->goldReward = 0;
+    P::Place(sid, t->x, t->y);
+    P::FlushWorld();
+    { std::lock_guard<std::mutex> l(g_rowMu); g_committedRow = DbRow{}; }
+    { std::lock_guard<std::mutex> l(g_gateMu); g_gate = where; g_gateClosed = true; g_gateReached = false; g_gateTimeout = false; }
+    g_killMode = (int)mode;
+    for (int i = 0; i < 200 && t->isAlive; ++i) { p->lastAttackTime = 0; t->hp = 1; Attack(sid, t->id); }
+    OCHECK(!t->isAlive);
+    { std::unique_lock<std::mutex> l(g_gateMu); g_gateCv.wait_for(l, std::chrono::seconds(30), [] { return g_gateReached; }); }
+    OCHECK(g_gateReached);
+
+    // The kill is published and held. The player dies and asks to respawn (three times: deduplicated).
+    const auto st0 = P::Defer();
+    const uint64_t respawns0 = P::Respawns();
+    P::Die(sid);
+    OCHECK(p->vitals.dead);
+    const uint32_t gen0 = p->vitals.deathGen;
+    P::RespawnRequest(sid);
+    P::RespawnRequest(sid);
+    P::RespawnRequest(sid);
+    OCHECK(p->vitals.dead);                          // nothing revived early
+    OCHECK(p->exp == E0);                            // no penalty taken early
+    OCHECK(P::Respawns() == respawns0);
+    OCHECK(P::PendingCount() == 1);                  // one intent
+    OCHECK(P::Defer().deferred == st0.deferred + 1);
+    OCHECK(P::Defer().deduped == st0.deduped + 2);   // repeats deduplicated
+    // The auto path is blocked too (retries on its due check).
+    P::SetAuto(1);
+    P::AutoDue(mmo::platform::NowMs() + 10);
+    P::SetAuto(0);
+    OCHECK(p->vitals.dead && P::Respawns() == respawns0);
+    for (int i = 0; i < 4; ++i) { P::FlushPersistence(); P::Pump(); }
+    OCHECK(p->vitals.dead && P::PendingCount() == 1);  // still deferred while the grant is held
+
+    if (scn == Scn::ReloadWhileDeferred) {
+        // An authoritative reload while the respawn is deferred: the reload completes, the intent survives.
+        P::Reload(sid);
+        for (int i = 0; i < 40 && P::Held(id); ++i) { P::FlushPersistence(); P::Pump(); }
+        OCHECK(!P::Held(id));
+        OCHECK(p->vitals.dead && p->vitals.deathGen == gen0 && P::PendingCount() == 1 && P::Respawns() == respawns0);
+    } else if (scn == Scn::Disconnect) {
+        P::Disconnect(sid);
+        OCHECK(P::PendingCount() == 0);              // the intent ends with its session
+    } else if (scn == Scn::StaleGen) {
+        // Revived by other means and killed again: the pending intent was made for the earlier death.
+        p->vitals.dead = false; p->vitals.hp = p->vitals.maxHp; p->hp = p->vitals.maxHp;
+        P::Die(sid);
+        OCHECK(p->vitals.dead && p->vitals.deathGen == gen0 + 1);
+    }
+
+    { std::lock_guard<std::mutex> l(g_gateMu); g_gateClosed = false; }
+    g_gateCv.notify_all();
+    P::SettleWorld();
+    SettleUntilIdle(id);
+    P::SettleWorld();
+    DbRow C;
+    { std::lock_guard<std::mutex> l(g_rowMu); C = g_committedRow; }
+    const uint64_t capped = award > cap - E0 ? cap : E0 + award;
+    OCHECK(C.ok && C.level == L0 && (uint64_t)C.exp == capped && C.dataVersion == before.dataVersion + 1);
+    const bool online = scn != Scn::Disconnect;
+    // A reload after the commit (Gate::After) already brings memory to C's dataVersion, so the reply no longer
+    // matches expectedBefore and the grant completes through an authoritative reload (no in-memory level-up): K = C.
+    const bool reloadedAfterCommit = scn == Scn::ReloadWhileDeferred && where == Gate::After;
+    const bool inMemory = mode != KillMode::Unknown && scn != Scn::Disconnect && !reloadedAfterCommit;
+    const Mem K = inMemory ? LevelUp((uint64_t)C.level, (uint64_t)C.exp) : Mem{ (uint16_t)C.level, (uint64_t)C.exp, 0 };
+    const uint64_t loss = PenaltyOf(K, permille);
+    OCHECK(loss > 0);                                // a double or missing charge is visible
+    Mem want = K;
+    if (scn == Scn::Normal || scn == Scn::ReloadWhileDeferred) want.exp = K.exp - loss;
+    p = online ? Player(sid) : nullptr;
+    const uint64_t respawned = P::Respawns() - respawns0;
+    OCHECK(P::PendingCount() == 0);
+    if (scn == Scn::Normal || scn == Scn::ReloadWhileDeferred) {
+        OCHECK(respawned == 1);                      // exactly once
+        OCHECK(p && !p->vitals.dead);
+        OCHECK(P::Defer().retried == st0.retried + 1);
+    } else {
+        OCHECK(respawned == 0);                      // never applied to another session / a later death
+        OCHECK(P::Defer().dropped >= st0.dropped + (scn == Scn::StaleGen ? 1u : 0u));
+        if (p) OCHECK(p->vitals.dead && p->vitals.deathGen == gen0 + 1);
+    }
+    Mem mem{};
+    if (p) {
+        mem = Snap(p);
+        OCHECK(mem.level == want.level && mem.exp == want.exp);
+    }
+    const DbRow settled = ReadRow(id);
+    OCHECK(settled.ok && settled.level == want.level && (uint64_t)settled.exp == want.exp);  // durable, not stale-dropped
+    if (p) OCHECK(settled.dataVersion == mem.dataVersion);
+    // Authoritative reload: memory == DB == oracle (the penalty survived; nothing was swallowed).
+    Mem reloaded = want;
+    if (p) {
+        P::Reload(sid);
+        SettleUntilIdle(id);
+        p = Player(sid);
+        reloaded = Snap(p);
+        OCHECK(reloaded.level == want.level && reloaded.exp == want.exp);
+    }
+    const DbRow db = ReadRow(id);
+    OCHECK(db.ok && db.level == want.level && (uint64_t)db.exp == want.exp);
+    if (scn == Scn::StaleGen && p) {
+        // The current death still respawns normally, exactly once, with the penalty of this moment.
+        const uint64_t r1 = P::Respawns();
+        P::RespawnRequest(sid);
+        SettleUntilIdle(id);
+        const Mem k2 = Snap(p);
+        OCHECK(P::Respawns() == r1 + 1 && !p->vitals.dead);
+        OCHECK(k2.level == K.level && k2.exp == K.exp - loss);
+        const DbRow d2 = ReadRow(id);
+        OCHECK(d2.ok && d2.level == K.level && (uint64_t)d2.exp == K.exp - loss);
+    }
+    OCHECK(!g_gateTimeout);
+    P::SetPenalty(0, 3000);
+    std::printf("[EXPFIX-RACE] %-44s gate=%-6s mode=%-7s scn=%-21s L0=%u E0=%llu award=%llu permille=%u | committed L%lld/%lld dv%lld"
+                " | K L%u/%llu loss %llu | respawns %llu | db L%lld/%lld dv%lld | want L%u/%llu => %s\n",
+        name, where == Gate::Before ? "before" : "after", mode == KillMode::Pass ? "inmem" : mode == KillMode::Replay ? "replay" : "unknown",
+        ScnName(scn), L0, (unsigned long long)E0, (unsigned long long)award, permille, (long long)C.level, (long long)C.exp,
+        (long long)C.dataVersion, K.level, (unsigned long long)K.exp, (unsigned long long)loss, (unsigned long long)respawned,
+        (long long)db.level, (long long)db.exp, (long long)db.dataVersion, want.level, (unsigned long long)want.exp,
+        g_caseFail == 0 ? "PASS" : "FAIL");
+    std::fflush(stdout);
+    return g_caseFail == 0;
+}
+} // namespace expfix
+
+static void RunRespawnRace()
+{
+    using expfix::RespawnCase; using expfix::Scn;
+    const uint64_t cap = mmo::exp64::kV15ExpCap;
+    const uint64_t r10 = mmo::exp64::LegacyRequiredExp(10);
+    int failed = 0, total = 0;
+    auto run = [&](const char* n, Gate g, KillMode m, Scn s, uint16_t L, uint64_t E, uint64_t a, uint32_t pm) {
+        ++total; if (!RespawnCase(n, g, m, s, L, E, a, pm)) ++failed;
+    };
+    run("latch before commit, cap discard + level-up", Gate::Before, KillMode::Pass, Scn::Normal, 44, cap - 5, 10, 1);
+    run("latch after commit, cap discard + level-up", Gate::After, KillMode::Pass, Scn::Normal, 44, cap - 5, 10, 1);
+    run("latch after commit, no cap, level-up", Gate::After, KillMode::Pass, Scn::Normal, 10, r10 - 1, 10, 100);
+    run("latch after commit, no level change", Gate::After, KillMode::Pass, Scn::Normal, 20, 1000, 50, 5);
+    run("replay + reload while deferred", Gate::After, KillMode::Replay, Scn::ReloadWhileDeferred, 44, cap - 5, 10, 1);
+    run("replay (latch before commit)", Gate::Before, KillMode::Replay, Scn::Normal, 44, cap - 5, 10, 1);
+    run("unknown -> reload, cap discard", Gate::After, KillMode::Unknown, Scn::Normal, 44, cap - 5, 10, 1);
+    run("unknown -> reload (latch before)", Gate::Before, KillMode::Unknown, Scn::Normal, 10, r10 - 1, 10, 100);
+    run("disconnect drops the intent", Gate::After, KillMode::Pass, Scn::Disconnect, 44, cap - 5, 10, 1);
+    run("stale death generation drops the intent", Gate::After, KillMode::Pass, Scn::StaleGen, 44, cap - 5, 10, 1);
+    std::printf("[EXPFIX-RACE] respawn race: %d/%d cases passed\n", total - failed, total);
+    CHECK(failed == 0);
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 2) { std::printf("usage: gameserver_combat_tests <scratch dir>\n"); return 2; }
@@ -1317,6 +1539,7 @@ int main(int argc, char** argv)
     RunPartyChat();
     RunExp64Prep();
     RunExpStoreMemoryOracle();
+    RunRespawnRace();
     P::Shutdown();
     std::printf("gameserver_combat_tests: %d checks passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -719,6 +719,7 @@ private:
         DisconnectLostLeases();
         ReconcileStale(mmo::platform::NowMs(), false);
         saves->Retry(mmo::platform::NowMs(), false);
+        PumpPendingRespawns(mmo::platform::NowMs());  // after the replies / reloads of this pass
     }
 
     // One fixed-rate simulation tick (monsters, ground item expiry, world sync, autosave, heartbeat timeouts).
@@ -726,6 +727,7 @@ private:
     {
         { MMO_BENCH_SCOPE(Monsters); MonsterManager::GetInstance().Update(); }
         DrainHpNotifications();  // monster hits of this tick: self (and observers for public fields), hp == 0 = death
+        PumpPendingRespawns(now);
         AutoRespawnDue(now);
         PartyExpireTick((int64_t)now);  // Party v1: expired invites -> InviteClosed Expired
         { MMO_BENCH_SCOPE(MarkMoved); MarkMovedMonsters(); }
@@ -4001,7 +4003,7 @@ private:
                     rep.kill.characterDataVersion, sid))
             {
                 const uint16_t previousLevel = p->level;
-                p->GainExp(killExp);  // = the store's capped sum (memVersion == expectedBefore) + legacy level-ups; writes hp/mp
+                p->GainExp(killExp);  // same capped sum as the store (not a proof of row equality: see V15CappedRewardSum); writes hp/mp
                 if (p->level > previousLevel) LevelUpVitals(sid, *p);
                 else MirrorVitals(*p);
                 p->gold = (uint32_t)(std::min)((uint64_t)UINT32_MAX, (uint64_t)p->gold + (uint64_t)k.gold);
@@ -4511,6 +4513,17 @@ private:
     mmo::core::vitals::RespawnConfig respawnCfg;
     mmo::core::vitals::HpChangeTracker hpTracker;
     struct VitalsStats { uint64_t deaths = 0, respawns = 0, autoRespawns = 0, respawnRefused = 0; } vitalsStats;
+    // Deferred manual respawns (RespawnBlockedByGrant): at most one per session (deduplicated), bounded overall.
+    struct PendingRespawn
+    {
+        std::weak_ptr<NetworkSession> session;  // this session instance only (never a later one with the same id)
+        int64_t characterDbId = 0;
+        uint64_t leaseEpoch = 0;
+        uint32_t deathGen = 0;                  // vitals::Vitals::deathGen of the death the request was made for
+    };
+    static constexpr size_t kMaxPendingRespawns = 4096;
+    std::unordered_map<uint32_t, PendingRespawn> pendingRespawns;
+    struct RespawnDeferStats { uint64_t deferred = 0, deduped = 0, retried = 0, dropped = 0, autoBlocked = 0; } respawnDefer;
 
     static void MirrorVitals(PlayerEntity& p) { p.hp = p.vitals.hp; p.mp = p.vitals.mp; }
     static bool Refused(const PlayerEntity& p, mmo::core::vitals::GatedAction a)
@@ -4655,12 +4668,100 @@ private:
     // C2S_Respawn (34, empty body) -> S2C_PlayerRespawn (1039). Accepted only in game, dead, and after minDeadMs;
     // anything else (alive, too early, repeated) is ignored silently. Idempotent: once respawned, a repeat finds the
     // player alive (NotDead) and changes nothing.
+    //
+    // Respawn vs world grants (exp-store-memory-fix r3, Codex 047 fix A). RespawnPlayer deducts the EXP penalty and
+    // saves WITHOUT bumping dataVersion. If it ran while a kill grant of the character is published, the kill
+    // commit bumps the stored dataVersion, the respawn snapshot becomes StaleSnapshot (dropped) and the kill reply
+    // reloads: the penalty was silently lost. Defined order instead: the published grant completes first (its reply,
+    // and any normalize / authoritative reload it requires), THEN the whole respawn (TryRespawn, seq, penalty from
+    // the level/requiredExp at that moment, save) runs against the latest authoritative version, whose save is never
+    // stale. Nothing is revived early and the penalty is never queued separately.
+    //   - manual (C2S_Respawn): a request refused only because of the grant becomes ONE pending intent per session
+    //     (repeats deduplicated), bound to session instance, character, lease epoch and death generation; retried
+    //     every ingress pass / tick; dropped (never applied) when any binding changed (disconnect, new session,
+    //     lease change, revived, later death).
+    //   - auto (AutoRespawnDue): skipped while blocked; its due check simply fires again on a later tick.
+    bool RespawnBlockedByGrant(int64_t characterDbId) const
+    {
+        return characterDbId > 0 && (WorldGrantBusy(characterDbId) || saves->IsHeld(characterDbId) ||
+            reloads.count(characterDbId) != 0 || unknownOutcome.count(characterDbId) != 0);
+    }
+    uint64_t LeaseEpochOf(int64_t characterDbId) const
+    {
+        return characterLeases.Tracks(characterDbId) ? characterLeases.EpochOf(characterDbId) : 0;
+    }
+
     void HandleRespawnRequest(const std::shared_ptr<NetworkSession>& session)
     {
         PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(session->sessionId);
         if (!p || !p->characterCreated || !p->vitals.dead) { vitalsStats.respawnRefused++; return; }
-        if (!RespawnPlayer(session->sessionId, *p, mmo::core::vitals::NextAutoSeq(p->vitals), mmo::platform::NowMs()))
+        const uint64_t now = mmo::platform::NowMs();
+        if (RespawnBlockedByGrant(p->characterDbId))
+        {
+            // Too early is refused exactly as TryRespawn would (no intent for a request that is not yet valid).
+            if (now < p->vitals.deathMs || now - p->vitals.deathMs < respawnCfg.minDeadMs) { vitalsStats.respawnRefused++; return; }
+            DeferRespawn(session, *p);
+            return;
+        }
+        if (!RespawnPlayer(session->sessionId, *p, mmo::core::vitals::NextAutoSeq(p->vitals), now))
             vitalsStats.respawnRefused++;
+    }
+
+    void DeferRespawn(const std::shared_ptr<NetworkSession>& session, const PlayerEntity& p)
+    {
+        PendingRespawn want;
+        want.session = session;
+        want.characterDbId = p.characterDbId;
+        want.leaseEpoch = LeaseEpochOf(p.characterDbId);
+        want.deathGen = p.vitals.deathGen;
+        auto it = pendingRespawns.find(session->sessionId);
+        if (it != pendingRespawns.end())
+        {
+            const PendingRespawn& have = it->second;
+            if (have.session.lock().get() == session.get() && have.characterDbId == want.characterDbId &&
+                have.leaseEpoch == want.leaseEpoch && have.deathGen == want.deathGen)
+            {
+                respawnDefer.deduped++;  // same intent already pending: one respawn, one penalty
+                return;
+            }
+            respawnDefer.dropped++;  // an older binding can never apply: replaced
+            it->second = want;
+            respawnDefer.deferred++;
+            return;
+        }
+        if (pendingRespawns.size() >= kMaxPendingRespawns) { vitalsStats.respawnRefused++; return; }  // bounded
+        pendingRespawns.emplace(session->sessionId, want);
+        respawnDefer.deferred++;
+        if (verbose) printf("[RESPAWN] Session %u: respawn deferred until the world grant of character %lld completes\n",
+            session->sessionId, (long long)p.characterDbId);
+    }
+
+    // Retries the deferred manual respawns whose grant (and reload) completed; drops every intent whose binding no
+    // longer holds. Called every ingress pass and every simulation tick.
+    void PumpPendingRespawns(uint64_t now)
+    {
+        for (auto it = pendingRespawns.begin(); it != pendingRespawns.end();)
+        {
+            const uint32_t sid = it->first;
+            const PendingRespawn want = it->second;
+            auto session = want.session.lock();
+            PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid);
+            const bool valid = session && session->IsLive() && session->sessionId == sid &&
+                NetworkManager::GetInstance().GetSession(sid).get() == session.get() && p && p->characterCreated &&
+                p->characterDbId == want.characterDbId && p->vitals.dead && p->vitals.deathGen == want.deathGen &&
+                LeaseEpochOf(want.characterDbId) == want.leaseEpoch && !saves->IsLeaseLost(want.characterDbId) &&
+                !characterLeases.IsLost(want.characterDbId);
+            if (!valid)
+            {
+                respawnDefer.dropped++;
+                it = pendingRespawns.erase(it);
+                continue;
+            }
+            if (RespawnBlockedByGrant(want.characterDbId)) { ++it; continue; }
+            it = pendingRespawns.erase(it);
+            respawnDefer.retried++;
+            if (!RespawnPlayer(sid, *p, mmo::core::vitals::NextAutoSeq(p->vitals), now)) vitalsStats.respawnRefused++;
+        }
     }
 
     void AutoRespawnDue(uint64_t now)
@@ -4673,7 +4774,8 @@ private:
         });
         for (uint32_t id : due)
             if (PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(id))
-                if (RespawnPlayer(id, *p, mmo::core::vitals::NextAutoSeq(p->vitals), now)) vitalsStats.autoRespawns++;
+                if (RespawnBlockedByGrant(p->characterDbId)) respawnDefer.autoBlocked++;  // due again next tick
+                else if (RespawnPlayer(id, *p, mmo::core::vitals::NextAutoSeq(p->vitals), now)) vitalsStats.autoRespawns++;
     }
 
     void HandleMotionCapabilities(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
@@ -7598,6 +7700,7 @@ private:
             itemViews.erase(session->sessionId);
             PlayerManager::GetInstance().RemovePlayer(session->sessionId);
         }
+        pendingRespawns.erase(session->sessionId);  // a deferred respawn intent never outlives its session
         GmForgetSession(session->sessionId);  // hide/rate state ends with the session (god/speed died with the entity)
         ForgetPortalSession(session->sessionId);
 

@@ -99,7 +99,12 @@ enum class PacketType : uint16_t
     S2C_PartyMemberVitals = 1046,
     S2C_PartyLootMode = 1047,
     S2C_HelloResult = 1048,
-    S2C_HitEvent = 1049 // build-2 presentation event; never send to build 1
+    S2C_HitEvent = 1049, // build-2 presentation event; never send to build 1
+    // Unpublished Build2 bodies use GameplayV2Wire's explicit LE codecs.
+    S2C_ExpUpdate64 = 1050,
+    S2C_MonsterDie64 = 1051,
+    S2C_LeaderboardEntry64 = 1052,
+    S2C_MonsterSpawnV2 = 1053 // reserved; framing stays disabled until matched catalog support
 };
 
 enum class ClientHelloResultCode : uint8_t { Ok = 0, UpdateRequired = 1, Malformed = 2 };

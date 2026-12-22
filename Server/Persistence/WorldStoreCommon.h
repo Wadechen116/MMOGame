@@ -94,10 +94,12 @@ inline bool LootWindowsFit(int64_t created, int64_t lootPublicMs)
     return created > 0 && lootPublicMs >= 0 && created <= std::numeric_limits<int64_t>::max() - lootPublicMs;
 }
 
-inline WErr KillFp(const Fence& f, const KillRequest& k, std::string& out)
+// maxExpReward: the EXP award domain chosen by the caller from its store profile (Legacy: kMaxCharValue, the
+// default; Exp16: INT64_MAX). The gold domain is always kMaxCharValue; the fingerprint keeps the full I64 award.
+inline WErr KillFp(const Fence& f, const KillRequest& k, std::string& out, int64_t maxExpReward = kMaxCharValue)
 {
     if (k.entityId == 0 || k.generation == 0 || k.killerCharacterId <= 0 || k.expReward < 0 || k.goldReward < 0 ||
-        k.expReward > kMaxCharValue || k.goldReward > kMaxCharValue || k.drops.size() > 64 ||
+        k.expReward > maxExpReward || k.goldReward > kMaxCharValue || k.drops.size() > 64 ||
         k.eventPayload.size() > kMaxPayload || k.finalState.empty() || k.finalState.size() > kMaxState)
         return WErr::InvalidInput;
     Fp fp;
