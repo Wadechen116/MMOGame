@@ -21,6 +21,7 @@ The distributed target is one authoritative world shared by all connection chann
 - **Character System**: 4 generic classes (Warrior, Mage, Archer, Assassin), with server skill definitions
 - **Combat System**: Real-time monster combat with critical hits and skill casting
 - **Leveling System**: EXP-based progression up to level 100 with stat growth
+- **EXP64 / schema16 (backend only, not enabled)**: explicit offline v15->v16 upgrade, 64-bit EXP up to level 1000 in the store layer; the network mode stays refused until the Build2 wide packets are wired. See `docs/design/exp64-schema16.md`
 - **Item System**: Weapons, armor, potions, scrolls with rarity tiers (Common to Legendary)
 - **Guild System**: Create/join/leave and guild chat; invites/kicks are incomplete
 - **Leaderboard**: Online-player ranking by level and EXP
