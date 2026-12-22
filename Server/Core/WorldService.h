@@ -144,6 +144,7 @@ public:
 
     // Lease state, readable from any thread.
     bool LeaseLost() const { return lost_.load(); }
+    uint64_t RenewTicks() const { return renewTicks_.load(); }  // test hook: worker renew-branch entries
     bool LeaseUsableNow() const;
     store::Fence CurrentFence() const { return fence_; }
     uint64_t CommittedSeq() const { return seq_.load(); }  // worker-tracked; exact after Flush()
@@ -217,6 +218,7 @@ private:
     std::atomic<uint64_t> proofDeadlineMs_{0};
     std::unordered_map<uint64_t, store::MonsterHp> hpDirty_;  // guarded by mu_
     bool hpNow_ = false;                                      // guarded by mu_
+    std::atomic<uint64_t> renewTicks_{0};
     uint64_t nextHpFlushMs_ = 0;                              // worker only
     std::atomic<uint64_t> hpCalls_{0}, hpRows_{0}, hpFailures_{0}, hpDropped_{0};
     uint64_t workerRequests_ = 0; // worker-generated request ids (sequence-conflict retries of Append)

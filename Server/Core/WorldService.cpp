@@ -462,7 +462,13 @@ void WorldService::RenewNow()
 
 void WorldService::DoRenew()
 {
-    if (lost_.load()) return;
+    renewTicks_.fetch_add(1);
+    if (lost_.load()) {
+        // Fail-stop already latched: never renew again, but push the timer forward so Run() keeps draining the
+        // queue (a stale nextRenewMs_ made the renew branch win every iteration: Flush/Stop livelock).
+        nextRenewMs_ = NowMs() + cfg_.renewMs;
+        return;
+    }
     const uint64_t t0 = LeaseNowMs();
     const uint64_t prevUsable = world::UsableDeadline(deadlineMs_.load(), cfg_.marginMs);
     // A renew can extend the lease for writes, but authority readiness never survives a gap: if the old usable

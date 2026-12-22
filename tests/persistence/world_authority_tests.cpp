@@ -12,6 +12,7 @@
 #include <chrono>
 #include <limits>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <algorithm>
 #include <thread>
@@ -34,7 +35,13 @@ public:
     std::atomic<int> killIoAfterCommit{0}, killIoBefore{0}, appendIoAfterCommit{0}, expireIoAfterCommit{0};
     std::atomic<int> expireCalls{0};
     store::WResult<store::Lease> Acquire(const store::RegionKey& r, const store::NodeIdentity& w, uint32_t t) override { return s_->Acquire(r, w, t); }
-    store::WResult<store::Lease> Renew(const store::Fence& f, uint32_t t) override { return s_->Renew(f, t); }
+    std::atomic<int> renewCalls{0}, renewLoss{0};
+    store::WResult<store::Lease> Renew(const store::Fence& f, uint32_t t) override
+    {
+        ++renewCalls;
+        if (renewLoss > 0) { --renewLoss; return WErr::ExpiredLease; }
+        return s_->Renew(f, t);
+    }
     store::WResult<persist::Unit> Release(const store::Fence& f) override { return s_->Release(f); }
     store::WResult<uint64_t> Append(const store::Fence& f, const store::RequestId& q, uint64_t s, std::vector<store::Event> e,
                                     const std::vector<store::EntityState>& u) override
@@ -1330,6 +1337,71 @@ void MonsterHpEndToEnd(const std::string& dir)
     }
 }
 
+
+// Regression (gm-flake livelock): after a renew reports lease loss, DoRenew returned early without advancing
+// nextRenewMs_, so Run() took the renew branch forever and never drained the queue -> Flush()/Stop() hung and the
+// worker spun. Requests posted after the loss must be refused, Flush/Stop must return, and renewal must not spin.
+void LostLeaseDrainTest(const std::string& dir)
+{
+    const std::string path = dir + "/world_lostdrain_test.db";
+    for (const char* s : {"", "-wal", "-shm"}) std::remove((path + s).c_str());
+    {
+        auto db = persist::Database::Open(path);
+        CHECK(db.ok());
+        if (!db.ok()) return;
+    }
+    const std::string url = "sqlite:" + path;
+    std::atomic<bool> done{false};
+    // Own watchdog: a regression must fail this binary, never hang ctest.
+    std::thread watchdog([&] {
+        for (int i = 0; i < 1500 && !done.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (!done.load()) {
+            std::printf("FAIL LostLeaseDrainTest: Flush/Stop did not return within 15 s (renew livelock)\n");
+            std::fflush(stdout);
+            std::_Exit(3);
+        }
+    });
+    {
+        FlakyStore* flaky = nullptr;
+        WorldService::Config cfg = MakeConfig(url, 1, 51, &flaky);
+        cfg.renewMs = 50;
+        auto st = WorldService::Start(cfg);
+        CHECK(st.service != nullptr && flaky != nullptr);
+        if (st.service && flaky) {
+            WorldService& A = *st.service;
+            WorldLedger ledger(51);
+            RegionPlan plan = Boot(A, st.snapshot, ledger);
+            ledger.SetMonsters(plan.monsters);
+            const uint64_t seqBefore = A.CommittedSeq();
+            flaky->renewLoss = 1;
+            A.RenewNow();
+            for (int i = 0; i < 300 && !A.LeaseLost(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            CHECK(A.LeaseLost());
+            const int renewsAtLoss = flaky->renewCalls.load();
+            // Let the post-loss retry timer (500 ms) expire: before the fix the renew branch now wins every loop.
+            std::this_thread::sleep_for(std::chrono::milliseconds(800));
+            const uint64_t ticks0 = A.RenewTicks();
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            const uint64_t ticks = A.RenewTicks() - ticks0;
+            std::printf("LostLeaseDrainTest: renew-branch entries in 500 ms after loss = %llu\n", (unsigned long long)ticks);
+            CHECK(ticks <= 30);  // ~10 at renewMs=50; the livelock produced millions
+            const int kN = 5;
+            for (int i = 0; i < kN; i++) {
+                store::EntityState up{MonsterEntityId(kMap, 1), kMonsterKind, 10u + i, 1, true, EncodeMonsterState({1, 10.f, 20.f, 50})};
+                CHECK(A.PostAppend(1, ledger.NextRequest(), {{0, 0, kEventRespawn, "respawn"}}, {up}));
+            }
+            auto reps = Settle(A);  // must return
+            CHECK(reps.size() == (size_t)kN);
+            for (const auto& r : reps) CHECK(Classify(r.error) == WriteClass::LeaseLost);
+            CHECK(A.CommittedSeq() == seqBefore);  // nothing applied
+            CHECK(flaky->renewCalls.load() == renewsAtLoss);  // no store renew after the loss (fail-stop)
+            CHECK(A.PostAppend(1, ledger.NextRequest(), {{0, 0, kEventRespawn, "respawn"}}, {}));
+            A.Stop(true);  // queue non-empty at stop: must drain and exit
+        }
+    }
+    done.store(true);
+    watchdog.join();
+}
 int main(int argc, char** argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1339,6 +1411,7 @@ int main(int argc, char** argv)
         ExpiryEndToEnd(argc > 1 ? argv[1] : ".");
         AuthoritySnapshotTests(argc > 1 ? argv[1] : ".");
         MonsterHpEndToEnd(argc > 1 ? argv[1] : ".");
+        LostLeaseDrainTest(argc > 1 ? argv[1] : ".");
     } catch (const std::exception& e) {
         std::printf("FAIL exception: %s\n", e.what());
         return 1;
