@@ -344,6 +344,24 @@ std::unique_ptr<SqliteGameStore> SqliteGameStore::OpenProfile(std::unique_ptr<Da
     return st;
 }
 
+std::unique_ptr<SqliteGameStore> SqliteGameStore::OpenParty17(std::unique_ptr<Database> db, uint32_t kdfIterations,
+                                                              std::string& error, std::unique_ptr<deploy::FileDeployLock> lock)
+{
+    error.clear();
+    struct CloseBeforeUnlock {
+        std::unique_ptr<Database>& database;
+        std::unique_ptr<deploy::FileDeployLock>& deployment;
+        ~CloseBeforeUnlock() { database.reset(); deployment.reset(); }
+    } cleanup{db, lock};
+    if (!db || !db->Handle()) { error = "OpenParty17: no database handle"; return nullptr; }
+    if (!store::ValidateParty17Handle(*db, error)) return nullptr;
+    std::unique_ptr<SqliteGameStore> st(new SqliteGameStore(std::move(db), kdfIterations));
+    st->lock_ = std::move(lock);
+    st->profile_ = store::ExperienceProfile::Exp16;
+    st->chars_.SetExp16Profile(true);
+    return st;
+}
+
 Result<GuildId> SqliteGameStore::SaveCharacterAndCreateGuild(const CharacterRecord& rec, const std::string& guildName)
 {
     // v15 phase 3 C3a (S7): ONE guarded scope. Called at top level it is the outermost SAVEPOINT and runs the cap

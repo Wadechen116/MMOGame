@@ -1,0 +1,716 @@
+// Schema17 party award lane D2 (owner: Claude): --party-awards in the REAL GameServer on a real schema-17 SQLite file
+// (fake in-process transport copied from gameserver_exp16_tests.cpp lines 9-202, i.e. gameserver_combat_tests.cpp).
+// Usage: gameserver_party_award_tests <mode> <scratch dir>
+//   e2e    : Exp16 + --party-awards on v17. Parties of 2 and 3 (one far member): every kill is ONE CommitKillParty16;
+//            each member's memory EXP / level / gold / dataVersion equals its DB row, gold is split by CharId, every
+//            eligible member gets exactly one 1050 (absolute), every near session exactly one 1051 per kill.
+//   retry  : a committed party kill whose reply is lost (Io): same RequestId retried -> Replayed -> every participant
+//            reloaded, nothing applied twice, one 1051.
+//   refuse : startup refusals of the flag (Legacy, PostgreSQL, v16 file, flag off on a v17 file); files unchanged.
+#define MMO_GAMESERVER_TEST_SEAM 1
+#define MMO_GAMESERVER_FAKE_NETWORK 1
+// Compile the Gateway-authority calls of GameServer against the fake transport (scenario 7).
+#ifndef MMO_USE_ASIO
+#define MMO_USE_ASIO 1
+#endif
+#ifndef MMO_HAS_GATEWAY_INGRESS
+#define MMO_HAS_GATEWAY_INGRESS 1
+#endif
+
+#include <Protocol.h>
+#include <ClientReleaseRules.h>
+#include "../../Server/Network/GatewayIngress.h"
+#include "../../Server/Platform/Platform.h"
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <variant>
+#include <vector>
+
+// ---------------------------------------------------------------- fake transport ----------------------------------
+
+struct NetEvent {
+    enum class Kind { Packet, Disconnect, GatewayPublish, GatewayClear } kind = Kind::Packet;
+    uint32_t session = 0;
+    PacketType type{};
+    std::vector<char> payload;
+};
+
+struct NetLog {
+    std::mutex mu;
+    std::vector<NetEvent> events;
+    void Add(NetEvent e) { std::lock_guard<std::mutex> lk(mu); events.push_back(std::move(e)); }
+    size_t Mark() { std::lock_guard<std::mutex> lk(mu); return events.size(); }
+    std::vector<NetEvent> Since(size_t mark)
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        return std::vector<NetEvent>(events.begin() + (std::ptrdiff_t)mark, events.end());
+    }
+};
+static NetLog g_net;
+
+class NetworkSession
+{
+public:
+    explicit NetworkSession(uint32_t id) : sessionId(id) {}
+    const uint32_t sessionId;
+    std::atomic<bool> isConnected{true};
+    std::atomic<bool> closeRequested{false};
+    std::atomic<uint64_t> lastHeartbeat{0};
+    bool authenticated = false;
+
+    bool IsLive() const { return isConnected && !closeRequested.load(); }
+    void MarkAuthenticated() { authenticated = true; }
+    // Parses the byte stream into frames (a world-sync flush concatenates several) and records each one.
+    void QueueSend(const void* data, size_t size)
+    {
+        if (!IsLive() || size == 0) return;
+        const char* p = (const char*)data;
+        size_t at = 0;
+        while (at + sizeof(PacketHeader) <= size) {
+            PacketHeader h;
+            std::memcpy(&h, p + at, sizeof(h));
+            NetEvent e;
+            e.session = sessionId;
+            e.type = h.type;
+            e.payload.assign(p + at + sizeof(h), p + at + sizeof(h) + h.size);
+            g_net.Add(std::move(e));
+            at += sizeof(h) + h.size;
+        }
+    }
+    void Disconnect()
+    {
+        if (closeRequested.exchange(true)) return;
+        NetEvent e;
+        e.kind = NetEvent::Kind::Disconnect;
+        e.session = sessionId;
+        g_net.Add(std::move(e));
+    }
+};
+
+static uint32_t g_helloBuild = ClientReleaseRules::kClientBuildId;  // build of the next Connect()'s Hello
+
+class NetworkManager
+{
+public:
+    static NetworkManager& GetInstance() { static NetworkManager m; return m; }
+    int initCalls = 0;  // listener starts (refuse-exp16 checks it stays 0)
+    bool Initialize(uint16_t) { ++initCalls; return true; }
+    bool ConfigureGatewayIngress(const mmo::net::GatewayIngressConfig&) { return true; }
+    void PublishGatewayAuthority(const mmo::net::GatewayAuthoritySnapshot& s)
+    {
+        NetEvent e;
+        e.kind = NetEvent::Kind::GatewayPublish;
+        e.session = s.ready ? 1u : 0u;
+        g_net.Add(std::move(e));
+    }
+    void ClearGatewayAuthority()
+    {
+        NetEvent e;
+        e.kind = NetEvent::Kind::GatewayClear;
+        g_net.Add(std::move(e));
+    }
+    // Dispatches queued connects / inputs / disconnects in order, then reports sessions the server closed.
+    void Update()
+    {
+        std::vector<Input> work;
+        work.swap(inputs_);
+        for (auto& in : work) {
+            auto it = sessions_.find(in.session);
+            if (it == sessions_.end()) continue;
+            auto s = it->second;
+            if (in.kind == Input::Kind::Connect) { if (onConnect) onConnect(s); continue; }
+            if (in.kind == Input::Kind::Disconnect) {
+                s->isConnected = false;
+                sessions_.erase(it);
+                if (onDisconnect) onDisconnect(s);
+                continue;
+            }
+            if (!s->IsLive()) continue;
+            if (onReceive) onReceive(s, in.type, in.payload.data(), in.payload.size());
+        }
+        for (auto it = sessions_.begin(); it != sessions_.end();) {
+            if (it->second->closeRequested.load()) {
+                auto s = it->second;
+                s->isConnected = false;
+                it = sessions_.erase(it);
+                if (onDisconnect) onDisconnect(s);
+            } else ++it;
+        }
+    }
+    void WaitForEvents(uint32_t) {}
+    void Shutdown() { sessions_.clear(); }
+    void Broadcast(const void* data, size_t size, uint32_t excludeId = 0)
+    {
+        for (auto& kv : sessions_)
+            if (kv.first != excludeId && kv.second->IsLive()) kv.second->QueueSend(data, size);
+    }
+    void SendTo(uint32_t id, const void* data, size_t size) { if (auto s = GetSession(id)) s->QueueSend(data, size); }
+    std::shared_ptr<NetworkSession> GetSession(uint32_t id)
+    {
+        auto it = sessions_.find(id);
+        return it == sessions_.end() ? nullptr : it->second;
+    }
+
+    // ---- test driver ----
+    uint32_t Connect()
+    {
+        const uint32_t id = nextId_++;
+        auto s = std::make_shared<NetworkSession>(id);
+        s->lastHeartbeat = mmo::platform::NowMs();
+        sessions_[id] = s;
+        inputs_.push_back({ Input::Kind::Connect, id, {}, {} });
+        // Release gate: every connection handshakes first (a valid C2S_ClientHello, exact release and build).
+        ClientReleaseRules::HelloBytes hello{};
+        ClientReleaseRules::EncodeHello(ClientReleaseRules::Hello(g_helloBuild), hello);  // E2: test-selected build
+        inputs_.push_back({ Input::Kind::Packet, id, PacketType::C2S_ClientHello, std::vector<char>(hello.begin(), hello.end()) });
+        return id;
+    }
+    template <typename T>
+    void Inject(uint32_t id, PacketType type, const T& payload)
+    {
+        Input in{ Input::Kind::Packet, id, type, {} };
+        in.payload.assign((const char*)&payload, (const char*)&payload + sizeof(T));
+        inputs_.push_back(std::move(in));
+    }
+    void InjectDisconnect(uint32_t id) { inputs_.push_back({ Input::Kind::Disconnect, id, {}, {} }); }
+
+    std::function<void(std::shared_ptr<NetworkSession>)> onConnect;
+    std::function<void(std::shared_ptr<NetworkSession>, PacketType, const char*, size_t)> onReceive;
+    std::function<void(std::shared_ptr<NetworkSession>)> onDisconnect;
+
+private:
+    struct Input {
+        enum class Kind { Connect, Packet, Disconnect } kind;
+        uint32_t session;
+        PacketType type;
+        std::vector<char> payload;
+    };
+    std::map<uint32_t, std::shared_ptr<NetworkSession>> sessions_;
+    std::vector<Input> inputs_;
+    uint32_t nextId_ = 1;
+};
+
+#include "GameServer.h"
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+
+#include "sqlite3.h"
+
+#include "CappedOpen.h"
+#include "DeployLock.h"
+#include "Party17Upgrade.h"
+#include "Persistence.h"
+#include <LevelDifferenceExpRules.h>
+#include <GameplayV2Wire.h>
+
+using namespace mmo;
+
+static int g_fail = 0, g_pass = 0;
+#define CHECK(cond) do { if (cond) ++g_pass; else { ++g_fail; std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); std::fflush(stdout); } } while (0)
+
+static std::string g_dbPath;
+static const char* kId = "gs_party17_instance";
+
+struct DbRow { bool ok = false; int64_t level = 0, exp = -1, gold = -1, dataVersion = -1; };
+static DbRow ReadRow(int64_t characterId)
+{
+    DbRow r;
+    sqlite3* h = nullptr;
+    if (sqlite3_open_v2(g_dbPath.c_str(), &h, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) { sqlite3_close(h); return r; }
+    sqlite3_busy_timeout(h, 5000);
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(h, "SELECT level, exp, gold, data_version FROM characters WHERE id=?1", -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(st, 1, characterId);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            r.ok = true;
+            r.level = sqlite3_column_int64(st, 0);
+            r.exp = sqlite3_column_int64(st, 1);
+            r.gold = sqlite3_column_int64(st, 2);
+            r.dataVersion = sqlite3_column_int64(st, 3);
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(h);
+    return r;
+}
+static std::string Q1Db(const std::string& sql)
+{
+    sqlite3* h = nullptr;
+    std::string out = "<none>";
+    if (sqlite3_open_v2(g_dbPath.c_str(), &h, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+        sqlite3_busy_timeout(h, 5000);
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(h, sql.c_str(), -1, &st, nullptr) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
+            auto* t = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+            out = t ? t : "<null>";
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(h);
+    return out;
+}
+static std::string Bytes(const std::string& p)
+{
+    std::ifstream f(std::filesystem::u8path(p), std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+// ---- world store wrapper (mode retry): the NEXT CommitKillParty16 commits for real, then answers Io (lost reply).
+// WorldService retries the SAME request; the store answers Replayed. Records every RequestId it saw.
+static std::atomic<bool> g_loseNextReply{false};
+static std::mutex g_mu;
+static std::vector<mmo::store::RequestId> g_partyCalls;
+static std::vector<mmo::store::PartyKillStatus> g_partyStatus;
+class LostReplyStore final : public mmo::store::IWorldStore {
+public:
+    explicit LostReplyStore(std::unique_ptr<mmo::store::IWorldStore> in) : in_(std::move(in)) {}
+    template <typename T> using R = mmo::store::WResult<T>;
+    R<mmo::store::Lease> Acquire(const mmo::store::RegionKey& r, const mmo::store::NodeIdentity& w, uint32_t t) override { return in_->Acquire(r, w, t); }
+    R<mmo::store::Lease> Renew(const mmo::store::Fence& f, uint32_t t) override { return in_->Renew(f, t); }
+    R<mmo::persist::Unit> Release(const mmo::store::Fence& f) override { return in_->Release(f); }
+    R<uint64_t> Append(const mmo::store::Fence& f, const mmo::store::RequestId& q, uint64_t s, std::vector<mmo::store::Event> e,
+                       const std::vector<mmo::store::EntityState>& u) override { return in_->Append(f, q, s, std::move(e), u); }
+    R<mmo::store::KillOutcome> CommitKill(const mmo::store::Fence& f, uint64_t s, const mmo::store::KillRequest& k) override { return in_->CommitKill(f, s, k); }
+    R<mmo::store::KillPartyOutcome> CommitKillParty16(const mmo::store::Fence& f, uint64_t s, const mmo::store::KillPartyRequest& k) override
+    {
+        auto r = in_->CommitKillParty16(f, s, k);
+        std::lock_guard<std::mutex> l(g_mu);
+        g_partyCalls.push_back(k.base.request);
+        g_partyStatus.push_back(std::holds_alternative<mmo::store::KillPartyOutcome>(r) ? std::get<mmo::store::KillPartyOutcome>(r).status
+                                                                                    : mmo::store::PartyKillStatus::Unsupported);
+        if (g_loseNextReply.exchange(false)) return mmo::store::WErr::Io;
+        return r;
+    }
+    R<mmo::store::PickupOutcome> CommitPickup(const mmo::store::Fence& f, uint64_t s, const mmo::store::PickupRequest& p) override { return in_->CommitPickup(f, s, p); }
+    R<uint64_t> ExpireGroundItems(const mmo::store::Fence& f, const mmo::store::RequestId& q, uint64_t s, const std::vector<mmo::store::ItemKey>& i) override
+    { return in_->ExpireGroundItems(f, q, s, i); }
+    R<uint32_t> CheckpointMonsterHp(const mmo::store::Fence& f, const std::vector<mmo::store::MonsterHp>& b) override { return in_->CheckpointMonsterHp(f, b); }
+    R<mmo::store::RegionSnapshot> LoadRegion(const mmo::store::RegionKey& r) override { return in_->LoadRegion(r); }
+    R<std::vector<mmo::store::Event>> ReadEvents(const mmo::store::RegionKey& r, uint64_t a, uint32_t m) override { return in_->ReadEvents(r, a, m); }
+    R<mmo::store::RegionHead> ReadRegionHead(const mmo::store::RegionKey& r) override { return in_->ReadRegionHead(r); }
+private:
+    std::unique_ptr<mmo::store::IWorldStore> in_;
+};
+
+struct GameServerTestPeer {
+    static GameServer& gs() { return GameServer::GetInstance(); }
+    static NetworkManager& net() { return NetworkManager::GetInstance(); }
+    static GameServer::Options Base(const std::string& db)
+    {
+        GameServer::Options o;
+        o.allowUnpinnedCapsForTest = true;
+        o.dbPath = db;
+        o.kdfIterations = 1000;
+        o.monsters = 2;
+        o.seed = 7;
+        o.nodeId = 1;
+        o.bootId = 0x5679;
+        o.expProfile = mmo::store::ExperienceProfile::Exp16;
+        o.requiredClientBuild = 2;
+        o.dbInstanceId = kId;
+        o.partyAwards = true;
+        return o;
+    }
+    static bool Init(const GameServer::Options& o) { return gs().Initialize(o); }
+    static int FailureCode() { return gs().startupFailureCode; }
+    static bool StoresOpen() { return gs().persistence != nullptr || gs().worldSvc != nullptr; }
+    static bool PartyOn() { return gs().partyAwards; }
+    static GameServer::PartyAwardStats Stats() { return gs().partyAwardStats; }
+    static GameServer::Exp16Stats E16() { return gs().exp16Stats; }
+    static void Pump() { gs().PumpIngress(); }
+    static void Settle(int rounds = 4)
+    {
+        for (int i = 0; i < rounds; i++) { Pump(); gs().persistence->Flush(); }
+        Pump();
+    }
+    static void SettleWorld(int rounds = 8)
+    {
+        for (int i = 0; i < rounds; i++) {
+            Pump();
+            gs().persistence->Flush();
+            if (gs().worldSvc) gs().worldSvc->Flush();
+        }
+        Pump();
+    }
+    static bool PumpUntilDecided(uint64_t before, uint64_t n)
+    {
+        for (int i = 0; i < 400; i++) {
+            const auto s = gs().partyAwardStats;
+            if (s.applied + s.reloaded + s.nothing >= before + n) return true;
+            if (gs().worldSvc) gs().worldSvc->Flush();
+            Pump();
+            gs().persistence->Flush();
+        }
+        return false;
+    }
+    static void Shutdown() { gs().ShutdownGracefully(); }
+    static void Place(uint32_t sid, float x, float y)
+    {
+        auto* p = PlayerManager::GetInstance().GetPlayer(sid);
+        if (!p) return;
+        p->x = x;
+        p->y = y;
+        const auto key = mmo::core::MakeKey(mmo::core::EntityKind::Player, sid);
+        gs().aoi.Upsert(key, x, y);
+        gs().interest.MarkDirty(key);
+    }
+    static void FlushWorld() { gs().FlushWorldSync(); }
+    static void Save(uint32_t sid) { gs().SaveCharacter(sid, *PlayerManager::GetInstance().GetPlayer(sid)); }
+    static bool Held(int64_t id) { return gs().saves->IsHeld(id) || gs().reloads.count(id) != 0; }
+    static bool SavesPending(int64_t id) { return gs().saves->HasPending(id); }
+    static void RespawnDue(MonsterEntity& m) { gs().OnRespawnDue(m); }
+    static bool KillPending(uint32_t wire) { return gs().MonsterDeathPending(wire); }
+    // Map-local party (PartyCore) of the given characters, leader first.
+    static bool MakeParty(const std::vector<int64_t>& ids)
+    {
+        auto& pc = gs().parties;
+        if (pc.Create(ids[0]).result != mmo::core::party::Result::Ok) return false;
+        for (size_t i = 1; i < ids.size(); ++i) {
+            const auto inv = pc.Invite(ids[0], ids[i], 1000);
+            if (inv.result != mmo::core::party::Result::Ok) return false;
+            if (pc.Accept(ids[i], inv.inviteId, 1000).result != mmo::core::party::Result::Ok) return false;
+        }
+        return pc.Members(pc.PartyOf(ids[0])).size() == ids.size();
+    }
+    static void Disband(int64_t id) { gs().parties.Leave(id); }
+};
+using P = GameServerTestPeer;
+static PlayerEntity* Player(uint32_t sid) { return PlayerManager::GetInstance().GetPlayer(sid); }
+
+static uint32_t Join(const char* user, const char* charName)
+{
+    const uint32_t sid = P::net().Connect();
+    C2S_Register reg{};
+    mmo::platform::CopyStr(reg.username, user);
+    mmo::platform::CopyStr(reg.password, "password1");
+    P::net().Inject(sid, PacketType::C2S_Register, reg);
+    P::Settle();
+    C2S_Login login{};
+    mmo::platform::CopyStr(login.username, user);
+    mmo::platform::CopyStr(login.password, "password1");
+    P::net().Inject(sid, PacketType::C2S_Login, login);
+    P::Settle();
+    C2S_CreateCharacter cc{};
+    mmo::platform::CopyStr(cc.name, charName);
+    cc.characterClass = (uint8_t)CharacterClass::Warrior;
+    P::net().Inject(sid, PacketType::C2S_CreateCharacter, cc);
+    P::Settle();
+    return sid;
+}
+static void Attack(uint32_t sid, uint32_t target)
+{
+    C2S_Attack a{};
+    a.targetId = target;
+    P::net().Inject(sid, PacketType::C2S_Attack, a);
+    P::Pump();
+}
+static MonsterEntity* AliveMonster()
+{
+    for (int round = 0; round < 6; ++round) {
+        for (uint32_t id = 1; id <= 2; ++id) {
+            MonsterEntity* m = MonsterManager::GetInstance().GetMonster(id);
+            if (m && m->isAlive && !P::KillPending(id)) return m;
+        }
+        for (uint32_t id = 1; id <= 2; ++id) {
+            MonsterEntity* m = MonsterManager::GetInstance().GetMonster(id);
+            if (m && !m->isAlive && !P::KillPending(id)) P::RespawnDue(*m);
+        }
+        P::SettleWorld();
+    }
+    return nullptr;
+}
+static void SettleUntilIdle(int64_t id)
+{
+    for (int i = 0; i < 40 && (P::Held(id) || P::SavesPending(id)); ++i) P::SettleWorld();
+    P::SettleWorld();
+}
+static std::vector<NetEvent> Frames(const std::vector<NetEvent>& ev, uint32_t sid, PacketType t)
+{
+    std::vector<NetEvent> out;
+    for (const auto& e : ev) if (e.kind == NetEvent::Kind::Packet && e.session == sid && e.type == t) out.push_back(e);
+    return out;
+}
+
+struct Member { uint32_t sid = 0; int64_t id = 0; uint16_t level = 1; uint32_t gold0 = 0; bool isFar = false; uint64_t exp0 = 0; };
+static int g_caseN = 0;
+
+// One party kill. members[0] is the killer. Expected awards come from the approved rule (ComposeApproved per
+// eligible member, equal gold split with the remainder to the lowest CharIds), computed independently here.
+static bool PartyKillCase(const char* name, std::vector<Member> members, uint16_t monsterLevel, uint64_t baseExp, uint32_t baseGold)
+{
+    const int fail0 = g_fail;
+    std::vector<int64_t> ids;
+    for (auto& m : members) {
+        char user[32], cname[32];
+        std::snprintf(user, sizeof(user), "pau%d", ++g_caseN);
+        std::snprintf(cname, sizeof(cname), "Pac%d", g_caseN);
+        m.sid = Join(user, cname);
+        PlayerEntity* p = Player(m.sid);
+        CHECK(p && p->characterCreated);
+        if (!p) return false;
+        m.id = p->characterDbId;
+        p->level = m.level; p->exp = m.exp0; p->gold = m.gold0; p->RecalculateStats();
+        P::Save(m.sid);
+        SettleUntilIdle(m.id);
+        ids.push_back(m.id);
+    }
+    if (members.size() > 1) CHECK(P::MakeParty(ids));
+    MonsterEntity* t = AliveMonster();
+    CHECK(t != nullptr);
+    if (!t) return false;
+    t->expReward = baseExp; t->goldReward = baseGold; t->level = monsterLevel;
+    for (auto& m : members) P::Place(m.sid, m.isFar ? t->x + 30.0f : t->x, t->y);
+    P::FlushWorld();
+    std::map<int64_t, DbRow> before;
+    for (auto& m : members) before[m.id] = ReadRow(m.id);
+    // expected
+    std::vector<const Member*> elig;
+    for (auto& m : members) if (!m.isFar) elig.push_back(&m);
+    std::sort(elig.begin(), elig.end(), [](const Member* a, const Member* b) { return a->id < b->id; });
+    std::map<int64_t, int64_t> wantExp, wantGold;
+    for (size_t i = 0; i < elig.size(); ++i) {
+        const auto a = LevelDifferenceExpRules::ComposeApproved((int64_t)baseExp, elig.size(), monsterLevel, elig[i]->level);
+        CHECK((bool)a);
+        wantExp[elig[i]->id] = a.experience;
+        wantGold[elig[i]->id] = baseGold / elig.size() + (i < baseGold % elig.size() ? 1 : 0);
+    }
+    const auto st0 = P::Stats();
+    const auto e0 = P::E16();
+    const size_t mk = g_net.Mark();
+    PlayerEntity* killer = Player(members[0].sid);
+    for (int i = 0; i < 200 && t->isAlive; ++i) { killer->lastAttackTime = 0; killer->hp = killer->currentStats.maxHp; t->hp = 1; Attack(members[0].sid, t->id); }
+    CHECK(!t->isAlive);
+    const size_t participants = elig.size() + (members[0].isFar ? 1 : 0);
+    CHECK(P::PumpUntilDecided(st0.applied + st0.reloaded + st0.nothing, participants));
+    const auto st1 = P::Stats();
+    CHECK(st1.kills == st0.kills + 1 && st1.committed == st0.committed + 1 && st1.historical == st0.historical);
+    CHECK(st1.applied == st0.applied + participants && st1.reloaded == st0.reloaded);
+    CHECK(st1.deathBroadcasts == st0.deathBroadcasts + 1);
+    // the single-killer Exp16 path never ran
+    const auto e1 = P::E16();
+    CHECK(e1.applied == e0.applied && e1.reloaded == e0.reloaded && e1.nothing == e0.nothing);
+    for (auto& m : members) SettleUntilIdle(m.id);
+    const auto ev = g_net.Since(mk);
+    for (auto& m : members) {
+        PlayerEntity* p = Player(m.sid);
+        const DbRow r = ReadRow(m.id);
+        const int64_t we = wantExp.count(m.id) ? wantExp[m.id] : 0;
+        const int64_t wg = wantGold.count(m.id) ? wantGold[m.id] : 0;
+        CHECK(r.ok && r.exp == (int64_t)m.exp0 + we && r.gold == (int64_t)m.gold0 + wg && r.level == m.level);
+        CHECK(p && (int64_t)p->exp == r.exp && (int64_t)p->gold == r.gold && (int64_t)p->level == r.level && p->dataVersion == r.dataVersion);
+        const auto x64 = Frames(ev, m.sid, PacketType::S2C_ExpUpdate64);
+        const auto d64 = Frames(ev, m.sid, PacketType::S2C_MonsterDie64);
+        CHECK(Frames(ev, m.sid, PacketType::S2C_MonsterDie).empty() && Frames(ev, m.sid, PacketType::S2C_ExpUpdate).empty());
+        if (!m.isFar) {
+            CHECK(x64.size() == 1);
+            if (x64.size() == 1) {
+                GameplayV2Wire::ExpUpdate x;
+                CHECK(GameplayV2Wire::DecodeExp(2, x64[0].payload.data(), x64[0].payload.size(), x));
+                CHECK((int64_t)x.current == r.exp && x.level == m.level);
+            }
+            CHECK(d64.size() == 1);  // ONE monster death per kill, never one per recipient
+            if (d64.size() == 1 && m.sid == members[0].sid) {
+                GameplayV2Wire::MonsterDeath d;
+                CHECK(GameplayV2Wire::DecodeDeath(2, d64[0].payload.data(), d64[0].payload.size(), d));
+                CHECK(d.monsterId == t->id && d.killerId == m.sid && (int64_t)d.exp == we && (int64_t)d.gold == wg);
+            }
+            CHECK(r.dataVersion == before[m.id].dataVersion + 1);
+        } else {
+            CHECK(x64.empty() && d64.size() <= 1);
+            CHECK(r.dataVersion == before[m.id].dataVersion + (m.sid == members[0].sid ? 1 : 0));
+        }
+        CHECK(Q1Db("SELECT count(*) FROM world_kill_awards WHERE character_id=" + std::to_string(m.id)) ==
+              ((!m.isFar || m.sid == members[0].sid) ? "1" : "0"));
+    }
+    CHECK(Q1Db("SELECT eligible_n FROM world_kill_party ORDER BY rowid DESC LIMIT 1") == std::to_string(elig.size()));
+    std::string detail;
+    for (auto& m : members) {
+        const DbRow r = ReadRow(m.id);
+        detail += " id" + std::to_string(m.id) + (m.isFar ? "(far)" : "") + " L" + std::to_string(r.level) + " exp=" + std::to_string(r.exp) +
+                  " gold=" + std::to_string(r.gold);
+    }
+    const bool ok = g_fail == fail0;
+    std::printf("[PARTY17] %-28s N=%zu base exp %llu gold %u mL%u:%s => %s\n", name, elig.size(), (unsigned long long)baseExp, baseGold,
+        (unsigned)monsterLevel, detail.c_str(), ok ? "PASS" : "FAIL");
+    if (members.size() > 1) for (auto& m : members) P::Disband(m.id);
+    for (auto& m : members) { P::net().InjectDisconnect(m.sid); P::Settle(); SettleUntilIdle(m.id); }
+    return ok;
+}
+
+// Lost reply: the party kill commits, its reply is lost (Io), WorldService retries the SAME RequestId and the store
+// answers Replayed. The server must reload EVERY participant (never apply the historical receipts), broadcast one 1051,
+// and end with memory == DB with each award credited exactly once.
+static bool LostReplyCase()
+{
+    const int fail0 = g_fail;
+    std::vector<Member> members = { {0, 0, 10, 0}, {0, 0, 10, 0}, {0, 0, 10, 0} };
+    std::vector<int64_t> ids;
+    for (auto& m : members) {
+        char user[32], cname[32];
+        std::snprintf(user, sizeof(user), "pal%d", ++g_caseN);
+        std::snprintf(cname, sizeof(cname), "Pal%d", g_caseN);
+        m.sid = Join(user, cname);
+        PlayerEntity* p = Player(m.sid);
+        CHECK(p && p->characterCreated);
+        if (!p) return false;
+        m.id = p->characterDbId;
+        p->level = m.level; p->exp = 0; p->gold = 0; p->RecalculateStats();
+        P::Save(m.sid);
+        SettleUntilIdle(m.id);
+        ids.push_back(m.id);
+    }
+    CHECK(P::MakeParty(ids));
+    MonsterEntity* t = AliveMonster();
+    CHECK(t != nullptr);
+    if (!t) return false;
+    t->expReward = 100; t->goldReward = 10; t->level = 10;
+    for (auto& m : members) P::Place(m.sid, t->x, t->y);
+    P::FlushWorld();
+    std::map<int64_t, DbRow> before;
+    for (auto& m : members) before[m.id] = ReadRow(m.id);
+    { std::lock_guard<std::mutex> l(g_mu); g_partyCalls.clear(); g_partyStatus.clear(); }
+    g_loseNextReply = true;
+    const auto st0 = P::Stats();
+    const size_t mk = g_net.Mark();
+    PlayerEntity* killer = Player(members[0].sid);
+    for (int i = 0; i < 200 && t->isAlive; ++i) { killer->lastAttackTime = 0; killer->hp = killer->currentStats.maxHp; t->hp = 1; Attack(members[0].sid, t->id); }
+    for (int i = 0; i < 400 && P::Stats().historical == st0.historical; ++i) P::SettleWorld(1);
+    for (auto& m : members) SettleUntilIdle(m.id);
+    const auto st1 = P::Stats();
+    CHECK(st1.kills == st0.kills + 1 && st1.historical == st0.historical + 1 && st1.committed == st0.committed);
+    CHECK(st1.applied == st0.applied && st1.reloaded == st0.reloaded + 3 && st1.deathBroadcasts == st0.deathBroadcasts + 1);
+    {
+        std::lock_guard<std::mutex> l(g_mu);
+        CHECK(g_partyCalls.size() == 2 && g_partyStatus.size() == 2);
+        if (g_partyCalls.size() == 2) {
+            CHECK(g_partyCalls[0].hi == g_partyCalls[1].hi && g_partyCalls[0].lo == g_partyCalls[1].lo);  // same RequestId
+            CHECK(g_partyStatus[0] == mmo::store::PartyKillStatus::Committed && g_partyStatus[1] == mmo::store::PartyKillStatus::Replayed);
+        }
+    }
+    const auto ev = g_net.Since(mk);
+    for (auto& m : members) {
+        PlayerEntity* p = Player(m.sid);
+        const DbRow r = ReadRow(m.id);
+        CHECK(r.ok && r.exp == 90 && r.dataVersion == before[m.id].dataVersion + 1);  // credited exactly once
+        CHECK(p && (int64_t)p->exp == r.exp && (int64_t)p->gold == r.gold && p->dataVersion == r.dataVersion);  // via reload
+        CHECK(Frames(ev, m.sid, PacketType::S2C_MonsterDie64).size() == 1);
+        CHECK(Q1Db("SELECT count(*) FROM world_kill_awards WHERE character_id=" + std::to_string(m.id)) == "1");
+    }
+    CHECK(ReadRow(ids[0]).gold + ReadRow(ids[1]).gold + ReadRow(ids[2]).gold == 10);
+    const bool ok = g_fail == fail0;
+    std::printf("[PARTY17] lost reply -> same RequestId retry -> Replayed -> reload all 3 => %s\n", ok ? "PASS" : "FAIL");
+    for (auto& m : members) P::Disband(m.id);
+    for (auto& m : members) { P::net().InjectDisconnect(m.sid); P::Settle(); SettleUntilIdle(m.id); }
+    return ok;
+}
+
+static std::string MakeDb(const std::string& dir, const char* tag, bool v17)
+{
+    const std::string db = dir + "/gameserver_party17_" + tag + "_" + std::to_string((long long)mmo::platform::NowMs()) + ".db";
+    {
+        mmo::deploy::LockStatus st;
+        std::string e;
+        auto x = mmo::deploy::FileDeployLock::Acquire(db, mmo::deploy::LockMode::Exclusive, st, e);
+        std::unique_ptr<mmo::persist::Database> h;
+        const auto s = x ? mmo::persist::offline::InitFresh(db, *x, 16, mmo::persist::DbIdentity::Exact(kId), "gameserver_party_award_tests", h)
+                         : mmo::persist::offline::OfflineStatus::Io;
+        CHECK(s == mmo::persist::offline::OfflineStatus::Ok);
+    }
+    if (v17) {
+        const auto r = mmo::persist::party17upgrade::RunSqliteParty17Upgrade(db, db + ".v16.bak", "gameserver_party_award_tests");
+        CHECK(r.code == mmo::persist::party17upgrade::kOk);
+        if (r.code != mmo::persist::party17upgrade::kOk) std::printf("upgrade: %d %s\n", r.code, r.detail.c_str());
+    }
+    return db;
+}
+
+static int RunE2e(const std::string& dir)
+{
+    g_dbPath = MakeDb(dir, "e2e", true);
+    g_helloBuild = 2;
+    if (!P::Init(P::Base(g_dbPath))) { std::printf("FAIL: Initialize (Exp16, v17, --party-awards) failed\n"); return 1; }
+    CHECK(P::PartyOn());
+    int failed = 0, total = 0;
+    auto run = [&](bool ok) { ++total; if (!ok) ++failed; };
+    // DESIGN-v2 worked example: base 21, N=2 (95%), d=+1 (105%) -> floor(20.94) = 20 each; gold 5 -> 3/2 by CharId.
+    run(PartyKillCase("2 members, 21x95%x105%", { {0, 0, 10, 7}, {0, 0, 10, 0} }, 11, 21, 5));
+    // 3 members, own levels differ: N=3 (90%); gold 10 -> 4/3/3.
+    run(PartyKillCase("3 members, own levels", { {0, 0, 10, 0}, {0, 0, 12, 100}, {0, 0, 4, 0} }, 10, 100, 10));
+    // 3 members, one 30 tiles away: N=2, the far member gets nothing (row untouched).
+    { Member farM{}; farM.level = 10; farM.isFar = true;
+      run(PartyKillCase("3 members, one far", { {0, 0, 10, 0}, {0, 0, 10, 0}, farM }, 10, 100, 11)); }
+    // Solo (partyless): N=1, the legacy single award through the party path.
+    run(PartyKillCase("solo", { {0, 0, 10, 0} }, 10, 50, 7));
+    // Curve 16 vs the Legacy curve: L10 exp 3800 + 90 = 3890 stays L10 under curve 16 (10*L^3 = 10000) while the
+    // Legacy GainExp loop would level up at 3844: memory must be the committed absolute value, never GainExp.
+    { Member a{}; a.level = 10; a.exp0 = 3800; Member b{}; b.level = 10; b.exp0 = 3800; Member c{}; c.level = 10; c.exp0 = 3800;
+      run(PartyKillCase("3 members, legacy threshold", { a, b, c }, 10, 100, 0)); }
+    std::printf("[PARTY17] e2e: %d/%d cases passed\n", total - failed, total);
+    P::Shutdown();
+    return g_fail == 0 ? 0 : 1;
+}
+
+static int RunRefuse(const std::string& dir)
+{
+    g_helloBuild = 2;
+    const std::string v17 = MakeDb(dir, "r17", true);
+    const std::string v16 = MakeDb(dir, "r16", false);
+    const std::string b17 = Bytes(v17), b16 = Bytes(v16);
+    // Legacy profile + --party-awards: refused before any store or listener.
+    { auto o = P::Base(v17); o.expProfile = mmo::store::ExperienceProfile::Legacy; o.requiredClientBuild = ClientReleaseRules::kClientBuildId; o.dbInstanceId.clear();
+      CHECK(!P::Init(o) && P::FailureCode() == 2 && !P::StoresOpen() && P::net().initCalls == 0 && !P::PartyOn()); }
+    // PostgreSQL url: refused (only the SQLite schema-17 path is wired), before any store.
+    { auto o = P::Base("postgres:host=127.0.0.1 port=1 dbname=none");
+      CHECK(!P::Init(o) && P::FailureCode() == 2 && !P::StoresOpen() && P::net().initCalls == 0 && !P::PartyOn()); }
+    // A schema-16 file: the V17 open refuses (BelowRequired); nothing written.
+    { auto o = P::Base(v16);
+      CHECK(!P::Init(o) && !P::StoresOpen() && P::net().initCalls == 0); }
+    // Flag OFF on a schema-17 file: the unchanged V16 open refuses it.
+    { auto o = P::Base(v17); o.partyAwards = false;
+      CHECK(!P::Init(o) && !P::StoresOpen() && P::net().initCalls == 0 && !P::PartyOn()); }
+    CHECK(!b17.empty() && Bytes(v17) == b17);
+    CHECK(!b16.empty() && Bytes(v16) == b16);
+    return g_fail == 0 ? 0 : 1;
+}
+
+static int RunRetry(const std::string& dir)
+{
+    g_dbPath = MakeDb(dir, "retry", true);
+    g_helloBuild = 2;
+    auto o = P::Base(g_dbPath);
+    o.testWrapWorldStore = [](std::unique_ptr<mmo::store::IWorldStore> in) -> std::unique_ptr<mmo::store::IWorldStore> {
+        return std::make_unique<LostReplyStore>(std::move(in));
+    };
+    if (!P::Init(o)) { std::printf("FAIL: Initialize (retry) failed\n"); return 1; }
+    LostReplyCase();
+    P::Shutdown();
+    return g_fail == 0 ? 0 : 1;
+}
+
+int main(int argc, char** argv)
+{
+    if (argc < 3) { std::printf("usage: gameserver_party_award_tests <e2e|refuse|retry> <scratch dir>\n"); return 2; }
+    const std::string mode = argv[1], dir = argv[2];
+    int rc = 2;
+    if (mode == "e2e") rc = RunE2e(dir);
+    else if (mode == "refuse") rc = RunRefuse(dir);
+    else if (mode == "retry") rc = RunRetry(dir);
+    std::printf("gameserver_party_award_tests %s: %d checks passed, %d failed\n", mode.c_str(), g_pass, g_fail);
+    return rc;
+}

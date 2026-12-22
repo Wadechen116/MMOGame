@@ -226,6 +226,17 @@ struct PendingKill {
     int64_t expectedDataVersion = 0;  // ActorFence::expectedDataVersion
     int64_t exp = 0, gold = 0;
     std::vector<DropPlan> drops;
+    // Schema17 party award (lane D2, --party-awards). party = false: the single-killer CommitKill path (unchanged).
+    // party = true: posted as CommitKillParty16; `participants` = killer U eligible recipients, ascending CharId, each
+    // with the session seen at death and the ActorFence it was posted with (filled when posted).
+    struct Participant {
+        int64_t characterId = 0;
+        uint32_t session = 0;
+        uint64_t leaseNode = 0, leaseBoot = 0, leaseEpoch = 0;
+        int64_t expectedDataVersion = 0;
+    };
+    bool party = false;
+    std::vector<Participant> participants;
 };
 struct PendingPickup {
     store::RequestId request;

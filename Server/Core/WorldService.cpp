@@ -253,6 +253,17 @@ bool WorldService::PostKill(uint64_t tag, store::KillRequest k)
     return Enqueue(std::move(r));
 }
 
+bool WorldService::PostKillParty(uint64_t tag, store::KillPartyRequest k)
+{
+    Request r;
+    r.kind = Reply::Kind::Kill;
+    r.tag = tag;
+    r.request = k.base.request;
+    r.isParty = true;
+    r.killParty = std::move(k);
+    return Enqueue(std::move(r));
+}
+
 bool WorldService::PostPickup(uint64_t tag, store::PickupRequest p)
 {
     Request r;
@@ -551,6 +562,34 @@ void WorldService::Process(Request& r, Reply& out)
             break;
         }
         case Reply::Kind::Kill: {
+            if (r.isParty) {
+                out.isParty = true;
+                auto k = store_->CommitKillParty16(fence_, expected, r.killParty);
+                e = ErrOf(k);
+                if (e != WErr::Ok) break;  // Io: retried below with the same RequestId; seq Conflict: resync + same id
+                out.party = std::get<store::KillPartyOutcome>(k);
+                switch (out.party.status) {
+                case store::PartyKillStatus::Committed:
+                    replayed = false;
+                    newSeq = out.kill.seq = out.party.seq;
+                    break;
+                case store::PartyKillStatus::Replayed:
+                    replayed = out.kill.replayed = true;
+                    out.kill.mustReload = true;
+                    newSeq = out.kill.seq = out.party.seq;
+                    break;
+                case store::PartyKillStatus::Conflict:      // same RequestId, other content: FINAL, never re-keyed
+                    out.error = WErr::Conflict;
+                    return;
+                case store::PartyKillStatus::FenceFailed:   // whole transaction rolled back: final
+                    out.error = out.party.failure != WErr::Ok ? out.party.failure : WErr::InvalidInput;
+                    return;
+                case store::PartyKillStatus::Unsupported:   // not a schema-17 store / Durable: nothing written
+                    out.error = WErr::InvalidInput;
+                    return;
+                }
+                break;
+            }
             auto k = store_->CommitKill(fence_, expected, r.kill);
             e = ErrOf(k);
             if (e == WErr::Ok) {

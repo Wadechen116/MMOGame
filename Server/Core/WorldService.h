@@ -96,6 +96,11 @@ public:
         store::KillOutcome kill;
         store::PickupOutcome pickup;
         store::RegionSnapshot snapshot; // Load
+        // Schema17 party award (lane D2): Kind::Kill posted by PostKillParty. error Ok = Committed (party.lines) or
+        // Replayed (kill.replayed = true, party.mustReload; party.historical is NEVER applied). A store Conflict /
+        // FenceFailed / Unsupported status is final: error Conflict / the participant's refusal / InvalidInput.
+        bool isParty = false;
+        store::KillPartyOutcome party;
     };
 
     struct StartResult {
@@ -118,6 +123,9 @@ public:
     bool PostAppend(uint64_t tag, const store::RequestId& r, std::vector<store::Event> events,
                     std::vector<store::EntityState> upserts);
     bool PostKill(uint64_t tag, store::KillRequest k);
+    // Schema17 party award (lane D2): IWorldStore::CommitKillParty16 through the same queue, Io retries and sequence
+    // resync as PostKill. Every transport retry reuses the SAME RequestId and content; a Conflict is final (never re-keyed).
+    bool PostKillParty(uint64_t tag, store::KillPartyRequest k);
     bool PostPickup(uint64_t tag, store::PickupRequest p);
     bool PostLoad(uint64_t tag);
     // Ground item despawn (IWorldStore::ExpireGroundItems). The caller keeps the RequestId and the item list and
@@ -173,6 +181,8 @@ private:
         std::vector<store::Event> events;
         std::vector<store::EntityState> upserts;
         store::KillRequest kill;
+        bool isParty = false;              // Kind::Kill via PostKillParty (lane D2)
+        store::KillPartyRequest killParty;
         store::PickupRequest pickup;
         std::vector<store::ItemKey> expire;
         uint64_t registrationEpoch = 0, replayedThrough = 0;  // Proof

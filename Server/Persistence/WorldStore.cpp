@@ -709,7 +709,6 @@ WResult<KillOutcome> WorldStore::CommitKill16(const Fence& f, uint64_t expectedS
 }
 
 // ---------------------------------------------------------------- schema17 party award (SQLite)
-namespace {
 // Read-only v17 validation (one rolled-back read transaction): cap mode V17, schema exactly 17, the approved exp
 // profile, the canonical v16 contract, characters on curve 16, the mmo_party17 marker and the canonical party17 contract.
 bool ValidateParty17Handle(persist::Database& db, std::string& error)
@@ -759,6 +758,7 @@ bool ValidateParty17Handle(persist::Database& db, std::string& error)
     return true;
 }
 
+namespace {
 KillPartyOutcome PartyStatus(PartyKillStatus st)
 {
     KillPartyOutcome o;

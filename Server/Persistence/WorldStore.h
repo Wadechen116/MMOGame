@@ -25,6 +25,10 @@ namespace mmo::store {
 // schema 16, the exact approved mmo_exp_profile row, the canonical v16 contract (tables / triggers / CHECKs) and only
 // characters on curve 16. Runs in one read transaction that is rolled back; writes nothing. false + error on refusal.
 bool ValidateExp16Handle(persist::Database& db, std::string& error);
+// Schema17 party award (lane D2): the read-only v17 validation of WorldStore::OpenParty17, shared with
+// SqliteGameStore::OpenParty17 and the ready-proof opener (one definition). The handle must come from
+// OpenCapped(DbMode::V17); schema exactly 17 + the v16 contract + the mmo_party17 marker + the party17 contract.
+bool ValidateParty17Handle(persist::Database& db, std::string& error);
 
 class WorldStore final : public IWorldStore {
 public:

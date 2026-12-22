@@ -41,6 +41,7 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include "MapSocialCore.h"
 #include "PartyCore.h"
 #include "PartyLootCore.h"
+#include "PartyAwardCollect.h"  // schema17 lane D2: Mode A (LocalRoster) death-time roster -> per-member awards
 #include "PartyVitalsCore.h"
 #include <random>
 #include "Aoi.h"
@@ -215,6 +216,12 @@ public:
         // Schema16 E3: exact db_instance_id of a schema-16 SQLite database (trusted config; Exp16 + SQLite only:
         // StoreOptions::dbInstanceId). Ignored by Legacy. Required by the Exp16 network gate. main.cpp --db-instance-id.
         std::string dbInstanceId;
+        // Schema17 party award (lane D2; main.cpp --party-awards). OFF (default): every kill is the unchanged
+        // single-killer CommitKill / CommitKill16 path. ON: requires the Exp16 profile and a SQLite database already
+        // upgraded to schema 17 (opened through the explicit V17 path: StoreOptions::party17); anything else refuses
+        // startup (exit 2 / store open refusal) before the listener. Each kill then freezes the killer's map-local
+        // party roster (PartyAwardCollect.h) and commits every member's award in one CommitKillParty16 transaction.
+        bool partyAwards = false;
         // Pre-Hello limits. helloDeadlineMs: a connection without a Hello by then gets S2C_Error 408 + drained close
         // (5000 = the frozen contract's default). Heartbeats before the Hello are not acknowledged but are counted in
         // the pre-Hello budget (preHelloMaxFrames / preHelloMaxBytes, header included); over budget: Error 429 + close.
@@ -314,6 +321,26 @@ public:
             return false;
         }
         expProfile = opt.expProfile;
+        // Schema17 party award (lane D2): an explicit gate. It requires the Exp16 profile (already through the
+        // candidate gate above) and a SQLite --db; the store open below then requires a genuine schema-17 file
+        // (StoreOptions::party17 -> OpenCappedAcquire(DbMode::V17): a v16 file is refused, nothing written).
+        partyAwards = false;
+        partyAwardStats = PartyAwardStats{};
+        if (opt.partyAwards)
+        {
+            const char* why = nullptr;
+            if (opt.expProfile != mmo::store::ExperienceProfile::Exp16) why = "--party-awards requires --exp-profile exp16";
+            else if (mmo::store::ParseBackendUrl(dbPath).kind != mmo::store::BackendKind::Sqlite)
+                why = "--party-awards requires a SQLite schema-17 database (PostgreSQL is not wired)";
+            if (why)
+            {
+                printf("[PARTY17] startup refused: %s\n", why);
+                startupFailureCode = 2;
+                return false;
+            }
+            partyAwards = true;
+            printf("[PARTY17] party awards ON (Mode A LocalRoster, schema 17)\n");
+        }
         helloDeadlineMs = (std::max)(opt.helloDeadlineMs, 1u);
         preHelloMaxFrames = opt.preHelloMaxFrames;
         preHelloMaxBytes = opt.preHelloMaxBytes;
@@ -396,6 +423,7 @@ public:
             mmo::store::StoreOptions storeOptions = reg.storeOptions;
             storeOptions.experienceProfile = expProfile;  // both stores are opened only through Open(profile)
             storeOptions.dbInstanceId = opt.dbInstanceId;  // schema16 E3: Exp16 SQLite capped V16 identity
+            storeOptions.party17 = partyAwards;            // schema17 lane D2: explicit V17 open path (OFF: unchanged)
             const mmo::core::BackendOpeners openers = mmo::core::MakeBackendOpeners(dbPath, kdfIterations, storeOptions);
             cfg.opener = openers.game;
             worldOpener = openers.world;
@@ -858,6 +886,15 @@ private:
             if (i < 32) ++byWhy[i];
         }
     } exp16Stats;
+    // Schema17 party award (lane D2): set once by Initialize (Options::partyAwards), never per request.
+    bool partyAwards = false;
+    struct PartyAwardStats {
+        uint64_t kills = 0;            // kills posted through CommitKillParty16
+        uint64_t refusedPlans = 0;     // Collect refused (invalid roster / EXP domain): fail closed, monster alive
+        uint64_t committed = 0, historical = 0;  // committed replies: fresh lines / Replayed or mustReload
+        uint64_t applied = 0, reloaded = 0, nothing = 0;  // per participant decisions (DecideKillApply)
+        uint64_t deathBroadcasts = 0;  // 1051 MonsterDie broadcasts issued by the party path (exactly one per kill)
+    } partyAwardStats;
     bool capsPinned = true;  // production: capability versions pinned to the release profile
     uint64_t testHelloNowMs = 0;  // test seam (Options::testHelloNowMs); always 0 in production
     // The single monotonic clock of the Hello gate (deadline set, receipt check and pump check).
@@ -3175,7 +3212,10 @@ private:
     mmo::core::world::ExpiryBatcher worldExpiry;           // despawned items -> ExpireGroundItems (one in flight)
     // Kills waiting until the killer's saves are durable (per-character ordering of world grants, see
     // WorldAuthority GateWorldGrant). The monster is dead locally but not announced; nothing is granted.
-    struct DeferredKill { mmo::core::world::PendingKill k; mmo::store::KillRequest req; uint64_t since = 0; };
+    struct DeferredKill {
+        mmo::core::world::PendingKill k; mmo::store::KillRequest req; uint64_t since = 0;
+        mmo::store::KillPartyRequest party;  // schema17 lane D2: used only when k.party (req is then empty)
+    };
     std::vector<DeferredKill> deferredKills;
     std::unordered_map<int64_t, int> worldGrantsInFlight;  // characterDbId -> posted, unanswered world grants
     std::atomic<bool> worldFailStop{false};  // game-thread writes; atomic so SocialAuthorityProbe() may read it
@@ -3807,7 +3847,11 @@ private:
         auto it = worldGrantsInFlight.find(characterDbId);
         if (it != worldGrantsInFlight.end() && it->second > 0) return true;
         for (const auto& d : deferredKills)
+        {
             if (d.k.killerCharacterId == characterDbId) return true;
+            for (const auto& m : d.k.participants)  // schema17 lane D2: every frozen party participant (empty otherwise)
+                if (m.characterId == characterDbId) return true;
+        }
         return false;
     }
 
@@ -4007,14 +4051,125 @@ private:
         req.finalState = w::EncodeMonsterState({ (uint32_t)monster.type, monster.x, monster.y, 0 });
         req.eventPayload = "kill monster=" + std::to_string(k.entityId) + " gen=" + std::to_string(k.generation) +
             " by=" + std::to_string(k.killerCharacterId);
+        mmo::store::KillPartyRequest partyReq;
+        if (partyAwards && !FreezePartyAward(killer, monster, k, partyReq))
+        {
+            KeepMonsterAlive(monster.id);  // fail closed: no reward, nothing written
+            return;
+        }
         if (!worldLedger->BeginKill(k))
         {
             KeepMonsterAlive(monster.id);
             return;
         }
         const uint64_t now = mmo::platform::NowMs();
-        deferredKills.push_back({ k, std::move(req), now });
+        if (k.party)
+        {
+            partyReq.base = std::move(req);
+            deferredKills.push_back({ k, mmo::store::KillRequest{}, now, std::move(partyReq) });
+        }
+        else deferredKills.push_back({ k, std::move(req), now });
         PumpDeferredKills(now);
+    }
+
+    // Schema17 party award (lane D2, Mode A LocalRoster): freezes the killer's map-local PartyCore roster at the death
+    // (the killer alone if partyless) and computes each eligible member's award with partyaward::Collect (approved
+    // 18-tile inclusive circle, alive, online, same map; ComposeApproved EXP floored once; equal gold split, remainder by
+    // CharId; nobody eligible -> the killer gets the gold). The plan (eligibleN, lines without fences) is final here: it
+    // is never recomputed, so every transport retry carries the same content under the same RequestId. Fences are
+    // filled when the kill is posted (PumpDeferredKills). False: invalid roster / EXP domain -> the caller fails closed.
+    bool FreezePartyAward(const PlayerEntity& killer, const MonsterEntity& monster, mmo::core::world::PendingKill& k,
+        mmo::store::KillPartyRequest& out)
+    {
+        namespace pa = mmo::core::partyaward;
+        // One process serves one map: every online member here is on this map. PartyExperienceRules refuses map 0.
+        const uint32_t localMap = mapContext.mapId != 0 ? mapContext.mapId : 1u;
+        pa::KillContext kc;
+        kc.killer = killer.characterDbId;
+        kc.monsterLevel = monster.level;
+        kc.baseExp = k.exp;
+        kc.gold = monster.goldReward;
+        kc.mapId = localMap;
+        kc.x = monster.x;
+        kc.y = monster.y;
+        std::vector<int64_t> roster;
+        if (const auto pid = parties.PartyOf(killer.characterDbId); pid != 0) roster = parties.Members(pid);
+        if (std::find(roster.begin(), roster.end(), killer.characterDbId) == roster.end()) roster.push_back(killer.characterDbId);
+        std::vector<pa::MemberSnapshot> snap;
+        std::unordered_map<int64_t, uint32_t> sessionOf;
+        for (const int64_t id : roster)
+        {
+            pa::MemberSnapshot m;
+            m.id = id;
+            uint32_t sid = 0;
+            if (const PlayerEntity* p = FindOnlineCharacter(id, sid))
+            {
+                m.online = true;
+                m.alive = !p->vitals.dead && p->hp > 0;
+                m.level = p->level;
+                m.mapId = localMap;
+                m.x = p->x;
+                m.y = p->y;
+                sessionOf[id] = sid;
+            }
+            snap.push_back(m);
+        }
+        const pa::Result plan = pa::Collect(kc, snap);
+        if (!plan)
+        {
+            partyAwardStats.refusedPlans++;
+            printf("[PARTY17] kill of monster %u by character %lld refused: invalid roster or EXP domain (status %d); "
+                "no reward, monster stays alive\n", monster.id, (long long)killer.characterDbId, (int)plan.status);
+            return false;
+        }
+        out = mmo::store::KillPartyRequest{};
+        out.mode = uint8_t(mmo::store::PartyAwardMode::LocalRoster);
+        out.monsterLevel = monster.level;
+        k.party = true;
+        k.participants.clear();
+        bool killerListed = false;
+        if (plan.status == pa::Status::Ok)
+        {
+            out.eligibleN = (uint8_t)plan.n;
+            for (const pa::Entry& e : plan.entries)
+            {
+                mmo::store::PartyAwardLine l;
+                l.characterId = e.id;
+                for (const auto& m : snap)
+                    if (m.id == e.id) l.level = m.level;
+                l.expIntended = e.exp;
+                l.goldIntended = e.gold;
+                out.awards.push_back(l);
+                mmo::core::world::PendingKill::Participant m;
+                m.characterId = e.id;
+                m.session = sessionOf[e.id];
+                k.participants.push_back(m);
+                if (e.id == killer.characterDbId) killerListed = true;
+            }
+        }
+        else out.eligibleN = 0;  // EmptyEligible: explicit empty set; the store credits the killer the gold
+        if (!killerListed)
+        {
+            mmo::core::world::PendingKill::Participant m;
+            m.characterId = killer.characterDbId;
+            m.session = sessionOf[killer.characterDbId];
+            k.participants.push_back(m);
+        }
+        std::sort(k.participants.begin(), k.participants.end(),
+            [](const auto& a, const auto& b) { return a.characterId < b.characterId; });
+        return true;
+    }
+
+    // Schema17 lane D2: authoritative reload of every participant of a party kill (or the killer of a plain kill).
+    // Offline participants need nothing (their next load reads the DB row); never applies historical values.
+    void HoldKillParticipantsForReload(const mmo::core::world::PendingKill& k)
+    {
+        auto hold = [&](int64_t id) {
+            uint32_t sid = 0;
+            if (PlayerEntity* p = FindOnlineCharacter(id, sid))
+                if (!saves->IsLeaseLost(id) && !characterLeases.IsLost(id) && !saves->IsHeld(id)) saves->HoldForReload(id, p->accountDbId);
+        };
+        for (const auto& m : k.participants) hold(m.characterId);
     }
 
     // Posts deferred kills whose killer is ready (saves durable, no other grant in flight); refuses those that
@@ -4046,6 +4201,72 @@ private:
             if (!worldSvc || worldFailStop)
             {
                 abort("world authority stopped");
+                continue;
+            }
+            if (d.k.party)
+            {
+                // Schema17 lane D2: every participant must be ready (same rule as a single killer); any refusal aborts
+                // the whole kill (the frozen roster is never re-planned), any wait keeps it deferred.
+                bool wait = false, refuse = false;
+                for (const auto& m : d.k.participants)
+                {
+                    const auto g = GateGrant(m.characterId, m.session, now - d.since, w::kMaxGrantWaitMs, postedNow.count(m.characterId) != 0);
+                    if (g == w::GrantGate::Refuse) refuse = true;
+                    else if (g == w::GrantGate::Wait) wait = true;
+                }
+                if (!refuse && wait)
+                {
+                    keep.push_back(std::move(d));
+                    continue;
+                }
+                std::vector<mmo::store::ActorFence> fences;
+                for (const auto& m : d.k.participants)
+                {
+                    uint32_t msid = 0;
+                    PlayerEntity* mp = refuse ? nullptr : FindOnlineCharacter(m.characterId, msid);
+                    mmo::store::ActorFence f;
+                    if (!mp || msid != m.session || !ActorFenceOf(*mp, f)) { refuse = true; break; }
+                    fences.push_back(f);
+                }
+                if (refuse)
+                {
+                    abort("a party participant is not ready: offline, lease not usable or saves not durable in time");
+                    continue;
+                }
+                w::PendingKill* pk = worldLedger->FindKill(d.k.request);
+                for (size_t i = 0; i < d.k.participants.size(); ++i)
+                {
+                    const auto& f = fences[i];
+                    if (f.characterId == cid) d.party.base.actor = f;
+                    for (auto& l : d.party.awards)
+                        if (l.characterId == f.characterId) l.fence = f;
+                    if (pk && i < pk->participants.size() && pk->participants[i].characterId == f.characterId)
+                    {
+                        auto& m = pk->participants[i];
+                        m.leaseNode = f.node;
+                        m.leaseBoot = f.boot;
+                        m.leaseEpoch = f.epoch;
+                        m.expectedDataVersion = f.expectedDataVersion;
+                        if (f.characterId == cid)
+                        {
+                            pk->leaseEpoch = f.epoch;
+                            pk->leaseNode = f.node;
+                            pk->leaseBoot = f.boot;
+                            pk->expectedDataVersion = f.expectedDataVersion;
+                        }
+                    }
+                }
+                if (!worldSvc->PostKillParty(d.k.monsterWire, std::move(d.party)))
+                {
+                    abort("world queue full");
+                    continue;
+                }
+                partyAwardStats.kills++;
+                for (const auto& m : d.k.participants)
+                {
+                    worldGrantsInFlight[m.characterId]++;
+                    postedNow.insert(m.characterId);
+                }
                 continue;
             }
             const auto gate = GateGrant(cid, d.k.killerSession, now - d.since, w::kMaxGrantWaitMs, postedNow.count(cid) != 0);
@@ -4234,11 +4455,188 @@ private:
         for (const auto& dr : k.drops) ShowWorldItem(dr.entityId, 1, (uint32_t)dr.itemId, dr.x, dr.y, true, k.killerSession);
     }
 
+    // Schema17 lane D2: DecideKillApply inputs for ONE participant of a committed party kill (game thread). Same
+    // freshness rules as the single killer (Exp16KillApplyInput), with this participant's own posted session, fence and
+    // expected data version, and its own committed line.
+    mmo::core::exp16::KillApplyInput PartyMemberApplyInput(const mmo::core::world::PendingKill::Participant& m,
+        const mmo::store::PartyAwardApplied& line, PlayerEntity*& p, uint32_t& sid)
+    {
+        namespace e16 = mmo::core::exp16;
+        e16::KillApplyInput in;
+        in.requestMatched = true;  // the reply was taken by its RequestId (WorldLedger::TakeKill)
+        in.pendingCharacterId = m.characterId;
+        p = FindOnlineCharacter(m.characterId, sid);
+        in.online = p != nullptr;
+        in.onlineCharacterId = p ? p->characterDbId : 0;
+        in.leaseLost = saves->IsLeaseLost(m.characterId) || characterLeases.IsLost(m.characterId);
+        in.postedSession = m.session;
+        in.currentSession = p ? sid : 0;
+        mmo::store::ActorFence now;
+        in.fenceUsable = p && ActorFenceOf(*p, now);
+        if (in.fenceUsable) in.current = { now.node, now.boot, now.epoch };
+        in.posted = { m.leaseNode, m.leaseBoot, m.leaseEpoch };
+        in.held = saves->IsHeld(m.characterId);
+        in.reloadInFlight = reloads.count(m.characterId) != 0;
+        in.replayed = false;
+        in.mustReload = false;
+        in.after = line.after;
+        in.outcomeDataVersion = line.after.dataVersionAfter;
+        in.memVersion = p ? p->dataVersion : 0;
+        in.expectedBefore = m.expectedDataVersion;
+        in.unserializedExpChange = true;
+        if (p)
+        {
+            auto it = lastSaved.find(sid);
+            if (it != lastSaved.end())
+            {
+                const auto& a = it->second;
+                uint64_t savedExp = 0;
+                in.unserializedExpChange = !(a.id == p->characterDbId && a.dataVersion == m.expectedDataVersion &&
+                    a.level == (int32_t)p->level && e16::ExpFromDb(a.exp, savedExp) && savedExp == p->exp &&
+                    a.gold == (int64_t)p->gold);
+            }
+        }
+        return in;
+    }
+
+    // Schema17 lane D2: the reply of a CommitKillParty16 (game thread). Never GainExp; never a historical after-value.
+    //   Committed (fresh): per participant DecideKillApply -> Apply: memory = the committed after-values + S2C 1050
+    //            (absolute EXP) to that member; otherwise hold + authoritative reload. Then ONE 1051 for the kill with
+    //            the killer's own applied EXP/gold (0/0 + killer 0 when the killer's line was not applied in memory).
+    //   Replayed / mustReload: every participant is reloaded; one non-reward 1051.
+    //   Refused: nothing written, monster alive; an actor refusal reloads every participant.
+    //   Unknown (Io): parked for the region read, every participant reloaded (their rows decide).
+    void OnPartyKillReply(const mmo::core::world::PendingKill& k, const mmo::core::WorldService::Reply& rep)
+    {
+        namespace w = mmo::core::world;
+        namespace e16 = mmo::core::exp16;
+        for (const auto& m : k.participants) EndWorldGrant(m.characterId);
+        switch (w::Classify(rep.error))
+        {
+        case w::WriteClass::Committed:
+        {
+            worldLedger->ResolveKill(k.monsterWire);
+            if (w::MonsterLife* life = worldLedger->Monster(k.monsterWire)) life->version++;
+            const bool fresh = rep.isParty && rep.party.status == mmo::store::PartyKillStatus::Committed &&
+                !rep.kill.replayed && !rep.kill.mustReload && !rep.party.mustReload;
+            if (!fresh)
+            {
+                partyAwardStats.historical++;
+                HoldKillParticipantsForReload(k);  // never the historical receipts
+                partyAwardStats.reloaded += k.participants.size();
+                BroadcastMonsterDie(k.monsterWire, 0, 0, 0);
+                partyAwardStats.deathBroadcasts++;
+                printf("[PARTY17] kill of monster %u: replayed/historical outcome, %zu participant(s) reloaded\n",
+                    k.monsterWire, k.participants.size());
+            }
+            else
+            {
+                partyAwardStats.committed++;
+                struct Decided { const w::PendingKill::Participant* m; const mmo::store::PartyAwardApplied* line; PlayerEntity* p; uint32_t sid; e16::KillApplyDecision d; };
+                std::vector<Decided> decided;
+                uint64_t killerExp = 0;
+                uint32_t killerGold = 0;
+                bool killerApplied = false;
+                for (const auto& m : k.participants)
+                {
+                    const mmo::store::PartyAwardApplied* line = nullptr;
+                    for (const auto& l : rep.party.lines)
+                        if (l.characterId == m.characterId) line = &l;
+                    Decided x{ &m, line, nullptr, 0, { e16::KillApply::Reload, e16::KillRefusal::NoAfter } };
+                    if (line)
+                    {
+                        const e16::KillApplyInput in = PartyMemberApplyInput(m, *line, x.p, x.sid);
+                        x.d = e16::DecideKillApply(in);
+                    }
+                    else x.p = FindOnlineCharacter(m.characterId, x.sid);  // no committed line: not provable -> reload
+                    if (x.d.action == e16::KillApply::Apply && m.characterId == k.killerCharacterId)
+                    {
+                        killerApplied = true;
+                        killerExp = (uint64_t)(std::max)(line->expApplied, (int64_t)0);
+                        killerGold = (uint32_t)(std::min)((std::max)(line->goldApplied, (int64_t)0), (int64_t)UINT32_MAX);
+                    }
+                    decided.push_back(x);
+                }
+                // 1051 exactly once per kill (never per recipient).
+                BroadcastMonsterDie(k.monsterWire, killerApplied ? k.killerSession : 0, killerApplied ? killerExp : 0,
+                    killerApplied ? killerGold : 0);
+                partyAwardStats.deathBroadcasts++;
+                for (auto& x : decided)
+                {
+                    const int64_t id = x.m->characterId;
+                    switch (x.d.action)
+                    {
+                    case e16::KillApply::Apply:
+                    {
+                        e16::Progress g;
+                        PlayerEntity* p = x.p;
+                        if (!e16::ToProgress(x.line->after, g)) { saves->HoldForReload(id, p->accountDbId); partyAwardStats.reloaded++; break; }
+                        partyAwardStats.applied++;
+                        const uint16_t previousLevel = p->level;
+                        p->level = g.level;
+                        p->exp = g.exp;   // absolute committed value; never GainExp, never a deduction
+                        p->gold = g.gold;
+                        p->dataVersion = g.dataVersion;
+                        if (auto session = NetworkManager::GetInstance().GetSession(x.sid)) SendExpUpdate(session);  // 1050
+                        if (p->level != previousLevel)
+                        {
+                            p->RecalculateStats();
+                            p->hp = p->currentStats.maxHp;
+                            p->mp = p->currentStats.maxMp;
+                            LevelUpVitals(x.sid, *p);
+                            printf("[LEVELUP] Session %u: Level %u -> %u (party award committed)\n", x.sid, previousLevel, p->level);
+                            SendLevelUp(x.sid, *p);
+                        }
+                        SaveCharacter(x.sid, *p);
+                        break;
+                    }
+                    case e16::KillApply::Reload:
+                        partyAwardStats.reloaded++;
+                        printf("[PARTY17] character %lld: committed party award not applied in memory (%s): hold + authoritative reload\n",
+                            (long long)id, e16::ToString(x.d.why));
+                        if (x.p && !saves->IsHeld(id)) saves->HoldForReload(id, x.p->accountDbId);
+                        break;
+                    case e16::KillApply::Nothing:
+                        partyAwardStats.nothing++;
+                        break;
+                    }
+                }
+            }
+            for (const auto& dr : k.drops) ShowWorldItem(dr.entityId, 1, (uint32_t)dr.itemId, dr.x, dr.y, true, k.killerSession);
+            break;
+        }
+        case w::WriteClass::Refused:
+            worldLedger->AbortKill(k.monsterWire);
+            KeepMonsterAlive(k.monsterWire);
+            if (rep.error == mmo::store::WErr::Conflict) LogFirstUseRequestConflict("party kill", rep.request);
+            printf("[WORLD] party kill of monster %u gen %llu refused: %s (failed character %lld; no reward, monster stays alive)\n",
+                k.monsterWire, (unsigned long long)k.generation, mmo::store::ToString(rep.error), (long long)rep.party.failedCharacterId);
+            if (w::IsActorRefusal(rep.error) || rep.error == mmo::store::WErr::NotFound) HoldKillParticipantsForReload(k);
+            RequestWorldResync();
+            break;
+        case w::WriteClass::Unknown:
+            worldLedger->ParkUnknownKill(k);
+            HoldKillParticipantsForReload(k);
+            printf("[WORLD] party kill of monster %u outcome unknown (Io): reloading %zu participant(s) and the region\n",
+                k.monsterWire, k.participants.size());
+            RequestWorldResync();
+            break;
+        case w::WriteClass::LeaseLost:
+            FailStopWorld(mmo::store::ToString(rep.error));
+            break;
+        }
+    }
+
     void OnKillReply(const mmo::core::WorldService::Reply& rep)
     {
         namespace w = mmo::core::world;
         w::PendingKill k;
         if (!worldLedger->TakeKill(rep.request, k)) return;  // duplicate/replayed reply: already handled, grant nothing
+        if (k.party)
+        {
+            OnPartyKillReply(k, rep);  // schema17 lane D2
+            return;
+        }
         EndWorldGrant(k.killerCharacterId);
         switch (w::Classify(rep.error))
         {

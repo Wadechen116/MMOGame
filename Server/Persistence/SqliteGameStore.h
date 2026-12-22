@@ -26,6 +26,10 @@ public:
     static std::unique_ptr<SqliteGameStore> OpenProfile(std::unique_ptr<Database> db, store::ExperienceProfile profile,
                                                         uint32_t kdfIterations, std::string& error,
                                                         std::unique_ptr<deploy::FileDeployLock> lock = nullptr);
+    // Schema17 party award (lane D2, --party-awards): Exp16 profile on a handle from OpenCapped(DbMode::V17) that
+    // passes store::ValidateParty17Handle. The character tables are the unchanged v16 contract. Refusal as OpenProfile.
+    static std::unique_ptr<SqliteGameStore> OpenParty17(std::unique_ptr<Database> db, uint32_t kdfIterations, std::string& error,
+                                                        std::unique_ptr<deploy::FileDeployLock> lock = nullptr);
     store::ExperienceProfile ExpProfile() const override { return profile_; }
 
     int SchemaVersion() const override { return db_->SchemaVersion(); }

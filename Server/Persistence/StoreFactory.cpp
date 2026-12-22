@@ -36,6 +36,8 @@ public:
     WResult<uint64_t> Append(const Fence& f, const RequestId& q, uint64_t s, std::vector<Event> e,
                              const std::vector<EntityState>& u) override { return s_.Append(f, q, s, std::move(e), u); }
     WResult<KillOutcome> CommitKill(const Fence& f, uint64_t s, const KillRequest& k) override { return s_.CommitKill(f, s, k); }
+    // Schema17 (lane D2): forwarded; WorldStore answers Unsupported unless it was opened by OpenParty17.
+    WResult<KillPartyOutcome> CommitKillParty16(const Fence& f, uint64_t s, const KillPartyRequest& p) override { return s_.CommitKillParty16(f, s, p); }
     WResult<PickupOutcome> CommitPickup(const Fence& f, uint64_t s, const PickupRequest& p) override { return s_.CommitPickup(f, s, p); }
     WResult<uint64_t> ExpireGroundItems(const Fence& f, const RequestId& q, uint64_t s, const std::vector<ItemKey>& i) override { return s_.ExpireGroundItems(f, q, s, i); }
     WResult<uint32_t> CheckpointMonsterHp(const Fence& f, const std::vector<MonsterHp>& b) override { return s_.CheckpointMonsterHp(f, b); }
@@ -99,13 +101,25 @@ std::unique_ptr<persist::Database> OpenExp16Sqlite(const std::string& path, cons
     }
     persist::OpenRefusal why = persist::OpenRefusal::None;
     std::string detail;
-    auto db = persist::OpenCappedAcquire(path, persist::CapPolicy{persist::DbMode::V16, persist::DbIdentity::Exact(options.dbInstanceId), false},
+    // Schema17 (lane D2): --party-awards opens exactly 17 (V17 refuses a v16 file); OFF: the unchanged V16 open.
+    const persist::DbMode mode = options.party17 ? persist::DbMode::V17 : persist::DbMode::V16;
+    auto db = persist::OpenCappedAcquire(path, persist::CapPolicy{mode, persist::DbIdentity::Exact(options.dbInstanceId), false},
                                          lock, why, detail);
     if (!db) {
-        error = std::string("Exp16 profile refused: capped V16 open: ") + persist::ToString(why) + (detail.empty() ? "" : " (" + detail + ")");
+        error = std::string(options.party17 ? "Party17 refused: capped V17 open: " : "Exp16 profile refused: capped V16 open: ") +
+                persist::ToString(why) + (detail.empty() ? "" : " (" + detail + ")");
         return nullptr;
     }
     return db;
+}
+
+// Schema17 (lane D2): party17 is an explicit Exp16 + SQLite open path only. nullptr = allowed.
+const char* Party17Refusal(const StoreOptions& options, BackendKind kind)
+{
+    if (!options.party17) return nullptr;
+    if (options.experienceProfile != ExperienceProfile::Exp16) return "party awards refused: the Exp16 profile is required";
+    if (kind != BackendKind::Sqlite) return "party awards refused: only the SQLite schema-17 open path is wired";
+    return nullptr;
 }
 
 } // namespace
@@ -123,12 +137,13 @@ std::unique_ptr<IReadyProofPublisher> OpenReadyProofPublisher(const std::string&
         return nullptr;
     }
     const BackendUrl b = ParseBackendUrl(url);
+    if (const char* why = Party17Refusal(options, b.kind)) { error = why; return nullptr; }
     switch (b.kind) {
     case BackendKind::Sqlite: {
         if (options.experienceProfile == ExperienceProfile::Exp16) {
             std::unique_ptr<deploy::FileDeployLock> lock;
             auto db = OpenExp16Sqlite(b.target, options, lock, error);
-            if (!db || !ValidateExp16Handle(*db, error)) return nullptr;
+            if (!db || !(options.party17 ? ValidateParty17Handle(*db, error) : ValidateExp16Handle(*db, error))) return nullptr;
             return std::make_unique<SqliteProofPublisher>(std::move(db), std::move(lock));
         }
         auto db = persist::Database::Open(b.target);
@@ -254,13 +269,15 @@ std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, std::string&
 std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, const StoreOptions& options, std::string& error)
 {
     const BackendUrl b = ParseBackendUrl(url);
+    if (const char* why = Party17Refusal(options, b.kind)) { error = why; return nullptr; }
     switch (b.kind) {
     case BackendKind::Sqlite: {
         if (options.experienceProfile == ExperienceProfile::Exp16) {
             std::unique_ptr<deploy::FileDeployLock> lock;
             auto db16 = OpenExp16Sqlite(b.target, options, lock, error);
             if (!db16) return nullptr;
-            std::unique_ptr<WorldStore> ws = WorldStore::Open(*db16, ExperienceProfile::Exp16, error);
+            std::unique_ptr<WorldStore> ws = options.party17 ? WorldStore::OpenParty17(*db16, error)
+                                                             : WorldStore::Open(*db16, ExperienceProfile::Exp16, error);
             if (!ws) return nullptr;
             auto st = std::make_unique<OwnedSqliteStore>(std::move(db16), std::move(ws), std::move(lock));
             st->SetRequireRegistration(options.requireRegistration);
@@ -317,6 +334,7 @@ std::unique_ptr<persist::IGameStore> OpenGameStore(const std::string& url, uint3
                                                    std::string& error)
 {
     const BackendUrl b = ParseBackendUrl(url);
+    if (const char* why = Party17Refusal(options, b.kind)) { error = why; return nullptr; }
     switch (b.kind) {
     case BackendKind::Sqlite: {
         if (options.experienceProfile == ExperienceProfile::Exp16) {
@@ -324,7 +342,9 @@ std::unique_ptr<persist::IGameStore> OpenGameStore(const std::string& url, uint3
             std::unique_ptr<deploy::FileDeployLock> lock;
             auto db16 = OpenExp16Sqlite(b.target, options, lock, error);
             if (!db16) return nullptr;
-            auto st = persist::SqliteGameStore::OpenProfile(std::move(db16), ExperienceProfile::Exp16, kdfIterations, error, std::move(lock));
+            auto st = options.party17
+                ? persist::SqliteGameStore::OpenParty17(std::move(db16), kdfIterations, error, std::move(lock))
+                : persist::SqliteGameStore::OpenProfile(std::move(db16), ExperienceProfile::Exp16, kdfIterations, error, std::move(lock));
             if (!st) return nullptr;
             st->SetRequireRegistration(options.requireRegistration);
             return st;
@@ -378,6 +398,7 @@ std::unique_ptr<social::ISocialStore> OpenSocialStore(const std::string& url, co
         return nullptr;
     }
     if (!social::Validate(cfg)) { error = "invalid social store configuration"; return nullptr; }
+    if (options.party17) { error = "party awards refused: the social store has no schema-17 open path"; return nullptr; }
     const BackendUrl b = ParseBackendUrl(url);
     switch (b.kind) {
     case BackendKind::Sqlite:
