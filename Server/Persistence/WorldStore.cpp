@@ -453,11 +453,13 @@ bool ValidateExp16Handle(persist::Database& db, std::string& error)
     if (!persist::detail::Exp16ContractDump(h, dump)) { error = "Exp16 validation: schema read failed"; return false; }
     if (dump != canon) { error = "Exp16 profile refused: v16 contract tables/triggers/CHECKs differ from the canonical schema"; return false; }
     {
-        Q c(h, "SELECT count(*) FROM characters WHERE exp_curve_version IS NOT 16 OR level NOT BETWEEN 1 AND 1000"
-               " OR typeof(level) != 'integer' OR typeof(exp) != 'integer' OR exp < 0"
-               " OR typeof(exp_curve_version) != 'integer'");
-        if (c.Step() != SQLITE_ROW) { error = "Exp16 validation: characters read failed"; return false; }
-        if (c.I(0) != 0) { error = "Exp16 profile refused: characters outside curve 16"; return false; }
+        const auto domain = persist::detail::ValidateExp16CharacterDomain(h);
+        if (domain == persist::detail::Exp16CharacterDomainStatus::Io) {
+            error = "Exp16 validation: characters read failed"; return false;
+        }
+        if (domain != persist::detail::Exp16CharacterDomainStatus::Ok) {
+            error = "Exp16 profile refused: characters outside curve 16"; return false;
+        }
     }
     if (sqlite3_exec(h, "ROLLBACK", nullptr, nullptr, nullptr) != SQLITE_OK || !sqlite3_get_autocommit(h)) {
         error = "Exp16 validation: ROLLBACK failed";

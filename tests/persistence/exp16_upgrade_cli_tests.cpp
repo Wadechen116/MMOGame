@@ -10,6 +10,7 @@
 #include "Exp16UpgradeCli.h"
 #include "Persistence.h"
 #include "Sha256Stream.h"
+#include "WorldStore.h"
 #include "sqlite3.h"
 
 #include <cctype>
@@ -458,6 +459,8 @@ static void TestAlreadyValidation()
         {"contract", "DROP TABLE mmo_exp16_migration"},
         {"contract-trigger", "DROP TRIGGER mmo_exp_profile_no_update"},
         {"rows", "PRAGMA ignore_check_constraints=ON; UPDATE characters SET level = 1001 WHERE id = 1"},
+        {"real-level", "UPDATE characters SET level = 1.5 WHERE id = 1"},
+        {"real-exp", "UPDATE characters SET exp = 0.5 WHERE id = 1"},
         {"valid", ""},
     };
     for (const K& k : kinds) {
@@ -469,7 +472,22 @@ static void TestAlreadyValidation()
             const Run up = Cli(Up(p, p + ".bak"));
             Check(up.code == cli::kExitOk, "V-setup-" + kind, up.out);
         }
-        if (*k.sql) { Raw raw(p); Check(raw.Exec(k.sql).empty(), "V-alter-" + kind); }
+        if (*k.sql) {
+            Raw raw(p);
+            const auto ddl = raw.Text("SELECT group_concat(sql, '|') FROM sqlite_schema");
+            const auto profile = raw.Text("SELECT group_concat(curve_sha256, '|') FROM mmo_exp_profile");
+            const auto identity = raw.Text("SELECT group_concat(db_instance_id, '|') FROM mmo_db_identity");
+            Check(raw.Exec(k.sql).empty(), "V-alter-" + kind);
+            if (kind == "real-level" || kind == "real-exp") {
+                const auto column = kind == "real-level" ? "level" : "exp";
+                Check(raw.Text(std::string("SELECT typeof(") + column + ") FROM characters WHERE id=1") == "real",
+                      "V-real-storage-observed-" + kind);
+                Check(raw.Text("SELECT group_concat(sql, '|') FROM sqlite_schema") == ddl &&
+                      raw.Text("SELECT group_concat(curve_sha256, '|') FROM mmo_exp_profile") == profile &&
+                      raw.Text("SELECT group_concat(db_instance_id, '|') FROM mmo_db_identity") == identity,
+                      "V-real-keeps-contract-profile-identity-" + kind);
+            }
+        }
         Check(Version(p) == "16", "V-fixture-at-16-" + kind);
         const std::string before = Snapshot(p), listing = Listing();
         const Run dry = Cli({"--backend", "sqlite", "--db", p, "--dry-run"});
@@ -498,6 +516,69 @@ static void TestAlreadyValidation()
             Check(handle && sqlite3_get_autocommit(handle->Handle()) != 0, "V-direct-migration-rolled-back-autocommit-" + kind);
         }
         Check(Snapshot(p) == before && Listing() == listing, "V-direct-byte-preserving-" + kind);
+    }
+}
+
+// The common helper must neither commit caller writes nor introduce an idle-handle requirement.
+static void TestCharacterDomainSnapshot()
+{
+    using Status = persist::detail::Exp16CharacterDomainStatus;
+    Raw db(":memory:");
+    // Raw opens READWRITE only, so use an explicit in-memory connection here.
+    sqlite3_close_v2(db.h);
+    db.h = nullptr;
+    Check(sqlite3_open(":memory:", &db.h) == SQLITE_OK, "D-open");
+    Check(db.Exec("CREATE TABLE characters(level INTEGER, exp INTEGER, exp_curve_version INTEGER);"
+                  "INSERT INTO characters VALUES(1,9223372036854775807,16)").empty(), "D-integer-fixture");
+    Check(persist::detail::ValidateExp16CharacterDomain(db.h) == Status::Ok && sqlite3_get_autocommit(db.h),
+          "D-idle-integer-exact-i64");
+    Check(db.Exec("BEGIN; UPDATE characters SET exp=0.5").empty(), "D-caller-begin-real");
+    Check(persist::detail::ValidateExp16CharacterDomain(db.h) == Status::DomainMismatch && !sqlite3_get_autocommit(db.h),
+          "D-real-preserves-caller-transaction");
+    Check(db.Exec("ROLLBACK").empty() && db.Text("SELECT exp FROM characters") == "9223372036854775807",
+          "D-caller-rollback-restores-exact-value");
+    Check(persist::detail::ValidateExp16CharacterDomain(db.h) == Status::Ok, "D-after-rollback-integer");
+    Check(db.Exec("DROP TABLE characters").empty() &&
+          persist::detail::ValidateExp16CharacterDomain(db.h) == Status::Io, "D-read-failure-distinct-from-domain");
+    Check(persist::detail::ValidateExp16CharacterDomain(nullptr) == Status::Io, "D-null-handle-io");
+}
+
+// Exercise WorldStore independently: keep the capped handle opened before SQL installs a REAL value.
+static void TestRuntimeCharacterDomain()
+{
+    for (const char* column : {"level", "exp"}) {
+        const std::string tag = std::string("world-domain-") + column;
+        const std::string p = MakeV(tag, 15);
+        Check(Cli(Up(p, p + ".bak")).code == cli::kExitOk, tag + "-upgrade");
+        std::unique_ptr<deploy::FileDeployLock> lock;
+        OpenRefusal why = OpenRefusal::None;
+        std::string error;
+        auto db = OpenCappedAcquire(p, CapPolicy{DbMode::V16, DbIdentity::Exact(kId), false}, lock, why, error);
+        Check(db != nullptr, tag + "-pre-tamper-capped-handle", error);
+        if (!db) continue;
+        auto good = store::WorldStore::Open(*db, store::ExperienceProfile::Exp16, error);
+        Check(good != nullptr, tag + "-integer-world-opens", error);
+        good.reset();
+        const std::string sql = std::string("UPDATE characters SET ") + column + "=0.5 WHERE id=1";
+        // Level has CHECK(level>=1), so use the smallest nonintegral accepted level.
+        const std::string change = std::string(column) == "level" ? "UPDATE characters SET level=1.5 WHERE id=1" : sql;
+        Check(sqlite3_exec(db->Handle(), change.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK, tag + "-real-installed");
+        sqlite3_stmt* observed = nullptr;
+        const std::string query = std::string("SELECT typeof(") + column + ") FROM characters WHERE id=1";
+        const bool prepared = sqlite3_prepare_v2(db->Handle(), query.c_str(), -1, &observed, nullptr) == SQLITE_OK;
+        const bool real = prepared && sqlite3_step(observed) == SQLITE_ROW &&
+            std::string(reinterpret_cast<const char*>(sqlite3_column_text(observed, 0))) == "real";
+        sqlite3_finalize(observed);
+        Check(real, tag + "-real-storage-observed");
+        const int changes = sqlite3_total_changes(db->Handle());
+        auto bad = store::WorldStore::Open(*db, store::ExperienceProfile::Exp16, error);
+        Check(!bad && error == "Exp16 profile refused: characters outside curve 16", tag + "-world-refuses-domain", error);
+        Check(sqlite3_get_autocommit(db->Handle()) && sqlite3_total_changes(db->Handle()) == changes,
+              tag + "-world-readonly-rollback");
+        const std::string restore = std::string("UPDATE characters SET ") + column + "=1 WHERE id=1";
+        Check(sqlite3_exec(db->Handle(), restore.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK, tag + "-restore-integer");
+        good = store::WorldStore::Open(*db, store::ExperienceProfile::Exp16, error);
+        Check(good != nullptr, tag + "-world-reopens-integer", error);
     }
 }
 
@@ -627,6 +708,8 @@ int main(int argc, char** argv)
     }
     TestSha256Stream();
     TestAlreadyValidation();
+    TestCharacterDomainSnapshot();
+    TestRuntimeCharacterDomain();
     TestSuccessAndAlready();
     TestRefusedInFlight();
     TestBackupCorrupt();

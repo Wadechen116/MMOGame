@@ -89,6 +89,10 @@ namespace detail {
 // approved-profile check (false = read failed; ok = exactly one approved mmo_exp_profile row). Caller holds a txn.
 bool CapModeOf(sqlite3* h, DbMode& mode);
 bool Exp16ProfileRowOk(sqlite3* h, bool& ok);
+// One read-only SELECT. The caller owns its snapshot/transaction; this helper never starts or ends one,
+// changes journal mode, or requires an idle handle. INTEGER affinity alone does not exclude REAL values.
+enum class Exp16CharacterDomainStatus { Ok, DomainMismatch, Io };
+Exp16CharacterDomainStatus ValidateExp16CharacterDomain(sqlite3* h);
 // Normalized definitions of every object (tables, indexes, triggers) on mmo_exp_profile / mmo_exp16_migration /
 // world_kills / characters: of handle h (in the caller's txn), and of the canonical v16 schema (private :memory:).
 bool Exp16ContractDump(sqlite3* h, std::string& out);

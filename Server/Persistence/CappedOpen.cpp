@@ -359,6 +359,16 @@ bool CapModeOf(sqlite3* h, DbMode& mode)
 }
 bool Exp16ProfileRowOk(sqlite3* h, bool& ok) { return ReadProfileOk(h, ok); }
 
+Exp16CharacterDomainStatus ValidateExp16CharacterDomain(sqlite3* h)
+{
+    if (!h) return Exp16CharacterDomainStatus::Io;
+    Stmt rows(h, "SELECT count(*) FROM characters WHERE exp_curve_version IS NOT 16"
+                 " OR typeof(exp_curve_version) != 'integer' OR typeof(level) != 'integer'"
+                 " OR level NOT BETWEEN 1 AND 1000 OR typeof(exp) != 'integer' OR exp < 0");
+    if (rows.Step() != SQLITE_ROW) return Exp16CharacterDomainStatus::Io;
+    return rows.Int(0) == 0 ? Exp16CharacterDomainStatus::Ok : Exp16CharacterDomainStatus::DomainMismatch;
+}
+
 // Normalized definitions (type|name|tbl_name|sql, ordered) of every schema object on the v16 contract tables.
 bool Exp16ContractDump(sqlite3* h, std::string& out)
 {
@@ -456,13 +466,11 @@ std::unique_ptr<Database> OpenCapped(const std::string& path, const CapPolicy& p
             if (actual != canonical) {
                 why = OpenRefusal::ProfileMismatch; detailMsg = "v16 contract differs from approved schema"; return nullptr;
             }
-            Stmt rows(raw, "SELECT count(*) FROM characters WHERE exp_curve_version IS NOT 16"
-                           " OR typeof(exp_curve_version) != 'integer' OR typeof(level) != 'integer'"
-                           " OR level NOT BETWEEN 1 AND 1000 OR typeof(exp) != 'integer' OR exp < 0");
-            if (rows.Step() != SQLITE_ROW) {
+            const auto domain = detail::ValidateExp16CharacterDomain(raw);
+            if (domain == detail::Exp16CharacterDomainStatus::Io) {
                 why = OpenRefusal::Io; detailMsg = "v16 character validation failed"; return nullptr;
             }
-            if (rows.Int(0) != 0) {
+            if (domain != detail::Exp16CharacterDomainStatus::Ok) {
                 why = OpenRefusal::ProfileMismatch; detailMsg = "characters outside approved v16 domain"; return nullptr;
             }
         }
@@ -631,12 +639,12 @@ OfflineStatus VerifyExp16InTx(sqlite3* h)
     actual = canonical;  // mutant: contract comparison skipped
 #endif
     if (g.version != kV16Schema || !profileOk || actual != canonical) return OfflineStatus::WrongVersion;
-    Stmt rows(h, "SELECT count(*) FROM characters WHERE exp_curve_version IS NOT 16 OR level NOT BETWEEN 1 AND 1000");
-    if (rows.Step() != SQLITE_ROW) return OfflineStatus::Io;
+    const auto domain = detail::ValidateExp16CharacterDomain(h);
+    if (domain == detail::Exp16CharacterDomainStatus::Io) return OfflineStatus::Io;
 #if MMO_EXP16_CLI_MUTANT == 17
     return OfflineStatus::Ok;  // mutant: characters-on-curve-16 check skipped
 #endif
-    return rows.Int(0) == 0 ? OfflineStatus::Ok : OfflineStatus::WrongVersion;
+    return domain == detail::Exp16CharacterDomainStatus::Ok ? OfflineStatus::Ok : OfflineStatus::WrongVersion;
 }
 }  // namespace
 
