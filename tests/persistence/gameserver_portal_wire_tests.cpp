@@ -214,12 +214,17 @@ static const char* kSourceTable = "portal 1 1 40.2 39 42 41 -> 1 2 1 5 6\n";
 // Target map 2: an unrelated portal back to map 1 (portals must be configured to be enabled).
 static const char* kTargetTable = "portal 5 2 50 50 52 52 -> 1 1 1 30 30\n";
 static constexpr uint64_t kTargetBoot = 0x9abc;
-static constexpr uint64_t kAdmissionMs = 3000;
+// Target pre-world admission deadline (wall clock inside the server, from the first claim, never reset).
+// Phases 1-3 use a LONG deadline so no case there depends on finishing in time under machine load (a 3 s window
+// made the LeaseHeld -> RetryLater -> Claimed -> Finalize case flaky under ctest -j8 on Windows). Only phase 4, which
+// runs nothing but the deadline case, uses the short one, and it waits until the deadline has certainly passed.
+static constexpr uint64_t kLongAdmissionMs = 60000;
+static constexpr uint64_t kShortAdmissionMs = 3000;
 
 struct GameServerTestPeer {
     static GameServer& gs() { return GameServer::GetInstance(); }
     static NetworkManager& net() { return NetworkManager::GetInstance(); }
-    static GameServer::Options Opts(const std::string& db, const std::string& table, uint32_t map, bool enabled)
+    static GameServer::Options Opts(const std::string& db, const std::string& table, uint32_t map, bool enabled, uint64_t admissionMs)
     {
         GameServer::Options o;
         o.allowUnpinnedCapsForTest = true;  // suites exercise non-release capability versions
@@ -232,7 +237,7 @@ struct GameServerTestPeer {
         o.mapId = map;
         o.portalTablePath = table;
         o.portalsEnabled = enabled;
-        o.testTransferAdmissionMs = kAdmissionMs;
+        o.testTransferAdmissionMs = admissionMs;
         o.testOnTransferTicketReady = [](uint32_t sid, const core::transfer::TransferHandoff& h) {
             g_hooks.push_back({ sid, h.transferId, h.destination });
         };
@@ -385,6 +390,29 @@ static bool Sql(const std::string& db, const std::string& stmt)
     }
     sqlite3_close(h);
     return ok;
+}
+static std::string HexOf(const persist::TransferId& id)
+{
+    static const char* d = "0123456789ABCDEF";
+    std::string h;
+    for (uint8_t b : id) { h += d[b >> 4]; h += d[b & 15]; }
+    return h;
+}
+// expires_db_ms - issued_db_ms of a ticket (DB clock values), -1 if not found.
+static int64_t TicketLifetimeMs(const std::string& db, const persist::TransferId& id)
+{
+    sqlite3* h = nullptr;
+    int64_t out = -1;
+    if (sqlite3_open_v2(db.c_str(), &h, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+        sqlite3_busy_timeout(h, 5000);
+        sqlite3_stmt* st = nullptr;
+        const std::string q = "SELECT expires_db_ms - issued_db_ms FROM transfer_tickets WHERE transfer_id = X'" + HexOf(id) + "'";
+        if (sqlite3_prepare_v2(h, q.c_str(), -1, &st, nullptr) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW)
+            out = sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(h);
+    return out;
 }
 static int64_t LeaseBoot(const std::string& db, int64_t cid)
 {
@@ -623,6 +651,11 @@ static void Phase2(const std::string& dir, const std::string& db)
         CHECK(f.good());
     }
     std::remove(HandoffPath(dir).c_str());
+    // The phase-1 ticket lives kTransferTicketTtlMs by the DB clock, and phase 1 -> phase 2 is a process restart of
+    // load-dependent length. Check its exact lifetime, then move its expiry an hour out (DB-clock values) so no case
+    // below races it; ticket expiry itself is covered by the 1 ms store-issued ticket case (Expired).
+    CHECK(TicketLifetimeMs(db, tid) == int64_t(persist::kTransferTicketTtlMs));
+    CHECK(Sql(db, "UPDATE transfer_tickets SET expires_db_ms = expires_db_ms + 3600000 WHERE transfer_id = X'" + HexOf(tid) + "'"));
     const int64_t alice = CharByLogin(db, "alice");
     CHECK(alice != 0 && DbMap(db, alice) == 2);
     const auto attA = Attempt(1), attB = Attempt(2), attC = Attempt(3), attD = Attempt(4);
@@ -850,23 +883,7 @@ static void Phase2(const std::string& dir, const std::string& db)
         CHECK(LeaseBoot(db, cid) == 5 && SideAcquire(db, cid) == persist::Error::LeaseHeld);  // the other owner's lease stands
         CHECK(Sql(db, "UPDATE character_leases SET expires_db_ms=0 WHERE character_id=" + std::to_string(cid)));
     }
-    // Pre-world deadline: claimed, never finalized -> Refused + close, the claimed lease is released.
-    {
-        SideTicket st;
-        const int64_t cid = CharByLogin(db, "ddlu");
-        CHECK(SideIssue(db, cid, 60000, st));
-        const uint32_t s = Connect(net::IngressSecurity::FrontendTlsAttested);
-        P::Settle(1);
-        ClaimExpect(s, st.secret, attA, TransferStatus::Claimed);
-        CHECK(SideAcquire(db, cid) == persist::Error::LeaseHeld);
-        platform::SleepMs(kAdmissionMs + 200);
-        const size_t mk = g_net.Mark();
-        P::Settle(8);
-        Results r = ResultsSince(mk, s);
-        CHECK(r.r.size() == 1 && !r.r.empty() && Is(r.r[0], TransferStatus::Refused, attA));
-        CHECK(r.closed && !Player(s) && P::Slots() == 0);
-        CHECK(SideAcquire(db, cid) == persist::Error::Ok);
-    }
+    // (Pre-world deadline: phase 4, with the short deadline.)
     // Disconnect between claim and finalize: the slot releases the lease once.
     {
         SideTicket st;
@@ -969,6 +986,43 @@ static void Phase3(const std::string& db)
     Leave(s);
 }
 
+// -------------------------------------------------- phase 4: pre-world deadline (short admission window) -----------
+// Claimed, never finalized -> Refused + close, the claimed lease is released. No check relies on the machine being
+// fast: the wait is measured from AFTER the claim was processed (the server's Begin happened before that point), so
+// the deadline has certainly passed when the results are read. The "not early" part (exactly Claimed and the lease
+// held before the deadline) only runs when the claim itself provably settled within half the window; otherwise it
+// is reported as skipped, never as passed or failed.
+static void Phase4(const std::string& db)
+{
+    SideTicket st;
+    const int64_t cid = CharByLogin(db, "ddlu");
+    CHECK(cid != 0 && SideIssue(db, cid, 60000, st));
+    const auto attA = Attempt(1);
+    const uint32_t s = Connect(net::IngressSecurity::FrontendTlsAttested);
+    P::Settle(1);
+    const size_t mk = g_net.Mark();
+    const auto t0 = std::chrono::steady_clock::now();
+    Claim(s, st.secret, attA);
+    P::Settle();
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto claimMs = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+    if (claimMs < int64_t(kShortAdmissionMs / 2)) {
+        Results first = ResultsSince(mk, s);
+        CHECK(first.r.size() == 1 && !first.r.empty() && Is(first.r[0], TransferStatus::Claimed, attA) && !first.closed);
+        CHECK(SideAcquire(db, cid) == persist::Error::LeaseHeld);
+    } else {
+        std::printf("NOTE phase 4: claim took %lld ms (>= %llu): not-early check skipped\n", (long long)claimMs,
+                    (unsigned long long)(kShortAdmissionMs / 2));
+    }
+    std::this_thread::sleep_until(t1 + std::chrono::milliseconds(kShortAdmissionMs + 200));
+    P::Settle(8);
+    Results all = ResultsSince(mk, s);
+    CHECK(!all.r.empty() && Is(all.r.back(), TransferStatus::Refused, attA));
+    CHECK(all.r.size() <= 2 && (all.r.size() == 1 || Is(all.r[0], TransferStatus::Claimed, attA)));
+    CHECK(all.closed && !Player(s) && P::Slots() == 0);
+    CHECK(SideAcquire(db, cid) == persist::Error::Ok);
+}
+
 static std::string ResultPath(const std::string& dir, int n) { return dir + "/gs_portal_wire_" + std::to_string(n) + ".result"; }
 
 static int RunPhase(int n, const std::string& dir)
@@ -977,10 +1031,11 @@ static int RunPhase(int n, const std::string& dir)
     const std::string db = dir + "/gameserver_portal_wire.db";
     const std::string src = dir + "/portal_wire_src.txt", dst = dir + "/portal_wire_dst.txt";
     const uint32_t map = n == 1 ? 1 : 2;
-    if (!P::gs().Initialize(P::Opts(db, n == 1 ? src : dst, map, n != 3))) { std::printf("FAIL phase %d: Initialize failed\n", n); return 1; }
+    if (!P::gs().Initialize(P::Opts(db, n == 1 ? src : dst, map, n != 3, n == 4 ? kShortAdmissionMs : kLongAdmissionMs))) { std::printf("FAIL phase %d: Initialize failed\n", n); return 1; }
     if (n == 1) Phase1(dir, db);
     else if (n == 2) Phase2(dir, db);
-    else Phase3(db);
+    else if (n == 3) Phase3(db);
+    else Phase4(db);
     P::Shutdown();
     if (FILE* fp = std::fopen(ResultPath(dir, n).c_str(), "w")) { std::fprintf(fp, "%d %d\n", g_pass, g_fail); std::fclose(fp); }
     std::printf("phase %d: %d passed, %d failed\n", n, g_pass, g_fail);
@@ -1008,7 +1063,7 @@ int main(int argc, char** argv)
     { std::ofstream f(dir + "/portal_wire_src.txt", std::ios::binary); f << kSourceTable; }
     { std::ofstream f(dir + "/portal_wire_dst.txt", std::ios::binary); f << kTargetTable; }
     int pass = 0, fail = 0;
-    for (int n = 1; n <= 3; n++) {
+    for (int n = 1; n <= 4; n++) {
         const int rc = RunChild(argv[0], dir, n);
         int p = 0, f = 0;
         bool have = false;

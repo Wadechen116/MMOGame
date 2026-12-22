@@ -1524,7 +1524,7 @@ static void Scenario12Owner(const std::string& db, const std::string& dir)
     // Death: no release of anything (process killed). Expectations for the standby + this phase's result first.
     const uint64_t deathMs = mmo::platform::NowMs();
     char buf[256];
-    std::snprintf(buf, sizeof buf, "%lld %u %u %d %llu %.9g %.9g\n", (long long)cid, p->gold, p->exp, hp3,
+    std::snprintf(buf, sizeof buf, "%lld %u %llu %d %llu %.9g %.9g\n", (long long)cid, p->gold, (unsigned long long)p->exp, hp3,
                   (unsigned long long)deathMs, (double)m3x, (double)m3y);
     Touch(db + ".a_expect", buf);
     std::printf("SCENARIO 121: %d passed, %d failed (owner dies now without release)\n", g_pass, g_fail);
@@ -1535,13 +1535,14 @@ static void Scenario12Standby(const std::string& db)
 {
     // Initialize returned: the takeover (tail -> acquire -> catch-up -> restore -> proof) is complete.
     long long cid = 0;
-    unsigned gold = 0, exp = 0;
+    unsigned gold = 0;
+    unsigned long long exp = 0;  // PlayerEntity::exp is uint64_t (EXP64 prep)
     int hp3 = 0;
     unsigned long long deathMs = 0;
     float m3x = 0, m3y = 0;
     bool have = false;
     if (FILE* f = std::fopen((db + ".a_expect").c_str(), "r")) {
-        have = std::fscanf(f, "%lld %u %u %d %llu %f %f", &cid, &gold, &exp, &hp3, &deathMs, &m3x, &m3y) == 7;
+        have = std::fscanf(f, "%lld %u %llu %d %llu %f %f", &cid, &gold, &exp, &hp3, &deathMs, &m3x, &m3y) == 7;
         std::fclose(f);
     }
     CHECK(have);
