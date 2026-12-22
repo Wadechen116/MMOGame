@@ -76,8 +76,9 @@ def main():
         "with bounded backoff; a route-cache miss before claiming may reconnect.\n"
         "A broken claimed stream or refused finalization asks you to sign in\n"
         "again, retains the destination and clears the password field.\n\n"
-        "Controls: WASD/arrows move; click ground to walk; select a monster and\n"
-        "right-click/Space to attack; E picks up a nearby item; 1-4 use skills.\n"
+        "Controls: WASD/arrows move relative to camera; click/hold ground to move.\n"
+        "R toggles walk/run; right-drag rotates/tilts camera; wheel zooms.\n"
+        "Select and double-click a monster or use Space to attack; E picks up; 1-4 skills.\n"
         "Chat, inventory, guild and rankings are in the sidebar tabs.\n"
         "P opens the Party tab: create a solo party, invite an online player,\n"
         "accept/decline, leave, kick or delegate leadership. Parties support\n"
@@ -122,6 +123,32 @@ def main():
         "Development prototype. Linux/macOS Qt builds remain unverified;\n"
         "GPU/RHI rendering is pending.\n",
         encoding="utf-8")
+    (output / "操作說明.txt").write_text(
+        "MMOGame 繁體中文用戶端（開發測試版）\n\n"
+        "請保留整個資料夾，雙擊「啟動遊戲.cmd」。預設繁體中文；\n"
+        "英文介面請使用 Start-English.cmd，或加上 --language en。\n"
+        "輸入伺服器位址、連接埠（預設 9000）、帳號、密碼與角色名稱後登入；\n"
+        "新帳號先按「建立帳號」。伺服器必須支援此用戶端的版本。\n"
+        "本包不含帳號密碼；GM 測試帳號、位址及連接埠依伺服器交付說明。\n\n"
+        "WASD／方向鍵或點擊地面移動；選怪後按空白鍵或右鍵攻擊。\n"
+        "E 拾取附近物品，1–4 使用技能。B／I 背包、P 隊伍、G 公會。\n"
+        "Enter 輸入聊天、Esc 回到地圖；輸入文字時不觸發遊戲快捷鍵。\n"
+        "雷達顯示附近已接收的實體，點擊雷達不移動或攻擊。\n"
+        "死亡及轉圖期間停止戰鬥操作，復活與技能結果由伺服器決定。\n"
+        "隊伍預設使用 v2，顯示伺服器提供的生命資訊；護盾未提供時不顯示假數值。\n\n"
+        "玩家名稱、聊天、物品名稱及自訂 GM 公告保留原文。\n"
+        "使用系統微軟正黑體等字型，不需安裝字型。\n"
+        "TLS／Gateway 設定請依伺服器管理者提供的 CA、名稱及目的地，\n"
+        "透過啟動指令參數設定；詳細參數見 README.txt。\n"
+        "本包為開發測試用途，GM 伺服器整合驗收另行記錄。\n",
+        encoding="utf-8-sig")
+    for launcher, language in (("啟動遊戲.cmd", "zh-TW"), ("Start-English.cmd", "en")):
+        (output / launcher).write_text(
+            '@echo off\nsetlocal DisableDelayedExpansion\ncd /d "%~dp0"\n'
+            '"%~dp0MMOGameQtClient.exe" --language ' + language + ' %*\n',
+            encoding="ascii", newline="\r\n")
+    for name in ("qt.conf", "README.txt", "操作說明.txt", "啟動遊戲.cmd", "Start-English.cmd"):
+        manifest[name] = hashlib.sha256((output / name).read_bytes()).hexdigest()
     (output / "release.json").write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
     manifest["release.json"] = hashlib.sha256((output / "release.json").read_bytes()).hexdigest()
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

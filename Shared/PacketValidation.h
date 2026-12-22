@@ -61,6 +61,7 @@ namespace PacketValidation
         CLIENT_PACKET(C2S_PartyDelegate);
         CLIENT_PACKET(C2S_PartyLootMode);
         CLIENT_PACKET(C2S_ClientHello);
+        case PacketType::C2S_PartyRewardCapabilities: size = 2; return true;
 #undef CLIENT_PACKET
         case PacketType::C2S_GuildLeave:
         case PacketType::C2S_Leaderboard:
@@ -133,6 +134,7 @@ namespace PacketValidation
         case PacketType::C2S_PartyCapabilities: return true;
         // Magic/zero/unsupported release values receive a typed pre-login refusal.
         case PacketType::C2S_ClientHello: return true;
+        case PacketType::C2S_PartyRewardCapabilities: return reinterpret_cast<const unsigned char*>(payload)[0] == 1 && reinterpret_cast<const unsigned char*>(payload)[1] == 0;
         case PacketType::C2S_PartyInvite: return PartyRules::Valid(Read<C2S_PartyInvite>(payload));
         case PacketType::C2S_PartyRespond: return PartyRules::Valid(Read<C2S_PartyRespond>(payload));
         case PacketType::C2S_PartyLeave: return PartyRules::Valid(Read<C2S_PartyLeave>(payload));

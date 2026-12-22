@@ -67,7 +67,9 @@ int main(int argc, char** argv)
 
     Case("exp16 build2 without --db-instance-id", base("2"), db, true);
     Case("exp16 build1 with a valid id", with(base("1"), { "--db-instance-id", goodId }), db, true);
-    Case("exp16 default build with a valid id", { "--db", db, "--port", "45992", "--exp-profile", "exp16", "--db-instance-id", goodId }, db, true);
+    // Build1 refusal is covered explicitly above. The release default is now Build2: the gate passes and the
+    // never-created database is refused at the protected open (non-zero, not 2), nothing created.
+    Case("exp16 default build (Build2) with a valid id", { "--db", db, "--port", "45992", "--exp-profile", "exp16", "--db-instance-id", goodId }, db, false);
     Case("--db-instance-id too short", with(base("2"), { "--db-instance-id", "short" }), db, true);
     Case("--db-instance-id bad charset", with(base("2"), { "--db-instance-id", "bad id!!x" }), db, true);
     Case("--db-instance-id missing value", with(base("2"), { "--db-instance-id" }), db, true);

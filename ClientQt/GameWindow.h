@@ -2,6 +2,7 @@
 
 #include "WorldView.h"
 #include <QMainWindow>
+#include <array>
 
 class QStackedWidget;
 class QLineEdit;
@@ -33,6 +34,7 @@ private:
     QWidget* makeRankings();
     void refresh(unsigned flags);
     void refreshDeath();
+    void refreshCombatHud();
     void requireDestinationLogin();
     void refreshInventory();
     void refreshGuild();
@@ -48,6 +50,7 @@ private:
     GameSession session_;
     TransportProfile transport_;
     bool adaptiveInterpolation_ = false;
+    bool partyRewardFeedback_ = false;
     uint16_t partyVersion_ = 2;
     QStackedWidget* pages_ = nullptr;
     WorldView* world_ = nullptr;
@@ -58,6 +61,11 @@ private:
     QPushButton *login_ = nullptr,*register_ = nullptr;
     QLabel *loginStatus_ = nullptr,*error_ = nullptr,*identity_ = nullptr,*equipment_ = nullptr,*guildInfo_ = nullptr;
     QProgressBar *hp_ = nullptr,*mp_ = nullptr,*xp_ = nullptr;
+    QLabel *targetName_ = nullptr,*targetDetails_ = nullptr,*worldSummary_ = nullptr;
+    QProgressBar* targetHp_ = nullptr;
+    std::array<QPushButton*,4> skillButtons_{};
+    QPushButton *attack_ = nullptr,*pickup_ = nullptr;
+    QWidget *chatPage_ = nullptr,*inventoryPage_ = nullptr,*guildPage_ = nullptr;
     QComboBox* chatChannel_ = nullptr;
     QLineEdit *chatText_ = nullptr,*recipient_ = nullptr,*guildName_ = nullptr,*guildId_ = nullptr;
     QPlainTextEdit* chat_ = nullptr;

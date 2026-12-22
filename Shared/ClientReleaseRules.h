@@ -1,5 +1,6 @@
 #pragma once
 #include "Protocol.h"
+#include "HitEventReleaseRules.h"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -7,7 +8,11 @@
 namespace ClientReleaseRules {
 // The compatibility gate. Change once per incompatible player-protocol release.
 inline constexpr uint32_t kReleaseProtocolVersion = 1;
-inline constexpr uint32_t kClientBuildId = 1; // packaging manifest build; must equal the server's latest required build
+inline constexpr uint32_t kClientBuildId = 2; // packaging manifest build; must equal the server's latest required build
+// Development successor: build-1 framing rejects the new opcode.
+inline constexpr uint32_t kHitEventBuildId = HitEventReleaseRules::kBuildId;
+inline constexpr bool SupportsHitEvents(uint32_t acceptedClientBuild)
+{ return HitEventReleaseRules::SupportsHitEvents(acceptedClientBuild); }
 inline constexpr uint32_t kHelloMagic = 0x314f4d4d; // little-endian bytes "MMO1"
 inline constexpr uint16_t kPartyVersion = 2;
 inline constexpr uint16_t kMotionVersion = 1;

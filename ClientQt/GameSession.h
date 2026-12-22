@@ -8,6 +8,8 @@
 #include "Transfer.h"
 #include "Follow.h"
 #include "ReleaseHandshake.h"
+#include "FloatingDamage.h"
+#include "PartyRewardFeedback.h"
 #include <QElapsedTimer>
 #include <QHash>
 #include <QPointF>
@@ -24,6 +26,7 @@ struct Player {
     int hp = 0,maxHp = 1,mp = 0,maxMp = 1,attack = 0,defense = 0;
     uint32_t guildId = 0;
     bool hpKnown = false;
+    uint8_t direction = 1; // Visual facing: north, south, west, east; not combat authority.
 };
 struct Monster { uint32_t id = 0; uint8_t type = 0,motionState = 0; uint16_t level = 1; QPointF position; int hp = 0,maxHp = 1; };
 struct GroundItem { uint32_t id = 0,itemId = 0; QString name; uint8_t rarity = 0; QPointF position; };
@@ -37,12 +40,13 @@ struct PartyMemberView {
 };
 struct Party { uint32_t id = 0,leader = 0; QVector<PartyMemberView> members; };
 struct PartyInvitation { uint32_t id = 0,inviter = 0,party = 0; QString name; uint64_t deadline = 0; };
-struct Ranking { QString name,guild; uint16_t level = 0; uint32_t exp = 0; };
+struct Ranking { QString name,guild; uint16_t level = 0; uint64_t exp = 0; uint32_t id = 0; };
 struct LoginRequest {
     QString host = QStringLiteral("127.0.0.1"),username,password,email,character;
     quint16 port = 9000; uint8_t characterClass = 0; bool createAccount = false;
     TransportProfile transport;
     bool adaptiveInterpolation = false;
+    bool partyRewardFeedback = false; // matching draft schema17 backend only
     uint16_t partyVersion = 2;
 };
 
@@ -99,6 +103,8 @@ public:
     bool interpolationCadenceKnown() const { return request_.adaptiveInterpolation && timing_.CadenceKnown(); }
     std::function<void(unsigned)> changed;
     std::function<void(const QString&)> chatAdded;
+    std::function<void(const QString&)> rewardAdded;
+    bool partyRewardFeedbackReady() const { return rewardEnabled_; }
     std::function<void(const QString&)> error;
 
     WireClient wire;
@@ -108,10 +114,12 @@ public:
     uint32_t actionSequence = 0;
     QString status = QStringLiteral("Disconnected");
     uint32_t sessionId = 0,mapId = 0,mapWidth = 100,mapHeight = 100;
-    uint32_t exp = 0,requiredExp = 100;
+    uint64_t exp = 0,requiredExp = 100;
     uint64_t socialWorld = 0,socialCharacter = 0,heartbeatAcks = 0;
     uint64_t motionAcks = 0,motionSnapshots = 0,actionResults = 0;
     uint64_t socialDeliveries = 0,socialReceipts = 0;
+    // Presentation events only; authoritative HP remains in the existing packet handlers.
+    mmo::client::FloatingDamageQueue floatingDamage;
     Player local;
     QHash<uint32_t,Player> players;
     QHash<uint32_t,Monster> monsters;
@@ -172,6 +180,11 @@ private:
     bool partySnapshotSeen_ = false;
     mmo::client::ReleaseHandshake releaseHello_;
     QTimer releaseHelloTimeout_;
+    QTimer rewardReadyTimeout_;
+    mmo::client::PartyRewardFeedback rewardFeedback_;
+    uint64_t rewardGeneration_ = 1;
+    uint64_t rewardReadyDeadline_ = 0;
+    bool rewardRequested_ = false,rewardEnabled_ = false,rewardBlocked_ = false;
     mmo::client::Transfer transfer_;
     QTimer transferDeadline_,transferRetry_;
     bool authenticated_ = false,characterRequested_ = false,portalNegotiated_ = false;
@@ -183,6 +196,7 @@ private:
     bool deathObserved_ = false;
     QByteArray tiles_;
     uint32_t expectedTiles_ = 0,expectedRankings_ = 0;
+    uint8_t rankingEncoding_ = 0; // 0=unset, 1=legacy32, 2=wide64 within this batch
     SocialInbox socialInbox_;
     QElapsedTimer elapsed_;
     mmo::client::SelfPrediction prediction_;

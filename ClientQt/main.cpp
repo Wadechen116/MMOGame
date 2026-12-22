@@ -1,5 +1,6 @@
 #include "GameWindow.h"
 #include "AppFonts.h"
+#include "UiLocalization.h"
 #include <PartyRules.h>
 #include <ClientReleaseRules.h>
 
@@ -28,6 +29,7 @@ int main(int argc,char** argv)
     mmo::qtclient::configureOffscreenFonts();
     QCommandLineParser parser; parser.setApplicationDescription(QStringLiteral("Cross-platform MMOGame client")); parser.addHelpOption(); parser.addVersionOption();
     parser.addOptions({
+        {QStringLiteral("language"),QStringLiteral("UI language: zh-TW (default) or en"),QStringLiteral("language"),QStringLiteral("zh-TW")},
         {QStringLiteral("host"),QStringLiteral("Server address"),QStringLiteral("address"),QStringLiteral("127.0.0.1")},
         {QStringLiteral("port"),QStringLiteral("Server port"),QStringLiteral("port"),QStringLiteral("9000")},
         {QStringLiteral("tls"),QStringLiteral("Require TLS with certificate verification")},
@@ -41,6 +43,7 @@ int main(int argc,char** argv)
         {QStringLiteral("password-env"),QStringLiteral("Environment variable containing the password"),QStringLiteral("variable")},
         {QStringLiteral("register"),QStringLiteral("Create the account before signing in")},
         {QStringLiteral("connect"),QStringLiteral("Connect using the supplied fields")},
+        {QStringLiteral("party-reward-feedback"),QStringLiteral("Opt in to draft schema17 party reward hints (matching backend only)")},
         {QStringLiteral("adaptive-interpolation"),QStringLiteral("Use experimental bounded snapshot timing for remote entities")},
         {QStringLiteral("party-version"),QStringLiteral("Party protocol version (1, 2 or 3; 3 requires server loot support)"),QStringLiteral("version"),QStringLiteral("2")},
         {QStringLiteral("smoke"),QStringLiteral("Run an offscreen real-server connection/chat check, then exit")},
@@ -55,10 +58,19 @@ int main(int argc,char** argv)
         {QStringLiteral("timeout-ms"),QStringLiteral("Smoke deadline"),QStringLiteral("milliseconds"),QStringLiteral("15000")}
     });
     parser.process(app);
+    mmo::qtclient::UiTranslator translator;
+    const auto language = parser.value(QStringLiteral("language"));
+    if (language != QStringLiteral("zh-TW") && language != QStringLiteral("en")) return 2;
+    if (language == QStringLiteral("zh-TW") && (translator.isEmpty() || !app.installTranslator(&translator))) return 2;
+    // Font fallback uses existing system fonts; no installation or redistribution.
+    QFont uiFont = app.font();
+    uiFont.setFamilies({QStringLiteral("Microsoft JhengHei"),QStringLiteral("Noto Sans CJK TC"),QStringLiteral("Segoe UI"),uiFont.family()});
+    app.setFont(uiFont);
     bool validPort = false; const auto port = parser.value(QStringLiteral("port")).toUInt(&validPort);
     if (!validPort || !port || port > 65535) return 2;
     mmo::qtclient::LoginRequest request; request.host = parser.value(QStringLiteral("host")); request.port = quint16(port);
     request.adaptiveInterpolation = parser.isSet(QStringLiteral("adaptive-interpolation"));
+    request.partyRewardFeedback = parser.isSet(QStringLiteral("party-reward-feedback"));
     bool partyVersionOk = false;
     const auto partyVersion = parser.value(QStringLiteral("party-version")).toUInt(&partyVersionOk);
     if (!partyVersionOk || partyVersion > UINT16_MAX || !PartyRules::SupportedVersion(uint16_t(partyVersion))) return 2;

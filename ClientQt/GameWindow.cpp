@@ -1,10 +1,14 @@
 #include "GameWindow.h"
+#include "UiLocalization.h"
 #include <PartyRules.h>
+#include <UnsignedRatioRules.h>
 
 #include <QComboBox>
 #include <QApplication>
 #include <QAbstractSpinBox>
+#include <QAbstractItemView>
 #include <QFormLayout>
+#include <QFrame>
 #include <QGroupBox>
 #include <QHeaderView>
 #include <QLabel>
@@ -24,6 +28,7 @@
 #include <QVBoxLayout>
 #include <algorithm>
 #include <climits>
+#include <cmath>
 
 namespace mmo::qtclient {
 namespace {
@@ -36,10 +41,31 @@ QTableWidget* table(const QStringList& labels,QWidget* parent)
     result->setSelectionMode(QAbstractItemView::SingleSelection); result->setEditTriggers(QAbstractItemView::NoEditTriggers);
     result->setAlternatingRowColors(true); return result;
 }
+template<class Widget> void setTextIfChanged(Widget* widget,const QString& text)
+{ if (widget->text() != text) widget->setText(text); }
+void setToolTipIfChanged(QWidget* widget,const QString& text)
+{ if (widget->toolTip() != text) widget->setToolTip(text); }
 QString className(unsigned index)
-{ return QStringList{QStringLiteral("Warrior"),QStringLiteral("Mage"),QStringLiteral("Archer"),QStringLiteral("Assassin")}.value(int(index)); }
+{ return QStringList{uiText("Warrior"),uiText("Mage"),uiText("Archer"),uiText("Assassin")}.value(int(index)); }
 QString rankName(unsigned rank)
-{ return QStringList{QStringLiteral("Member"),QStringLiteral("Officer"),QStringLiteral("Vice leader"),QStringLiteral("Leader")}.value(int(rank)); }
+{ return QStringList{uiText("Member"),uiText("Officer"),uiText("Vice leader"),uiText("Guild leader")}.value(int(rank)); }
+QString skillName(unsigned characterClass,unsigned slot)
+{
+    // Presentation names only; the session keeps the existing authoritative
+    // class/slot action mapping. No guessed cooldown or MP balance is shown.
+    static const char* names[][4] = {
+        {"Slash","Whirlwind","War Cry","Execute"},
+        {"Fireball","Ice Storm","Heal","Meteor"},
+        {"Arrow Shot","Multi Shot","Eagle Eye","Rain of Arrows"},
+        {"Backstab","Shadow Step","Poison Blade","Death Mark"}
+    };
+    return characterClass < 4 && slot < 4 ? uiText(names[characterClass][slot]) : QString();
+}
+QString targetName(uint8_t type)
+{
+    return QStringList{uiText("Slime"),uiText("Goblin"),uiText("Skeleton"),
+        uiText("Orc"),uiText("Demon"),uiText("Dragon"),uiText("Boss")}.value(type,uiText("Monster"));
+}
 }
 GameWindow::GameWindow(QWidget* parent) : QMainWindow(parent)
 {
@@ -60,14 +86,24 @@ GameWindow::GameWindow(QWidget* parent) : QMainWindow(parent)
         "QProgressBar{background:#23363e;border:none;border-radius:4px;text-align:center;min-height:16px;font-size:11px;}"
         "QProgressBar::chunk{background:#66a995;border-radius:4px;}"
         "QProgressBar#mana::chunk{background:#5c91b2;}QProgressBar#experience::chunk{background:#ac9760;}"
+        "QFrame#heroCard,QFrame#targetCard{background:#192e39;border:1px solid #3a5662;border-radius:9px;}"
+        "QFrame#combatDock{background:#10212b;border:1px solid #3a5662;border-radius:10px;}"
+        "QFrame#heroCard QLabel,QFrame#targetCard QLabel,QFrame#combatDock QLabel,QWidget#heroBars{background:transparent;}"
+        "QLabel#targetName{font-size:15px;font-weight:600;color:#efc5a3;}"
+        "QProgressBar#targetHealth::chunk{background:#cc8979;}"
+        "QPushButton[combat=true]{background:#243d4b;border:1px solid #54717c;border-radius:8px;font-weight:600;}"
+        "QPushButton[combat=true]:hover{background:#365765;border-color:#92c9c5;}"
+        "QPushButton[combat=true]:pressed{background:#1b313d;border-color:#d9c58c;}"
+        "QPushButton[combat=true]:disabled{color:#647985;background:#142732;border-color:#2b424e;}"
         "QStatusBar{background:#102028;color:#94b1b9;}"));
     pages_ = new QStackedWidget(this); pages_->addWidget(makeLogin()); pages_->addWidget(makeGame()); setCentralWidget(pages_);
     session_.changed = [this](unsigned flags) { refresh(flags); };
     session_.chatAdded = [this](const QString& message) { chat_->appendPlainText(message); };
     session_.error = [this](const QString& message) { error_->setText(message); statusBar()->showMessage(message,7000); };
     session_.loginRequired = [this] { requireDestinationLogin(); };
+    session_.rewardAdded = [this](const QString& message) { statusBar()->showMessage(message,5000); };
     auto* deathTimer = new QTimer(this); deathTimer->setInterval(100);
-    connect(deathTimer,&QTimer::timeout,this,[this] { refreshDeath(); }); deathTimer->start();
+    connect(deathTimer,&QTimer::timeout,this,[this] { refreshDeath(); refreshCombatHud(); }); deathTimer->start();
     auto* partyTimer = new QTimer(this); partyTimer->setInterval(250);
     connect(partyTimer,&QTimer::timeout,this,[this] { refreshPartyInvite(); }); partyTimer->start();
     qApp->installEventFilter(this);
@@ -96,7 +132,7 @@ QWidget* GameWindow::makeLogin()
     character_ = new QLineEdit(card); character_->setMaxLength(15); character_->setObjectName(QStringLiteral("characterName")); form->addRow(tr("Character"),character_);
     characterClass_ = new QComboBox(card); characterClass_->addItems({tr("Warrior"),tr("Mage"),tr("Archer"),tr("Assassin")}); form->addRow(tr("Class for new character"),characterClass_);
     layout->addLayout(form);
-    error_ = new QLabel(card); error_->setWordWrap(true); error_->setStyleSheet(QStringLiteral("color:#e6aa96;")); layout->addWidget(error_);
+    error_ = new QLabel(card); error_->setObjectName(QStringLiteral("loginError")); error_->setWordWrap(true); error_->setStyleSheet(QStringLiteral("color:#e6aa96;")); layout->addWidget(error_);
     auto* actions = new QHBoxLayout;
     login_ = button(tr("Sign in"),card); login_->setObjectName(QStringLiteral("loginButton"));
     register_ = button(tr("Create account"),card); register_->setObjectName(QStringLiteral("registerButton"));
@@ -110,13 +146,30 @@ QWidget* GameWindow::makeLogin()
 }
 QWidget* GameWindow::makeGame()
 {
-    auto* page = new QWidget(this); auto* layout = new QVBoxLayout(page); layout->setContentsMargins(12,10,12,8);
-    auto* header = new QHBoxLayout;
-    identity_ = new QLabel(page); identity_->setStyleSheet(QStringLiteral("font-size:16px;font-weight:600;")); header->addWidget(identity_,1);
-    auto* bars = new QWidget(page); auto* barLayout = new QVBoxLayout(bars); barLayout->setContentsMargins(0,0,0,0); barLayout->setSpacing(3);
+    auto* page = new QWidget(this); page->setObjectName(QStringLiteral("gamePage"));
+    auto* layout = new QVBoxLayout(page); layout->setContentsMargins(12,10,12,8); layout->setSpacing(8);
+    auto* header = new QHBoxLayout; header->setSpacing(12);
+    auto* hero = new QFrame(page); hero->setObjectName(QStringLiteral("heroCard"));
+    auto* heroLayout = new QHBoxLayout(hero); heroLayout->setContentsMargins(12,8,12,8);
+    identity_ = new QLabel(hero); identity_->setObjectName(QStringLiteral("heroIdentity"));
+    identity_->setStyleSheet(QStringLiteral("font-size:15px;font-weight:600;color:#d8eeeb;"));
+    identity_->setMinimumWidth(155); heroLayout->addWidget(identity_);
+    auto* bars = new QWidget(hero); bars->setObjectName(QStringLiteral("heroBars"));
+    auto* barLayout = new QVBoxLayout(bars); barLayout->setContentsMargins(0,0,0,0); barLayout->setSpacing(3);
     hp_ = new QProgressBar(bars); mp_ = new QProgressBar(bars); xp_ = new QProgressBar(bars);
-    mp_->setObjectName(QStringLiteral("mana")); xp_->setObjectName(QStringLiteral("experience")); bars->setMinimumWidth(270); bars->setMaximumWidth(380);
-    barLayout->addWidget(hp_); barLayout->addWidget(mp_); barLayout->addWidget(xp_); header->addWidget(bars,1);
+    hp_->setObjectName(QStringLiteral("health")); mp_->setObjectName(QStringLiteral("mana")); xp_->setObjectName(QStringLiteral("experience"));
+    bars->setMinimumWidth(210); bars->setMaximumWidth(300);
+    barLayout->addWidget(hp_); barLayout->addWidget(mp_); barLayout->addWidget(xp_); heroLayout->addWidget(bars,1); header->addWidget(hero,2);
+    auto* target = new QFrame(page); target->setObjectName(QStringLiteral("targetCard")); target->setMinimumWidth(205);
+    auto* targetLayout = new QVBoxLayout(target); targetLayout->setContentsMargins(12,7,12,7); targetLayout->setSpacing(3);
+    targetName_ = new QLabel(target); targetName_->setObjectName(QStringLiteral("targetName"));
+    targetHp_ = new QProgressBar(target); targetHp_->setObjectName(QStringLiteral("targetHealth"));
+    targetDetails_ = new QLabel(target); targetDetails_->setObjectName(QStringLiteral("targetDetails"));
+    targetDetails_->setStyleSheet(QStringLiteral("font-size:11px;color:#a2b6bc;"));
+    targetLayout->addWidget(targetName_); targetLayout->addWidget(targetHp_); targetLayout->addWidget(targetDetails_); header->addWidget(target,1);
+    worldSummary_ = new QLabel(page); worldSummary_->setObjectName(QStringLiteral("worldSummary"));
+    worldSummary_->setAlignment(Qt::AlignRight|Qt::AlignVCenter); worldSummary_->setStyleSheet(QStringLiteral("color:#a3bec3;font-size:12px;"));
+    header->addWidget(worldSummary_);
     auto* leave = button(tr("Log out"),page); connect(leave,&QPushButton::clicked,this,[this] { session_.logout(); }); header->addWidget(leave); layout->addLayout(header);
     deathPanel_ = new QWidget(page); deathPanel_->setObjectName(QStringLiteral("deathPanel"));
     auto* deathLayout = new QHBoxLayout(deathPanel_);
@@ -127,19 +180,32 @@ QWidget* GameWindow::makeGame()
     auto* split = new QSplitter(Qt::Horizontal,page); world_ = new WorldView(session_,split);
     auto* tabs = new QTabWidget(split); tabs->setMinimumWidth(330); gameplayTabs_ = tabs;
     tabs->setObjectName(QStringLiteral("gameTabs"));
-    tabs->addTab(makeChat(),tr("Chat")); partyPage_ = makeParty(); tabs->addTab(partyPage_,tr("Party · P"));
-    tabs->addTab(makeInventory(),tr("Inventory")); tabs->addTab(makeGuild(),tr("Guild")); tabs->addTab(makeRankings(),tr("Rankings"));
+    chatPage_ = makeChat(); chatPage_->setObjectName(QStringLiteral("chatPage")); tabs->addTab(chatPage_,tr("Chat"));
+    partyPage_ = makeParty(); tabs->addTab(partyPage_,tr("Party · P"));
+    inventoryPage_ = makeInventory(); inventoryPage_->setObjectName(QStringLiteral("inventoryPage")); tabs->addTab(inventoryPage_,tr("Bag · B"));
+    guildPage_ = makeGuild(); guildPage_->setObjectName(QStringLiteral("guildPage")); tabs->addTab(guildPage_,tr("Guild · G")); tabs->addTab(makeRankings(),tr("Rankings"));
     split->addWidget(world_); split->addWidget(tabs); split->setStretchFactor(0,3); split->setStretchFactor(1,1); split->setSizes({900,360}); layout->addWidget(split,1);
-    gameplayActions_ = new QWidget(page); auto* actions = new QHBoxLayout(gameplayActions_);
-    actions->setContentsMargins(0,0,0,0);
-    auto* attack = button(tr("Attack · Space"),page); connect(attack,&QPushButton::clicked,world_,[this] { world_->attack(); world_->setFocus(); }); actions->addWidget(attack);
-    auto* pickup = button(tr("Pick up · E"),page); connect(pickup,&QPushButton::clicked,world_,[this] { world_->pickup(); world_->setFocus(); }); actions->addWidget(pickup);
+    gameplayActions_ = new QFrame(page); gameplayActions_->setObjectName(QStringLiteral("combatDock"));
+    auto* actions = new QHBoxLayout(gameplayActions_); actions->setContentsMargins(10,7,10,7); actions->setSpacing(8);
+    auto* attack = button(tr("SPACE\nAttack"),gameplayActions_); attack_ = attack; attack->setObjectName(QStringLiteral("attackButton"));
+    attack->setProperty("combat",true); attack->setFixedHeight(54); attack->setMinimumWidth(88);
+    attack->setToolTip(tr("Select a monster, then hold Space or click Attack."));
+    connect(attack,&QPushButton::clicked,world_,[this] { world_->attack(); world_->setFocus(); }); actions->addWidget(attack);
+    auto* pickup = button(tr("E\nPick up"),gameplayActions_); pickup_ = pickup; pickup->setObjectName(QStringLiteral("pickupButton"));
+    pickup->setProperty("combat",true); pickup->setFixedHeight(54); pickup->setMinimumWidth(88);
+    pickup->setToolTip(tr("Pick up the nearest item within reach."));
+    connect(pickup,&QPushButton::clicked,world_,[this] { world_->pickup(); world_->setFocus(); }); actions->addWidget(pickup);
     for (unsigned slot = 0; slot < 4; ++slot) {
-        auto* skill = button(tr("Skill %1").arg(slot+1),page);
-        connect(skill,&QPushButton::clicked,this,[this,slot] { session_.skill(slot,world_->selectedMonster(),world_->selectedPosition()); world_->setFocus(); }); actions->addWidget(skill);
+        auto* skill = button(QString(),gameplayActions_); skillButtons_[slot] = skill;
+        skill->setObjectName(QStringLiteral("skillButton%1").arg(slot+1)); skill->setProperty("combat",true);
+        skill->setMinimumWidth(96); skill->setFixedHeight(54);
+        connect(skill,&QPushButton::clicked,this,[this,slot] { world_->skill(slot); world_->setFocus(); }); actions->addWidget(skill);
     }
-    actions->addStretch(); layout->addWidget(gameplayActions_);
-    auto* hint = new QLabel(tr("WASD / arrows to move  ·  Click ground to walk  ·  Right-click a monster to attack  ·  Mouse wheel to zoom"),page);
+    actions->addStretch();
+    auto* shortcuts = new QLabel(tr("B  Bag    P  Party    G  Guild\nEnter  Chat    Esc  Return to world"),gameplayActions_);
+    shortcuts->setStyleSheet(QStringLiteral("color:#a5bec3;font-size:11px;")); actions->addWidget(shortcuts);
+    layout->addWidget(gameplayActions_);
+    auto* hint = new QLabel(tr("WASD / arrows  Move   ·   Hold left-click  Move   ·   R  Walk / Run   ·   Double-click monster / Space  Attack   ·   Right-drag  Camera   ·   Wheel  Zoom"),page);
     hint->setStyleSheet(QStringLiteral("color:#91aeb5;font-size:11px;")); hint->setWordWrap(true); layout->addWidget(hint); return page;
 }
 QWidget* GameWindow::makeChat()
@@ -263,7 +329,8 @@ QWidget* GameWindow::makeParty()
 QWidget* GameWindow::makeRankings()
 {
     auto* page = new QWidget(this); auto* layout = new QVBoxLayout(page);
-    rankings_ = table({tr("Player"),tr("Level"),tr("Guild")},page); layout->addWidget(rankings_,1);
+    rankings_ = table({tr("Player"),tr("Level"),tr("Guild"),tr("EXP")},page);
+    rankings_->setObjectName(QStringLiteral("rankings")); layout->addWidget(rankings_,1);
     auto* refresh = button(tr("Refresh rankings"),page); connect(refresh,&QPushButton::clicked,this,[this] { session_.requestRankings(); }); layout->addWidget(refresh); return page;
 }
 void GameWindow::setLoginRequest(const LoginRequest& request)
@@ -272,6 +339,7 @@ void GameWindow::setLoginRequest(const LoginRequest& request)
     transport_ = request.transport;
     adaptiveInterpolation_ = request.adaptiveInterpolation;
     partyVersion_ = request.partyVersion;
+    partyRewardFeedback_ = request.partyRewardFeedback;
     host_->setText(request.host); port_->setValue(request.port); username_->setText(request.username);
     password_->setText(request.password); character_->setText(request.character); characterClass_->setCurrentIndex(request.characterClass);
 }
@@ -281,6 +349,7 @@ void GameWindow::startLogin(bool createAccount)
     request.transport = transport_;
     request.adaptiveInterpolation = adaptiveInterpolation_;
     request.partyVersion = partyVersion_;
+    request.partyRewardFeedback = partyRewardFeedback_;
     request.username = username_->text().trimmed(); request.password = password_->text(); request.character = character_->text().trimmed();
     request.characterClass = uint8_t(characterClass_->currentIndex()); request.createAccount = createAccount;
     error_->clear();
@@ -320,7 +389,11 @@ bool GameWindow::eventFilter(QObject* watched,QEvent* event)
 {
     if (event->type() == QEvent::KeyPress && session_.inGame && !session_.portalTransitionActive()) {
         auto* key = static_cast<QKeyEvent*>(event); auto* focus = QApplication::focusWidget();
-        const bool editing = qobject_cast<QLineEdit*>(focus) || qobject_cast<QTextEdit*>(focus) ||
+        bool controlOwnsKeys = false;
+        for (auto* control = focus; control && control != this; control = control->parentWidget())
+            if (qobject_cast<QComboBox*>(control) || qobject_cast<QAbstractItemView*>(control) || qobject_cast<QAbstractSpinBox*>(control))
+                controlOwnsKeys = true;
+        const bool editing = controlOwnsKeys || qobject_cast<QLineEdit*>(focus) || qobject_cast<QTextEdit*>(focus) ||
             qobject_cast<QPlainTextEdit*>(focus) || qobject_cast<QAbstractSpinBox*>(focus);
         if (key->key() == Qt::Key_P && key->modifiers() == Qt::NoModifier && !editing &&
             focus && (focus == this || isAncestorOf(focus))) {
@@ -328,6 +401,25 @@ bool GameWindow::eventFilter(QObject* watched,QEvent* event)
                 world_->stopActions(); static_cast<QTabWidget*>(gameplayTabs_)->setCurrentWidget(partyPage_); partyMembers_->setFocus();
             }
             return true;
+        }
+        if (key->modifiers() == Qt::NoModifier && focus && (focus == this || isAncestorOf(focus))) {
+            auto* tabs = static_cast<QTabWidget*>(gameplayTabs_);
+            if (!editing && (key->key() == Qt::Key_B || key->key() == Qt::Key_I || key->key() == Qt::Key_G)) {
+                if (!key->isAutoRepeat()) {
+                    world_->stopActions();
+                    tabs->setCurrentWidget(key->key() == Qt::Key_G ? guildPage_ : inventoryPage_);
+                    (key->key() == Qt::Key_G ? static_cast<QWidget*>(guildName_) : static_cast<QWidget*>(inventory_))->setFocus();
+                }
+                return true;
+            }
+            if (!editing && (key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter)) {
+                if (!key->isAutoRepeat()) { world_->stopActions(); tabs->setCurrentWidget(chatPage_); chatText_->setFocus(); }
+                return true;
+            }
+            if (key->key() == Qt::Key_Escape && !controlOwnsKeys) {
+                if (!key->isAutoRepeat()) { world_->stopActions(); world_->setFocus(); }
+                return true;
+            }
         }
     }
     return QMainWindow::eventFilter(watched,event);
@@ -337,7 +429,7 @@ void GameWindow::refresh(unsigned flags)
     refreshDeath();
     if (flags & GameSession::Connection) {
         const bool transitioning = session_.portalTransitionActive();
-        const auto status = destinationLoginRequired_ ? tr("目的地已保存，請重新登入") : session_.status;
+        const auto status = destinationLoginRequired_ ? tr("Destination saved. Please sign in again.") : session_.status;
         pages_->setCurrentIndex(session_.inGame || transitioning ? 1 : 0); loginStatus_->setText(status);
         login_->setEnabled(!session_.busy && !transitioning); register_->setEnabled(!session_.busy && !transitioning); statusBar()->showMessage(status);
         world_->setEnabled(!transitioning); gameplayActions_->setEnabled(!transitioning); gameplayTabs_->setEnabled(!transitioning);
@@ -346,10 +438,17 @@ void GameWindow::refresh(unsigned flags)
         wasInGame_ = session_.inGame;
     }
     if (flags & GameSession::Stats) {
-        identity_->setText(tr("%1  ·  Lv %2 %3").arg(session_.local.name).arg(session_.local.level).arg(className(session_.local.characterClass)));
+        identity_->setText(tr("%1\nLv %2  %3").arg(session_.local.name).arg(session_.local.level).arg(className(session_.local.characterClass)));
         hp_->setRange(0,std::max(1,session_.local.maxHp)); hp_->setValue(session_.local.hp); hp_->setFormat(tr("HP %v / %m"));
         mp_->setRange(0,std::max(1,session_.local.maxMp)); mp_->setValue(session_.local.mp); mp_->setFormat(tr("MP %v / %m"));
-        xp_->setRange(0,int(std::min<uint32_t>(session_.requiredExp,INT_MAX))); xp_->setValue(int(std::min<uint32_t>(session_.exp,INT_MAX))); xp_->setFormat(tr("EXP %v / %m"));
+        constexpr int xpSteps = 10000;
+        const uint64_t boundedXp = std::min<uint64_t>(session_.exp,session_.requiredExp);
+        // Exact even when the future EXP64 model would overflow XP*10000.
+        // Clamp only the visual fill; preserve the displayed authority totals.
+        const auto xpRatio = UnsignedRatioRules::Scale(boundedXp,session_.requiredExp,uint64_t(xpSteps));
+        const int xpValue = xpRatio ? int(xpRatio.quotient) : 0;
+        xp_->setRange(0,xpSteps); xp_->setValue(xpValue);
+        xp_->setFormat(tr("EXP %1 / %2").arg(qulonglong(session_.exp)).arg(qulonglong(session_.requiredExp)));
     }
     if (flags & GameSession::Inventory) refreshInventory();
     if (flags & GameSession::GuildChanged) refreshGuild();
@@ -357,6 +456,41 @@ void GameWindow::refresh(unsigned flags)
     if (flags & (GameSession::FollowChanged|GameSession::World|GameSession::Stats|GameSession::Connection)) refreshFollow();
     if (flags & GameSession::Rankings) refreshRankings();
     if (flags & GameSession::World) { world_->update(); refreshPartyTargets(); }
+    if (flags & (GameSession::World|GameSession::Stats|GameSession::Connection)) refreshCombatHud();
+}
+void GameWindow::refreshCombatHud()
+{
+    const bool playable = session_.inGame && !session_.isDead() && !session_.portalTransitionActive();
+    gameplayActions_->setEnabled(playable);
+    for (unsigned slot = 0; slot < skillButtons_.size(); ++slot) {
+        const auto name = skillName(session_.local.characterClass,slot);
+        setTextIfChanged(skillButtons_[slot],tr("%1\n%2").arg(slot+1).arg(name));
+        setToolTipIfChanged(skillButtons_[slot],tr("%1 · Press %2. Select a monster for targeted skills.").arg(name).arg(slot+1));
+    }
+    setTextIfChanged(worldSummary_,tr("Map %1\nNearby players: %2").arg(session_.mapId).arg(session_.inGame ? session_.players.size()+1 : 0));
+    const auto target = session_.monsters.constFind(world_->selectedMonster());
+    const bool known = session_.inGame && target != session_.monsters.cend();
+    attack_->setEnabled(playable && known && target->hp > 0);
+    bool nearbyItem = false;
+    for (const auto& item : session_.items) {
+        const auto delta = item.position-session_.local.position;
+        if (std::hypot(delta.x(),delta.y()) <= ATTACK_RANGE) { nearbyItem = true; break; }
+    }
+    pickup_->setEnabled(playable && nearbyItem);
+    targetHp_->setVisible(known);
+    if (!known) {
+        setTextIfChanged(targetName_,tr("Choose a target")); setTextIfChanged(targetDetails_,tr("Click a monster in the world."));
+        return;
+    }
+    setTextIfChanged(targetName_,tr("%1 · Lv %2").arg(targetName(target->type)).arg(target->level));
+    const int maximum = std::max(1,target->maxHp);
+    if (targetHp_->minimum() != 0 || targetHp_->maximum() != maximum) targetHp_->setRange(0,maximum);
+    const int hp = std::clamp(target->hp,0,maximum);
+    if (targetHp_->value() != hp) targetHp_->setValue(hp);
+    const auto format = target->maxHp > 0 ? tr("HP %v / %m") : tr("HP %1 / Unknown").arg(std::max(0,target->hp));
+    if (targetHp_->format() != format) targetHp_->setFormat(format);
+    const auto delta = target->position-session_.local.position;
+    setTextIfChanged(targetDetails_,tr("%1 tiles away · Space to attack").arg(std::hypot(delta.x(),delta.y()),0,'f',1));
 }
 void GameWindow::refreshDeath()
 {
@@ -364,20 +498,25 @@ void GameWindow::refreshDeath()
     if (dead) world_->stopActions();
     const int delay = session_.respawnDelayMs();
     respawn_->setEnabled(dead && !session_.respawnPending && !delay && !session_.portalTransitionActive());
-    deathStatus_->setText(session_.respawnPending ? tr("Waiting for respawn…") :
+    setTextIfChanged(deathStatus_,session_.respawnPending ? tr("Waiting for respawn…") :
         delay ? tr("You have fallen. Respawn available in %1 s.").arg((delay+999)/1000) : tr("You have fallen. Ready to respawn."));
 }
 void GameWindow::refreshInventory()
 {
-    const auto selected = selectedItem(); inventory_->setRowCount(0);
+    // The session already contains the incoming snapshot. Keep the displayed
+    // slot/item pair, rather than reading its possibly replaced session item.
+    const auto* current = inventory_->currentRow() >= 0 ? inventory_->item(inventory_->currentRow(),0) : nullptr;
+    const int selectedSlot = current ? current->data(Qt::UserRole).toInt() : -1;
+    const uint32_t selectedId = current ? current->data(Qt::UserRole+1).toUInt() : 0;
+    inventory_->setRowCount(0);
     const QStringList types{tr("Weapon"),tr("Armor"),tr("Helmet"),tr("Shield"),tr("Potion"),tr("Scroll"),tr("Material")};
     for (size_t slot = 0; slot < session_.inventory.size(); ++slot) {
         const auto& item = session_.inventory[slot]; if (!item.itemId || !item.quantity) continue;
         const int row = inventory_->rowCount(); inventory_->insertRow(row);
-        auto* index = new QTableWidgetItem(QString::number(slot+1)); index->setData(Qt::UserRole,uint(slot)); inventory_->setItem(row,0,index);
+        auto* index = new QTableWidgetItem(QString::number(slot+1)); index->setData(Qt::UserRole,uint(slot)); index->setData(Qt::UserRole+1,item.itemId); inventory_->setItem(row,0,index);
         inventory_->setItem(row,1,new QTableWidgetItem(item.name)); inventory_->setItem(row,2,new QTableWidgetItem(QString::number(item.quantity)));
         inventory_->setItem(row,3,new QTableWidgetItem(types.value(item.type)));
-        if (item.itemId == selected) inventory_->setCurrentCell(row,0);
+        if (int(slot) == selectedSlot && item.itemId == selectedId) inventory_->setCurrentCell(row,0);
     }
     QStringList equipment; for (const auto& item : session_.equipment) if (item.itemId) equipment.push_back(item.name);
     equipment_->setText(equipment.isEmpty() ? tr("No equipment") : tr("Equipped: %1").arg(equipment.join(QStringLiteral(", "))));
@@ -477,6 +616,7 @@ void GameWindow::refreshRankings()
     for (int row = 0; row < session_.rankings.size(); ++row) {
         const auto& item = session_.rankings[row]; rankings_->setItem(row,0,new QTableWidgetItem(item.name));
         rankings_->setItem(row,1,new QTableWidgetItem(QString::number(item.level))); rankings_->setItem(row,2,new QTableWidgetItem(item.guild));
+        rankings_->setItem(row,3,new QTableWidgetItem(QString::number(qulonglong(item.exp))));
     }
 }
 } // namespace mmo::qtclient

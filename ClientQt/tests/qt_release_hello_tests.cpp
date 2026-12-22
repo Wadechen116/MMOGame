@@ -33,7 +33,8 @@ public:
         const PacketHeader h{type,uint32_t(body.size())};
         socket->write(QByteArray(reinterpret_cast<const char*>(&h),sizeof h)+body);
     }
-    void result(uint8_t code=0,uint32_t release=1,uint32_t build=1) {
+    void result(uint8_t code=0,uint32_t release=ClientReleaseRules::kReleaseProtocolVersion,
+                uint32_t build=ClientReleaseRules::kClientBuildId) {
         ClientReleaseRules::ResultBytes bytes{};
         bytes[0]=code; ClientReleaseRules::detail::Write32(bytes.data()+1,release);
         ClientReleaseRules::detail::Write32(bytes.data()+5,build);
@@ -63,10 +64,15 @@ private slots:
     }
     void refusal_data() {
         QTest::addColumn<int>("code"); QTest::addColumn<uint>("release"); QTest::addColumn<uint>("build");
-        QTest::newRow("update")<<1<<1u<<2u; QTest::newRow("malformed")<<2<<1u<<1u;
-        QTest::newRow("false-ok-release")<<0<<2u<<1u; QTest::newRow("false-ok-build")<<0<<1u<<2u;
-        QTest::newRow("zero-release")<<0<<0u<<1u; QTest::newRow("zero-build")<<0<<1u<<0u;
-        QTest::newRow("unknown-status")<<3<<1u<<1u;
+        constexpr uint release = ClientReleaseRules::kReleaseProtocolVersion;
+        constexpr uint build = ClientReleaseRules::kClientBuildId;
+        QTest::newRow("update")<<1<<release<<build; QTest::newRow("malformed")<<2<<release<<build;
+        QTest::newRow("false-ok-release")<<0<<(release+1)<<build;
+        QTest::newRow("false-ok-build")<<0<<release<<(build+1);
+        if constexpr (build > 1) QTest::newRow("old-build")<<0<<release<<(build-1);
+        else QTest::newRow("newer-build")<<0<<release<<(build+2);
+        QTest::newRow("zero-release")<<0<<0u<<build; QTest::newRow("zero-build")<<0<<release<<0u;
+        QTest::newRow("unknown-status")<<3<<release<<build;
     }
     void refusal() {
         QFETCH(int,code); QFETCH(uint,release); QFETCH(uint,build);

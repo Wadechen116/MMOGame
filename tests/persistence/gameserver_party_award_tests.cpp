@@ -6,6 +6,10 @@
 //            eligible member gets exactly one 1050 (absolute), every near session exactly one 1051 per kill.
 //   retry  : a committed party kill whose reply is lost (Io): same RequestId retried -> Replayed -> every participant
 //            reloaded, nothing applied twice, one 1051.
+//   feedback: --party-reward-feedback (C2S 52 / S2C 1055 Ready / S2C 1054 hint). A Committed party kill sends each
+//            Ready member exactly one 1054 (applied EXP/gold, RequestId = the kill's, per-session seq 1, 2, ...), an
+//            incapable member none, 1051 still once; a Replayed kill sends none; feature off: C2S 52 gets no 1055 at
+//            all; feature on without --party-awards (v16): only the explicit Unavailable (0,0), never Ready.
 //   refuse : startup refusals of the flag (Legacy, PostgreSQL, v16 file, flag off on a v17 file); files unchanged.
 // MMO_PARTY_AWARD_PG (gameserver_party_award_pg_tests.cpp, party-PG lane): the SAME cases on a private PostgreSQL schema
 // (postgres:<MMO_PG_CONNINFO> options='-csearch_path=<own schema>'), upgraded 15 -> 16 -> 17 through the explicit
@@ -223,6 +227,8 @@ private:
 #include "Persistence.h"
 #include <LevelDifferenceExpRules.h>
 #include <GameplayV2Wire.h>
+#include <PartyRewardFeedbackWire.h>
+#include <array>
 #ifdef MMO_PARTY_AWARD_PG
 #include "PgCappedOpen.h"
 #include "PgConn.h"
@@ -429,6 +435,7 @@ struct GameServerTestPeer {
     static bool PartyOn() { return gs().partyAwards; }
     static GameServer::PartyAwardStats Stats() { return gs().partyAwardStats; }
     static GameServer::Exp16Stats E16() { return gs().exp16Stats; }
+    static GameServer::RewardFeedbackStats Fb() { return gs().rewardFeedbackStats; }
     static void Pump() { gs().PumpIngress(); }
     static void Settle(int rounds = 4)
     {
@@ -902,9 +909,206 @@ static int RunRetry(const std::string& dir)
     return g_fail == 0 ? 0 : 1;
 }
 
+// ---- party reward feedback (mode feedback) ----
+static void RequestFeedback(uint32_t sid)
+{
+    const std::array<uint8_t, 2> v1{ 1, 0 };  // C2S 52 {version:u16 LE = 1}
+    P::net().Inject(sid, PacketType::C2S_PartyRewardCapabilities, v1);
+    P::Settle();
+}
+static std::vector<std::vector<uint8_t>> Bodies(const std::vector<NetEvent>& ev, uint32_t sid, PacketType t)
+{
+    std::vector<std::vector<uint8_t>> out;
+    for (const auto& e : Frames(ev, sid, t)) out.emplace_back(e.payload.begin(), e.payload.end());
+    return out;
+}
+static const PartyRewardFeedbackWire::Context kFbCtx{ 2, 17, 1, true, true, true };
+static const std::vector<uint8_t> kReady{ 1, 0, 17, 0 }, kUnavailable{ 0, 0, 0, 0 };
+
+static std::vector<Member> JoinMembers(size_t n, uint16_t level)
+{
+    std::vector<Member> members(n);
+    for (auto& m : members) {
+        char user[32], cname[32];
+        std::snprintf(user, sizeof(user), "pfb%d", ++g_caseN);
+        std::snprintf(cname, sizeof(cname), "Pfb%d", g_caseN);
+        m.sid = Join(user, cname);
+        m.level = level;
+        PlayerEntity* p = Player(m.sid);
+        CHECK(p && p->characterCreated);
+        if (!p) continue;
+        m.id = p->characterDbId;
+        p->level = level; p->exp = 0; p->gold = 0; p->RecalculateStats();
+        P::Save(m.sid);
+        SettleUntilIdle(m.id);
+    }
+    return members;
+}
+// Kills one monster with members[0] (all members placed at the monster); returns the events since the attack.
+static std::vector<NetEvent> FeedbackKill(const std::vector<Member>& members, uint64_t exp, uint32_t gold, bool loseReply,
+    std::map<int64_t, DbRow>& before)
+{
+    MonsterEntity* t = AliveMonster();
+    CHECK(t != nullptr);
+    if (!t) return {};
+    t->expReward = exp; t->goldReward = gold; t->level = members[0].level;
+    for (auto& m : members) P::Place(m.sid, t->x, t->y);
+    P::FlushWorld();
+    for (auto& m : members) before[m.id] = ReadRow(m.id);
+    { std::lock_guard<std::mutex> l(g_mu); g_partyCalls.clear(); g_partyStatus.clear(); }
+    g_loseNextReply = loseReply;
+    const auto st0 = P::Stats();
+    const size_t mk = g_net.Mark();
+    PlayerEntity* killer = Player(members[0].sid);
+    for (int i = 0; i < 200 && t->isAlive; ++i) { killer->lastAttackTime = 0; killer->hp = killer->currentStats.maxHp; t->hp = 1; Attack(members[0].sid, t->id); }
+    CHECK(!t->isAlive);
+    for (int i = 0; i < 400 && P::Stats().committed == st0.committed && P::Stats().historical == st0.historical; ++i) P::SettleWorld(1);
+    for (auto& m : members) SettleUntilIdle(m.id);
+    const auto st1 = P::Stats();
+    CHECK(st1.kills == st0.kills + 1);
+    CHECK(loseReply ? (st1.historical == st0.historical + 1 && st1.committed == st0.committed)
+                    : (st1.committed == st0.committed + 1 && st1.historical == st0.historical));
+    return g_net.Since(mk);
+}
+
+static int RunFeedback(const std::string& dir)
+{
+    g_helloBuild = 2;
+    // ---- 1. feature ON + party awards on v17 (lost-reply wrapper for the Replayed case) ----
+    g_dbPath = MakeDb(dir, "fb17", true);
+    {
+        auto o = P::Base(g_dbPath);
+        o.partyRewardFeedback = true;
+        o.testWrapWorldStore = [](std::unique_ptr<mmo::store::IWorldStore> in) -> std::unique_ptr<mmo::store::IWorldStore> {
+            return std::make_unique<LostReplyStore>(std::move(in));
+        };
+        if (!P::Init(o)) { std::printf("FAIL: Initialize (feedback on, v17, --party-awards) failed\n"); return 1; }
+    }
+    int f0 = g_fail;
+    auto members = JoinMembers(3, 10);  // [0] killer capable, [1] capable, [2] never asks (incapable)
+    std::vector<int64_t> ids;
+    for (auto& m : members) ids.push_back(m.id);
+    CHECK(P::MakeParty(ids));
+    {
+        const size_t mk = g_net.Mark();
+        RequestFeedback(members[0].sid);
+        RequestFeedback(members[1].sid);
+        const auto ev = g_net.Since(mk);
+        CHECK(Bodies(ev, members[0].sid, PacketType::S2C_PartyRewardReady) == std::vector<std::vector<uint8_t>>{ kReady });
+        CHECK(Bodies(ev, members[1].sid, PacketType::S2C_PartyRewardReady) == std::vector<std::vector<uint8_t>>{ kReady });
+        CHECK(Frames(ev, members[2].sid, PacketType::S2C_PartyRewardReady).empty());
+    }
+    std::printf("[PARTY-FB] Ready (1,17) to the two requesters, nothing to the third => %s\n", g_fail == f0 ? "PASS" : "FAIL");
+    // Committed kills: seq 1 then 2 on each capable session; the second kill has gold 0 (zero amounts allowed).
+    struct KillSpec { uint64_t exp; uint32_t gold; };
+    const KillSpec kills[] = { { 100, 10 }, { 100, 0 } };
+    for (uint64_t k = 0; k < 2; ++k) {
+        f0 = g_fail;
+        std::map<int64_t, DbRow> before;
+        const auto ev = FeedbackKill(members, kills[k].exp, kills[k].gold, false, before);
+        mmo::store::RequestId req{};
+        { std::lock_guard<std::mutex> l(g_mu); CHECK(g_partyCalls.size() == 1); if (!g_partyCalls.empty()) req = g_partyCalls[0]; }
+        for (size_t i = 0; i < members.size(); ++i) {
+            const auto& m = members[i];
+            const DbRow r = ReadRow(m.id);
+            CHECK(Frames(ev, m.sid, PacketType::S2C_MonsterDie64).size() == 1);  // 1051 never duplicated
+            CHECK(Frames(ev, m.sid, PacketType::S2C_ExpUpdate64).size() == 1);
+            const auto hints = Bodies(ev, m.sid, PacketType::S2C_PartyRewardHint);
+            if (i == 2) { CHECK(hints.empty()); continue; }  // incapable member: none
+            CHECK(hints.size() == 1);
+            if (hints.size() != 1) continue;
+            PartyRewardFeedbackWire::Receipt rc;
+            CHECK(PartyRewardFeedbackWire::Decode(kFbCtx, hints[0].data(), hints[0].size(), rc));
+            CHECK(rc.requestHi == req.hi && rc.requestLo == req.lo);
+            CHECK(rc.sequence == k + 1);
+            CHECK((int64_t)rc.experience == r.exp - before[m.id].exp && (int64_t)rc.gold == r.gold - before[m.id].gold);
+            CHECK(rc.flags == 0);
+            if (k == 0) CHECK(rc.experience == 90 && (rc.gold == 3 || rc.gold == 4));  // ComposeApproved(100, N=3, L10 vs L10) = 90; gold 10 -> 4/3/3
+            else CHECK(rc.gold == 0 && rc.experience > 0);
+            std::printf("[PARTY-FB]   kill %llu member %zu: hint seq %llu exp %llu gold %u\n", (unsigned long long)k + 1, i,
+                (unsigned long long)rc.sequence, (unsigned long long)rc.experience, rc.gold);
+        }
+        std::printf("[PARTY-FB] committed kill %llu: one 1054 per capable member, none to the incapable, one 1051 each => %s\n",
+            (unsigned long long)k + 1, g_fail == f0 ? "PASS" : "FAIL");
+    }
+    // Replayed: the first reply is lost (Io), the same RequestId retried -> Replayed -> NO 1054 for anyone.
+    f0 = g_fail;
+    {
+        const auto fb0 = P::Fb();
+        std::map<int64_t, DbRow> before;
+        const auto ev = FeedbackKill(members, 100, 10, true, before);
+        {
+            std::lock_guard<std::mutex> l(g_mu);
+            CHECK(g_partyStatus.size() == 2 && g_partyStatus.back() == mmo::store::PartyKillStatus::Replayed);
+        }
+        for (const auto& m : members) {
+            CHECK(Frames(ev, m.sid, PacketType::S2C_PartyRewardHint).empty());
+            CHECK(Frames(ev, m.sid, PacketType::S2C_MonsterDie64).size() == 1);
+        }
+        CHECK(P::Fb().hints == fb0.hints && P::Fb().resent == fb0.resent);
+    }
+    std::printf("[PARTY-FB] replayed kill: no 1054 to anyone => %s\n", g_fail == f0 ? "PASS" : "FAIL");
+    // After the replay the next fresh commit continues the sequence (3): no reuse, no gap reset.
+    f0 = g_fail;
+    {
+        std::map<int64_t, DbRow> before;
+        const auto ev = FeedbackKill(members, 100, 10, false, before);
+        for (size_t i = 0; i < 2; ++i) {
+            const auto hints = Bodies(ev, members[i].sid, PacketType::S2C_PartyRewardHint);
+            CHECK(hints.size() == 1);
+            PartyRewardFeedbackWire::Receipt rc;
+            if (hints.size() == 1) { CHECK(PartyRewardFeedbackWire::Decode(kFbCtx, hints[0].data(), hints[0].size(), rc)); CHECK(rc.sequence == 3); }
+        }
+        CHECK(Frames(ev, members[2].sid, PacketType::S2C_PartyRewardHint).empty());
+    }
+    std::printf("[PARTY-FB] next committed kill after the replay: seq 3 => %s\n", g_fail == f0 ? "PASS" : "FAIL");
+    for (auto& m : members) P::Disband(m.id);
+    for (auto& m : members) { P::net().InjectDisconnect(m.sid); P::Settle(); SettleUntilIdle(m.id); }
+    P::Shutdown();
+    // ---- 2. feature OFF (default) on the same v17 store with --party-awards: C2S 52 gets no 1055, kills no 1054 ----
+    f0 = g_fail;
+    {
+        auto o = P::Base(g_dbPath);
+        CHECK(!o.partyRewardFeedback);  // default off
+        if (!P::Init(o)) { std::printf("FAIL: Initialize (feedback off) failed\n"); return 1; }
+        auto solo = JoinMembers(1, 10);
+        const size_t mk = g_net.Mark();
+        RequestFeedback(solo[0].sid);
+        std::map<int64_t, DbRow> before;
+        const auto ev = FeedbackKill(solo, 50, 5, false, before);
+        const auto all = g_net.Since(mk);
+        CHECK(Frames(all, solo[0].sid, PacketType::S2C_PartyRewardReady).empty());
+        CHECK(Frames(all, solo[0].sid, PacketType::S2C_PartyRewardHint).empty());
+        CHECK(Frames(ev, solo[0].sid, PacketType::S2C_MonsterDie64).size() == 1);
+        CHECK(P::Fb().ignored == 1 && P::Fb().ready == 0 && P::Fb().hints == 0);
+        P::net().InjectDisconnect(solo[0].sid); P::Settle(); SettleUntilIdle(solo[0].id);
+        P::Shutdown();
+    }
+    std::printf("[PARTY-FB] feature off: no 1055 Ready, no 1054 => %s\n", g_fail == f0 ? "PASS" : "FAIL");
+    // ---- 3. feature ON without --party-awards (schema 16): explicit Unavailable (0,0), never Ready ----
+    f0 = g_fail;
+    {
+        g_dbPath = MakeDb(dir, "fb16", false);
+        auto o = P::Base(g_dbPath);
+        o.partyAwards = false;
+        o.partyRewardFeedback = true;
+        if (!P::Init(o)) { std::printf("FAIL: Initialize (feedback on, v16, no party awards) failed\n"); return 1; }
+        auto solo = JoinMembers(1, 10);
+        const size_t mk = g_net.Mark();
+        RequestFeedback(solo[0].sid);
+        const auto ev = g_net.Since(mk);
+        CHECK(Bodies(ev, solo[0].sid, PacketType::S2C_PartyRewardReady) == std::vector<std::vector<uint8_t>>{ kUnavailable });
+        CHECK(P::Fb().ready == 0 && P::Fb().unavailable == 1);
+        P::net().InjectDisconnect(solo[0].sid); P::Settle(); SettleUntilIdle(solo[0].id);
+        P::Shutdown();
+    }
+    std::printf("[PARTY-FB] feature on without --party-awards: Unavailable (0,0) only => %s\n", g_fail == f0 ? "PASS" : "FAIL");
+    return g_fail == 0 ? 0 : 1;
+}
+
 int main(int argc, char** argv)
 {
-    if (argc < 3) { std::printf("usage: gameserver_party_award_tests <e2e|refuse|retry> <scratch dir>\n"); return 2; }
+    if (argc < 3) { std::printf("usage: gameserver_party_award_tests <e2e|refuse|retry|feedback> <scratch dir>\n"); return 2; }
     const std::string mode = argv[1], dir = argv[2];
 #ifdef MMO_PARTY_AWARD_PG
     {
@@ -925,6 +1129,7 @@ int main(int argc, char** argv)
     if (mode == "e2e") rc = RunE2e(dir);
     else if (mode == "refuse") rc = RunRefuse(dir);
     else if (mode == "retry") rc = RunRetry(dir);
+    else if (mode == "feedback") rc = RunFeedback(dir);
 #ifdef MMO_PARTY_AWARD_PG
     int dropped = 0;
     for (const auto& s : g_pgSchemas)

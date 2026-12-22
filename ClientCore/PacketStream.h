@@ -1,6 +1,8 @@
 #pragma once
 
 #include "PacketValidation.h"
+#include "ClientReleaseRules.h"
+#include "GameplayV2Wire.h"
 #include "SensitiveBytes.h"
 #include <algorithm>
 #include <cstddef>
@@ -24,13 +26,16 @@ public:
     static constexpr size_t MaxBody = 1024u*1024u;
     static constexpr size_t MaxBufferedBytes = 2u*MaxBody;
 
-    PacketStream() = default;
+    // This is the local binary's framing profile, not session authorization.
+    // Payload consumers still require an accepted Hello on each connection.
+    explicit PacketStream(uint32_t clientBuild = ClientReleaseRules::kClientBuildId) : clientBuild_(clientBuild) {}
     PacketStream(const PacketStream&) = default;
     PacketStream& operator=(const PacketStream& other)
     {
         if (this != &other) {
             Clear(); buffer_ = other.buffer_; offset_ = other.offset_;
             nextHeader_ = other.nextHeader_; failed_ = other.failed_;
+            clientBuild_ = other.clientBuild_;
         }
         return *this;
     }
@@ -42,6 +47,7 @@ public:
             Clear();
             buffer_ = std::move(other.buffer_); offset_ = other.offset_;
             nextHeader_ = other.nextHeader_; failed_ = other.failed_;
+            clientBuild_ = other.clientBuild_;
             other.Clear();
         }
         return *this;
@@ -112,10 +118,13 @@ public:
     bool Failed() const noexcept { return failed_; }
 
 private:
-    static bool Valid(const PacketHeader& header)
+    bool Valid(const PacketHeader& header) const
     {
         const auto type = static_cast<uint16_t>(header.type);
-        return type >= 1001 && type <= uint16_t(PacketType::S2C_HelloResult) && header.size <= MaxBody;
+        const auto ceiling = GameplayV2Wire::Supports(clientBuild_) ? PacketType::S2C_LeaderboardEntry64 : PacketType::S2C_HelloResult;
+        if (GameplayV2Wire::Supports(clientBuild_) && type == 1054) return header.size == 40;
+        if (GameplayV2Wire::Supports(clientBuild_) && type == 1055) return header.size == 4;
+        return type >= 1001 && type <= uint16_t(ceiling) && header.size <= MaxBody;
     }
     bool Fail() noexcept { Clear(); failed_ = true; return false; }
     void Compact()
@@ -126,6 +135,7 @@ private:
         buffer_.resize(retained); nextHeader_ -= offset_; offset_ = 0;
     }
     std::vector<char> buffer_;
+    uint32_t clientBuild_ = 0;
     size_t offset_ = 0,nextHeader_ = 0;
     bool failed_ = false;
 };

@@ -94,7 +94,7 @@ void InvalidAndReset()
     for (uint16_t type : {uint16_t(0),uint16_t(1),uint16_t(1000),uint16_t(1049),uint16_t(65535)}) {
         const PacketHeader header{static_cast<PacketType>(type),0};
         for (size_t split = 0; split < sizeof header; ++split) {
-            PacketStream stream; ServerFrame output;
+            PacketStream stream(1); ServerFrame output;  // Build1 framing, explicit (Build2 accepts 1049)
             CHECK(stream.Append(reinterpret_cast<const char*>(&header),split));
             CHECK(stream.Next(output) == Result::Pending);
             CHECK(!stream.Append(reinterpret_cast<const char*>(&header)+split,sizeof header-split));

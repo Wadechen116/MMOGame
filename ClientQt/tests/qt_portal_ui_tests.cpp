@@ -1,5 +1,6 @@
 #include "GameWindow.h"
 #include "AppFonts.h"
+#include "UiLocalization.h"
 
 #include <QLabel>
 #include <QLineEdit>
@@ -44,7 +45,7 @@ private slots:
         QVERIFY(password->text().isEmpty()); QVERIFY(password->isVisible() && password->isEnabled());
         QVERIFY(login->isVisible() && login->isEnabled());
         QCOMPARE(host->text(),source.host); QCOMPARE(port->value(),int(source.port));
-        QCOMPARE(status->text(),QStringLiteral("目的地已保存，請重新登入"));
+        QCOMPARE(status->text(),uiText("Destination saved. Please sign in again."));
         const auto reminder = status->text();
         window.session().status = QStringLiteral("Disconnected");
         window.session().changed(GameSession::Connection);

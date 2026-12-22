@@ -227,7 +227,7 @@ void Replies()
     closed = {0,0}; CHECK(!PartyRules::Valid(closed));
     closed = {3,5}; CHECK(!PartyRules::Valid(closed));
     // Adjacent unknown IDs must remain invalid even though the accepted range grew.
-    mmo::client::PacketStream stream;
+    mmo::client::PacketStream stream(1);  // Build1 framing, explicit (Build2 accepts 1049 HitEvent)
     const PacketHeader unknown{static_cast<PacketType>(1049),0};
     CHECK(!stream.Append(reinterpret_cast<const char*>(&unknown),sizeof unknown));
     mmo::client::ServerFrame output;

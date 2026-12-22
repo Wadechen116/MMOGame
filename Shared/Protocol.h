@@ -50,6 +50,7 @@ enum class PacketType : uint16_t
     C2S_PartyDelegate = 42,
     C2S_PartyLootMode = 43,
     C2S_ClientHello = 44,
+    C2S_PartyRewardCapabilities = 52, // isolated draft, opt-in only
 
     S2C_LoginResult = 1001,
     S2C_RegisterResult,
@@ -104,7 +105,9 @@ enum class PacketType : uint16_t
     S2C_ExpUpdate64 = 1050,
     S2C_MonsterDie64 = 1051,
     S2C_LeaderboardEntry64 = 1052,
-    S2C_MonsterSpawnV2 = 1053 // reserved; framing stays disabled until matched catalog support
+    S2C_MonsterSpawnV2 = 1053, // reserved, still disabled
+    S2C_PartyRewardHint = 1054,
+    S2C_PartyRewardReady = 1055
 };
 
 enum class ClientHelloResultCode : uint8_t { Ok = 0, UpdateRequired = 1, Malformed = 2 };

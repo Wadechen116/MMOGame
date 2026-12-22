@@ -1,9 +1,15 @@
 #include "ReleaseHelloFixture.h"
 #include "GameWindow.h"
 #include "AppFonts.h"
+#include "UiLocalization.h"
+#include <QComboBox>
+#include <QTableWidget>
 
 #include <QImage>
 #include <QLabel>
+#include <QLineEdit>
+#include <QProgressBar>
+#include <QTabWidget>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
@@ -91,6 +97,200 @@ class ClientTests : public QObject {
     Q_OBJECT
 private slots:
     void initTestCase() { configureOffscreenFonts(); }
+    void gameplayHudAndInputFocus()
+    {
+        StubServer server; QVERIFY(server.listening); server.scenario();
+        GameWindow window; window.setLoginRequest(credentials(server.port())); window.show(); window.startLogin();
+        auto& session = window.session(); QTRY_VERIFY(session.inGame && session.monsters.contains(7));
+        auto* world = static_cast<WorldView*>(window.findChild<QWidget*>(QStringLiteral("worldView"))); QVERIFY(world);
+        auto* attack = window.findChild<QPushButton*>(QStringLiteral("attackButton")); QVERIFY(attack);
+        auto* pickup = window.findChild<QPushButton*>(QStringLiteral("pickupButton")); QVERIFY(pickup);
+        auto* skill = window.findChild<QPushButton*>(QStringLiteral("skillButton1")); QVERIFY(skill);
+        auto* target = window.findChild<QLabel*>(QStringLiteral("targetName")); QVERIFY(target);
+        auto* health = window.findChild<QProgressBar*>(QStringLiteral("targetHealth")); QVERIFY(health);
+        auto* tabs = window.findChild<QTabWidget*>(QStringLiteral("gameTabs")); QVERIFY(tabs);
+        auto* chat = window.findChild<QLineEdit*>(QStringLiteral("chatInput")); QVERIFY(chat);
+        QTRY_VERIFY(skill->isEnabled() && skill->text().contains(QStringLiteral("Slash")));
+        QVERIFY(!attack->isEnabled()); QVERIFY(!pickup->isEnabled());
+        QTest::mouseClick(world,Qt::LeftButton,Qt::NoModifier,world->projectWorld(session.monsters[7].position).toPoint());
+        QTRY_COMPARE(world->selectedMonster(),uint32_t(7));
+        QTRY_VERIFY(attack->isEnabled() && health->isVisible());
+        QCOMPARE(health->value(),100); QVERIFY(target->text().contains(QStringLiteral("Slime")));
+        QTest::mouseClick(attack,Qt::LeftButton); QTRY_COMPARE(server.requests.count(PacketType::C2S_Attack),1);
+        QTest::mouseClick(skill,Qt::LeftButton); QTRY_COMPARE(server.requests.count(PacketType::C2S_UseSkill),1);
+        server.socket->write(frame(PacketType::S2C_DamageResult,S2C_DamageResult{42,7,25,false,false}));
+        QTRY_COMPARE(health->value(),75);
+        S2C_ItemDrop drop{}; drop.itemEntityId = 9; drop.itemId = 1; drop.x = 51; drop.y = 50;
+        std::memcpy(drop.itemName,"Potion",6); server.socket->write(frame(PacketType::S2C_ItemDrop,drop));
+        QTRY_VERIFY(pickup->isEnabled()); QTest::mouseClick(pickup,Qt::LeftButton);
+        QTRY_COMPARE(server.requests.count(PacketType::C2S_PickupItem),1);
+        drop.x = 52.25f; server.socket->write(frame(PacketType::S2C_ItemDrop,drop));
+        QTRY_VERIFY(!pickup->isEnabled()); const auto pickups = server.requests.count(PacketType::C2S_PickupItem);
+        world->pickup(); QTest::qWait(50); QCOMPARE(server.requests.count(PacketType::C2S_PickupItem),pickups);
+        drop.x = 52; server.socket->write(frame(PacketType::S2C_ItemDrop,drop)); QTRY_VERIFY(pickup->isEnabled());
+        // A zero/unknown maximum must never turn into a busy progress bar.
+        session.monsters[7].maxHp = 0; session.changed(GameSession::World);
+        QCOMPARE(health->maximum(),1); QVERIFY(health->format().contains(QStringLiteral("Unknown")));
+        session.monsters.remove(7); session.changed(GameSession::World);
+        QVERIFY(!attack->isEnabled()); QVERIFY(!health->isVisible());
+        QCOMPARE(target->text(),QStringLiteral("Choose a target"));
+        const auto moves = server.requests.count(PacketType::C2S_Move),attacks = server.requests.count(PacketType::C2S_Attack);
+        const QPoint radar(world->width()-80,85);
+        QTest::mouseClick(world,Qt::LeftButton,Qt::NoModifier,radar);
+        QTest::mouseDClick(world,Qt::LeftButton,Qt::NoModifier,radar); QTest::qWait(100);
+        QCOMPARE(server.requests.count(PacketType::C2S_Move),moves); QCOMPARE(server.requests.count(PacketType::C2S_Attack),attacks);
+        world->setFocus(); QTest::keyClick(world,Qt::Key_B);
+        QTRY_COMPARE(tabs->currentWidget()->objectName(),QStringLiteral("inventoryPage"));
+        // Tables and combo boxes own their keys (including Escape).
+        auto* bagTable = window.findChild<QWidget*>(QStringLiteral("inventoryPage"))->findChild<QTableWidget*>(); QVERIFY(bagTable);
+        bagTable->setFocus(); QTest::keyClick(bagTable,Qt::Key_G); QTest::keyClick(bagTable,Qt::Key_Escape);
+        QCOMPARE(tabs->currentWidget()->objectName(),QStringLiteral("inventoryPage")); QVERIFY(!world->hasFocus());
+        world->setFocus(); QTest::keyClick(world,Qt::Key_I);
+        QCOMPARE(tabs->currentWidget()->objectName(),QStringLiteral("inventoryPage"));
+        world->setFocus(); QTest::keyClick(world,Qt::Key_G);
+        QTRY_COMPARE(tabs->currentWidget()->objectName(),QStringLiteral("guildPage"));
+        QTest::keyClick(QApplication::focusWidget(),Qt::Key_B);
+        QCOMPARE(tabs->currentWidget()->objectName(),QStringLiteral("guildPage")); // Guild-name typing is not a bag shortcut.
+        QTest::keyClick(QApplication::focusWidget(),Qt::Key_Escape); QTRY_VERIFY(world->hasFocus());
+        QTest::keyClick(world,Qt::Key_Return); QTRY_VERIFY(chat->hasFocus());
+        QCOMPARE(tabs->currentWidget()->objectName(),QStringLiteral("chatPage"));
+        auto* channel = window.findChild<QComboBox*>(QStringLiteral("chatChannel")); QVERIFY(channel);
+        channel->setFocus(); QTest::keyClick(channel,Qt::Key_B); QTest::keyClick(channel,Qt::Key_Return);
+        QCOMPARE(tabs->currentWidget()->objectName(),QStringLiteral("chatPage")); QVERIFY(!world->hasFocus());
+        channel->setCurrentIndex(0); chat->setFocus();
+        const auto skills = server.requests.count(PacketType::C2S_UseSkill);
+        QTest::keyClicks(chat,"bigp1"); QTest::qWait(50);
+        QCOMPARE(tabs->currentWidget()->objectName(),QStringLiteral("chatPage"));
+        QCOMPARE(server.requests.count(PacketType::C2S_UseSkill),skills);
+        QTest::keyClick(chat,Qt::Key_Return); QTRY_COMPARE(server.requests.count(PacketType::C2S_Chat),1);
+        QTest::keyClick(chat,Qt::Key_Escape); QTRY_VERIFY(world->hasFocus());
+        server.socket->write(frame(PacketType::S2C_PlayerUpdate,S2C_PlayerUpdate{42,1,0,100,0,40,10,5}));
+        QTRY_VERIFY(!skill->isEnabled() && !attack->isEnabled() && !pickup->isEnabled());
+        QVERIFY(!server.invalid); session.logout();
+    }
+    void inventorySelectionTracksSlotAndItemIdentity()
+    {
+        GameWindow window;
+        auto& session = window.session();
+        auto* page = window.findChild<QWidget*>(QStringLiteral("inventoryPage")); QVERIFY(page);
+        auto* bag = page->findChild<QTableWidget*>(); QVERIFY(bag);
+        session.inventory[2] = InventoryItem{1,3,QStringLiteral("Potion"),4,0};
+        session.inventory[7] = InventoryItem{1,5,QStringLiteral("Potion"),4,0};
+        session.changed(GameSession::Inventory);
+        QCOMPARE(bag->rowCount(),2);
+        bag->setCurrentCell(0,0);
+        session.inventory[2].quantity = 2;
+        session.changed(GameSession::Inventory);
+        QCOMPARE(bag->currentRow(),0); // Equal item IDs in another slot must not steal selection.
+        QCOMPARE(bag->item(0,0)->data(Qt::UserRole).toUInt(),uint(2));
+        bag->setCurrentCell(1,0);
+        session.inventory[0] = InventoryItem{2,1,QStringLiteral("Sword"),0,0};
+        session.changed(GameSession::Inventory);
+        QCOMPARE(bag->currentRow(),2); // Display row may change while the selected bag slot stays7.
+        QCOMPARE(bag->item(2,0)->data(Qt::UserRole).toUInt(),uint(7));
+        session.inventory[7] = {};
+        session.changed(GameSession::Inventory);
+        QCOMPARE(bag->currentRow(),-1);
+        QVERIFY(bag->selectedItems().isEmpty()); // Do not jump to another Potion stack.
+        bag->setCurrentCell(1,0); // Slot2, currently Potion.
+        session.inventory[2] = InventoryItem{3,1,QStringLiteral("Armor"),1,0};
+        session.changed(GameSession::Inventory);
+        QCOMPARE(bag->currentRow(),-1); // A replacement in the same slot is a new selection.
+        QVERIFY(bag->selectedItems().isEmpty());
+        session.changed(GameSession::Inventory);
+        QCOMPARE(bag->currentRow(),-1); // A refresh with no selection must stay unselected.
+    }
+    void experienceUsesFullUint32Values_data()
+    {
+        QTest::addColumn<bool>("chinese");
+        QTest::newRow("english") << false;
+        QTest::newRow("traditional-chinese") << true;
+    }
+    void experienceUsesFullUint32Values()
+    {
+        QFETCH(bool,chinese);
+        UiTranslator translator;
+        if (chinese) QVERIFY(qApp->installTranslator(&translator));
+        StubServer server; QVERIFY(server.listening); server.scenario();
+        GameWindow window; window.setLoginRequest(credentials(server.port())); window.show(); window.startLogin();
+        auto& session = window.session(); QTRY_VERIFY(session.inGame && session.local.hp == 100);
+        auto* experience = window.findChild<QProgressBar*>(QStringLiteral("experience")); QVERIFY(experience);
+        QVERIFY(experience->isVisible());
+        const QString prefix = chinese ? QStringLiteral("經驗 ") : QStringLiteral("EXP ");
+        const auto maximum = std::numeric_limits<uint32_t>::max();
+
+        server.socket->write(frame(PacketType::S2C_ExpUpdate,S2C_ExpUpdate{3000000000u,maximum,44}));
+        QTRY_COMPARE(experience->text(),prefix+QStringLiteral("3000000000 / 4294967295"));
+        QCOMPARE(session.exp,uint32_t(3000000000u)); QCOMPARE(session.requiredExp,maximum);
+        QCOMPARE(experience->minimum(),0); QCOMPARE(experience->maximum(),10000);
+        // An independently specified approximately 69.85% fill, rather than a
+        // second copy of the product's integer arithmetic. The old INT_MAX cap
+        // would instead show a misleading full bar and truncated text.
+        QVERIFY(experience->value() >= 6984 && experience->value() <= 6985);
+
+        server.socket->write(frame(PacketType::S2C_ExpUpdate,S2C_ExpUpdate{maximum,maximum,44}));
+        QTRY_COMPARE(experience->text(),prefix+QStringLiteral("4294967295 / 4294967295"));
+        QCOMPARE(experience->value(),experience->maximum());
+        QCOMPARE(session.exp,maximum); QCOMPARE(session.requiredExp,maximum);
+
+        server.socket->write(frame(PacketType::S2C_ExpUpdate,S2C_ExpUpdate{3000000000u,100,44}));
+        QTRY_COMPARE(experience->text(),prefix+QStringLiteral("3000000000 / 100"));
+        QCOMPARE(experience->value(),experience->maximum()); // Fill clamps, raw XP does not.
+        QCOMPARE(session.exp,uint32_t(3000000000u));
+
+        server.socket->write(frame(PacketType::S2C_ExpUpdate,S2C_ExpUpdate{3000000000u,0,44}));
+        QTRY_COMPARE(experience->text(),prefix+QStringLiteral("3000000000 / 0"));
+        QCOMPARE(experience->minimum(),0); QCOMPARE(experience->maximum(),10000);
+        QCOMPARE(experience->value(),0); // Determinate empty display, never range(0,0)/busy.
+        QCOMPARE(session.exp,uint32_t(3000000000u)); QCOMPARE(session.requiredExp,uint32_t(0));
+        QVERIFY(!server.invalid); session.logout();
+    }
+    void traditionalChineseUiAndServerMessages()
+    {
+        UiTranslator translator; QVERIFY(!translator.isEmpty()); QVERIFY(qApp->installTranslator(&translator));
+        // QTranslator removes itself on destruction, including on a failing assertion.
+        StubServer server; QVERIFY(server.listening); server.scenario();
+        GameWindow window; window.show();
+        QCOMPARE(window.findChild<QPushButton*>(QStringLiteral("loginButton"))->text(),QStringLiteral("登入"));
+        auto* status = window.findChild<QLabel*>(QStringLiteral("loginStatus")); QVERIFY(status);
+        QCOMPARE(status->text(),QStringLiteral("未連線"));
+        QCOMPARE(uiText("Meteor"),QStringLiteral("隕石術"));
+        QCOMPARE(serverUiText(QStringLiteral("Inventory full")),QStringLiteral("背包已滿"));
+        QCOMPARE(uiText("Leader"),QStringLiteral("隊長"));
+        QCOMPARE(uiText("Guild leader"),QStringLiteral("會長"));
+        QCOMPARE(serverUiText(QStringLiteral("Invalid credentials")),QStringLiteral("帳號或密碼錯誤"));
+        QCOMPARE(serverUiText(QStringLiteral("Username already taken")),QStringLiteral("此帳號名稱已被使用"));
+        QCOMPARE(serverUiText(QStringLiteral("Guild is full")),QStringLiteral("公會人數已滿"));
+        QCOMPARE(serverUiText(QStringLiteral("GM custom announcement")),QStringLiteral("GM custom announcement"));
+        window.setLoginRequest(credentials(server.port())); window.startLogin();
+        auto& session = window.session(); QTRY_VERIFY(session.inGame && session.monsters.contains(7));
+        auto* tabs = window.findChild<QTabWidget*>(QStringLiteral("gameTabs")); QVERIFY(tabs);
+        QCOMPARE(tabs->tabText(0),QStringLiteral("聊天"));
+        QVERIFY(window.findChild<QPushButton*>(QStringLiteral("skillButton1"))->text().contains(QStringLiteral("斬擊")));
+        QVERIFY(window.findChild<QLabel*>(QStringLiteral("heroIdentity"))->text().contains(QStringLiteral("戰士")));
+        QCOMPARE(session.local.name,QStringLiteral("TestHero"));
+        auto* world = static_cast<WorldView*>(window.findChild<QWidget*>(QStringLiteral("worldView"))); QVERIFY(world);
+        QTest::mouseClick(world,Qt::LeftButton,Qt::NoModifier,world->projectWorld(session.monsters[7].position).toPoint());
+        QTRY_VERIFY(window.findChild<QLabel*>(QStringLiteral("targetName"))->text().contains(QStringLiteral("史萊姆")));
+        S2C_Error err{}; err.errorCode = 409; std::memcpy(err.message,"Inventory full",15);
+        server.socket->write(frame(PacketType::S2C_Error,err));
+        QTRY_VERIFY(session.history.back().contains(QStringLiteral("背包已滿")));
+        auto* loginError = window.findChild<QLabel*>(QStringLiteral("loginError")); QVERIFY(loginError);
+        QTRY_COMPARE(loginError->text(),QStringLiteral("背包已滿"));
+        S2C_Error unknown{}; unknown.errorCode = 409;
+        std::memcpy(unknown.message,"GM custom announcement",23);
+        server.socket->write(frame(PacketType::S2C_Error,unknown));
+        QTRY_COMPARE(loginError->text(),QStringLiteral("GM custom announcement"));
+        S2C_ChatMessage message{}; message.senderId = 42; message.channel = uint8_t(ChatChannel::Normal);
+        std::memcpy(message.senderName,"Inventory full",15); std::memcpy(message.message,"Inventory full",15);
+        server.socket->write(frame(PacketType::S2C_ChatMessage,message));
+        QTRY_VERIFY(session.history.back().contains(QStringLiteral("Inventory full: Inventory full")));
+        // Exercise drawing under the real offscreen font setup, retaining the preview for review.
+        QImage image(window.size(),QImage::Format_ARGB32_Premultiplied); image.fill(Qt::transparent); window.render(&image);
+        const auto preview = qEnvironmentVariable("MMO_QT_ZH_PREVIEW");
+        if (!preview.isEmpty()) QVERIFY(image.save(preview));
+        session.logout();
+    }
     void framingAndLimits()
     {
         StubServer server; QVERIFY(server.listening);

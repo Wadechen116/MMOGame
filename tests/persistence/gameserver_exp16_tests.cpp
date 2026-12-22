@@ -586,6 +586,8 @@ static int RunRuntime(const std::string& dir)
     for (const char* sfx : { "", "-wal", "-shm" }) std::remove((db + sfx).c_str());
     g_dbPath = db;
     GameServer::Options o = P::Base(db);
+    o.requiredClientBuild = 1;  // explicit Build1 sessions (the release default is now Build2)
+    g_helloBuild = 1;
     o.testWrapWorldStore = [](std::unique_ptr<mmo::store::IWorldStore> st) -> std::unique_ptr<mmo::store::IWorldStore> {
         return std::make_unique<Exp16DecoStore>(std::move(st));
     };

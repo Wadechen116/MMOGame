@@ -41,6 +41,7 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include "MapSocialCore.h"
 #include "PartyCore.h"
 #include "PartyLootCore.h"
+#include "PartyRewardFeedbackWire.h"  // S2C 1054 codec (Shared)
 #include "PartyAwardCollect.h"  // schema17 lane D2: Mode A (LocalRoster) death-time roster -> per-member awards
 #include "PartyVitalsCore.h"
 #include <random>
@@ -222,6 +223,11 @@ public:
         // startup (exit 2 / store open refusal) before the listener. Each kill then freezes the killer's map-local
         // party roster (PartyAwardCollect.h) and commits every member's award in one CommitKillParty16 transaction.
         bool partyAwards = false;
+        // Party reward feedback (C2S 52 / S2C 1054 / S2C 1055; main.cpp --party-reward-feedback). OFF (default): C2S 52 is
+        // ignored, no 1054/1055 is ever sent. ON: a capability request answers S2C 1055 Ready (1,17) only when this
+        // server runs --party-awards on its validated schema-17 store, else the explicit Unavailable (0,0). Ready
+        // sessions then get one private 1054 hint per freshly Committed party award line (never on Replayed).
+        bool partyRewardFeedback = false;
         // Pre-Hello limits. helloDeadlineMs: a connection without a Hello by then gets S2C_Error 408 + drained close
         // (5000 = the frozen contract's default). Heartbeats before the Hello are not acknowledged but are counted in
         // the pre-Hello budget (preHelloMaxFrames / preHelloMaxBytes, header included); over budget: Error 429 + close.
@@ -343,6 +349,12 @@ public:
             partyAwards = true;
             printf("[PARTY17] party awards ON (Mode A LocalRoster, schema 17)\n");
         }
+        partyRewardFeedback = opt.partyRewardFeedback;
+        rewardFeedback.clear();
+        rewardFeedbackStats = RewardFeedbackStats{};
+        if (partyRewardFeedback)
+            printf("[PARTY17] party reward feedback ON (C2S 52 / S2C 1054 / S2C 1055; Ready only with party awards: %s)\n",
+                partyAwards ? "yes" : "no");
         helloDeadlineMs = (std::max)(opt.helloDeadlineMs, 1u);
         preHelloMaxFrames = opt.preHelloMaxFrames;
         preHelloMaxBytes = opt.preHelloMaxBytes;
@@ -897,6 +909,23 @@ private:
         uint64_t applied = 0, reloaded = 0, nothing = 0;  // per participant decisions (DecideKillApply)
         uint64_t deathBroadcasts = 0;  // 1051 MonsterDie broadcasts issued by the party path (exactly one per kill)
     } partyAwardStats;
+    // Party reward feedback (S2C 1054/1055): set once by Initialize (Options::partyRewardFeedback). Game thread only.
+    bool partyRewardFeedback = false;
+    // One entry per connection instance that received Ready in its current entered generation. The per-session hint
+    // sequence is strictly increasing from 1 and never reused; a request already hinted on this session keeps its
+    // exact sequence (bounded memory of the last kRewardFeedbackRemember RequestIds).
+    struct RewardFeedbackState {
+        std::weak_ptr<NetworkSession> session;
+        int64_t characterId = 0;
+        uint64_t nextSeq = 1;
+        std::deque<std::pair<mmo::store::RequestId, uint64_t>> sent;
+    };
+    static constexpr size_t kRewardFeedbackRemember = 256;
+    std::unordered_map<uint32_t, RewardFeedbackState> rewardFeedback;  // sessionId -> Ready state
+    struct RewardFeedbackStats {
+        uint64_t requests = 0, ready = 0, unavailable = 0, ignored = 0;
+        uint64_t hints = 0, resent = 0, skipped = 0;
+    } rewardFeedbackStats;
     bool capsPinned = true;  // production: capability versions pinned to the release profile
     uint64_t testHelloNowMs = 0;  // test seam (Options::testHelloNowMs); always 0 in production
     // The single monotonic clock of the Hello gate (deadline set, receipt check and pump check).
@@ -1367,6 +1396,106 @@ private:
         if (due.empty()) return;
         parties.PurgeExpired(nowMs);
         for (const auto& v : due) SendPartyInviteClosed(v, PartyInviteCloseReason::Expired, 0);
+    }
+
+    // C2S 52 {version:u16 LE = 1}. Feature OFF: ignored (no frame). ON: Ready (1,17) only for the current, live,
+    // entered connection instance whose accepted Hello is Build2 AND when party awards run on the validated schema-17
+    // store; anything else gets the explicit Unavailable (0,0). A repeated request of the same entered generation
+    // re-sends the identical Ready and keeps the sequence state; a new character entry starts a new generation.
+    void HandlePartyRewardCapabilities(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        if (!partyRewardFeedback)
+        {
+            rewardFeedbackStats.ignored++;
+            return;
+        }
+        rewardFeedbackStats.requests++;
+        const bool wellFormed = data && size == 2 && (uint8_t)data[0] == PartyRewardFeedbackWire::Version && data[1] == 0;
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(session->sessionId);
+        const auto cur = NetworkManager::GetInstance().GetSession(session->sessionId);
+        const bool current = cur && cur.get() == session.get() && session->IsLive();
+        const bool entered = p && p->characterCreated && p->characterDbId != 0;
+        const bool build2 = AcceptedClientBuild(session->sessionId) == GameplayV2Wire::Build &&
+            helloStates.find(session->sessionId)->second.session.lock().get() == session.get();
+        const bool ready = wellFormed && current && entered && build2 && partyAwards;
+        uint8_t body[4] = { 0, 0, 0, 0 };
+        if (ready)
+        {
+            auto& st = rewardFeedback[session->sessionId];
+            if (st.session.lock().get() != session.get() || st.characterId != p->characterDbId)
+            {
+                const uint64_t keepSeq = st.session.lock().get() == session.get() ? st.nextSeq : 1;  // never reuse on this connection
+                st = RewardFeedbackState{};
+                st.session = session;
+                st.characterId = p->characterDbId;
+                st.nextSeq = keepSeq;
+            }
+            body[0] = 1;   // version 1
+            body[2] = 17;  // schema 17
+            rewardFeedbackStats.ready++;
+        }
+        else
+        {
+            if (auto it = rewardFeedback.find(session->sessionId); it != rewardFeedback.end() && it->second.session.lock().get() == session.get())
+                rewardFeedback.erase(it);
+            rewardFeedbackStats.unavailable++;
+        }
+        SendPacket(session, PacketType::S2C_PartyRewardReady, body, sizeof(body));
+    }
+
+    // S2C 1054: the private hint of ONE freshly committed party award line (post-cap applied EXP/gold, zero allowed).
+    // Sent only to the participant's own posted session when that very connection instance is still current, live,
+    // entered as the same character and received Ready. A RequestId already hinted on this session keeps its exact
+    // sequence; never called for Replayed / historical outcomes; never a 1051.
+    void EmitPartyRewardHint(uint32_t sid, int64_t characterId, const mmo::store::RequestId& request,
+        const mmo::store::PartyAwardApplied& line)
+    {
+        if (!partyRewardFeedback || !partyAwards || !sid) return;
+        auto it = rewardFeedback.find(sid);
+        if (it == rewardFeedback.end()) return;  // not capable: nothing
+        RewardFeedbackState& st = it->second;
+        const auto s = st.session.lock();
+        const auto cur = NetworkManager::GetInstance().GetSession(sid);
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid);
+        PartyRewardFeedbackWire::Context c;
+        c.acceptedBuild = AcceptedClientBuild(sid);
+        c.schema = 17;
+        c.negotiatedVersion = PartyRewardFeedbackWire::Version;
+        c.current = s && cur && cur.get() == s.get();
+        c.live = s && s->IsLive();
+        c.entered = p && p->characterCreated && p->characterDbId == characterId && st.characterId == characterId;
+        if (!PartyRewardFeedbackWire::Allowed(c))
+        {
+            rewardFeedbackStats.skipped++;
+            return;
+        }
+        uint64_t seq = 0;
+        for (const auto& e : st.sent)
+            if (e.first == request) seq = e.second;
+        const bool resend = seq != 0;
+        if (!resend)
+        {
+            seq = st.nextSeq++;
+            st.sent.emplace_back(request, seq);
+            if (st.sent.size() > kRewardFeedbackRemember) st.sent.pop_front();
+        }
+        PartyRewardFeedbackWire::Receipt r;
+        r.requestHi = request.hi;
+        r.requestLo = request.lo;
+        r.sequence = seq;
+        r.experience = (uint64_t)(std::max)(line.expApplied, (int64_t)0);
+        r.gold = (uint32_t)(std::min)((std::max)(line.goldApplied, (int64_t)0), (int64_t)UINT32_MAX);
+        if (line.expApplied < line.expIntended) r.flags |= 1;    // EXP capped
+        if (line.goldApplied < line.goldIntended) r.flags |= 2;  // gold capped
+        PartyRewardFeedbackWire::Bytes bytes{};
+        if (!PartyRewardFeedbackWire::Encode(c, r, bytes))
+        {
+            rewardFeedbackStats.skipped++;
+            return;
+        }
+        SendPacket(s, PacketType::S2C_PartyRewardHint, bytes.data(), bytes.size());
+        if (resend) rewardFeedbackStats.resent++;
+        else rewardFeedbackStats.hints++;
     }
 
     void HandlePartyCapabilities(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
@@ -1884,6 +2013,9 @@ private:
         case PacketType::C2S_PartyCapabilities:
             HandlePartyCapabilities(session, payload, size);
             break;
+        case PacketType::C2S_PartyRewardCapabilities:
+            HandlePartyRewardCapabilities(session, payload, size);
+            break;
         case PacketType::C2S_PartyInvite:
             HandlePartyRequest<C2S_PartyInvite>(session, type, PartyOperation::Invite, payload, size);
             break;
@@ -1948,6 +2080,9 @@ private:
         if (auto it = helloStates.find(session->sessionId);
             it != helloStates.end() && (it->second.session.expired() || it->second.session.lock().get() == session.get()))
             helloStates.erase(it);
+        if (auto it = rewardFeedback.find(session->sessionId);
+            it != rewardFeedback.end() && (it->second.session.expired() || it->second.session.lock().get() == session.get()))
+            rewardFeedback.erase(it);
     }
 
     void SendPacket(std::shared_ptr<NetworkSession> session, PacketType type, const void* payload, size_t payloadSize)
@@ -4563,6 +4698,9 @@ private:
                 BroadcastMonsterDie(k.monsterWire, killerApplied ? k.killerSession : 0, killerApplied ? killerExp : 0,
                     killerApplied ? killerGold : 0);
                 partyAwardStats.deathBroadcasts++;
+                // S2C 1054 (opt-in): one private hint per committed line, to that participant's own posted session.
+                for (const auto& x : decided)
+                    if (x.line) EmitPartyRewardHint(x.m->session, x.m->characterId, rep.request, *x.line);
                 for (auto& x : decided)
                 {
                     const int64_t id = x.m->characterId;

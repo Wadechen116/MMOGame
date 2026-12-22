@@ -86,6 +86,8 @@ static bool IsDottedIPv4(const std::string& t)
 //                     SQLite or PostgreSQL --db already upgraded to schema 17 (opened only through the explicit V17
 //                     path); otherwise
 //                     startup is refused before the listener. Off (default): the unchanged single-killer kill path.
+//   --party-reward-feedback  opt-in party reward hints (C2S 52 -> S2C 1055; S2C 1054 per fresh committed award).
+//                     Off (default): C2S 52 ignored. Ready (1,17) only with --party-awards (schema 17), else (0,0).
 //   --chat-scope legacy|aoi  legacy C2S_Chat say delivery: legacy = server-wide (default), aoi = sender + AOI
 //                     observers on this map. Any other value: exit 2 (the value is not echoed).
 //   --auto-respawn-ms N  server-side respawn of a dead player after N ms (0..600000, default 0 = off: C2S_Respawn only)
@@ -289,6 +291,7 @@ int main(int argc, char** argv)
     mmo::store::ExperienceProfile expProfile = mmo::store::ExperienceProfile::Legacy;  // --exp-profile (schema16 E1)
     std::string dbInstanceId;  // --db-instance-id (schema16 E3)
     bool partyAwards = false;  // --party-awards (schema17 lane D2)
+    bool partyRewardFeedback = false;  // --party-reward-feedback (C2S 52 / S2C 1054 / S2C 1055; default off)
     GameServer::Options::ChatScope chatScope = GameServer::Options::ChatScope::Legacy;
     bool gmCommands = false;
     std::string bindAddress;  // --bind: empty = 0.0.0.0 (unchanged default)
@@ -370,11 +373,12 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--exp-profile") && hasValue && !strcmp(argv[i + 1], "exp16")) { expProfile = mmo::store::ExperienceProfile::Exp16; i++; }
         else if (!strcmp(argv[i], "--db-instance-id") && hasValue && mmo::persist::ValidDbInstanceId(argv[i + 1])) dbInstanceId = argv[++i];
         else if (!strcmp(argv[i], "--party-awards")) partyAwards = true;
+        else if (!strcmp(argv[i], "--party-reward-feedback")) partyRewardFeedback = true;
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "legacy")) { chatScope = GameServer::Options::ChatScope::Legacy; i++; }
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "aoi")) { chatScope = GameServer::Options::ChatScope::Aoi; i++; }
         else
         {
-            printf("Usage: %s [--db PATH] [--bind IPv4-only a.b.c.d, default 0.0.0.0] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--exp-profile legacy|exp16] [--db-instance-id ID] [--party-awards] [--gm-commands] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
+            printf("Usage: %s [--db PATH] [--bind IPv4-only a.b.c.d, default 0.0.0.0] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--exp-profile legacy|exp16] [--db-instance-id ID] [--party-awards] [--party-reward-feedback] [--gm-commands] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
             return 2;
         }
     }
@@ -493,6 +497,7 @@ int main(int argc, char** argv)
     opt.expProfile = expProfile;  // Exp16: Initialize applies the candidate network gate (exit 2 on refusal)
     opt.dbInstanceId = dbInstanceId;
     opt.partyAwards = partyAwards;  // schema17 lane D2: Initialize refuses without Exp16 + SQLite/PostgreSQL; the store open needs v17
+    opt.partyRewardFeedback = partyRewardFeedback;  // Ready (1,17) only together with --party-awards on schema 17
     opt.chatScope = chatScope;
     opt.gmCommands = gmCommands;
     if (!bindAddress.empty() && !IsDottedIPv4(bindAddress))

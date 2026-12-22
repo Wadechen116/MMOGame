@@ -1,9 +1,13 @@
 #include "WorldView.h"
+#include "UiLocalization.h"
+#include <MonsterAttackRules.h>
+#include <WorldViewRules.h>
 
 #include <QFocusEvent>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QWheelEvent>
 #include <cmath>
 #include <algorithm>
@@ -13,16 +17,21 @@ namespace mmo::qtclient {
 namespace {
 const QColor terrain[] = {QColor("#172525"),QColor("#294c3b"),QColor("#254f66"),QColor("#264735"),
     QColor("#3e4b4b"),QColor("#526049"),QColor("#182a30"),QColor("#625484"),QColor("#7b5b44")};
+qreal monsterBodyLength(uint8_t type)
+{
+    const auto length = MonsterAttackRules::BodyLength(type);
+    return length > 0 ? length : 1.0; // defensive display fallback; never combat authority
+}
 QString monsterName(uint8_t type)
 {
-    const QStringList names{QStringLiteral("Slime"),QStringLiteral("Goblin"),QStringLiteral("Skeleton"),
-        QStringLiteral("Orc"),QStringLiteral("Demon"),QStringLiteral("Dragon"),QStringLiteral("Boss")};
-    return names.value(type,QStringLiteral("Monster"));
+    const QStringList names{uiText("Slime"),uiText("Goblin"),uiText("Skeleton"),
+        uiText("Orc"),uiText("Demon"),uiText("Dragon"),uiText("Boss")};
+    return names.value(type,uiText("Monster"));
 }
 }
 WorldView::WorldView(GameSession& session,QWidget* parent) : QWidget(parent),session_(session)
 {
-    setObjectName(QStringLiteral("worldView")); setMinimumSize(560,380); setFocusPolicy(Qt::StrongFocus);
+    setObjectName(QStringLiteral("worldView")); setMinimumSize(560,340); setFocusPolicy(Qt::StrongFocus);
     elapsed_.start(); timer_.setTimerType(Qt::PreciseTimer); timer_.setInterval(16);
     inputTimer_.setTimerType(Qt::PreciseTimer); inputTimer_.setInterval(34);
     connect(&inputTimer_,&QTimer::timeout,this,[this] { tick(); }); inputTimer_.start();
@@ -31,26 +40,47 @@ WorldView::WorldView(GameSession& session,QWidget* parent) : QWidget(parent),ses
 QPointF WorldView::screen(QPointF point) const
 {
     const auto camera = session_.presentedPosition(1,session_.sessionId,session_.local.position);
-    return {(point.x()-camera.x())*tileSize_+width()/2.0,(point.y()-camera.y())*tileSize_+height()/2.0};
+    const auto d = point-camera;
+    return {(d.x()*std::cos(yaw_)-d.y()*std::sin(yaw_))*tileSize_+width()/2.0,
+            (d.x()*std::sin(yaw_)+d.y()*std::cos(yaw_))*tileSize_*tilt_+height()/2.0};
 }
 QPointF WorldView::world(QPointF point) const
 {
     const auto camera = session_.presentedPosition(1,session_.sessionId,session_.local.position);
-    return {(point.x()-width()/2.0)/tileSize_+camera.x(),(point.y()-height()/2.0)/tileSize_+camera.y()};
+    const qreal x = (point.x()-width()/2.0)/tileSize_;
+    const qreal y = (point.y()-height()/2.0)/(tileSize_*tilt_);
+    return {x*std::cos(yaw_)+y*std::sin(yaw_)+camera.x(),
+            -x*std::sin(yaw_)+y*std::cos(yaw_)+camera.y()};
 }
 QPointF WorldView::selectedPosition() const
 { return session_.monsters.contains(selected_) ? session_.monsters.value(selected_).position : session_.local.position; }
+QRectF WorldView::nearbyBounds() const { return {qreal(width())-150,14,136,146}; }
 void WorldView::attack()
 {
     session_.stopFollowing();
-    if (session_.inGame && !session_.isDead() && selected_) { session_.attack(selected_); lastAttack_ = elapsed_.elapsed(); }
+    if (session_.inGame && !session_.isDead() && selected_) {
+        facingSession_ = session_.sessionId;
+        const auto delta = selectedPosition()-session_.movementOrigin();
+        if (!delta.isNull()) targetFacing_ = std::atan2(delta.y(),delta.x());
+        walking_ = false; groundHeld_ = false;
+        session_.attack(selected_); lastAttack_ = elapsed_.elapsed(); }
+}
+void WorldView::skill(unsigned slot)
+{
+    if (!session_.inGame || session_.isDead() || session_.portalTransitionActive() || slot >= 4) return;
+    facingSession_ = session_.sessionId;
+    const auto point = selectedPosition();
+    const auto delta = point-session_.movementOrigin();
+    if (!delta.isNull()) targetFacing_ = std::atan2(delta.y(),delta.x());
+    walking_ = false; groundHeld_ = false;
+    session_.skill(slot,selected_,point);
 }
 void WorldView::stopActions()
-{ keys_.clear(); walking_ = false; selected_ = 0; lastMove_ = elapsed_.elapsed(); }
+{ keys_.clear(); walking_ = false; groundHeld_ = false; rotating_ = false; moving_ = false; lastProgress_ = 0; selected_ = 0; lastMove_ = elapsed_.elapsed(); }
 void WorldView::pickup()
 {
     if (!session_.inGame || session_.isDead()) return;
-    uint32_t nearest = 0; qreal distance = 2.5;
+    uint32_t nearest = 0; qreal distance = qreal(ATTACK_RANGE)+1e-6;
     for (const auto& item : session_.items) {
         const auto delta = item.position-session_.local.position;
         const qreal length = std::hypot(delta.x(),delta.y());
@@ -60,22 +90,43 @@ void WorldView::pickup()
 }
 void WorldView::tick()
 {
+    if (facingSession_ != session_.sessionId) {
+        facingSession_ = session_.sessionId;
+        const auto direction = session_.local.direction;
+        facing_ = targetFacing_ = direction == 0 ? -1.5707963267948966 :
+            direction == 1 ? 1.5707963267948966 : direction == 2 ? 3.141592653589793 : 0;
+    }
     const auto now = elapsed_.elapsed(); const qreal seconds = std::clamp(qreal(now-lastMove_)/1000.0,0.0,0.1);
-    if (!session_.inGame || session_.isDead()) { stopActions(); return; }
+    if (!session_.inGame || session_.isDead() || session_.portalTransitionActive()) { stopActions(); return; }
     QPointF movement;
     if (keys_.contains(Qt::Key_W) || keys_.contains(Qt::Key_Up)) movement.ry() -= 1;
     if (keys_.contains(Qt::Key_S) || keys_.contains(Qt::Key_Down)) movement.ry() += 1;
     if (keys_.contains(Qt::Key_A) || keys_.contains(Qt::Key_Left)) movement.rx() -= 1;
     if (keys_.contains(Qt::Key_D) || keys_.contains(Qt::Key_Right)) movement.rx() += 1;
+    const qreal mx = movement.x(),my = movement.y();
+    movement = {mx*std::cos(yaw_)+my*std::sin(yaw_),-mx*std::sin(yaw_)+my*std::cos(yaw_)};
+    if (groundHeld_ && !rotating_) setDestination(world(mousePosition_));
     qreal distance = std::hypot(movement.x(),movement.y());
-    if (distance > 0) walking_ = false;
+    if (distance > 0) { walking_ = false; groundHeld_ = false; }
     else if (walking_) {
         movement = destination_-session_.movementOrigin(); distance = std::hypot(movement.x(),movement.y());
         if (distance < 0.08) { walking_ = false; distance = 0; }
     }
+    if (walking_ && distance > 0) {
+        const auto origin = session_.movementOrigin();
+        if (!lastProgress_ || std::hypot(origin.x()-progressOrigin_.x(),origin.y()-progressOrigin_.y()) > 0.03) {
+            progressOrigin_ = origin; lastProgress_ = now;
+        } else if (now-lastProgress_ > 1200) {
+            walking_ = false; groundHeld_ = false; distance = 0; lastProgress_ = 0;
+        }
+    } else lastProgress_ = 0;
+    moving_ = distance > 0;
+    if (moving_) targetFacing_ = std::atan2(movement.y(),movement.x());
+    const qreal turn = std::remainder(targetFacing_-facing_,2*3.141592653589793);
+    facing_ += std::clamp(turn,-seconds*12,seconds*12);
     if (distance > 0 && now-lastMove_ >= 34) {
         lastMove_ = now;
-        const qreal step = std::min(qreal(PLAYER_MOVE_SPEED)*seconds,distance);
+        const qreal step = std::min(qreal(PLAYER_MOVE_SPEED)*(running_ ? 1.0 : 0.5)*seconds,distance);
         auto position = session_.movementOrigin()+movement*(step/distance);
         position.setX(std::clamp(position.x(),0.5,qreal(session_.mapWidth)-0.5));
         position.setY(std::clamp(position.y(),0.5,qreal(session_.mapHeight)-0.5));
@@ -88,25 +139,42 @@ void WorldView::tick()
 void WorldView::paintEvent(QPaintEvent*)
 {
     QPainter painter(this); painter.setRenderHint(QPainter::Antialiasing);
-    const auto drawFigure = [&](QPointF p,QColor color,bool moving,qreal action,uint32_t id) {
-        const qreal phase = qreal(elapsed_.elapsed())*0.013+qreal(id%23);
+    const auto drawFigure = [&](QPointF p,QColor color,bool moving,qreal action,uint32_t id,qreal facing) {
+        const qreal phase = qreal(elapsed_.elapsed())*(running_ ? 0.016 : 0.009)+qreal(id%23);
         const qreal stride = moving ? std::sin(phase)*6.0 : 0.0;
         const qreal bob = moving ? std::abs(std::cos(phase))*1.7 : std::sin(phase*0.25)*0.6;
         p.ry() -= bob;
         painter.setPen(Qt::NoPen); painter.setBrush(QColor(0,0,0,55)); painter.drawEllipse(p+QPointF(0,13),12,4);
-        painter.setPen(QPen(color,3,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin)); painter.setBrush(QColor("#15292e"));
-        painter.drawEllipse(p+QPointF(0,-16),6,6); painter.drawLine(p+QPointF(0,-9),p+QPointF(0,3));
-        painter.drawLine(p+QPointF(0,3),p+QPointF(-6-stride,14)); painter.drawLine(p+QPointF(0,3),p+QPointF(6+stride,14));
-        painter.drawLine(p+QPointF(0,-6),p+QPointF(-9+stride,-1));
-        const qreal swing = action > 0 ? std::sin(action*3.141592653589793)*17.0 : 0;
-        painter.drawLine(p+QPointF(0,-6),p+QPointF(9-stride+swing,-1-swing));
+        const qreal angle = facing+yaw_;
+        const QPointF forward(std::cos(angle),std::sin(angle)*tilt_);
+        const QPointF side(-std::sin(angle),std::cos(angle)*tilt_);
+        painter.setPen(QPen(color.darker(170),4,Qt::SolidLine,Qt::RoundCap));
+        painter.drawLine(p+side*5+QPointF(0,3),p+side*6+forward*stride+QPointF(0,14));
+        painter.drawLine(p-side*5+QPointF(0,3),p-side*6-forward*stride+QPointF(0,14));
+        // Original armoured silhouette, with an explicit facing visor and blade.
+        painter.setPen(QPen(color.lighter(135),1)); painter.setBrush(color.darker(145));
+        painter.drawPolygon(QPolygonF({p+QPointF(-9,-10),p+QPointF(9,-10),p+QPointF(6,4),p+QPointF(-6,4)}));
+        painter.setBrush(color); painter.drawEllipse(p+QPointF(-9,-10),4,3);
+        painter.drawEllipse(p+QPointF(9,-10),4,3);
+        painter.setBrush(color.darker(120)); painter.drawEllipse(p+QPointF(0,-18),6,7);
+        painter.setPen(QPen(QColor("#f0d89f"),2));
+        painter.drawLine(p+QPointF(0,-18)+forward*3-side*2,p+QPointF(0,-18)+forward*3+side*2);
+        const qreal swing = action > 0 ? std::sin(action*3.141592653589793)*1.8 : 0;
+        const QPointF blade(std::cos(angle-swing),std::sin(angle-swing)*tilt_);
+        const QPointF hand = p+side*9+QPointF(0,-6);
+        painter.setPen(QPen(color,3,Qt::SolidLine,Qt::RoundCap)); painter.drawLine(p+side*5+QPointF(0,-8),hand);
+        painter.setPen(QPen(QColor("#d3e3e9"),3,Qt::SolidLine,Qt::RoundCap)); painter.drawLine(hand,hand+blade*21+QPointF(0,-7));
+        painter.setPen(QPen(QColor("#c9a95f"),2)); painter.drawLine(hand-side*4,hand+side*4);
         if (action > 0) {
             painter.setPen(QPen(QColor(239,209,130,int(220*(1-action))),2));
             painter.drawArc(QRectF(p.x()-25,p.y()-29,50,50),-20*16,int(120*action)*16);
         }
     };
     painter.fillRect(rect(),QColor("#14282b"));
-    const auto top = world({0,0}),bottom = world({qreal(width()),qreal(height())});
+    const auto a = world({0,0}), b = world({qreal(width()),0});
+    const auto c = world({0,qreal(height())}), d = world({qreal(width()),qreal(height())});
+    const QPointF top(std::min({a.x(),b.x(),c.x(),d.x()}),std::min({a.y(),b.y(),c.y(),d.y()}));
+    const QPointF bottom(std::max({a.x(),b.x(),c.x(),d.x()}),std::max({a.y(),b.y(),c.y(),d.y()}));
     const int x0 = std::max(-1,int(std::floor(top.x()))-1),y0 = std::max(-1,int(std::floor(top.y()))-1);
     const int x1 = std::min(int(session_.mapWidth),int(std::ceil(bottom.x()))+1),y1 = std::min(int(session_.mapHeight),int(std::ceil(bottom.y()))+1);
     painter.setPen(Qt::NoPen);
@@ -115,7 +183,9 @@ void WorldView::paintEvent(QPaintEvent*)
         const QRectF rectangle(point,QSizeF(tileSize_+0.5,tileSize_+0.5));
         QColor color = terrain[std::min<size_t>(tile,std::size(terrain)-1)];
         if (tile == uint8_t(TileType::Grass) && (x+y)%2 == 0) color = color.lighter(104);
-        painter.setBrush(color); painter.drawRect(rectangle);
+        painter.setBrush(color);
+        painter.drawPolygon(QPolygonF({point,screen({qreal(x+1),qreal(y)}),
+            screen({qreal(x+1),qreal(y+1)}),screen({qreal(x),qreal(y+1)})}));
         if (tile == uint8_t(TileType::Tree)) {
             painter.setBrush(QColor("#795f43")); painter.drawRoundedRect(QRectF(point.x()+tileSize_*0.44,point.y()+tileSize_*0.52,tileSize_*0.14,tileSize_*0.4),2,2);
             painter.setBrush(QColor("#173d32")); painter.drawEllipse(QRectF(point.x()+tileSize_*0.10,point.y()+tileSize_*0.05,tileSize_*0.82,tileSize_*0.70));
@@ -123,20 +193,32 @@ void WorldView::paintEvent(QPaintEvent*)
             painter.setBrush(QColor("#667572")); painter.drawRoundedRect(rectangle.adjusted(tileSize_*0.2,tileSize_*0.3,-tileSize_*0.1,-tileSize_*0.1),7,7);
         }
     }
+    if (walking_) {
+        const auto marker = screen(destination_);
+        painter.setPen(QPen(QColor("#e5c77a"),2)); painter.setBrush(Qt::NoBrush);
+        painter.drawEllipse(marker,13,7); painter.drawLine(marker+QPointF(-5,0),marker+QPointF(5,0));
+    }
     for (const auto& item : session_.items) {
         const auto p = screen(item.position); painter.setPen(QPen(QColor("#f3d77b"),2)); painter.setBrush(QColor("#b58d39"));
         painter.drawPolygon(QPolygonF({{p.x(),p.y()-7},{p.x()+7,p.y()},{p.x(),p.y()+7},{p.x()-7,p.y()}}));
     }
     for (const auto& monster : session_.monsters) {
-        const auto p = screen(session_.presentedPosition(2,monster.id,monster.position)); if (!rect().adjusted(-60,-60,60,60).contains(p.toPoint())) continue;
+        const auto p = screen(session_.presentedPosition(2,monster.id,monster.position));
+        const qreal bodyPixels = monsterBodyLength(monster.type)*tileSize_,halfBody = bodyPixels/2;
+        if (!QRectF(rect()).adjusted(-halfBody-45,-halfBody-45,halfBody+45,halfBody+45).contains(p)) continue;
         if (monster.id == selected_) {
-            painter.setPen(QPen(QColor("#f5c86c"),2,Qt::DashLine)); painter.setBrush(Qt::NoBrush); painter.drawEllipse(p,21,19);
+            painter.setPen(QPen(QColor("#f5c86c"),2,Qt::DashLine)); painter.setBrush(Qt::NoBrush);
+            painter.drawEllipse(p,bodyPixels*0.3,halfBody);
         }
-        drawFigure(p,monster.type == 0 ? QColor("#88bd82") : QColor("#d59b82"),monster.motionState == 1,0,monster.id);
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(QColor("#172d31")); painter.drawRoundedRect(QRectF(p.x()-21,p.y()-24,42,4),2,2);
-        painter.setBrush(QColor("#e29c82")); painter.drawRoundedRect(QRectF(p.x()-21,p.y()-24,42*std::clamp(qreal(monster.hp)/std::max(1,monster.maxHp),0.0,1.0),4),2,2);
-        painter.setPen(QColor("#ebede2")); painter.drawText(QRectF(p.x()-70,p.y()+15,140,20),Qt::AlignCenter,monsterName(monster.type));
+        // Placeholder figure's nominal full body is 40 px, centred at (0,-4).
+        // Scale from world body data; screen pixels never define attack reach.
+        painter.save(); painter.translate(p); painter.scale(bodyPixels/40,bodyPixels/40);
+        drawFigure(QPointF(0,4),monster.type == 0 ? QColor("#88bd82") : QColor("#d59b82"),monster.motionState == 1,0,monster.id,1.5707963267948966);
+        painter.restore(); painter.setPen(Qt::NoPen);
+        const qreal barWidth = std::clamp(bodyPixels*0.65,qreal(42),qreal(180));
+        painter.setBrush(QColor("#172d31")); painter.drawRoundedRect(QRectF(p.x()-barWidth/2,p.y()-halfBody-6,barWidth,4),2,2);
+        painter.setBrush(QColor("#e29c82")); painter.drawRoundedRect(QRectF(p.x()-barWidth/2,p.y()-halfBody-6,barWidth*std::clamp(qreal(monster.hp)/std::max(1,monster.maxHp),0.0,1.0),4),2,2);
+        painter.setPen(QColor("#ebede2")); painter.drawText(QRectF(p.x()-70,p.y()+halfBody+4,140,20),Qt::AlignCenter,monsterName(monster.type));
     }
     const auto drawPlayer = [&](const Player& player,bool local) {
         const auto p = screen(session_.presentedPosition(1,player.id,player.position)); if (!rect().adjusted(-60,-60,60,60).contains(p.toPoint())) return;
@@ -144,14 +226,83 @@ void WorldView::paintEvent(QPaintEvent*)
         qreal action = 0;
         if (local && session_.actionStartedAt && current+1 >= session_.actionStartedAt && current+1-session_.actionStartedAt < 450)
             action = qreal(current+1-session_.actionStartedAt)/450.0;
-        drawFigure(p,local ? QColor("#86d4e5") : QColor("#bba9d7"),local ? walking_ || !keys_.isEmpty() : player.motionState == 1,action,player.id);
+        drawFigure(p,local ? QColor("#86d4e5") : QColor("#bba9d7"),local ? moving_ : player.motionState == 1,action,player.id,
+            local ? facing_ : (player.direction == 0 ? -1.5707963267948966 : player.direction == 1 ? 1.5707963267948966 : player.direction == 2 ? 3.141592653589793 : 0));
         painter.setPen(local ? QColor("#d2f4fa") : QColor("#e9dff4")); painter.drawText(QRectF(p.x()-90,p.y()-43,180,20),Qt::AlignCenter,player.name);
     };
-    for (const auto& player : session_.players) drawPlayer(player,false);
+    QVector<Player> orderedPlayers;
+    for (const auto& player : session_.players) orderedPlayers.push_back(player);
+    std::sort(orderedPlayers.begin(),orderedPlayers.end(),[&](const Player& a,const Player& b) {
+        return screen(a.position).y() < screen(b.position).y();
+    });
+    for (const auto& player : orderedPlayers) drawPlayer(player,false);
     if (session_.sessionId) drawPlayer(session_.local,true);
+    // Bounded, presentation-only hit labels. Explicit entity kinds keep equal
+    // player/monster numeric IDs distinct; HP changes never create labels.
+    const auto hitNow = session_.now();
+    session_.floatingDamage.Prune(hitNow);
+    if (session_.inGame && !session_.portalTransitionActive()) {
+        painter.save();
+        QFont normalHitFont = painter.font(); normalHitFont.setPixelSize(16); normalHitFont.setBold(false);
+        QFont criticalHitFont = normalHitFont; criticalHitFont.setPixelSize(20); criticalHitFont.setBold(true);
+        for (const auto& hit : session_.floatingDamage.Entries()) {
+            const bool monster = hit.kind == mmo::client::HitTargetKind::Monster;
+            QPointF position(hit.x,hit.y);
+            if (monster) {
+                const auto target = session_.monsters.constFind(hit.id);
+                if (target != session_.monsters.cend())
+                    position = session_.presentedPosition(2,hit.id,target->position);
+                // A killing blow can outlive MonsterDie metadata for its short TTL.
+            } else if (hit.id == session_.sessionId) {
+                position = session_.presentedPosition(1,hit.id,session_.local.position);
+            } else {
+                const auto target = session_.players.constFind(hit.id);
+                if (target == session_.players.cend()) continue;
+                position = session_.presentedPosition(1,hit.id,target->position);
+            }
+            const qreal progress = qreal(hitNow-hit.bornMs)/mmo::client::FloatingDamageQueue::LifetimeMs;
+            const auto anchor = screen(position);
+            const qreal top = anchor.y() - (monster ? hit.bodyLength*tileSize_/2+36 : 16) - hit.lane*22 - progress*30;
+            const QRectF bounds(monster ? anchor.x()-75 : anchor.x()+18+(hit.lane%2)*6,top,150,28);
+            if (!QRectF(rect()).intersects(bounds)) continue;
+            painter.setOpacity(1-progress);
+            painter.setFont(hit.critical ? criticalHitFont : normalHitFont);
+            const auto text = QString::number(hit.damage);
+            const int alignment = (monster ? Qt::AlignHCenter : Qt::AlignLeft) | Qt::AlignVCenter | Qt::TextSingleLine;
+            painter.setPen(QColor(0,0,0,190)); painter.drawText(bounds.translated(1,1),alignment,text);
+            painter.setPen(monster ? QColor("#ef5b61") : QColor("#aab3bc")); painter.drawText(bounds,alignment,text);
+        }
+        painter.restore();
+    }
     painter.setPen(Qt::NoPen); painter.setBrush(QColor(10,24,29,205)); painter.drawRoundedRect(QRectF(14,14,210,50),8,8);
     painter.setPen(QColor("#e9eee8")); painter.drawText(QRect(27,22,185,20),tr("Map %1").arg(session_.mapId));
     painter.setPen(QColor("#9ab4b8")); painter.drawText(QRect(27,42,185,18),tr("%1, %2").arg(session_.local.position.x(),0,'f',1).arg(session_.local.position.y(),0,'f',1));
+    // Only the currently visible scene is shown, never a guessed global roster.
+    const auto panel = nearbyBounds();
+    painter.save(); painter.setPen(QPen(QColor(94,131,139,150),1)); painter.setBrush(QColor(10,24,29,225));
+    painter.drawRoundedRect(panel,9,9); painter.setPen(QColor("#b9d4d4"));
+    painter.drawText(panel.adjusted(10,5,-10,-118),Qt::AlignCenter,tr("NEARBY"));
+    const QPointF center(panel.center().x(),panel.top()+79); const qreal radius = 44;
+    painter.setBrush(QColor("#18393b")); painter.setPen(QPen(QColor("#3b6567"),1)); painter.drawEllipse(center,radius,radius);
+    painter.drawLine(center+QPointF(-radius,0),center+QPointF(radius,0));
+    painter.drawLine(center+QPointF(0,-radius),center+QPointF(0,radius));
+    painter.setPen(QColor("#aac9c8")); painter.drawText(QRectF(center.x()-8,center.y()-radius-13,16,12),Qt::AlignCenter,QStringLiteral("N"));
+    QPainterPath clip; clip.addEllipse(center,radius-2,radius-2); painter.save(); painter.setClipPath(clip);
+    const auto dot = [&](QPointF position,QColor color,qreal size) {
+        const auto offset = (position-session_.local.position)*((radius-5)/WorldViewRules::kMinimapRadiusTiles);
+        if (std::hypot(position.x()-session_.local.position.x(),position.y()-session_.local.position.y()) > WorldViewRules::kMinimapRadiusTiles) return;
+        painter.setPen(Qt::NoPen); painter.setBrush(color); painter.drawEllipse(center+offset,size,size);
+    };
+    for (const auto& item : session_.items) dot(item.position,QColor("#e2c37c"),2);
+    for (const auto& monster : session_.monsters) dot(monster.position,monster.id == selected_ ? QColor("#ffe1a1") : QColor("#dc9986"),3);
+    for (const auto& player : session_.players) dot(player.position,QColor("#b9afd7"),3);
+    dot(session_.local.position,QColor("#8dd9dd"),4); painter.restore();
+    painter.setPen(QColor("#9ebbbf")); painter.drawText(panel.adjusted(7,123,-7,-5),Qt::AlignCenter,tr("%1-tile radius").arg(WorldViewRules::kMinimapRadiusTiles,0,'g',4));
+    painter.restore();
+    painter.setPen(QColor("#cbd9d8"));
+    painter.drawText(QRect(16,height()-29,width()-32,23),Qt::AlignLeft|Qt::AlignVCenter,
+        running_ ? tr("RUN  |  R: Walk  |  Right drag: Rotate  |  Double-click / Space: Attack")
+                 : tr("WALK  |  R: Run  |  Right drag: Rotate  |  Double-click / Space: Attack"));
     if (session_.isDead()) {
         painter.fillRect(rect(),QColor(12,15,23,155));
         painter.setPen(QColor("#f4d9d2"));
@@ -168,33 +319,81 @@ void WorldView::keyPressEvent(QKeyEvent* event)
         session_.stopFollowing(); break;
     default: break;
     }
+    if (event->key() == Qt::Key_R && !event->isAutoRepeat()) running_ = !running_;
+    if (event->key() == Qt::Key_Escape) { stopActions(); event->accept(); return; }
     keys_.insert(event->key());
     if (!event->isAutoRepeat()) {
         if (event->key() == Qt::Key_Space) attack();
         else if (event->key() == Qt::Key_E) pickup();
         else if (event->key() >= Qt::Key_1 && event->key() <= Qt::Key_4)
-            session_.skill(unsigned(event->key()-Qt::Key_1),selected_,selectedPosition());
+            skill(unsigned(event->key()-Qt::Key_1));
     }
     event->accept();
 }
 void WorldView::keyReleaseEvent(QKeyEvent* event) { if (!event->isAutoRepeat()) keys_.remove(event->key()); event->accept(); }
-void WorldView::focusOutEvent(QFocusEvent* event) { keys_.clear(); walking_ = false; QWidget::focusOutEvent(event); }
+void WorldView::focusOutEvent(QFocusEvent* event)
+{
+    // Moving focus to a HUD action must retain its selected combat target.
+    keys_.clear(); walking_ = false; groundHeld_ = false;
+    rotating_ = false; moving_ = false; lastProgress_ = 0;
+    lastMove_ = elapsed_.elapsed();
+    QWidget::focusOutEvent(event);
+}
+void WorldView::setDestination(QPointF point)
+{
+    destination_ = {std::clamp(point.x(),0.5,std::max(0.5,qreal(session_.mapWidth)-0.5)),
+                    std::clamp(point.y(),0.5,std::max(0.5,qreal(session_.mapHeight)-0.5))};
+    walking_ = true;
+}
+void WorldView::mouseMoveEvent(QMouseEvent* event)
+{
+    if (rotating_) {
+        yaw_ = std::remainder(yaw_+(event->position().x()-mousePosition_.x())*0.008,2*3.141592653589793);
+        tilt_ = std::clamp(tilt_+(event->position().y()-mousePosition_.y())*0.003,0.45,0.85);
+    }
+    mousePosition_ = event->position();
+    if (groundHeld_ && !rotating_) setDestination(world(mousePosition_));
+    update(); event->accept();
+}
+void WorldView::mouseReleaseEvent(QMouseEvent* event)
+{
+    if (event->button() == Qt::RightButton) rotating_ = false;
+    if (event->button() == Qt::LeftButton) groundHeld_ = false;
+    event->accept();
+}
 void WorldView::mousePressEvent(QMouseEvent* event)
 {
+    if (nearbyBounds().contains(event->position())) { event->accept(); return; }
     if (!session_.inGame || session_.isDead()) { stopActions(); return; }
-    setFocus(Qt::MouseFocusReason); const auto point = world(event->position()); selected_ = 0;
-    for (const auto& monster : session_.monsters)
-        if (std::hypot(monster.position.x()-point.x(),monster.position.y()-point.y()) < 0.85) { selected_ = monster.id; break; }
-    if (selected_) walking_ = false;
+    setFocus(Qt::MouseFocusReason); mousePosition_ = event->position();
+    if (event->button() == Qt::RightButton) { rotating_ = true; event->accept(); return; }
+    if (event->button() != Qt::LeftButton) { event->accept(); return; }
+    const auto point = world(event->position()); selected_ = 0;
+    qreal bestHit = 1.0;
+    for (const auto& monster : session_.monsters) {
+        const qreal length = monsterBodyLength(monster.type);
+        const auto presented = session_.presentedPosition(2,monster.id,monster.position);
+        const qreal dx = (presented.x()-point.x())/(length*0.3);
+        const qreal dy = (presented.y()-point.y())/(length*0.5);
+        const qreal hit = dx*dx+dy*dy;
+        if (hit <= bestHit && (!selected_ || hit < bestHit || monster.id < selected_)) {
+            selected_ = monster.id; bestHit = hit;
+        }
+    }
+    if (selected_) { walking_ = false; groundHeld_ = false; }
     else {
         session_.stopFollowing();
-        destination_ = {std::clamp(point.x(),0.5,qreal(session_.mapWidth)-0.5),std::clamp(point.y(),0.5,qreal(session_.mapHeight)-0.5)};
-        walking_ = true;
+        setDestination(point); groundHeld_ = true;
     }
-    if (event->button() == Qt::RightButton && selected_) attack();
+
     update();
 }
-void WorldView::mouseDoubleClickEvent(QMouseEvent* event) { mousePressEvent(event); if (selected_) attack(); }
+void WorldView::mouseDoubleClickEvent(QMouseEvent* event)
+{
+    if (nearbyBounds().contains(event->position())) { event->accept(); return; }
+    if (event->button() != Qt::LeftButton) { event->accept(); return; }
+    mousePressEvent(event); if (selected_) attack();
+}
 void WorldView::wheelEvent(QWheelEvent* event)
 { tileSize_ = std::clamp(tileSize_+(event->angleDelta().y() > 0 ? 2 : -2),20.0,48.0); update(); event->accept(); }
 } // namespace mmo::qtclient

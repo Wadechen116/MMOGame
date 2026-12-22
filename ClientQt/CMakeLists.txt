@@ -4,13 +4,14 @@ project(MMOGameQtClient VERSION 0.1 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
 find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Network)
 include(CTest)
 if(NOT TARGET mmo_client_core)
     add_subdirectory(../ClientCore ${CMAKE_CURRENT_BINARY_DIR}/ClientCore)
 endif()
 
-add_library(mmo_qt_client STATIC WireClient.cpp GameSession.cpp GameWindow.cpp WorldView.cpp)
+add_library(mmo_qt_client STATIC WireClient.cpp GameSession.cpp GameWindow.cpp WorldView.cpp UiLocalization.cpp UiLocalization.qrc)
 target_include_directories(mmo_qt_client PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../Shared)
 target_link_libraries(mmo_qt_client PUBLIC Qt6::Widgets Qt6::Network mmo_client_core)
 if(MSVC)
@@ -41,7 +42,7 @@ if(BUILD_TESTING)
     add_test(NAME qt_client_tls_profiles COMMAND qt_tls_tests
         -o "${CMAKE_CURRENT_BINARY_DIR}/qt-tls-results.xml,junitxml" -o "-,txt")
     set_tests_properties(qt_client_tls_profiles PROPERTIES TIMEOUT 45)
-    foreach(suite IN ITEMS release_hello portal portal_ui party party_loot party_process follow follow_process)
+    foreach(suite IN ITEMS release_hello portal portal_ui party party_loot party_process follow follow_process gm_process hit_event exp64 world_controls)
         add_executable(qt_${suite}_tests tests/qt_${suite}_tests.cpp)
         target_link_libraries(qt_${suite}_tests PRIVATE mmo_qt_client Qt6::Test)
         if(MSVC)
@@ -50,10 +51,19 @@ if(BUILD_TESTING)
             target_compile_options(qt_${suite}_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
         endif()
     endforeach()
+    add_test(NAME qt_client_world_controls COMMAND qt_world_controls_tests -platform offscreen
+        -o "${CMAKE_CURRENT_BINARY_DIR}/qt-world-controls-results.xml,junitxml" -o "-,txt")
+    set_tests_properties(qt_client_world_controls PROPERTIES TIMEOUT 30)
+    add_test(NAME qt_client_hit_events COMMAND qt_hit_event_tests -platform offscreen
+        -o "${CMAKE_CURRENT_BINARY_DIR}/qt-hit-event-results.xml,junitxml" -o "-,txt")
+    set_tests_properties(qt_client_hit_events PROPERTIES TIMEOUT 30)
+    add_test(NAME qt_client_exp64 COMMAND qt_exp64_tests -platform offscreen
+        -o "${CMAKE_CURRENT_BINARY_DIR}/qt-exp64-results.xml,junitxml" -o "-,txt")
+    set_tests_properties(qt_client_exp64 PROPERTIES TIMEOUT 60)
     add_test(NAME qt_client_release_hello COMMAND qt_release_hello_tests
         -o "${CMAKE_CURRENT_BINARY_DIR}/qt-release-hello-results.xml,junitxml" -o "-,txt")
     set_tests_properties(qt_client_release_hello PROPERTIES TIMEOUT 30)
-    add_test(NAME qt_client_portal_transfer COMMAND qt_portal_tests
+    add_test(NAME qt_client_portal_transfer COMMAND qt_portal_tests -platform offscreen
         -o "${CMAKE_CURRENT_BINARY_DIR}/qt-portal-results.xml,junitxml" -o "-,txt")
     add_test(NAME qt_client_portal_ui COMMAND qt_portal_ui_tests -platform offscreen
         -o "${CMAKE_CURRENT_BINARY_DIR}/qt-portal-ui-results.xml,junitxml" -o "-,txt")
@@ -87,13 +97,37 @@ if(BUILD_TESTING)
                 --junit "${CMAKE_CURRENT_BINARY_DIR}/qt-follow-process-results.xml" ${_party_server_argument})
         set_tests_properties(qt_client_follow_process PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     endif()
+    option(MMO_ENABLE_QT_GM_PROCESS_TESTS "Run the owned Qt GUI GM process test" OFF)
+    set(MMO_QT_GM_SERVER_EXE "" CACHE FILEPATH "Immutable GM server for the optional Qt GM test")
+    set(MMO_QT_GMCTL_EXE "" CACHE FILEPATH "Matching immutable gmctl for the optional Qt GM test")
+    if(MMO_ENABLE_QT_GM_PROCESS_TESTS OR MMO_QT_GM_SERVER_EXE OR MMO_QT_GMCTL_EXE)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        set(_gm_server_arguments)
+        if(MMO_QT_GM_SERVER_EXE)
+            list(APPEND _gm_server_arguments --spawn "${MMO_QT_GM_SERVER_EXE}")
+        endif()
+        if(MMO_QT_GMCTL_EXE)
+            list(APPEND _gm_server_arguments --gmctl "${MMO_QT_GMCTL_EXE}")
+        endif()
+        add_test(NAME qt_client_gm_process
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tests/qt_gm_process_smoke.py
+                --client $<TARGET_FILE:qt_gm_process_tests>
+                --junit "${CMAKE_CURRENT_BINARY_DIR}/qt-gm-process-results.xml"
+                --render "${CMAKE_CURRENT_BINARY_DIR}/qt-gm-process-preview.png" ${_gm_server_arguments})
+        set_tests_properties(qt_client_gm_process PROPERTIES TIMEOUT 150 SKIP_RETURN_CODE 77
+            LABELS "gameplay;process;sqlite;gm;qt")
+    endif()
     if(WIN32)
         get_target_property(_qt_core_dll Qt6::Core IMPORTED_LOCATION_RELEASE)
         get_filename_component(_qt_bin "${_qt_core_dll}" DIRECTORY)
         set_tests_properties(qt_client_network_and_state PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin}")
         set_tests_properties(qt_client_tls_profiles PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin}")
-        set_tests_properties(qt_client_release_hello qt_client_portal_transfer qt_client_portal_ui qt_client_party qt_client_party_loot qt_client_follow PROPERTIES
+        set_tests_properties(qt_client_release_hello qt_client_portal_transfer qt_client_portal_ui qt_client_party qt_client_party_loot qt_client_follow qt_client_hit_events qt_client_exp64 qt_client_world_controls PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin}")
+        if(TEST qt_client_gm_process)
+            set_tests_properties(qt_client_gm_process PROPERTIES
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin}")
+        endif()
         if(TEST qt_client_party_process)
             set_tests_properties(qt_client_party_process qt_client_follow_process PROPERTIES
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin}")
@@ -102,3 +136,13 @@ if(BUILD_TESTING)
 endif()
 
 install(TARGETS MMOGameQtClient BUNDLE DESTINATION . RUNTIME DESTINATION bin)
+
+if(BUILD_TESTING)
+    add_executable(qt_party_reward_feedback_tests tests/qt_party_reward_feedback_tests.cpp)
+    target_link_libraries(qt_party_reward_feedback_tests PRIVATE mmo_qt_client Qt6::Test)
+    if(MINGW)
+        target_compile_options(qt_party_reward_feedback_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME qt_party_reward_feedback COMMAND qt_party_reward_feedback_tests -platform offscreen -o "${CMAKE_CURRENT_BINARY_DIR}/party-feedback-results.xml,junitxml" -o "-,txt")
+    set_tests_properties(qt_party_reward_feedback PROPERTIES TIMEOUT 45)
+endif()

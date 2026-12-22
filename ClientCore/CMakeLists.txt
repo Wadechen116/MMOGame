@@ -3,6 +3,20 @@ target_include_directories(mmo_client_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}
 target_compile_features(mmo_client_core INTERFACE cxx_std_17)
 
 if(BUILD_TESTING)
+    foreach(suite IN ITEMS client_floating_damage client_hit_event monster_attack_rules
+                           skill_attack_rules monster_aggro_rules party_experience_rules experience_progression_rules
+                           level_difference_exp_rules unsigned_ratio_rules area_shape_rules monster_catalog_rules gameplay_v2_wire
+                           exp16_wire_dispatch exp16_wire_stream)
+        add_executable(${suite}_tests ../tests/${suite}_tests.cpp)
+        set_target_properties(${suite}_tests PROPERTIES AUTOMOC OFF)
+        target_link_libraries(${suite}_tests PRIVATE mmo_client_core)
+        if(MSVC)
+            target_compile_options(${suite}_tests PRIVATE /W4 /WX /utf-8)
+        else()
+            target_compile_options(${suite}_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        endif()
+        add_test(NAME ${suite}_integrity COMMAND ${suite}_tests)
+    endforeach()
     add_executable(party_view_wire_tests ../tests/party_view_wire_tests.cpp)
     set_target_properties(party_view_wire_tests PROPERTIES AUTOMOC OFF)
     target_link_libraries(party_view_wire_tests PRIVATE mmo_client_core)

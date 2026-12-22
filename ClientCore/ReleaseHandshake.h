@@ -12,7 +12,7 @@ public:
     enum class Reply { Accepted, UpdateRequired, Malformed, Invalid, TimedOut };
     static constexpr uint64_t TimeoutMs = 5000;
 
-    void Reset() { state_=State::Idle; started_=deadline_=0; }
+    void Reset() { state_=State::Idle; started_=deadline_=0; acceptedBuild_=0; }
     bool Begin(uint64_t now,ClientReleaseRules::HelloBytes& bytes)
     {
         bytes={};
@@ -40,12 +40,14 @@ public:
             result.requiredClientBuild!=ClientReleaseRules::kClientBuildId) {
             state_=State::Failed; return Reply::Invalid;
         }
-        state_=State::Accepted; return Reply::Accepted;
+        acceptedBuild_=result.requiredClientBuild; state_=State::Accepted; return Reply::Accepted;
     }
     bool CanAuthenticate() const { return state_==State::Accepted; }
+    uint32_t AcceptedBuild() const { return CanAuthenticate() ? acceptedBuild_ : 0; }
     State Current() const { return state_; }
 private:
     State state_=State::Idle;
     uint64_t started_=0,deadline_=0;
+    uint32_t acceptedBuild_=0;
 };
 } // namespace mmo::client

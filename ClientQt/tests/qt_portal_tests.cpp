@@ -1,5 +1,8 @@
 #include "ReleaseHelloFixture.h"
-#include "GameSession.h"
+#include "GameWindow.h"
+#include "AppFonts.h"
+#include <QApplication>
+#include <QPushButton>
 #include "RoutePrefaceCodec.h"
 #include <PortalRules.h>
 #include <QCoreApplication>
@@ -194,6 +197,7 @@ class PortalTests : public QObject {
     Q_OBJECT
 private slots:
     void initTestCase() {
+        configureOffscreenFonts();
         const auto directory=qEnvironmentVariable("MMO_QT_TLS_FIXTURE_DIR");
         if(directory.isEmpty()) QSKIP("MMO_QT_TLS_FIXTURE_DIR is required for real TLS portal tests.");
         QVERIFY(QSslSocket::supportsSsl());
@@ -217,6 +221,35 @@ private slots:
         chain.append(authorities);
         configuration_=QSslConfiguration::defaultConfiguration(); configuration_.setProtocol(QSsl::TlsV1_2OrLater);
         configuration_.setPeerVerifyMode(QSslSocket::VerifyNone); configuration_.setLocalCertificateChain(chain); configuration_.setPrivateKey(key);
+    }
+    void combatHudDisabledDuringTlsHandoff() {
+        Gateway server(configuration_,Gateway::RetryFinalize);
+        QVERIFY(server.listen(QHostAddress::LocalHost,0));
+        GameWindow window; window.show();
+        auto& session=window.session();
+        auto* skill=window.findChild<QPushButton*>(QStringLiteral("skillButton1"));
+        auto* attack=window.findChild<QPushButton*>(QStringLiteral("attackButton"));
+        auto* pickup=window.findChild<QPushButton*>(QStringLiteral("pickupButton"));
+        auto* world=window.findChild<QWidget*>(QStringLiteral("worldView"));
+        QVERIFY(skill&&attack&&pickup&&world);
+        QVERIFY(session.login(Request(server.serverPort())));
+        QTRY_VERIFY_WITH_TIMEOUT(session.inGame&&session.local.hp>0,WaitMs);
+        QVERIFY(skill->isEnabled()); QVERIFY(world->isEnabled());
+        QVERIFY(session.floatingDamage.Add(mmo::client::HitTargetKind::Player,session.sessionId,3,false,
+                                          session.local.position.x(),session.local.position.y(),session.now()));
+        QCOMPARE(session.floatingDamage.Entries().size(),size_t(1));
+        QVERIFY(session.usePortal(7));
+        QTRY_VERIFY_WITH_TIMEOUT(session.portalTransitionActive(),WaitMs);
+        QVERIFY(!skill->isEnabled()&&!attack->isEnabled()&&!pickup->isEnabled());
+        QVERIFY(!world->isEnabled());
+        QVERIFY(session.floatingDamage.Entries().empty());
+        QTest::qWait(100);
+        QVERIFY(session.portalTransitionActive()); QVERIFY(!skill->isEnabled());
+        QTRY_VERIFY_WITH_TIMEOUT(session.portalTransfers==1&&session.mapId==2&&session.local.hp>0,WaitMs+2000);
+        QVERIFY(!session.portalTransitionActive()); QVERIFY(skill->isEnabled()&&world->isEnabled());
+        QVERIFY(!attack->isEnabled()&&!pickup->isEnabled()); // No target or item in this fixture.
+        QVERIFY(!server.invalid&&!server.setupError&&!server.targetPasswordSeen);
+        session.logout();
     }
     void success_data() {
         QTest::addColumn<int>("mode"); QTest::newRow("complete_first_different_session")<<int(Gateway::Success);
@@ -314,7 +347,7 @@ private:
     QString ca_; QSslConfiguration configuration_;
 };
 int main(int argc,char** argv) {
-    QCoreApplication app(argc,argv); WireClient backendSelection; PortalTests tests;
+    QApplication app(argc,argv); WireClient backendSelection; PortalTests tests;
     QTEST_SET_MAIN_SOURCE_PATH
     return QTest::qExec(&tests,argc,argv);
 }

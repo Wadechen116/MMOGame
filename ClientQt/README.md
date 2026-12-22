@@ -1,8 +1,24 @@
-# Native Qt client
+# Qt 遊戲用戶端
+
+介面預設為繁體中文（zh-TW），使用 `--language en` 可切換英文。翻譯字庫隨程式內嵌，Windows 優先使用系統的微軟正黑體，不需安裝字型。玩家名稱、聊天內容、物品名稱與自訂 GM 公告保留原文；已知伺服器錯誤訊息以完整字串比對翻譯，未知訊息保留原文。
+
+執行封裝資料夾的 `啟動遊戲.cmd`，輸入伺服器位址、連接埠、帳號、密碼與角色名稱後登入；新帳號先按「建立帳號」。整個資料夾須一起保留。英文介面可使用 `Start-English.cmd`。
+
+WASD／方向鍵依鏡頭方向移動，左鍵點擊地面或按住持續前進；R 切換行走／跑步，右鍵拖曳調整鏡頭角度，滾輪縮放；選取怪物後按空白鍵或雙擊怪物攻擊；E 拾取附近物品，1–4 施放技能。B／I 開背包，P 開隊伍，G 開公會，Enter 輸入聊天，Esc 回到地圖。打字或編輯欄位時不會觸發遊戲快捷鍵。雷達顯示已接收的附近實體，點擊雷達不會移動或攻擊。死亡及轉圖期間停用戰鬥操作。
+
+這是開發測試用戶端；GM 測試伺服器、帳號及連接埠依後端交付說明設定。
+
+## Technical reference
 
 `MMOGameQtClient` uses C++17, Qt 6 Widgets and Qt Network. It builds separately from the server and needs neither MFC nor PostgreSQL libraries. `Client/` remains the legacy regression client.
 
-The client includes account registration/sign-in, saved character selection, a map view, movement, attacks and four class skills, inventory/equipment, guild administration, rankings and chat. WASD/arrows move, click ground to walk, right-click a monster or press Space to attack, E picks up the nearest item, and 1–4 use skills. Select a monster before attacking. Server-side features that are still incomplete, including terrain collision and dungeons, remain incomplete here.
+The client includes account registration/sign-in, saved character selection, a map view, movement, attacks and four class skills, inventory/equipment, guild administration, rankings and chat. WASD/arrows move relative to the camera; click/hold the ground to move. R toggles walk/run, right-drag rotates the camera, and the wheel zooms. Double-click a monster or press Space to attack, E picks up the nearest item, and 1–4 use skills. Select a monster before attacking. Server-side features that are still incomplete, including terrain collision and dungeons, remain incomplete here.
+
+## Gameplay controls
+
+The main HUD shows character HP/MP/EXP and the selected monster's name, level, HP and distance. The combat dock labels the four skills for the current class. Attack is available for a live selected target; pickup is available when an item is within reach. The dock is disabled during death and map handoff. Costs and cooldown decisions remain with the server.
+
+Use **B** or **I** for the bag, **P** for the party, **G** for the guild, **Enter** to focus chat, and **Escape** to return focus to the world. Letter and number shortcuts do not interrupt text entry. The nearby radar shows currently received entities within 18 tiles, centered on the local character. Clicking or double-clicking it does not move or attack.
 
 Death shows an overlay and stops movement and combat input; chat and logout remain available. The **Respawn** button becomes available after a three-second local cooldown and sends an empty `C2S_Respawn` request. It remains disabled while a reply is pending. After five seconds without a reply, the UI permits a manual retry; it does not retry automatically. The server remains authoritative for respawn eligibility and position. An accepted respawn clears stale prediction while preserving the connection's monotonically increasing movement sequence.
 
@@ -193,3 +209,29 @@ The root server build can optionally add the client with `-DMMO_BUILD_QT_CLIENT=
 The root build can opt into the real PostgreSQL/Qt process test without linking Qt into the server. Enable `MMO_ENABLE_SOCIAL_PROCESS_TESTS=ON`, set `MMO_QT_CLIENT_TEST_EXE` to the packaged executable, and configure the existing private PostgreSQL test environment. `pg_social_qt_process` owns Registry, Social and two Map children on dynamic local ports and an isolated schema. It tests whisper/reconnect/guild delivery, then starts QtCourier on the second map and sends UTF-8 chat from the first. The test only creates the smoke release file after PostgreSQL proves the Qt UI receipt was committed. No test-side Ack substitutes for the Qt receipt. The PNG is saved as `qt-social-cross-map.png` in the root build directory.
 
 The `--require-social` and `--smoke-release-file` command-line options are test controls and do not affect the normal GUI login flow.
+
+## GM 介面流程測試（選用）
+
+`qt_client_gm_process` 使用獨立 SQLite 資料、動態本機連接埠與兩個真正的 Qt 視窗，從聊天欄輸入 GM 指令並檢查系統回覆、一般帳號拒絕與不廣播。金錢未包含在現行用戶端封包中，因此金錢結果由測試自己的資料庫在登出／重新登入後檢查，不能當作畫面金錢數字驗證。
+
+提供同一固定版本的 GM 伺服器與 gmctl，再重新 configure Qt build：
+
+```powershell
+cmake -S ClientQt -B build-qt-client-mingw `
+  -DMMO_QT_GM_SERVER_EXE=C:/path/to/MMOGameServer.exe `
+  -DMMO_QT_GMCTL_EXE=C:/path/to/gmctl.exe
+cmake --build build-qt-client-mingw --target qt_gm_process_tests
+ctest --test-dir build-qt-client-mingw -R '^qt_client_gm_process$' --output-on-failure
+```
+
+沿用原 Qt build 的 compiler、generator 與 Python 設定；執行環境須能找到伺服器所需的 DLL。伺服器必須支援 `--gm-commands`、`--bind 127.0.0.1` 與對應 GM 擴充。未配置執行檔時不註冊此選用測試；明確啟用但缺設定時回報 skip，已提供的執行檔或流程出錯時測試失敗。測試會停止自有子程序，成功後清除自有暫存資料，失敗時保留證據於 build-reports。
+
+## 傷害數字（Build 2 開發版）
+
+新的 `S2C_HitEvent` 明確區分玩家與怪物：怪物傷害顯示紅字於頭上，玩家傷害顯示灰字於身旁，涵蓋自己與可見的其他玩家。暴擊較大且加粗，文字在 900ms 內上浮淡出；零傷害不顯示。最多同時保留 128 個標籤、每個目標 4 個，以不同高度疊放。這些效果只呈現伺服器提供的事件，不從 HP 差值猜測傷害，也不修改 HP。
+
+Build 1 的 framing 不接受新 opcode，故須搭配精確 Hello Build 2 與已實作事件發送的伺服器。已交付的 r2／Build 1 包保持不變；Build 2 目前是獨立開發／fixture 驗證範圍，實際伺服器事件發送與容量驗證另行記錄。換圖、斷線及玩家離開視野會清除相關標籤，怪物擊殺標籤可保留到短 TTL 結束。
+
+怪物身長使用共用的地圖格數設定：史萊姆 2、哥布林 3、骷髏 3、獸人 4、惡魔 5、巨龍 8、首領 10。Build 2 的暫用怪物圖形、選取範圍、生命條與傷害文字位置會按此尺寸縮放；伺服器的攻擊射程仍由權威資料計算，前端尺寸不會授予命中。怪物攻擊規則為中心前方 120 度且距離不超過半個身長，須等伺服器完成整合才能宣稱實際多人命中流程已驗收。
+
+The angled QPainter scene is a 2.5D presentation with original figures, not a full 3D model/animation engine. Running uses the existing server speed ceiling; walking is slower. Camera controls never send movement by themselves.

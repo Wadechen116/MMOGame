@@ -40,7 +40,8 @@ void GoldenAndFraming()
         CHECK(PacketValidation::InspectClientPacket(reinterpret_cast<const char*>(&bad),sizeof bad,header)==PacketValidation::FrameStatus::Invalid);
     }
     const std::array<uint8_t,9> resultGolden{1,1,0,0,0,1,0,0,0}; ClientReleaseRules::ResultBytes result{};
-    CHECK(ClientReleaseRules::EncodeResult(ClientReleaseRules::ResultFor(decoded),result)); CHECK(result==resultGolden);
+    CHECK(ClientReleaseRules::EncodeResult(ClientReleaseRules::ResultFor(decoded,1),result)); CHECK(result==resultGolden); // Build1 golden, explicit
+    CHECK(ClientReleaseRules::kClientBuildId==2 && ClientReleaseRules::ResultFor(decoded).requiredClientBuild==2); // release default: Build2
     S2C_HelloResult out{}; CHECK(ClientReleaseRules::DecodeResult(result.data(),result.size(),out));
     CHECK(out.result==1 && out.serverReleaseProtocolVersion==1 && out.requiredClientBuild==1);
     auto malformed=hello; malformed[0]=0;
@@ -75,7 +76,9 @@ void DecisionAndProfile()
 }
 void CredentialGateAndDeadline()
 {
-    const ClientReleaseRules::ResultBytes ok{0,1,0,0,0,1,0,0,0};
+    // The handshake accepts only an Ok requiring this client's own release build (now Build2).
+    const ClientReleaseRules::ResultBytes ok{0,1,0,0,0,uint8_t(ClientReleaseRules::kClientBuildId),0,0,0};
+    static_assert(ClientReleaseRules::kClientBuildId==2,"release client is Build2");
     Handshake h; ClientReleaseRules::HelloBytes hello{}; CHECK(!h.CanAuthenticate());
     CHECK(h.Receive(ok.data(),ok.size(),0)==Reply::Invalid); CHECK(!h.CanAuthenticate());
     h.Reset(); CHECK(h.Begin(100,hello)); CHECK(!h.CanAuthenticate()); CHECK(!h.Begin(101,hello));
@@ -86,7 +89,7 @@ void CredentialGateAndDeadline()
     h.Reset(); CHECK(!h.Begin((std::numeric_limits<uint64_t>::max)(),hello)); CHECK(!h.CanAuthenticate());
     for (const auto& bytes: {ClientReleaseRules::ResultBytes{1,2,0,0,0,2,0,0,0},ClientReleaseRules::ResultBytes{2,1,0,0,0,1,0,0,0},
                             ClientReleaseRules::ResultBytes{0,2,0,0,0,1,0,0,0},ClientReleaseRules::ResultBytes{3,1,0,0,0,1,0,0,0},
-                            ClientReleaseRules::ResultBytes{0,0,0,0,0,1,0,0,0},ClientReleaseRules::ResultBytes{0,1,0,0,0,2,0,0,0},
+                            ClientReleaseRules::ResultBytes{0,0,0,0,0,1,0,0,0},ClientReleaseRules::ResultBytes{0,1,0,0,0,3,0,0,0},ClientReleaseRules::ResultBytes{0,1,0,0,0,1,0,0,0} /* Build1 server */,
                             ClientReleaseRules::ResultBytes{0,1,0,0,0,0,0,0,0}}) {
         h.Reset(); CHECK(h.Begin(0,hello)); CHECK(h.Receive(bytes.data(),bytes.size(),1)!=Reply::Accepted); CHECK(!h.CanAuthenticate());
     }
