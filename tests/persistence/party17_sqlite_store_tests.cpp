@@ -324,6 +324,100 @@ static void TestMigration()
     }
 }
 
+// ---------------- quiescence gate (Codex party-live-readiness Medium) ----------------
+// Same semantics as MigrateV15ToV16: an active lease or a ticket in flight (claimed; issued and unexpired) refuses
+// and the DB file stays byte-identical; an expired lease / an expired issued ticket is allowed.
+static std::string FileBytes(const std::string& p)
+{
+    std::FILE* f = std::fopen(p.c_str(), "rb");
+    if (!f) return "<missing>";
+    std::string out;
+    char buf[65536];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+    std::fclose(f);
+    return out;
+}
+static bool RawExec(const std::string& p, const std::string& sql)
+{
+    sqlite3* raw = nullptr;
+    bool ok = sqlite3_open_v2(p.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK && Exec(raw, "PRAGMA foreign_keys = ON") &&
+              Exec(raw, sql) && Exec(raw, "PRAGMA wal_checkpoint(TRUNCATE)");
+    sqlite3_close_v2(raw);
+    return ok;
+}
+static const char* kTicketCols =
+    "INSERT INTO transfer_tickets(transfer_id, character_id, account_id, op_id, fingerprint, source_node, source_boot, source_epoch,"
+    " dest_world, dest_map, dest_region, result_data_version, ticket_hash, issued_db_ms, expires_db_ms, state, claim_attempt,"
+    " finalize_by_db_ms) VALUES ";
+static void TestQuiescence()
+{
+    const std::string nowMs = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
+    auto fixture = [&](const std::string& tag, int64_t& ch) {
+        const std::string p = MakeFresh(tag, 16);
+        sqlite3* raw = nullptr;
+        sqlite3_open_v2(p.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr);
+        ch = NewChar(raw, "q_" + tag, 5);
+        Exec(raw, "PRAGMA wal_checkpoint(TRUNCATE)");
+        sqlite3_close_v2(raw);
+        return p;
+    };
+    // Direct API (MigrateV16ToV17): refusal status + byte-identical main file, no -wal content left behind.
+    auto direct = [&](const std::string& p, OfflineStatus& st) {
+        const std::string before = FileBytes(p);
+        auto x = Lock(p, deploy::LockMode::Exclusive);
+        std::unique_ptr<Database> db;
+        st = OfflineStatus::Io;
+        if (x && offline::OpenOffline(p, *x, db) == OfflineStatus::Ok) st = offline::MigrateV16ToV17(*db, p, *x, "q", std::string(64, 'a'));
+        db.reset();
+        x.reset();
+        std::error_code ec;
+        const auto walBytes = fs::exists(fs::u8path(p + "-wal")) ? fs::file_size(fs::u8path(p + "-wal"), ec) : 0;
+        return FileBytes(p) == before && walBytes == 0;
+    };
+    {
+        int64_t ch = 0;
+        const std::string p = fixture("q_lease", ch);
+        Check(ch > 0 && RawExec(p, "INSERT INTO character_leases(character_id, owner_node, owner_boot, epoch, expires_db_ms) VALUES (" + S(ch) +
+                                       ", 100, 1, 1, " + nowMs + " + 600000)"), "q/fixture-active-lease");
+        OfflineStatus st;
+        const bool same = direct(p, st);
+        Check(st == OfflineStatus::ActiveLeases && same, "q/direct-active-lease-refused-byte-identical", offline::ToString(st));
+        const auto r = U17::RunSqliteParty17Upgrade(p, p + ".bak", "party17_tests");
+        auto c = OpenMode(p, DbMode::V16);
+        Check(r.code == U17::kNotChanged && r.detail.find("ActiveLeases") != std::string::npos && c.db && c.db->SchemaVersion() == 16,
+              "q/upgrade-active-lease-refused-still-v16", r.detail);
+        c = Capped{};
+        // Expired lease (DB clock): allowed, exactly like 15 -> 16.
+        Check(RawExec(p, "UPDATE character_leases SET expires_db_ms = " + nowMs + " - 1000"), "q/fixture-lease-expired");
+        const auto r2 = U17::RunSqliteParty17Upgrade(p, p + ".bak2", "party17_tests");
+        Check(r2.code == U17::kOk, "q/expired-lease-allowed-control", r2.detail);
+    }
+    {
+        int64_t ch = 0;
+        const std::string p = fixture("q_tk", ch);
+        // Issued (state 0) and unexpired.
+        Check(RawExec(p, std::string(kTicketCols) + "(randomblob(16), " + S(ch) + ", 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, randomblob(32), 1, " +
+                             nowMs + " + 600000, 0, NULL, 0)"), "q/fixture-issued-unexpired-ticket");
+        OfflineStatus st;
+        bool same = direct(p, st);
+        Check(st == OfflineStatus::TransfersInFlight && same, "q/direct-issued-unexpired-ticket-refused-byte-identical", offline::ToString(st));
+        // Claimed (state 1), issue clock long expired: still in flight.
+        Check(RawExec(p, "DELETE FROM transfer_tickets; " + std::string(kTicketCols) + "(randomblob(16), " + S(ch) +
+                             ", 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, randomblob(32), 1, 2, 1, randomblob(16), " + nowMs + " + 30000)"),
+              "q/fixture-claimed-ticket");
+        same = direct(p, st);
+        Check(st == OfflineStatus::TransfersInFlight && same, "q/direct-claimed-ticket-refused-byte-identical", offline::ToString(st));
+        const auto r = U17::RunSqliteParty17Upgrade(p, p + ".bak", "party17_tests");
+        Check(r.code == U17::kNotChanged && r.detail.find("TransfersInFlight") != std::string::npos, "q/upgrade-claimed-ticket-refused", r.detail);
+        // Expired issued ticket: allowed.
+        Check(RawExec(p, "DELETE FROM transfer_tickets; " + std::string(kTicketCols) + "(randomblob(16), " + S(ch) +
+                             ", 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, randomblob(32), 1, 2, 0, NULL, 0)"), "q/fixture-expired-issued-ticket");
+        const auto r2 = U17::RunSqliteParty17Upgrade(p, p + ".bak2", "party17_tests");
+        Check(r2.code == U17::kOk, "q/expired-issued-ticket-allowed-control", r2.detail);
+    }
+}
+
 // ---------------- CHECK constraints / immutability ----------------
 static void TestChecks(Fx& x)
 {
@@ -585,6 +679,7 @@ int main(int argc, char** argv)
         }
     }
     TestMigration();
+    TestQuiescence();
     TestCommitN();
     TestStale();
     TestMisc();

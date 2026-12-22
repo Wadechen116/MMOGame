@@ -845,6 +845,34 @@ OfflineStatus ReadState(Database& db, const std::string& path, const deploy::Fil
 }
 
 namespace {
+// Quiescence gate shared by the offline upgrades (15 -> 16 and 16 -> 17). Read-only; the caller owns the IMMEDIATE
+// transaction and calls this before any write. No outstanding authority may exist: an active character lease (DB-clock
+// expiry still in the future, same clock expression as SqliteGameStore kDbNowSql) or a transfer ticket in flight
+// (claimed and unfinalized, or issued and not yet expired). An expired lease / expired issued ticket is allowed. An
+// exclusive deploy lock alone does NOT prove this: a lease written before the lock was taken is still authority.
+// Returns Ok, Io, ActiveLeases or TransfersInFlight (detail set on a refusal).
+OfflineStatus QuiescentInTx(sqlite3* h, std::string& detail)
+{
+    {
+        Stmt ls(h, "SELECT count(*) FROM character_leases WHERE expires_db_ms > CAST(unixepoch('subsec') * 1000 AS INTEGER)");
+        if (ls.Step() != SQLITE_ROW) return OfflineStatus::Io;
+        if (ls.Int(0) != 0) {
+            detail = std::to_string(ls.Int(0)) + " active character lease(s) (DB clock); release them or wait for expiry";
+            return OfflineStatus::ActiveLeases;
+        }
+    }
+    {
+        Stmt tk(h, "SELECT count(*) FROM transfer_tickets WHERE state = 1"
+                   " OR (state = 0 AND expires_db_ms > CAST(unixepoch('subsec') * 1000 AS INTEGER))");
+        if (tk.Step() != SQLITE_ROW) return OfflineStatus::Io;
+        if (tk.Int(0) != 0) {
+            detail = std::to_string(tk.Int(0)) + " transfer ticket(s) in flight (issued and unexpired, or claimed)";
+            return OfflineStatus::TransfersInFlight;
+        }
+    }
+    return OfflineStatus::Ok;
+}
+
 // Only SELECT/PRAGMA reads; the caller owns the transaction and the maintenance lock/handle checks.
 OfflineStatus VerifyExp16InTx(sqlite3* h)
 {
@@ -1226,21 +1254,9 @@ OfflineStatus MigrateV15ToV16(Database& db, const std::string& path, const deplo
         //     future (same clock expression as SqliteGameStore kDbNowSql). A valid lease is never modified here; the
         //     operator releases it or waits for it to expire.
         {
-            Stmt ls(h, "SELECT count(*) FROM character_leases WHERE expires_db_ms > CAST(unixepoch('subsec') * 1000 AS INTEGER)");
-            if (ls.Step() != SQLITE_ROW) return OfflineStatus::Io;
-            if (ls.Int(0) != 0) {
-                rep.detail = std::to_string(ls.Int(0)) + " active character lease(s) (DB clock); release them or wait for expiry";
-                return OfflineStatus::Exp16Refused;
-            }
-        }
-        {
-            Stmt tk(h, "SELECT count(*) FROM transfer_tickets WHERE state = 1"
-                       " OR (state = 0 AND expires_db_ms > CAST(unixepoch('subsec') * 1000 AS INTEGER))");
-            if (tk.Step() != SQLITE_ROW) return OfflineStatus::Io;
-            if (tk.Int(0) != 0) {
-                rep.detail = std::to_string(tk.Int(0)) + " transfer ticket(s) in flight (issued and unexpired, or claimed)";
-                return OfflineStatus::Exp16Refused;
-            }
+            const OfflineStatus q = QuiescentInTx(h, rep.detail);
+            if (q == OfflineStatus::ActiveLeases || q == OfflineStatus::TransfersInFlight) return OfflineStatus::Exp16Refused;
+            if (q != OfflineStatus::Ok) return q;
         }
 
         // (1) DDL.
@@ -1403,6 +1419,14 @@ OfflineStatus MigrateV16ToV17(Database& db, const std::string& path, const deplo
         if (g.rows != 1 || !g.rowValid || !ValidDbInstanceId(g.id)) return OfflineStatus::IdentityMismatch;
         const OfflineStatus v16 = VerifyExp16InTx(h);  // genuine v16 only (profile, contract, curve-16 domain)
         if (v16 != OfflineStatus::Ok) { why = "not a genuine v16 database"; return v16; }
+        // Quiescence (Codex party-live-readiness Medium): same gate as 15 -> 16, same transaction, before any write.
+        // Refused ActiveLeases / TransfersInFlight; the IMMEDIATE transaction rolls back, nothing was written.
+#if MMO_PARTY17_MUTANT != 1  // mutant 1: the 16 -> 17 quiescence gate removed
+        {
+            const OfflineStatus q = QuiescentInTx(h, why);
+            if (q != OfflineStatus::Ok) return q;
+        }
+#endif
         if (!Exec(h, detail::Party17Ddl())) { why = std::string("v17 DDL failed: ") + sqlite3_errmsg(h); return OfflineStatus::Io; }
         {
             Stmt ins(h, "INSERT INTO mmo_party17(k, schema_version, backup_sha256, migrated_by, migrated_db_ms)"

@@ -111,6 +111,30 @@ std::string Arr(const std::vector<int64_t>& v, std::size_t from, std::size_t to)
 }
 }  // namespace
 
+namespace {
+// Quiescence gate shared by the explicit PG upgrades (15 -> 16 and 16 -> 17). Read-only, inside the caller's
+// SERIALIZABLE transaction AFTER character_leases and transfer_tickets are ACCESS EXCLUSIVE locked, before any write.
+// Refuses an active character lease (DB-clock expiry in the future) and a transfer ticket in flight (claimed, state 1,
+// not finalized; or issued, state 0, not yet expired by the DB clock). Expired leases / expired issued tickets pass.
+// The exclusive deployment lock alone does not prove "no authority outstanding". msg: refusal text, or the Io step.
+enum class PgQuiet { Ok, Io, ActiveLeases, TransfersInFlight };
+PgQuiet PgQuiescentInTx(pg::Conn& c, const std::string& S, std::string& msg)
+{
+    auto ls = c.Exec("SELECT count(*) FROM " + S + ".character_leases WHERE expires_db_ms > " + kNow16);
+    if (!ls.Ok() || ls.Rows() != 1) { msg = "lease query"; return PgQuiet::Io; }
+    if (ls.I(0, 0) != 0) { msg = std::to_string(ls.I(0, 0)) + " active character lease(s)"; return PgQuiet::ActiveLeases; }
+    auto tk = c.Exec("SELECT count(*) FROM " + S + ".transfer_tickets WHERE state = 1 OR (state = 0 AND expires_db_ms > " +
+                     std::string(kNow16) + ")");
+    if (!tk.Ok() || tk.Rows() != 1) { msg = "transfer ticket query"; return PgQuiet::Io; }
+    if (tk.I(0, 0) != 0) {
+        msg = std::to_string(tk.I(0, 0)) + " transfer ticket(s) in flight (claimed, or issued and unexpired)";
+        return PgQuiet::TransfersInFlight;
+    }
+    return PgQuiet::Ok;
+}
+}  // namespace
+
+
 const char* ToString(PgExp16Refusal r)
 {
     switch (r) {
@@ -315,18 +339,16 @@ bool UpgradePgSchemaExplicitOnConn(pg::Conn& c, persist::DeploymentSession& sess
     if (rep.fromVersion != kPgProductionSchemaVersion)
         return refuse(PgExp16Refusal::WrongVersion, "schema version is " + std::to_string(rep.fromVersion) + ", exactly 15 is required");
 
-    // No active character lease.
-    auto ls = c.Exec("SELECT count(*) FROM " + S + ".character_leases WHERE expires_db_ms > " + kNow16);
-    if (!ls.Ok() || ls.Rows() != 1) return io("lease query");
-    if (ls.I(0, 0) != 0) return refuse(PgExp16Refusal::ActiveLeases, std::to_string(ls.I(0, 0)) + " active character lease(s)");
-
-    // No map transfer in flight (same rule as SQLite v16): a claimed ticket (state 1, not finalized), or an issued
-    // one (state 0) not yet expired by the DB clock. Checked inside the transaction, before any DDL.
-    auto tk = c.Exec("SELECT count(*) FROM " + S + ".transfer_tickets WHERE state = 1 OR (state = 0 AND expires_db_ms > " +
-                     std::string(kNow16) + ")");
-    if (!tk.Ok() || tk.Rows() != 1) return io("transfer ticket query");
-    if (tk.I(0, 0) != 0)
-        return refuse(PgExp16Refusal::TransfersInFlight, std::to_string(tk.I(0, 0)) + " transfer ticket(s) in flight (claimed, or issued and unexpired)");
+    // No active character lease, no map transfer in flight (shared gate, also used by 16 -> 17).
+    {
+        std::string msg;
+        switch (PgQuiescentInTx(c, S, msg)) {
+        case PgQuiet::Ok: break;
+        case PgQuiet::Io: return io(msg);
+        case PgQuiet::ActiveLeases: return refuse(PgExp16Refusal::ActiveLeases, msg);
+        case PgQuiet::TransfersInFlight: return refuse(PgExp16Refusal::TransfersInFlight, msg);
+        }
+    }
 
     // Approved curves (validated independently of the planner).
     EPR::Curve oldCurve = Exp16Migration::BuildOldCurve();
@@ -536,10 +558,13 @@ bool UpgradePgParty17Explicit(persist::DeploymentSession& session, bool operator
     }
     SerTx tx(c);
     if (!tx.begun()) return io("BEGIN");
-    if (!c.Run("LOCK TABLE " + S + ".mmo_schema_version, " + S + ".world_kills, " + S + ".characters IN ACCESS EXCLUSIVE MODE"))
+    // Same table set and order as the 15 -> 16 upgrade: character_leases and transfer_tickets are locked too, so the
+    // quiescence gate below reads a frozen authority state.
+    if (!c.Run("LOCK TABLE " + S + ".mmo_schema_version, " + S + ".characters, " + S + ".character_leases, " + S +
+               ".world_kills, " + S + ".transfer_tickets IN ACCESS EXCLUSIVE MODE"))
         return io("table locks");
     if (!SchemaBoundInTx(c, S)) return refuse("schema binding changed (search_path / current_schemas)");
-    for (const char* rel : {"mmo_schema_version", "characters", "world_kills"}) {
+    for (const char* rel : {"mmo_schema_version", "characters", "character_leases", "world_kills", "transfer_tickets"}) {
         auto r = c.Exec("SELECT n.nspname FROM pg_class k JOIN pg_namespace n ON n.oid = k.relnamespace WHERE k.oid = to_regclass($1)",
                         {Param::T(S + "." + rel)});
         if (!r.Ok()) return io("relation probe");
@@ -576,6 +601,14 @@ bool UpgradePgParty17Explicit(persist::DeploymentSession& session, bool operator
         std::string why;
         if (!ValidatePgExp16SchemaInTx(c, why)) return c.Healthy() ? refuse("not a genuine v16: " + why) : io("v16 contract check");
     }
+#if MMO_PARTY17_MUTANT != 2  // mutant 2: the PG 16 -> 17 quiescence gate removed
+    {
+        std::string msg;
+        const PgQuiet q = PgQuiescentInTx(c, S, msg);
+        if (q == PgQuiet::Io) return io(msg);
+        if (q != PgQuiet::Ok) return refuse(msg);
+    }
+#endif
     if (!detail17::RunPgParty17DdlInTx(c, S, e)) return io("v17 DDL: " + e);
     auto mk = c.Exec("INSERT INTO " + S + ".mmo_party17(k, schema_version, backup_evidence, migrated_by, migrated_db_ms)"
                      " VALUES (1, 17, 'pg-operator-confirmed', 'party17-upgrade', " + std::string(kNow16) + ")");

@@ -256,6 +256,77 @@ static void TestMigration()
           "pg/v15-refused-unchanged", e);
 }
 
+// ---------------- quiescence gate (Codex party-live-readiness Medium) ----------------
+// Same semantics as the 15 -> 16 upgrade: an active lease or a ticket in flight (claimed; issued and unexpired)
+// refuses with the schema completely unchanged; an expired lease and an expired issued ticket are allowed.
+static void TestQuiescence()
+{
+    std::string e;
+    const std::string now = "(extract(epoch from clock_timestamp()) * 1000)::bigint";
+    auto snap = [&](const Schema& f) {
+        const std::string q = f.schema + ".";
+        return Q1(*g_admin, "SELECT version FROM " + q + "mmo_schema_version") + "#" +
+               Q1(*g_admin, "SELECT (to_regclass('" + q + "mmo_party17') IS NULL)::text || (to_regclass('" + q +
+                                "world_kill_awards') IS NULL)::text || (to_regclass('" + q + "world_kill_party') IS NULL)::text") + "#" +
+               Q1(*g_admin, "SELECT coalesce(md5(string_agg(t::text, ';' ORDER BY t::text)), '-') FROM " + q + "characters t") + "#" +
+               Q1(*g_admin, "SELECT coalesce(md5(string_agg(t::text, ';' ORDER BY t::text)), '-') FROM " + q + "character_leases t") + "#" +
+               Q1(*g_admin, "SELECT coalesce(md5(string_agg(t::text, ';' ORDER BY t::text)), '-') FROM " + q + "transfer_tickets t") + "#" +
+               Q1(*g_admin, "SELECT md5(string_agg(c.relname || ':' || c.relkind, ';' ORDER BY c.relname)) FROM pg_class c JOIN pg_namespace n"
+                            " ON n.oid = c.relnamespace WHERE n.nspname = '" + f.schema + "'");
+    };
+    auto fixture = [&](const std::string& tag, int64_t& ch) {
+        Schema f = NewSchema(tag);
+        UpgradeTo16(f);
+        auto c = pg::Conn::Open(f.info, e);
+        ch = c ? NewChar(*c, f.id + "_q", 5) : 0;
+        return f;
+    };
+    auto ticket = [&](const Schema& f, int64_t ch, int n, int state, const std::string& expires, const std::string& extra) {
+        auto c = pg::Conn::Open(f.info, e);
+        return c && c->Run("INSERT INTO transfer_tickets(transfer_id, character_id, account_id, op_id, fingerprint, source_node,"
+                           " source_boot, source_epoch, dest_world, dest_map, dest_region, result_data_version, ticket_hash,"
+                           " issued_db_ms, expires_db_ms, state, claimed_db_ms, finalize_by_db_ms) VALUES (decode(lpad('" +
+                           std::to_string(n) + "', 32, '0'), 'hex'), " + std::to_string(ch) + ", 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,"
+                           " decode(lpad('" + std::to_string(n) + "', 64, '0'), 'hex'), 1, " + expires + ", " + std::to_string(state) +
+                           extra + ")");
+    };
+    {
+        int64_t ch = 0;
+        Schema f = fixture("q_lease", ch);
+        { auto c = pg::Conn::Open(f.info, e); Check(c && ch > 0 && GiveLease(*c, ch), "pg/q-fixture-active-lease"); }
+        const std::string before = snap(f);
+        PgParty17Report rep;
+        const bool ok = UpgradeTo17(f, rep, e);
+        Check(!ok && rep.outcome == PgExp16Outcome::NotCommitted && e.find("active character lease") != std::string::npos &&
+                  snap(f) == before && before.rfind("16#truetruetrue#", 0) == 0,
+              "pg/q-active-lease-refused-unchanged", e);
+        g_admin->Run("UPDATE " + f.schema + ".character_leases SET expires_db_ms = " + now + " - 1000");
+        PgParty17Report rep2;
+        Check(UpgradeTo17(f, rep2, e) && rep2.outcome == PgExp16Outcome::Committed &&
+                  Q1(*g_admin, "SELECT version FROM " + f.schema + ".mmo_schema_version") == "17",
+              "pg/q-expired-lease-allowed-control", e);
+    }
+    {
+        int64_t ch = 0;
+        Schema f = fixture("q_tk_issued", ch);
+        Check(ticket(f, ch, 1, 0, now + " + 600000", ", 0, 0"), "pg/q-fixture-issued-unexpired-ticket");
+        const std::string before = snap(f);
+        PgParty17Report rep;
+        Check(!UpgradeTo17(f, rep, e) && e.find("transfer ticket") != std::string::npos && snap(f) == before,
+              "pg/q-issued-unexpired-ticket-refused-unchanged", e);
+        g_admin->Run("DELETE FROM " + f.schema + ".transfer_tickets");
+        Check(ticket(f, ch, 2, 1, "1", ", 5, " + now + " + 30000"), "pg/q-fixture-claimed-ticket");
+        const std::string before2 = snap(f);
+        PgParty17Report rep2;
+        Check(!UpgradeTo17(f, rep2, e) && e.find("transfer ticket") != std::string::npos && snap(f) == before2,
+              "pg/q-claimed-ticket-refused-unchanged", e);
+        g_admin->Run("DELETE FROM " + f.schema + ".transfer_tickets");
+        ticket(f, ch, 3, 0, "1", ", 0, 0");
+        PgParty17Report rep3;
+        Check(UpgradeTo17(f, rep3, e) && rep3.outcome == PgExp16Outcome::Committed, "pg/q-expired-issued-ticket-allowed-control", e);
+    }
+}
+
 // ---------------- n = 1..7 ----------------
 static void TestCommitN()
 {
@@ -404,7 +475,7 @@ static void TestRefusals()
     Check(capOk, "pg/caps-gold-u32-exp-int64-recorded");
 }
 
-static const char* const kPgCases[] = {"pg/migration+gating", "pg/n1..7 commit/replay/lock-order/CHECKs",
+static const char* const kPgCases[] = {"pg/migration+gating", "pg/quiescence-gate", "pg/n1..7 commit/replay/lock-order/CHECKs",
                                        "pg/stale-member-rollback x4 modes x7 members", "pg/precommit-fresh-clock",
                                        "pg/conflict", "pg/durable-Unsupported", "pg/empty-eligible", "pg/caps"};
 
@@ -433,6 +504,7 @@ int main()
     g_admin = pg::Conn::Open(g_base, e);
     if (!g_admin) { std::printf("FAIL: cannot connect\n"); return 1; }
     TestMigration();
+    TestQuiescence();
     TestCommitN();
     TestRefusals();
     int dropped = 0;
