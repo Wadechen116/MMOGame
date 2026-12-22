@@ -30,11 +30,27 @@
 // flushes the file and its parent directory, then hashes it back THROUGH THE HELD HANDLE. Before the restore
 // verification, before mutation and before COMMIT the session re-checks: flush, same volume serial + file index,
 // one link, same length, same SHA-256, and that the path still resolves to the same file. POSIX fails closed (Io).
-// The caller streams the dump bytes via Append() (e.g. pg_dump --snapshot=<token>.Snapshot() stdout) and restores the
-// sealed file (readers allowed) into a private database named "mmo_identity_restore_*" on the same cluster.
-// VerifyBackup compares that restored schema with the reference catalog and with the per-table row digests and
-// sequence states captured inside the exported snapshot. Evidence objects can only be minted by the session; each
-// carries the session's random 128-bit tag and is accepted once, by that session only.
+// The caller streams a CUSTOM-format dump (pg_dump -Fc --snapshot=<token>.Snapshot() stdout) via Append() and Seals.
+//
+// H1 (artifact-to-restore provenance, 2026-12-23): the ONLY evidence-minting path is RestoreAndVerify. The session
+// itself creates a fresh private scratch database (random session-derived mmo_identity_restore_* name, TEMPLATE
+// template0, CONNECT revoked from PUBLIC, verified empty, OID recorded), launches the caller-named installed
+// pg_restore.exe (absolute path, no shell, scrubbed PG* environment, inherited handles restricted to its stdio pipes)
+// and feeds it the artifact bytes READ THROUGH THE HELD CUSTODY HANDLE over stdin while hashing them; the streamed
+// SHA-256/length must equal the sealed values. Only after pg_restore exits 0, the scratch OID is unchanged, no other
+// backend is connected to it, the restored catalog equals the source canonical shape and the per-table row digests /
+// sequence states equal the exported snapshot does it mint VerifiedBackup. The scratch database is then dropped.
+// The old caller-restore comparison is DiagnoseCallerRestore: diagnostic only, it never mints evidence and never
+// changes the session state.
+//
+// Parent-directory custody (Windows): CreateArtifact applies a trusted-directory policy to the artifact's parent:
+// drive-absolute path on a fixed local volume, no '..', no reparse point (junction / symlink / mount point) in ANY
+// component, the normalized final path of the opened parent equals the requested parent, the parent's owner is the
+// current user, BUILTIN\Administrators or SYSTEM and its DACL grants no write/add/delete right to a broad principal
+// (Everyone, Authenticated Users, Users, Interactive, Anonymous, Guests). The parent handle is opened WITHOUT
+// FILE_SHARE_DELETE (the directory cannot be renamed or removed) and RETAINED until the session is destroyed (also
+// after Seal). The file's final path must equal parent-final-path + name at creation and at every Recheck, and the
+// parent's final path must be unchanged (detects an ancestor rename).
 #include "PgCappedOpen.h"
 
 #include <cstdint>
@@ -72,6 +88,7 @@ private:
     std::string snapshot_;
 };
 
+// Minted ONLY by RestoreAndVerify (the session's own restore from the held artifact).
 class VerifiedBackup {
 public:
     const std::string& Sha256Hex() const { return sha_; }
@@ -106,10 +123,14 @@ private:
     friend class OfflineCanonical15IdentitySession;
     BackupArtifact() = default;
     static std::unique_ptr<BackupArtifact> CreateNew(const std::string& absPath, std::string& error);
-    bool Hash(std::string& hex, uint64_t& len, std::string& error);
-    void* h_ = nullptr;  // HANDLE
+    // Read the whole file through the held handle, hash it, and (if sink != nullptr) write every byte to sink.
+    bool Hash(std::string& hex, uint64_t& len, std::string& error, void* sink = nullptr);
+    void* h_ = nullptr;    // HANDLE of the artifact (no write/delete sharing)
+    void* dir_ = nullptr;  // HANDLE of the parent directory (no delete sharing), retained for the session lifetime
     std::wstring path_;
     std::wstring parent_;
+    std::wstring finalParent_;  // normalized final path of the parent at creation
+    std::wstring finalPath_;    // normalized final path of the file at creation
     unsigned long volume_ = 0;
     uint64_t index_ = 0;
     bool sealed_ = false;
@@ -137,10 +158,17 @@ public:
     Outcome ProbeAndExport(std::unique_ptr<ExportToken>& token, std::string& detail);
     // Create-new custody artifact (absolute path; must not exist). nullptr on failure. One per session.
     BackupArtifact* CreateArtifact(const ExportToken& token, const std::string& absPath, std::string& detail);
-    // Proceed -> `out` set. Refused when the restore / custody / evidence does not match.
-    Outcome VerifyBackup(const ExportToken& token, const std::string& restoreSpec, std::unique_ptr<VerifiedBackup>& out,
-                         std::string& detail);
-    // Accepts only evidence minted by this session, once. 0 / 50 / 51 / 52.
+    // THE evidence path. pgRestoreExe: absolute path of the installed pg_restore.exe. The session restores the sealed
+    // artifact (bytes read through the held handle, fed on stdin) into a fresh session-created scratch database and
+    // compares it with the exported snapshot. Proceed -> `out` set. Refused: the artifact does not restore to exactly
+    // the source (bad bytes, pg_restore failure, catalog/data mismatch, custody change). Io: infrastructure failure.
+    Outcome RestoreAndVerify(const ExportToken& token, const std::string& pgRestoreExe, std::unique_ptr<VerifiedBackup>& out,
+                             std::string& detail, unsigned long timeoutMs = 30u * 60u * 1000u);
+    // DIAGNOSTIC ONLY (was VerifyBackup): compares a caller-restored mmo_identity_restore_* database with the snapshot.
+    // Proceed means "matches". It never mints evidence and never changes the session state; it is NOT write
+    // authorization.
+    Outcome DiagnoseCallerRestore(const ExportToken& token, const std::string& restoreSpec, std::string& detail);
+    // Accepts only evidence minted by RestoreAndVerify of this session, once. 0 / 50 / 51 / 52.
     Outcome CommitIdentity(const VerifiedBackup& evidence, std::string& detail);
 
     int BackendPid() const { return pid_; }
@@ -154,6 +182,8 @@ private:
     void Lose();                             // close the backend (releases every lock), poison
     bool Owns(const std::string& tag, uint64_t gen, const void* owner) const;
     bool Fingerprint(pg::Conn& c, std::vector<std::string>& rows, std::string& why);
+    // Restored database `rc` (idle) vs source shape + exported fingerprint. Proceed / Refused / Io.
+    Outcome CompareRestored(pg::Conn& rc, std::string& detail);
 
     std::unique_ptr<pg::Conn> c_;
     PgTarget target_;
@@ -176,6 +206,17 @@ private:
 namespace testing {
 // TEST SEAM: the sorted catalog inventory of `schema` inside the caller's transaction.
 bool ReadCatalogInTx(pg::Conn& c, const std::string& schema, std::vector<std::string>& rows, std::string& error);
+#ifdef MMO_PGID_TEST_HOOKS
+// TEST-ONLY (compiled only into mmo_pg_offline_identity_testhooks): make the next CommitIdentity lose the COMMIT
+// acknowledgement. AfterCommit: COMMIT is sent and executed by the server, the reply is discarded and the backend is
+// dropped. BeforeCommit: the backend is dropped instead of sending COMMIT (the request is lost in transit). Both are
+// one-shot and classify as Unknown(51).
+enum class AckLoss { None, AfterCommit, BeforeCommit };
+void SetCommitAckLoss(AckLoss mode);
+// TEST-ONLY: the next RestoreAndVerify feeds pg_restore the bytes of `path` instead of the held artifact (models an
+// implementation that restores "by path" after a swap). Empty = off. One-shot.
+void SetRestoreStreamSubstitute(const std::string& path);
+#endif
 }  // namespace testing
 
 }  // namespace mmo::persist::offline_identity

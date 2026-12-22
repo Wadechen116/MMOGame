@@ -10,14 +10,19 @@
 #include <algorithm>
 #include <cstring>
 #include <regex>
+#include <thread>
+#include <cwchar>
+#include <cwctype>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <aclapi.h>
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "advapi32.lib")
 #endif
 
 namespace mmo::persist::offline_identity {
@@ -184,11 +189,120 @@ bool FileId(HANDLE h, unsigned long& vol, uint64_t& idx, unsigned long& links)
     links = fi.nNumberOfLinks;
     return true;
 }
+bool SameText(const std::wstring& a, const std::wstring& b)
+{
+    return a.size() == b.size() &&
+           CompareStringOrdinal(a.data(), int(a.size()), b.data(), int(b.size()), TRUE) == CSTR_EQUAL;
+}
+// Normalized DOS final path of an open handle ("C:\..."); false for UNC / unexpected forms.
+bool FinalPath(HANDLE h, std::wstring& out)
+{
+    std::vector<wchar_t> buf(32768);
+    const DWORD n = GetFinalPathNameByHandleW(h, buf.data(), DWORD(buf.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (n == 0 || n >= buf.size()) return false;
+    out.assign(buf.data(), n);
+    if (out.rfind(L"\\\\?\\UNC\\", 0) == 0) return false;
+    if (out.rfind(L"\\\\?\\", 0) == 0) out.erase(0, 4);
+    return out.size() >= 3 && out[1] == L':' && out[2] == L'\\';
+}
+bool IsPlainDir(HANDLE h)
+{
+    FILE_ATTRIBUTE_TAG_INFO t{};
+    return GetFileInformationByHandleEx(h, FileAttributeTagInfo, &t, sizeof t) && (t.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+           !(t.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+struct Sid {
+    unsigned char b[SECURITY_MAX_SID_SIZE]{};
+    bool Make(WELL_KNOWN_SID_TYPE t)
+    {
+        DWORD n = sizeof b;
+        return CreateWellKnownSid(t, nullptr, b, &n) != 0;
+    }
+    PSID p() { return b; }
+};
+// Trusted-directory policy on the held parent handle: owner and DACL.
+bool TrustedDirectory(HANDLE dir, std::string& why)
+{
+    PSID owner = nullptr;
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetSecurityInfo(dir, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &dacl,
+                        nullptr, &sd) != ERROR_SUCCESS) {
+        why = "artifact parent security descriptor unreadable";
+        return false;
+    }
+    struct Free { PSECURITY_DESCRIPTOR p; ~Free() { if (p) LocalFree(p); } } freeSd{sd};
+    // Current user SID.
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) { why = "process token"; return false; }
+    std::vector<unsigned char> tu(512);
+    DWORD need = 0;
+    const BOOL got = GetTokenInformation(tok, TokenUser, tu.data(), DWORD(tu.size()), &need);
+    CloseHandle(tok);
+    if (!got) { why = "process token user"; return false; }
+    const PSID me = reinterpret_cast<TOKEN_USER*>(tu.data())->User.Sid;
+    Sid admins, system;
+    if (!admins.Make(WinBuiltinAdministratorsSid) || !system.Make(WinLocalSystemSid)) { why = "well-known sid"; return false; }
+    if (!owner || !(EqualSid(owner, me) || EqualSid(owner, admins.p()) || EqualSid(owner, system.p()))) {
+        why = "artifact parent directory owner is not the current user, Administrators or SYSTEM";
+        return false;
+    }
+    if (!dacl) { why = "artifact parent directory has a NULL DACL (everyone full access)"; return false; }
+    const WELL_KNOWN_SID_TYPE broadTypes[] = {WinWorldSid, WinAuthenticatedUserSid, WinBuiltinUsersSid,
+                                              WinInteractiveSid, WinAnonymousSid, WinBuiltinGuestsSid};
+    std::vector<Sid> broad(sizeof broadTypes / sizeof *broadTypes);
+    for (std::size_t i = 0; i < broad.size(); ++i)
+        if (!broad[i].Make(broadTypes[i])) { why = "well-known sid"; return false; }
+    const ACCESS_MASK writeBits = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_DELETE_CHILD | FILE_WRITE_EA |
+                                  FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+    for (DWORD i = 0; i < dacl->AceCount; ++i) {
+        void* ace = nullptr;
+        if (!GetAce(dacl, i, &ace)) { why = "artifact parent ACE unreadable"; return false; }
+        const auto* hd = static_cast<ACE_HEADER*>(ace);
+        if (hd->AceType == ACCESS_DENIED_ACE_TYPE || hd->AceType == SYSTEM_AUDIT_ACE_TYPE) continue;
+        if (hd->AceType != ACCESS_ALLOWED_ACE_TYPE) { why = "artifact parent DACL has an unsupported allow ACE type"; return false; }
+        const auto* a = static_cast<ACCESS_ALLOWED_ACE*>(ace);
+        const PSID sid = const_cast<DWORD*>(&a->SidStart);
+        if (!(a->Mask & writeBits)) continue;
+        for (auto& b : broad)
+            if (EqualSid(sid, b.p())) { why = "artifact parent directory grants write/delete to a broad principal"; return false; }
+    }
+    return true;
+}
+// Open the parent under the trusted-directory policy and RETAIN it (no FILE_SHARE_DELETE).
+HANDLE OpenTrustedParent(const std::wstring& parent, std::wstring& finalParent, std::string& why)
+{
+    const std::wstring root = parent.substr(0, 3);
+    if (GetDriveTypeW(root.c_str()) != DRIVE_FIXED) { why = "artifact parent must be on a fixed local volume"; return INVALID_HANDLE_VALUE; }
+    // Every component (root excluded) must be a plain directory, not a reparse point.
+    for (std::size_t pos = 3; pos <= parent.size(); ++pos) {
+        if (pos != parent.size() && parent[pos] != L'\\') continue;
+        const std::wstring comp = parent.substr(0, pos);
+        HANDLE c = CreateFileW(comp.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (c == INVALID_HANDLE_VALUE) { why = "artifact parent component cannot be opened"; return INVALID_HANDLE_VALUE; }
+        const bool plain = IsPlainDir(c);
+        CloseHandle(c);
+        if (!plain) { why = "artifact parent component is not a plain directory (reparse point / junction / link)"; return INVALID_HANDLE_VALUE; }
+    }
+    HANDLE d = CreateFileW(parent.c_str(), GENERIC_READ | GENERIC_WRITE | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (d == INVALID_HANDLE_VALUE) { why = "artifact parent directory open (no delete sharing) failed"; return INVALID_HANDLE_VALUE; }
+    if (!IsPlainDir(d)) { CloseHandle(d); why = "artifact parent is not a plain directory"; return INVALID_HANDLE_VALUE; }
+    if (!FinalPath(d, finalParent) || !SameText(finalParent, parent)) {
+        CloseHandle(d);
+        why = "artifact parent final path differs from the requested path (alias / junction / short name)";
+        return INVALID_HANDLE_VALUE;
+    }
+    if (!TrustedDirectory(d, why)) { CloseHandle(d); return INVALID_HANDLE_VALUE; }
+    return d;
+}
 }  // namespace
 
 BackupArtifact::~BackupArtifact()
 {
     if (h_) CloseHandle(static_cast<HANDLE>(h_));
+    if (dir_) CloseHandle(static_cast<HANDLE>(dir_));
 }
 
 std::unique_ptr<BackupArtifact> BackupArtifact::CreateNew(const std::string& absPath, std::string& error)
@@ -197,17 +311,32 @@ std::unique_ptr<BackupArtifact> BackupArtifact::CreateNew(const std::string& abs
     const bool absolute = w.size() > 3 && ((w[1] == L':' && (w[2] == L'\\' || w[2] == L'/')));
     if (!absolute || w.find(L"..") != std::wstring::npos) { error = "artifact path must be an absolute drive path without '..'"; return nullptr; }
     std::replace(w.begin(), w.end(), L'/', L'\\');
+    if (w.find(L"\\\\") != std::wstring::npos || w.find(L'~') != std::wstring::npos || w.find(L':', 2) != std::wstring::npos) {
+        error = "artifact path must not contain empty components, short names or streams";
+        return nullptr;
+    }
     const auto slash = w.find_last_of(L'\\');
-    if (slash == std::wstring::npos || slash + 1 >= w.size()) { error = "artifact path has no file name"; return nullptr; }
-    HANDLE h = CreateFileW(w.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW,
-                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
-    if (h == INVALID_HANDLE_VALUE) { error = "artifact create-new failed (exists or not writable)"; return nullptr; }
+    if (slash == std::wstring::npos || slash < 3 || slash + 1 >= w.size()) { error = "artifact path needs a non-root parent and a file name"; return nullptr; }
     std::unique_ptr<BackupArtifact> a(new BackupArtifact());
-    a->h_ = h;
     a->path_ = w;
     a->parent_ = w.substr(0, slash);
+    HANDLE d = OpenTrustedParent(a->parent_, a->finalParent_, error);
+    if (d == INVALID_HANDLE_VALUE) return nullptr;
+    a->dir_ = d;
+    HANDLE h = CreateFileW(w.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { error = "artifact create-new failed (exists or not writable)"; return nullptr; }
+    a->h_ = h;
     unsigned long links = 0;
     if (!FileId(h, a->volume_, a->index_, links) || links != 1) { error = "artifact identity unavailable"; return nullptr; }
+    // The created file must sit in THE held parent (an ancestor swapped between the parent open and the create would
+    // place it elsewhere).
+    std::wstring fparent;
+    if (!FinalPath(h, a->finalPath_) || !FinalPath(d, fparent) || !SameText(fparent, a->finalParent_) ||
+        !SameText(a->finalPath_, a->finalParent_ + L"\\" + w.substr(slash + 1))) {
+        error = "artifact was not created inside the held parent directory";
+        return nullptr;
+    }
     return a;
 }
 
@@ -225,7 +354,7 @@ bool BackupArtifact::Append(const void* data, std::size_t n)
     return true;
 }
 
-bool BackupArtifact::Hash(std::string& hex, uint64_t& len, std::string& error)
+bool BackupArtifact::Hash(std::string& hex, uint64_t& len, std::string& error, void* sink)
 {
     HANDLE h = static_cast<HANDLE>(h_);
     LARGE_INTEGER zero{}, size{};
@@ -236,19 +365,32 @@ bool BackupArtifact::Hash(std::string& hex, uint64_t& len, std::string& error)
     bool ok = BCryptCreateHash(alg, &hh, nullptr, 0, nullptr, 0, 0) == 0;
     std::vector<unsigned char> buf(1u << 20);
     uint64_t total = 0;
+    bool sinkOk = true;
     while (ok) {
         DWORD got = 0;
         if (!ReadFile(h, buf.data(), DWORD(buf.size()), &got, nullptr)) { ok = false; break; }
         if (got == 0) break;
         total += got;
         ok = BCryptHashData(hh, buf.data(), got, 0) == 0;
+        if (ok && sink) {
+            DWORD off = 0;
+            while (off < got) {
+                DWORD w = 0;
+                if (!WriteFile(static_cast<HANDLE>(sink), buf.data() + off, got - off, &w, nullptr) || w == 0) { sinkOk = false; break; }
+                off += w;
+            }
+            if (!sinkOk) { ok = false; break; }
+        }
     }
     unsigned char dig[32]{};
     if (ok) ok = BCryptFinishHash(hh, dig, sizeof dig, 0) == 0;
     if (hh) BCryptDestroyHash(hh);
     BCryptCloseAlgorithmProvider(alg, 0);
     LARGE_INTEGER end{};
-    if (!ok || total != uint64_t(size.QuadPart) || !SetFilePointerEx(h, zero, &end, FILE_END)) { error = "artifact hash read"; return false; }
+    if (!ok || total != uint64_t(size.QuadPart) || !SetFilePointerEx(h, zero, &end, FILE_END)) {
+        error = sinkOk ? "artifact hash read" : "restore tool stopped reading the artifact stream";
+        return false;
+    }
     hex = crypto::ToHex(dig, sizeof dig);
     len = total;
     return true;
@@ -256,16 +398,10 @@ bool BackupArtifact::Hash(std::string& hex, uint64_t& len, std::string& error)
 
 bool BackupArtifact::Seal(std::string& error)
 {
-    if (sealed_ || failed_ || !h_) { error = "artifact not sealable"; return false; }
+    if (sealed_ || failed_ || !h_ || !dir_) { error = "artifact not sealable"; return false; }
     if (!FlushFileBuffers(static_cast<HANDLE>(h_))) { error = "artifact flush failed"; failed_ = true; return false; }
-    // Directory entry durability: flush the parent directory handle (NTFS journals the entry; a failed flush is
-    // still fail-closed here).
-    HANDLE d = CreateFileW(parent_.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (d == INVALID_HANDLE_VALUE) { error = "artifact parent directory open failed"; failed_ = true; return false; }
-    const BOOL dflush = FlushFileBuffers(d);
-    CloseHandle(d);
-    if (!dflush) { error = "artifact parent directory flush failed"; failed_ = true; return false; }
+    // Directory entry durability: flush THE RETAINED parent handle (it stays open after Seal).
+    if (!FlushFileBuffers(static_cast<HANDLE>(dir_))) { error = "artifact parent directory flush failed"; failed_ = true; return false; }
     if (!Hash(sha_, len_, error) || len_ == 0) { if (error.empty()) error = "artifact is empty"; failed_ = true; return false; }
     sealed_ = true;
     return true;
@@ -273,15 +409,22 @@ bool BackupArtifact::Seal(std::string& error)
 
 bool BackupArtifact::Recheck(std::string& error)
 {
-    if (!sealed_ || failed_ || !h_) { error = "artifact not sealed"; return false; }
+    if (!sealed_ || failed_ || !h_ || !dir_) { error = "artifact not sealed"; return false; }
     HANDLE h = static_cast<HANDLE>(h_);
     unsigned long vol = 0, links = 0;
     uint64_t idx = 0;
     if (!FlushFileBuffers(h)) { error = "artifact flush failed"; return false; }
     if (!FileId(h, vol, idx, links) || vol != volume_ || idx != index_ || links != 1) { error = "artifact identity changed"; return false; }
+    // Retained parent: still a plain directory at the same final path; the file still at parent + name.
+    std::wstring fparent, fpath;
+    if (!IsPlainDir(static_cast<HANDLE>(dir_)) || !FinalPath(static_cast<HANDLE>(dir_), fparent) || !SameText(fparent, finalParent_)) {
+        error = "artifact parent directory moved or changed";
+        return false;
+    }
+    if (!FinalPath(h, fpath) || !SameText(fpath, finalPath_)) { error = "artifact final path changed"; return false; }
     // The path must still name the held file (no rename/replace of the directory entry).
     HANDLE p = CreateFileW(path_.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                           OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (p == INVALID_HANDLE_VALUE) { error = "artifact path no longer resolves"; return false; }
     unsigned long pv = 0, pl = 0;
     uint64_t pi = 0;
@@ -303,7 +446,7 @@ std::unique_ptr<BackupArtifact> BackupArtifact::CreateNew(const std::string&, st
     return nullptr;
 }
 bool BackupArtifact::Append(const void*, std::size_t) { return false; }
-bool BackupArtifact::Hash(std::string&, uint64_t&, std::string& error) { error = "unsupported"; return false; }
+bool BackupArtifact::Hash(std::string&, uint64_t&, std::string& error, void*) { error = "unsupported"; return false; }
 bool BackupArtifact::Seal(std::string& error) { error = "unsupported"; return false; }
 bool BackupArtifact::Recheck(std::string& error) { error = "unsupported"; return false; }
 #endif
@@ -414,7 +557,8 @@ std::unique_ptr<OfflineCanonical15IdentitySession> OfflineCanonical15IdentitySes
     auto empty = rc->Exec("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1",
                           {Param::T(S)});
     if (!empty.Ok() || empty.Rows() != 1 || empty.I(0, 0) != 0) { detail = "reference schema must be new and empty"; return nullptr; }
-    if (!rc->Run("CREATE SCHEMA IF NOT EXISTS " + S) || !mmo::store::ApplyPgSchemaUpTo(*rc, 15, e)) {
+    // Private reference database: lift the operator 5 s statement timeout for the official migration build.
+    if (!rc->Run("SET statement_timeout = 0") || !rc->Run("CREATE SCHEMA IF NOT EXISTS " + S) || !mmo::store::ApplyPgSchemaUpTo(*rc, 15, e)) {
         outcome = Outcome::Io;
         detail = "reference build: " + e;
         return nullptr;
@@ -490,15 +634,36 @@ BackupArtifact* OfflineCanonical15IdentitySession::CreateArtifact(const ExportTo
     return artifact_.get();
 }
 
-Outcome OfflineCanonical15IdentitySession::VerifyBackup(const ExportToken& token, const std::string& restoreSpec,
-                                                        std::unique_ptr<VerifiedBackup>& out, std::string& detail)
+Outcome OfflineCanonical15IdentitySession::CompareRestored(pg::Conn& rc, std::string& detail)
 {
-    out.reset();
+    const std::string& S = target_.schemas[0];
+    std::string e;
+    if (!rc.Run("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")) { detail = "restore begin"; return Outcome::Io; }
+    auto end = [&](Outcome o, const std::string& why) {
+        detail = why;
+        rc.Run("ROLLBACK");
+        return o;
+    };
+    auto ns = rc.Exec("SELECT count(*) FROM pg_namespace WHERE nspname=$1", {Param::T(S)});
+    if (!ns.Ok() || ns.Rows() != 1) return end(Outcome::Io, "restore namespace read");
+    if (ns.I(0, 0) != 1) return end(Outcome::Refused, "restored database lacks the source schema");
+    std::vector<std::string> cat, fp;
+    if (!CatalogInTx(rc, S, cat, e)) return end(Outcome::Io, "restore catalog: " + e);
+    if (cat != (tableAbsent_ ? refA_ : refB_)) return end(Outcome::Refused, "restored catalog differs from the source canonical shape");
+    if (!tableAbsent_) {
+        auto r = rc.Exec("SELECT count(*) FROM " + S + ".mmo_db_identity");
+        if (!r.Ok() || r.Rows() != 1 || r.I(0, 0) != 0) return end(Outcome::Refused, "restored identity table not empty");
+    }
+    if (!Fingerprint(rc, fp, e)) return end(Outcome::Io, "restore fingerprint: " + e);
+    if (fp != fingerprint_) return end(Outcome::Refused, "restored rows/sequences differ from the exported snapshot");
+    return end(Outcome::Proceed, "");
+}
+
+Outcome OfflineCanonical15IdentitySession::DiagnoseCallerRestore(const ExportToken& token, const std::string& restoreSpec,
+                                                                 std::string& detail)
+{
     detail.clear();
     if (!Owns(token.tag_, token.gen_, token.owner_) || state_ != State::Exported) { detail = "foreign or stale export token"; return Outcome::Refused; }
-    if (!artifact_ || !artifact_->Sealed()) { detail = "no sealed artifact in custody"; return Outcome::Refused; }
-    if (!artifact_->Recheck(detail)) return Outcome::Refused;
-    if (!Check(detail)) return Outcome::Io;
     PgTarget rt;
     if (!ParseStrict(restoreSpec, rt, detail)) return Outcome::Refused;
     if (rt.host != target_.host || rt.port != target_.port || rt.schemas != target_.schemas || rt.user != target_.user ||
@@ -514,23 +679,255 @@ Outcome OfflineCanonical15IdentitySession::VerifyBackup(const ExportToken& token
         detail = "restore binding rejected";
         return Outcome::Refused;
     }
-    if (!rc->Run("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")) { detail = "restore begin"; return Outcome::Io; }
-    std::vector<std::string> cat, fp;
-    if (!CatalogInTx(*rc, rt.schemas[0], cat, e)) { detail = "restore catalog: " + e; return Outcome::Io; }
-    if (cat != (tableAbsent_ ? refA_ : refB_)) { detail = "restored catalog differs from the source canonical shape"; return Outcome::Refused; }
-    if (!tableAbsent_) {
-        auto r = rc->Exec("SELECT count(*) FROM " + rt.schemas[0] + ".mmo_db_identity");
-        if (!r.Ok() || r.Rows() != 1 || r.I(0, 0) != 0) { detail = "restored identity table not empty"; return Outcome::Refused; }
+    const Outcome o = CompareRestored(*rc, detail);
+    if (o == Outcome::Proceed) detail = "DIAGNOSTIC: caller restore matches the snapshot (no evidence minted; not write authorization)";
+    return o;
+}
+
+#ifdef MMO_PGID_TEST_HOOKS
+namespace testing {
+namespace {
+AckLoss g_ackLoss = AckLoss::None;
+std::string g_substitute;
+}  // namespace
+void SetCommitAckLoss(AckLoss mode) { g_ackLoss = mode; }
+void SetRestoreStreamSubstitute(const std::string& path) { g_substitute = path; }
+}  // namespace testing
+#endif
+
+namespace {
+// Conninfo for the session's OWN maintenance / scratch connections: same endpoint and user, no statement/lock timeout
+// (DROP DATABASE and full-table fingerprints of a large restore may exceed the operator 5 s statement_timeout).
+std::string OwnConninfo(const PgTarget& t, const std::string& db, bool withSchema)
+{
+    std::string s = "host='" + t.host + "' port='" + std::to_string(t.port) + "' dbname='" + db + "'" +
+                    (t.user ? " user='" + *t.user + "'" : std::string()) + " connect_timeout='10'";
+    if (withSchema) s += " options='-csearch_path=" + t.schemas[0] + "'";
+    return s;
+}
+#ifdef _WIN32
+// MSVCRT argv quoting.
+std::wstring QuoteArg(const std::wstring& a)
+{
+    std::wstring o = L"\"";
+    std::size_t bs = 0;
+    for (wchar_t ch : a) {
+        if (ch == L'\\') { ++bs; continue; }
+        if (ch == L'"') { o.append(bs * 2 + 1, L'\\'); bs = 0; o += ch; continue; }
+        o.append(bs, L'\\');
+        bs = 0;
+        o += ch;
     }
-    if (!Fingerprint(*rc, fp, e)) { detail = "restore fingerprint: " + e; return Outcome::Io; }
-    rc->Run("ROLLBACK");
-    rc.reset();
-    if (fp != fingerprint_) { detail = "restored rows/sequences differ from the exported snapshot"; return Outcome::Refused; }
+    o.append(bs * 2, L'\\');
+    return o + L"\"";
+}
+// Current environment without libpq routing variables (PGHOST, PGSERVICE, PGOPTIONS, ...); the explicit conninfo
+// then fully determines the endpoint. Password sources are kept.
+std::vector<wchar_t> ScrubbedEnvironment()
+{
+    std::vector<wchar_t> out;
+    wchar_t* env = GetEnvironmentStringsW();
+    if (env) {
+        for (const wchar_t* p = env; *p; p += wcslen(p) + 1) {
+            std::wstring v(p);
+            std::wstring up = v.substr(0, v.find(L'='));
+            for (auto& ch : up) ch = wchar_t(towupper(ch));
+            if (up.rfind(L"PG", 0) == 0 && up != L"PGPASSWORD" && up != L"PGPASSFILE") continue;
+            out.insert(out.end(), v.begin(), v.end());
+            out.push_back(L'\0');
+        }
+        FreeEnvironmentStringsW(env);
+    }
+    out.push_back(L'\0');
+    if (out.size() == 1) out.push_back(L'\0');
+    return out;
+}
+#endif
+}  // namespace
+
+Outcome OfflineCanonical15IdentitySession::RestoreAndVerify(const ExportToken& token, const std::string& pgRestoreExe,
+                                                            std::unique_ptr<VerifiedBackup>& out, std::string& detail,
+                                                            unsigned long timeoutMs)
+{
+    out.reset();
+    detail.clear();
+    if (!Owns(token.tag_, token.gen_, token.owner_) || state_ != State::Exported) { detail = "foreign or stale export token"; return Outcome::Refused; }
+    if (!artifact_ || !artifact_->Sealed()) { detail = "no sealed artifact in custody"; return Outcome::Refused; }
+#ifndef _WIN32
+    (void)pgRestoreExe;
+    (void)timeoutMs;
+    detail = "session restore is only implemented on Windows (fail closed)";
+    return Outcome::Io;
+#else
     if (!artifact_->Recheck(detail)) return Outcome::Refused;
     if (!Check(detail)) return Outcome::Io;
+    // Tool: absolute drive path to pg_restore.exe, a regular non-reparse file (installed-tool provenance is the
+    // caller's configuration; no PATH search, no shell).
+    std::wstring exe = Widen(pgRestoreExe);
+    std::replace(exe.begin(), exe.end(), L'/', L'\\');
+    {
+        const auto bs = exe.find_last_of(L'\\');
+        const std::wstring base = bs == std::wstring::npos ? exe : exe.substr(bs + 1);
+        const DWORD attr = GetFileAttributesW(exe.c_str());
+        if (exe.size() < 4 || exe[1] != L':' || exe[2] != L'\\' || exe.find(L"..") != std::wstring::npos ||
+            !SameText(base, L"pg_restore.exe") || attr == INVALID_FILE_ATTRIBUTES ||
+            (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+            detail = "pg_restore must be an absolute path to a regular pg_restore.exe";
+            return Outcome::Refused;
+        }
+    }
+    // Custom-format archive only (pg_restore never runs psql meta-commands such as \connect or \!).
+    {
+        HANDLE h = static_cast<HANDLE>(artifact_->h_);
+        LARGE_INTEGER zero{};
+        char magic[5]{};
+        DWORD got = 0;
+        const bool ok = SetFilePointerEx(h, zero, nullptr, FILE_BEGIN) && ReadFile(h, magic, 5, &got, nullptr) && got == 5 &&
+                        std::memcmp(magic, "PGDMP", 5) == 0;
+        SetFilePointerEx(h, zero, nullptr, FILE_END);
+        if (!ok) { detail = "artifact is not a pg_dump custom-format archive"; return Outcome::Refused; }
+    }
+
+    // Fresh private scratch database, created by the session (never caller-supplied).
+    PgTarget st = target_;
+    st.dbname = std::string(kRestoreDbPrefix) + tag_.substr(0, 24) + "_" + std::to_string(gen_);
+    std::string e;
+    auto mc = pg::Conn::Open(OwnConninfo(target_, target_.dbname, false), e);  // maintenance connection (CREATE/DROP DATABASE need no tx)
+    if (!mc || !mc->Idle()) { detail = "maintenance connect: " + e; return Outcome::Io; }
+    {
+        PgBinding mb;
+        if (!ReadBinding(*mc, mb) || mb.addr != binding_.addr || mb.port != binding_.port) { detail = "maintenance binding rejected"; return Outcome::Io; }
+    }
+    if (!mc->Run("CREATE DATABASE " + st.dbname + " TEMPLATE template0")) { detail = "scratch create failed (needs CREATEDB; name must be new)"; return Outcome::Io; }
+    bool dropped = false;
+    auto dropScratch = [&]() {
+        if (!dropped && mc && mc->Healthy()) dropped = mc->Run("DROP DATABASE IF EXISTS " + st.dbname + " WITH (FORCE)");
+    };
+    auto finish = [&](Outcome o, const std::string& why) {
+        dropScratch();
+        detail = why + (dropped ? "" : " [scratch database " + st.dbname + " NOT dropped]");
+        return o;
+    };
+    if (!mc->Run("REVOKE ALL ON DATABASE " + st.dbname + " FROM PUBLIC")) return finish(Outcome::Io, "scratch revoke");
+    auto oidOf = [&](std::string& oid) {
+        auto r = mc->Exec("SELECT oid::text FROM pg_database WHERE datname=$1", {Param::T(st.dbname)});
+        if (!r.Ok() || r.Rows() != 1) return false;
+        oid = r.Text(0, 0);
+        return true;
+    };
+    std::string oid0, oid1;
+    if (!oidOf(oid0)) return finish(Outcome::Io, "scratch oid");
+    {
+        auto sc = pg::Conn::Open(OwnConninfo(st, st.dbname, true), e);
+        if (!sc || !sc->Idle()) return finish(Outcome::Io, "scratch connect: " + e);
+        auto r = sc->Exec("SELECT (SELECT oid::text FROM pg_database WHERE datname=current_database()), "
+                          "(SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN "
+                          "('pg_catalog','information_schema','pg_toast') AND n.nspname NOT LIKE 'pg\\_temp\\_%' AND n.nspname NOT LIKE 'pg\\_toast\\_temp\\_%'), "
+                          "(SELECT count(*) FROM pg_namespace WHERE nspname=$1)",
+                          {Param::T(target_.schemas[0])});
+        if (!r.Ok() || r.Rows() != 1 || r.Text(0, 0) != oid0 || r.I(0, 1) != 0 || r.I(0, 2) != 0)
+            return finish(Outcome::Io, "scratch database is not fresh and empty");
+    }
+
+    // Launch pg_restore and feed it the held artifact on stdin.
+    const std::string ci = OwnConninfo(st, st.dbname, false);
+    std::wstring cmd = QuoteArg(exe) + L" --format=custom --exit-on-error --single-transaction --no-password --dbname=" +
+                       QuoteArg(Widen(ci));
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    HANDLE inR = nullptr, inW = nullptr, errR = nullptr, errW = nullptr;
+    if (!CreatePipe(&inR, &inW, &sa, 1u << 16)) return finish(Outcome::Io, "stdin pipe");
+    if (!CreatePipe(&errR, &errW, &sa, 1u << 16)) { CloseHandle(inR); CloseHandle(inW); return finish(Outcome::Io, "stderr pipe"); }
+    SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(errR, HANDLE_FLAG_INHERIT, 0);
+    SIZE_T attrSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+    std::vector<unsigned char> attrBuf(attrSize);
+    auto* attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
+    HANDLE inherit[2] = {inR, errW};
+    bool attrsOk = InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize) &&
+                   UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof inherit, nullptr, nullptr);
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof si;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = inR;
+    si.StartupInfo.hStdOutput = errW;
+    si.StartupInfo.hStdError = errW;
+    si.lpAttributeList = attrs;
+    std::vector<wchar_t> env = ScrubbedEnvironment();
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+    PROCESS_INFORMATION pi{};
+    const bool started = attrsOk && CreateProcessW(exe.c_str(), cmdBuf.data(), nullptr, nullptr, TRUE,
+                                                   CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                                                   env.data(), nullptr, &si.StartupInfo, &pi);
+    if (attrsOk) DeleteProcThreadAttributeList(attrs);
+    CloseHandle(inR);
+    CloseHandle(errW);
+    if (!started) { CloseHandle(inW); CloseHandle(errR); return finish(Outcome::Io, "pg_restore launch failed"); }
+    std::string errText;
+    std::thread reader([&]() {
+        char b[4096];
+        DWORD got = 0;
+        while (ReadFile(errR, b, sizeof b, &got, nullptr) && got > 0)
+            if (errText.size() < 8192) errText.append(b, std::min<std::size_t>(got, 8192 - errText.size()));
+    });
+    std::string streamedSha, serr;
+    uint64_t streamedLen = 0;
+#ifdef MMO_PGID_TEST_HOOKS
+    void* const held = artifact_->h_;
+    HANDLE sub = INVALID_HANDLE_VALUE;
+    if (!testing::g_substitute.empty()) {
+        sub = CreateFileW(Widen(testing::g_substitute).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        testing::g_substitute.clear();
+        if (sub != INVALID_HANDLE_VALUE) artifact_->h_ = sub;
+    }
+#endif
+    const bool streamed = artifact_->Hash(streamedSha, streamedLen, serr, inW);
+#ifdef MMO_PGID_TEST_HOOKS
+    if (sub != INVALID_HANDLE_VALUE) { artifact_->h_ = held; CloseHandle(sub); }
+#endif
+    CloseHandle(inW);
+    bool timedOut = WaitForSingleObject(pi.hProcess, timeoutMs) != WAIT_OBJECT_0;
+    if (timedOut) { TerminateProcess(pi.hProcess, 1); WaitForSingleObject(pi.hProcess, INFINITE); }
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    reader.join();
+    CloseHandle(errR);
+    if (timedOut) return finish(Outcome::Io, "pg_restore timed out");
+    if (code != 0) return finish(Outcome::Refused, "pg_restore of the held artifact failed (exit " + std::to_string(code) + "): " + errText);
+    if (!streamed) return finish(Outcome::Refused, "artifact stream: " + serr);
+    if (streamedSha != artifact_->Sha256Hex() || streamedLen != artifact_->Length())
+        return finish(Outcome::Refused, "bytes fed to pg_restore differ from the sealed artifact");
+
+    // Compare the scratch restore with the exported snapshot.
+    if (!oidOf(oid1) || oid1 != oid0) return finish(Outcome::Refused, "scratch database was replaced during the restore");
+    {
+        auto sc = pg::Conn::Open(OwnConninfo(st, st.dbname, true), e);
+        if (!sc || !sc->Idle()) return finish(Outcome::Io, "scratch reconnect: " + e);
+        // pg_restore has exited; its backend may still be finishing its exit. Wait (bounded) until this session's
+        // connection is the only one; a connection that persists is foreign and refuses.
+        bool alone = false;
+        for (int i = 0; i < 300 && !alone; ++i) {
+            auto r = sc->Exec("SELECT (SELECT oid::text FROM pg_database WHERE datname=current_database()), "
+                              "(SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid())");
+            if (!r.Ok() || r.Rows() != 1 || r.Text(0, 0) != oid0) return finish(Outcome::Refused, "scratch database identity changed");
+            alone = r.I(0, 1) == 0;
+            if (!alone) Sleep(100);
+        }
+        if (!alone) return finish(Outcome::Refused, "scratch database has a foreign connection");
+        std::string why;
+        const Outcome o = CompareRestored(*sc, why);
+        if (o != Outcome::Proceed) return finish(o, why);
+    }
+    if (!artifact_->Recheck(serr)) return finish(Outcome::Refused, "custody after restore: " + serr);
+    if (!Check(serr)) return finish(Outcome::Io, serr);
     out.reset(new VerifiedBackup(this, tag_, gen_, artifact_->Sha256Hex(), artifact_->Length()));
     state_ = State::Verified;
-    return Outcome::Proceed;
+    return finish(Outcome::Proceed, "session restore of the held artifact (" + std::to_string(streamedLen) + " bytes, sha256 " +
+                                        streamedSha + ") equals the exported snapshot");
+#endif
 }
 
 Outcome OfflineCanonical15IdentitySession::CommitIdentity(const VerifiedBackup& ev, std::string& detail)
@@ -591,13 +988,28 @@ Outcome OfflineCanonical15IdentitySession::CommitIdentity(const VerifiedBackup& 
     if (!CatalogInTx(*c_, S, cat, why) || cat != refB_) return fail(Outcome::Refused, "final catalog check");
     if (!artifact_->Recheck(why)) return fail(Outcome::Refused, "backup custody: " + why);
     if (!Check(why)) return fail(Outcome::Io, why);
+    // From here the outcome may be unknown: mark the attempt BEFORE dispatch (never safe to retry with a new id).
+    state_ = State::Failed;
+#ifdef MMO_PGID_TEST_HOOKS
+    const testing::AckLoss loss = testing::g_ackLoss;
+    testing::g_ackLoss = testing::AckLoss::None;
+    if (loss == testing::AckLoss::BeforeCommit) {
+        detail = "COMMIT acknowledgement lost: outcome unknown; reconcile with the SAME id (reopen + probe)";
+        Lose();
+        return Outcome::Unknown;
+    }
+#endif
     auto cr = c_->Exec("COMMIT");
-    if (cr.Ok() && cr.CmdStatus() == "COMMIT") {
+    bool ackLost = false;
+#ifdef MMO_PGID_TEST_HOOKS
+    ackLost = loss == testing::AckLoss::AfterCommit;
+#endif
+    if (!ackLost && cr.Ok() && cr.CmdStatus() == "COMMIT") {
         state_ = State::Done;
         detail = tableAbsent_ ? "identity table created and row committed" : "identity row committed";
         return Outcome::Committed;
     }
-    if (cr.Ok() && cr.CmdStatus() == "ROLLBACK") return fail(Outcome::Io, "COMMIT rolled back");
+    if (!ackLost && cr.Ok() && cr.CmdStatus() == "ROLLBACK") return fail(Outcome::Io, "COMMIT rolled back");
     state_ = State::Failed;
     detail = "COMMIT acknowledgement lost: outcome unknown; reconcile with the SAME id (reopen + probe)";
     Lose();
