@@ -17,6 +17,7 @@
 #include "../../Server/Network/GatewayIngress.h"
 #include "../../Server/Platform/Platform.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -260,6 +261,7 @@ struct GameServerTestPeer {
     static void SetEnabled(bool on) { gs().gmCommandsEnabled = on; }
     static std::deque<std::string>& Audit() { return gs().gmAudit; }
     static void ResetRate(uint32_t sid) { gs().gmRate.erase(sid); }
+    static mmo::core::gm::RateWindow& Rate(uint32_t sid) { return gs().gmRate[sid]; }
     static std::set<uint32_t>& Hidden() { return gs().gmHiddenSessions; }
     static bool FilterActive() { return gs().interest.VisibilityFilterActive(); }
     static bool Sees(uint32_t observer, uint32_t subject)
@@ -881,16 +883,49 @@ static void Run()
         CHECK(Audited(empty, "refused:usage", carol) && NothingRelayed(empty, carol));
     }
     // ---- rate limit: refusals are audited too ----
+    // The limiter is a 1000 ms wall-clock fixed window, so a loop that merely counts results can see the
+    // window roll over when the host is loaded. Instead: (1) check RateWindow against an explicit clock,
+    // and (2) through the server, pin the window start to "now" before each attempt (keeping the count the
+    // server itself produced) and only accept an attempt whose own duration provably stayed inside the window.
     {
+        using mmo::core::gm::kRatePerWindow;
+        using mmo::core::gm::kRateWindowMs;
+        mmo::core::gm::RateWindow w;
+        const uint64_t t = 5000;
+        for (uint32_t i = 0; i < kRatePerWindow; i++) CHECK(w.Allow(t + i));
+        CHECK(!w.Allow(t + 10) && !w.Allow(t + kRateWindowMs - 1));  // refusals are counted, window not extended
+        CHECK(w.Allow(t + kRateWindowMs));                           // a new window opens exactly at the boundary
+        for (uint32_t i = 1; i < kRatePerWindow; i++) CHECK(w.Allow(t + kRateWindowMs));
+        CHECK(!w.Allow(t + kRateWindowMs));
+        CHECK(w.Allow(t - 1));                                       // clock going backwards restarts the window
+    }
+    {
+        using mmo::core::gm::kRatePerWindow;
+        using mmo::core::gm::kRateWindowMs;
         P::ResetRate(bob);
         size_t okCount = 0, limited = 0;
-        for (uint32_t i = 0; i < mmo::core::gm::kRatePerWindow + 3; i++) {
-            auto r = Say(bob, "/god off", false);
+        uint32_t count = 0;  // the server's own count after the previous attempt
+        for (uint32_t i = 0; i < kRatePerWindow + 3; i++) {
+            Reply r;
+            bool inWindow = false;
+            for (int tries = 0; tries < 20 && !inWindow; tries++) {
+                auto& w = P::Rate(bob);
+                const uint64_t t0 = mmo::platform::NowMs();
+                w.windowStart = t0;
+                w.count = count;
+                r = Say(bob, "/god off", false);
+                inWindow = mmo::platform::NowMs() - t0 < kRateWindowMs;
+            }
+            CHECK(inWindow);
             CHECK(r.auditAdded == 1);
-            if (Has(r.audit, "result=refused:rate")) limited++;
+            const bool refused = Has(r.audit, "result=refused:rate");
+            CHECK(refused == (i >= kRatePerWindow));
+            CHECK(P::Rate(bob).count == std::min(i + 1, kRatePerWindow));
+            count = P::Rate(bob).count;
+            if (refused) limited++;
             else okCount++;
         }
-        CHECK(okCount <= mmo::core::gm::kRatePerWindow && limited >= 3);
+        CHECK(okCount == kRatePerWindow && limited == 3);
         P::ResetRate(bob);
     }
     // ---- the audit never carries raw control bytes or quotes ----
