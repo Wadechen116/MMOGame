@@ -24,6 +24,9 @@ public:
     static std::unique_ptr<PgRegistryStore> AdoptCapped(std::unique_ptr<pg::Conn> c, registry::RegistryOptions options = {});
     static std::unique_ptr<PgRegistryStore> AdoptCapped(std::unique_ptr<pg::Conn> c, ExperienceProfile profile,
                                                         std::string& error, registry::RegistryOptions options = {});
+    // Schema17 runtime (party-PG lane): exact 17..17 cap fence + ValidatePgParty17Schema (now and on reconnect).
+    static std::unique_ptr<PgRegistryStore> AdoptCappedParty17(std::unique_ptr<pg::Conn> c, std::string& error,
+                                                               registry::RegistryOptions options = {});
     ~PgRegistryStore() override;
 
     pg::Conn& Connection() { return *conn_; }  // tests only

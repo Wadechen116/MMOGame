@@ -42,6 +42,9 @@ public:
     // the v16 checks except the version, plus the mmo_party17 marker and the party17 tables/constraints/triggers).
     // Open(Exp16) still requires exactly 16 and Open(Legacy) exactly 15 (unchanged): a v17 schema is refused there.
     static std::unique_ptr<PgWorldStore> OpenParty17(const std::string& conninfo, std::string& error);
+    // Schema17 runtime (party-PG lane): wraps a store::OpenCappedPg(DbMode::V17) connection. The fence must be exactly
+    // 17..17, and ValidatePgParty17Schema must pass now and on every reconnect (chained OnConnect). Else nullptr + error.
+    static std::unique_ptr<PgWorldStore> AdoptCappedParty17(std::unique_ptr<pg::Conn> c, std::string& error);
     bool Party17() const { return party17_; }
     // FIXTURES ONLY: observes CommitKillParty16's participant lock order ('c' characters row, 'l' lease row).
     void SetLockTraceForTests(std::function<void(char, int64_t)> f) { lockTrace_ = std::move(f); }

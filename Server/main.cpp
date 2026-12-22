@@ -83,7 +83,8 @@ static bool IsDottedIPv4(const std::string& t)
 //   --db-instance-id ID  exact db_instance_id of the schema-16 database (8..64 of [A-Za-z0-9_-]; malformed: exit 2).
 //                     Trusted operator config; used by the Exp16 store open. Ignored by legacy.
 //   --party-awards    schema17 party EXP/gold awards (Mode A LocalRoster, lane D2). Requires --exp-profile exp16 and a
-//                     SQLite --db already upgraded to schema 17 (opened only through the explicit V17 path); otherwise
+//                     SQLite or PostgreSQL --db already upgraded to schema 17 (opened only through the explicit V17
+//                     path); otherwise
 //                     startup is refused before the listener. Off (default): the unchanged single-killer kill path.
 //   --chat-scope legacy|aoi  legacy C2S_Chat say delivery: legacy = server-wide (default), aoi = sender + AOI
 //                     observers on this map. Any other value: exit 2 (the value is not echoed).
@@ -491,7 +492,7 @@ int main(int argc, char** argv)
     opt.requiredClientBuild = (uint32_t)requiredClientBuild;
     opt.expProfile = expProfile;  // Exp16: Initialize applies the candidate network gate (exit 2 on refusal)
     opt.dbInstanceId = dbInstanceId;
-    opt.partyAwards = partyAwards;  // schema17 lane D2: Initialize refuses without Exp16 + SQLite; the store open needs v17
+    opt.partyAwards = partyAwards;  // schema17 lane D2: Initialize refuses without Exp16 + SQLite/PostgreSQL; the store open needs v17
     opt.chatScope = chatScope;
     opt.gmCommands = gmCommands;
     if (!bindAddress.empty() && !IsDottedIPv4(bindAddress))

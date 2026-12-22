@@ -831,6 +831,20 @@ std::unique_ptr<PgWorldStore> PgWorldStore::OpenParty17(const std::string& conni
     return s;
 }
 
+std::unique_ptr<PgWorldStore> PgWorldStore::AdoptCappedParty17(std::unique_ptr<pg::Conn> c, std::string& error)
+{
+    if (!c || !c->Fence()) { error = "AdoptCappedParty17: connection without a cap fence"; return nullptr; }
+    if (c->Fence()->minVersion != kPgParty17SchemaVersion || c->Fence()->maxVersion != kPgParty17SchemaVersion) {
+        error = "Party17 refused: the capped connection's fence does not admit exactly schema 17";
+        return nullptr;
+    }
+    if (!ValidatePgParty17Schema(*c, error)) return nullptr;  // read-only; never any schema work
+    c->ChainOnConnect([](pg::Conn& reopened, std::string& why) { return ValidatePgParty17Schema(reopened, why); });
+    std::unique_ptr<PgWorldStore> s(new PgWorldStore(std::move(c), ExperienceProfile::Exp16));
+    s->party17_ = true;
+    return s;
+}
+
 bool ValidatePgExp16Schema(pg::Conn& c, std::string& error)
 {
     if (!c.Healthy() || !c.Idle()) { error = "Exp16 validation requires an idle connection"; return false; }

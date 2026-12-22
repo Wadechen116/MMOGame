@@ -35,6 +35,9 @@ public:
                                              std::string& error);
     static std::unique_ptr<PgGameStore> AdoptCapped(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, int version,
                                                     ExperienceProfile profile, std::string& error);
+    // Schema17 runtime (party-PG lane): Exp16 character mode on an OpenCappedPg(DbMode::V17) connection: the fence
+    // must be exactly 17..17 and ValidatePgParty17Schema must pass now and on every reconnect. SchemaVersion() == 17.
+    static std::unique_ptr<PgGameStore> AdoptCappedParty17(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, std::string& error);
     ExperienceProfile ExpProfile() const override { return profile_; }
 
     int SchemaVersion() const override { return schemaVersion_; }

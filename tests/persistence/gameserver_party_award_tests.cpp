@@ -7,6 +7,11 @@
 //   retry  : a committed party kill whose reply is lost (Io): same RequestId retried -> Replayed -> every participant
 //            reloaded, nothing applied twice, one 1051.
 //   refuse : startup refusals of the flag (Legacy, PostgreSQL, v16 file, flag off on a v17 file); files unchanged.
+// MMO_PARTY_AWARD_PG (gameserver_party_award_pg_tests.cpp, party-PG lane): the SAME cases on a private PostgreSQL schema
+// (postgres:<MMO_PG_CONNINFO> options='-csearch_path=<own schema>'), upgraded 15 -> 16 -> 17 through the explicit
+// operator upgrades. Without MMO_PG_CONNINFO it prints NOT TESTED and exits 77. Its refuse mode covers the PG open:
+// v16 schema, flag off on v17, wrong identity, Legacy + flag, a forged 17 (v16 objects + version row 17, no party17
+// contract) and a tampered 17 (party17 trigger disabled); every refused schema is unchanged afterwards.
 #define MMO_GAMESERVER_TEST_SEAM 1
 #define MMO_GAMESERVER_FAKE_NETWORK 1
 // Compile the Gateway-authority calls of GameServer against the fake transport (scenario 7).
@@ -218,6 +223,20 @@ private:
 #include "Persistence.h"
 #include <LevelDifferenceExpRules.h>
 #include <GameplayV2Wire.h>
+#ifdef MMO_PARTY_AWARD_PG
+#include "PgCappedOpen.h"
+#include "PgConn.h"
+#include "PgExp16Upgrade.h"
+#include "PgParty17Upgrade.h"
+#include "PgWorldStore.h"
+#ifdef _WIN32
+#include <process.h>
+#define MMO_GETPID _getpid
+#else
+#include <unistd.h>
+#define MMO_GETPID getpid
+#endif
+#endif
 
 using namespace mmo;
 
@@ -228,6 +247,81 @@ static std::string g_dbPath;
 static const char* kId = "gs_party17_instance";
 
 struct DbRow { bool ok = false; int64_t level = 0, exp = -1, gold = -1, dataVersion = -1; };
+#ifdef MMO_PARTY_AWARD_PG
+// ---- PostgreSQL fixture: g_dbPath = "postgres:" + conninfo of the current private schema.
+static std::string g_pgBase;                      // MMO_PG_CONNINFO (no password)
+static std::unique_ptr<mmo::pg::Conn> g_pgAdmin;  // base connection (CREATE/DROP of OWN schemas only)
+static std::vector<std::string> g_pgSchemas;
+static int g_pgSeq = 0;
+static std::string PgKv(const std::string& ci, const std::string& key)
+{
+    std::size_t p = 0;
+    while (p < ci.size()) {
+        while (p < ci.size() && ci[p] == ' ') ++p;
+        std::size_t e = ci.find(' ', p);
+        if (e == std::string::npos) e = ci.size();
+        const std::string tok = ci.substr(p, e - p);
+        if (tok.rfind(key + "=", 0) == 0) return tok.substr(key.size() + 1);
+        p = e;
+    }
+    return "";
+}
+static std::string PgInfo(const std::string& url) { return url.rfind("postgres:", 0) == 0 ? url.substr(9) : url; }
+static std::string PgSchemaOf(const std::string& url)
+{
+    const std::string ci = PgInfo(url);
+    const auto at = ci.find("search_path=");
+    if (at == std::string::npos) return "";
+    const auto end = ci.find('\'', at);
+    return ci.substr(at + 12, end == std::string::npos ? std::string::npos : end - at - 12);
+}
+// One read-only query on the schema of `url` (fresh connection: never shares state with the server's stores).
+static std::string PgQ1(const std::string& url, const std::string& sql)
+{
+    std::string e;
+    auto c = mmo::pg::Conn::Open(PgInfo(url), e);
+    if (!c) return "<noconn>";
+    auto r = c->Exec(sql);
+    return (r.Ok() && r.Rows() == 1 && !r.IsNull(0, 0)) ? r.Text(0, 0) : "<none>";
+}
+static DbRow ReadRow(int64_t characterId)
+{
+    DbRow r;
+    std::string e;
+    auto c = mmo::pg::Conn::Open(PgInfo(g_dbPath), e);
+    if (!c) return r;
+    auto s = c->Exec("SELECT level, exp, gold, data_version FROM characters WHERE id=$1", {mmo::pg::Param::I(characterId)});
+    if (s.Ok() && s.Rows() == 1) { r.ok = true; r.level = s.I(0, 0); r.exp = s.I(0, 1); r.gold = s.I(0, 2); r.dataVersion = s.I(0, 3); }
+    return r;
+}
+static std::string Q1Db(const std::string& sql) { return PgQ1(g_dbPath, sql); }
+// Content digest of an own schema (refuse mode "unchanged"): version, every table's row count, trigger states.
+static std::string Bytes(const std::string& url)
+{
+    const std::string schema = PgSchemaOf(url);
+    std::string e;
+    auto c = mmo::pg::Conn::Open(PgInfo(url), e);
+    if (!c) return "";
+    std::string out = "v=" + PgQ1(url, "SELECT version FROM mmo_schema_version");
+    auto t = c->Exec("SELECT relname::text FROM pg_class WHERE relkind = 'r' AND relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $1::text)"
+                     " ORDER BY relname::text", {mmo::pg::Param::T(schema)});
+    if (!t.Ok()) return "";
+    for (int i = 0; i < t.Rows(); ++i) {
+        auto n = c->Exec("SELECT count(*) FROM " + schema + "." + t.Text(i, 0));
+        out += " " + t.Text(i, 0) + "=" + (n.Ok() && n.Rows() == 1 ? n.Text(0, 0) : std::string("?"));
+    }
+    auto g = c->Exec("SELECT string_agg(tgname::text || ':' || tgenabled::text, ',' ORDER BY tgname::text) FROM pg_trigger WHERE NOT tgisinternal AND"
+                     " tgrelid IN (SELECT oid FROM pg_class WHERE relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $1::text))",
+                     {mmo::pg::Param::T(schema)});
+    out += " trg=" + std::string(g.Ok() && g.Rows() == 1 && !g.IsNull(0, 0) ? g.Text(0, 0) : "");
+    return out;
+}
+static std::string LastEligibleN(int64_t killerId)
+{
+    return Q1Db("SELECT p.eligible_n FROM world_kill_party p JOIN world_kill_awards a ON a.world_id = p.world_id AND"
+                " a.entity_id = p.entity_id AND a.generation = p.generation WHERE a.character_id = " + std::to_string(killerId));
+}
+#else
 static DbRow ReadRow(int64_t characterId)
 {
     DbRow r;
@@ -270,6 +364,8 @@ static std::string Bytes(const std::string& p)
     std::ifstream f(std::filesystem::u8path(p), std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
 }
+static std::string LastEligibleN(int64_t) { return Q1Db("SELECT eligible_n FROM world_kill_party ORDER BY rowid DESC LIMIT 1"); }
+#endif
 
 // ---- world store wrapper (mode retry): the NEXT CommitKillParty16 commits for real, then answers Io (lost reply).
 // WorldService retries the SAME request; the store answers Replayed. Records every RequestId it saw.
@@ -538,7 +634,7 @@ static bool PartyKillCase(const char* name, std::vector<Member> members, uint16_
         CHECK(Q1Db("SELECT count(*) FROM world_kill_awards WHERE character_id=" + std::to_string(m.id)) ==
               ((!m.isFar || m.sid == members[0].sid) ? "1" : "0"));
     }
-    CHECK(Q1Db("SELECT eligible_n FROM world_kill_party ORDER BY rowid DESC LIMIT 1") == std::to_string(elig.size()));
+    CHECK(LastEligibleN(members[0].id) == std::to_string(elig.size()));
     std::string detail;
     for (auto& m : members) {
         const DbRow r = ReadRow(m.id);
@@ -620,6 +716,53 @@ static bool LostReplyCase()
     return ok;
 }
 
+#ifdef MMO_PARTY_AWARD_PG
+// Own schema mmo_test_gsp17_<pid>_<n>_<tag>: v15 + identity row kId, explicit upgrade 15 -> 16, then (v17) the explicit
+// party17 upgrade 16 -> 17. Returns the server --db url.
+static std::unique_ptr<mmo::persist::DeploymentSession> PgSession(const std::string& schema)
+{
+    mmo::persist::PgTarget t;
+    std::string e;
+    const std::string spec = "host=" + PgKv(g_pgBase, "host") + " port=" + PgKv(g_pgBase, "port") + " dbname=" + PgKv(g_pgBase, "dbname") +
+                             " schema=" + schema + " identity=" + kId + (PgKv(g_pgBase, "user").empty() ? "" : " user=" + PgKv(g_pgBase, "user"));
+    if (!mmo::persist::ParsePgTarget(spec, t, e)) { std::printf("  target: %s\n", e.c_str()); return nullptr; }
+    mmo::deploy::LockStatus ls;
+    auto s = mmo::persist::DeploymentSession::Acquire(t, mmo::deploy::LockMode::Exclusive, ls, e);
+    if (!s) std::printf("  session: %s\n", e.c_str());
+    return s;
+}
+static std::string MakeDb(const std::string&, const char* tag, bool v17)
+{
+    const std::string schema = "mmo_test_gsp17_" + std::to_string(MMO_GETPID()) + "_" + std::to_string(++g_pgSeq) + "_" + tag;
+    g_pgSchemas.push_back(schema);
+    const std::string info = g_pgBase + " options='-csearch_path=" + schema + "'";
+    CHECK(g_pgAdmin->Run("CREATE SCHEMA " + schema));
+    std::string e;
+    {
+        auto c = mmo::pg::Conn::Open(info, e);
+        CHECK(c && mmo::store::ApplyPgSchemaUpTo(*c, 15, e));
+    }
+    CHECK(g_pgAdmin->Run("CREATE TABLE " + schema + ".mmo_db_identity (k INTEGER PRIMARY KEY CHECK (k = 1), db_instance_id TEXT NOT NULL,"
+                         " created_by TEXT NOT NULL)"));
+    CHECK(g_pgAdmin->Exec("INSERT INTO " + schema + ".mmo_db_identity VALUES (1, $1, 'gameserver_party_award_pg_tests')",
+                          {mmo::pg::Param::T(kId)}).Ok());
+    {
+        auto s = PgSession(schema);
+        mmo::store::PgExp16Report rep;
+        const bool ok = s && mmo::store::UpgradePgSchemaExplicit(*s, 16, true, rep, e);
+        CHECK(ok);
+        if (!ok) std::printf("upgrade16: %s\n", e.c_str());
+    }
+    if (v17) {
+        auto s = PgSession(schema);
+        mmo::store::PgParty17Report rep;
+        const bool ok = s && mmo::store::UpgradePgParty17Explicit(*s, true, rep, e);
+        CHECK(ok);
+        if (!ok) std::printf("upgrade17: %s\n", e.c_str());
+    }
+    return "postgres:" + info;
+}
+#else
 static std::string MakeDb(const std::string& dir, const char* tag, bool v17)
 {
     const std::string db = dir + "/gameserver_party17_" + tag + "_" + std::to_string((long long)mmo::platform::NowMs()) + ".db";
@@ -639,6 +782,7 @@ static std::string MakeDb(const std::string& dir, const char* tag, bool v17)
     }
     return db;
 }
+#endif
 
 static int RunE2e(const std::string& dir)
 {
@@ -666,6 +810,59 @@ static int RunE2e(const std::string& dir)
     return g_fail == 0 ? 0 : 1;
 }
 
+#ifdef MMO_PARTY_AWARD_PG
+static int RunRefuse(const std::string& dir)
+{
+    g_helloBuild = 2;
+    const std::string v17 = MakeDb(dir, "r17", true);
+    const std::string v16 = MakeDb(dir, "r16", false);
+    // Forged 17: genuine v16 objects with the version row moved to 17 (no party17 marker/tables).
+    const std::string forged = MakeDb(dir, "rfg", false);
+    CHECK(g_pgAdmin->Run("UPDATE " + PgSchemaOf(forged) + ".mmo_schema_version SET version = 17"));
+    // Tampered 17: a genuine v17 schema whose party17 immutability trigger is disabled.
+    const std::string tampered = MakeDb(dir, "rtp", true);
+    CHECK(g_pgAdmin->Run("ALTER TABLE " + PgSchemaOf(tampered) + ".world_kill_awards DISABLE TRIGGER trg_world_kill_awards_immutable"));
+    const std::string b17 = Bytes(v17), b16 = Bytes(v16), bf = Bytes(forged), bt = Bytes(tampered);
+    CHECK(PgQ1(v17, "SELECT version FROM mmo_schema_version") == "17" && PgQ1(v16, "SELECT version FROM mmo_schema_version") == "16");
+    // initCalls is cumulative: the control start below is the only listener start allowed.
+    auto refusedNoStore = [](const GameServer::Options& o) { return !P::Init(o) && !P::StoresOpen() && P::net().initCalls == 1; };
+    // Control: the genuine v17 schema opens (then shut down) so every refusal below is attributable.
+    { auto o = P::Base(v17);
+      const bool up = P::Init(o);
+      CHECK(up && P::PartyOn());
+      std::printf("[PARTY17-PG] control: genuine v17 opens => %s\n", up ? "PASS" : "FAIL");
+      if (up) P::Shutdown(); }
+    const std::string c17 = Bytes(v17);  // the control open may only add runtime rows (leases/registrations), never schema
+    CHECK(PgQ1(v17, "SELECT version FROM mmo_schema_version") == "17");
+    const int before = g_fail;
+    // Legacy profile + --party-awards on a PG url: refused before any store or listener.
+    { auto o = P::Base(v17); o.expProfile = mmo::store::ExperienceProfile::Legacy; o.requiredClientBuild = ClientReleaseRules::kClientBuildId; o.dbInstanceId.clear();
+      CHECK(refusedNoStore(o) && P::FailureCode() == 2 && !P::PartyOn()); }
+    std::printf("[PARTY17-PG] refuse legacy+flag => %s\n", g_fail == before ? "PASS" : "FAIL");
+    int f0 = g_fail;
+    { auto o = P::Base(v16); CHECK(refusedNoStore(o)); }  // v16 schema: OpenCappedPg(V17) BelowRequired
+    std::printf("[PARTY17-PG] refuse v16 schema + flag => %s\n", g_fail == f0 ? "PASS" : "FAIL");
+    f0 = g_fail;
+    { auto o = P::Base(v17); o.partyAwards = false; CHECK(refusedNoStore(o)); }  // flag off: exact-16 open refuses 17
+    std::printf("[PARTY17-PG] refuse flag off on v17 => %s\n", g_fail == f0 ? "PASS" : "FAIL");
+    f0 = g_fail;
+    { auto o = P::Base(v17); o.dbInstanceId = "gs_party17_other"; CHECK(refusedNoStore(o)); }  // identity mismatch
+    std::printf("[PARTY17-PG] refuse wrong identity on v17 => %s\n", g_fail == f0 ? "PASS" : "FAIL");
+    f0 = g_fail;
+    { auto o = P::Base(forged); CHECK(refusedNoStore(o)); }  // version 17 without the party17 contract
+    std::printf("[PARTY17-PG] refuse forged 17 (v16 objects, version row 17) => %s\n", g_fail == f0 ? "PASS" : "FAIL");
+    f0 = g_fail;
+    { auto o = P::Base(tampered); CHECK(refusedNoStore(o)); }  // party17 trigger disabled
+    std::printf("[PARTY17-PG] refuse tampered 17 (party17 trigger disabled) => %s\n", g_fail == f0 ? "PASS" : "FAIL");
+    CHECK(!c17.empty() && Bytes(v17) == c17);
+    CHECK(!b16.empty() && Bytes(v16) == b16);
+    CHECK(!bf.empty() && Bytes(forged) == bf);
+    CHECK(!bt.empty() && Bytes(tampered) == bt);
+    std::printf("[PARTY17-PG] refused schemas unchanged: v17 %s | v16 %s\n", c17.c_str(), b16.c_str());
+    (void)b17;
+    return g_fail == 0 ? 0 : 1;
+}
+#else
 static int RunRefuse(const std::string& dir)
 {
     g_helloBuild = 2;
@@ -675,9 +872,10 @@ static int RunRefuse(const std::string& dir)
     // Legacy profile + --party-awards: refused before any store or listener.
     { auto o = P::Base(v17); o.expProfile = mmo::store::ExperienceProfile::Legacy; o.requiredClientBuild = ClientReleaseRules::kClientBuildId; o.dbInstanceId.clear();
       CHECK(!P::Init(o) && P::FailureCode() == 2 && !P::StoresOpen() && P::net().initCalls == 0 && !P::PartyOn()); }
-    // PostgreSQL url: refused (only the SQLite schema-17 path is wired), before any store.
+    // PostgreSQL url without an explicit schema (party-PG lane: PG is now wired): the V17 PG open refuses it
+    // before any connection (ParsePgRuntimeTarget needs one search_path); no store, no listener.
     { auto o = P::Base("postgres:host=127.0.0.1 port=1 dbname=none");
-      CHECK(!P::Init(o) && P::FailureCode() == 2 && !P::StoresOpen() && P::net().initCalls == 0 && !P::PartyOn()); }
+      CHECK(!P::Init(o) && !P::StoresOpen() && P::net().initCalls == 0); }
     // A schema-16 file: the V17 open refuses (BelowRequired); nothing written.
     { auto o = P::Base(v16);
       CHECK(!P::Init(o) && !P::StoresOpen() && P::net().initCalls == 0); }
@@ -688,6 +886,7 @@ static int RunRefuse(const std::string& dir)
     CHECK(!b16.empty() && Bytes(v16) == b16);
     return g_fail == 0 ? 0 : 1;
 }
+#endif
 
 static int RunRetry(const std::string& dir)
 {
@@ -707,10 +906,33 @@ int main(int argc, char** argv)
 {
     if (argc < 3) { std::printf("usage: gameserver_party_award_tests <e2e|refuse|retry> <scratch dir>\n"); return 2; }
     const std::string mode = argv[1], dir = argv[2];
+#ifdef MMO_PARTY_AWARD_PG
+    {
+        const char* env = std::getenv("MMO_PG_CONNINFO");  // conninfo WITHOUT password
+        if (env) g_pgBase = env;
+    }
+    if (g_pgBase.empty()) {
+        std::printf("NOT TESTED: gameserver_party_award_pg %s (MMO_PG_CONNINFO not set)\n", mode.c_str());
+        return 77;
+    }
+    {
+        std::string e;
+        g_pgAdmin = mmo::pg::Conn::Open(g_pgBase, e);
+        if (!g_pgAdmin) { std::printf("FAIL: cannot connect to MMO_PG_CONNINFO\n"); return 1; }
+    }
+#endif
     int rc = 2;
     if (mode == "e2e") rc = RunE2e(dir);
     else if (mode == "refuse") rc = RunRefuse(dir);
     else if (mode == "retry") rc = RunRetry(dir);
+#ifdef MMO_PARTY_AWARD_PG
+    int dropped = 0;
+    for (const auto& s : g_pgSchemas)
+        if (g_pgAdmin->Run("DROP SCHEMA IF EXISTS " + s + " CASCADE")) ++dropped;
+    CHECK(dropped == (int)g_pgSchemas.size());
+    std::printf("[PARTY17-PG] own schemas dropped: %d/%zu\n", dropped, g_pgSchemas.size());
+    if (rc == 0 && g_fail != 0) rc = 1;
+#endif
     std::printf("gameserver_party_award_tests %s: %d checks passed, %d failed\n", mode.c_str(), g_pass, g_fail);
     return rc;
 }

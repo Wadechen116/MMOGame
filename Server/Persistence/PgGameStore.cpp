@@ -393,6 +393,20 @@ std::unique_ptr<PgGameStore> PgGameStore::AdoptCapped(std::unique_ptr<pg::Conn> 
     return st;
 }
 
+std::unique_ptr<PgGameStore> PgGameStore::AdoptCappedParty17(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, std::string& error)
+{
+    if (!c || !c->Fence()) { error = "AdoptCappedParty17: connection without a cap fence"; return nullptr; }
+    if (c->Fence()->minVersion != kPgParty17SchemaVersion || c->Fence()->maxVersion != kPgParty17SchemaVersion) {
+        error = "Party17 refused: the capped connection's fence does not admit exactly schema 17";
+        return nullptr;
+    }
+    if (!ValidatePgParty17Schema(*c, error)) return nullptr;
+    c->ChainOnConnect([](pg::Conn& reopened, std::string& why) { return ValidatePgParty17Schema(reopened, why); });
+    std::unique_ptr<PgGameStore> st(new PgGameStore(std::move(c), kdfIterations, kPgParty17SchemaVersion));
+    st->profile_ = ExperienceProfile::Exp16;
+    return st;
+}
+
 // ---------------- accounts ----------------
 
 PResult<AccountId> PgGameStore::CreateAccount(const std::string& username, const std::string& password)

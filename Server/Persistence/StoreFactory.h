@@ -54,11 +54,16 @@ struct StoreOptions {
     // config only (never learned from the DB). PostgreSQL uses its real exact16 capped opener with lifetime
     // connection deployment locking and reconnect binding/identity/profile revalidation. Ignored by Legacy.
     std::string dbInstanceId;
-    // Schema17 party award (lane D2, MMOGameServer --party-awards): Exp16 + SQLite only. The game, world and
-    // ready-proof stores open the file through OpenCappedAcquire(DbMode::V17) (exactly 17; a v16 file is refused with
-    // BelowRequired) and validate it with ValidateParty17Handle; the world store is WorldStore::OpenParty17 (the only
-    // store whose CommitKillParty16 is not Unsupported). OFF (default): every open is unchanged (V16 refuses a v17
-    // file). Legacy / PostgreSQL / the social store with this ON: refused (not wired; fail closed).
+    // Schema17 party award (lane D2, MMOGameServer --party-awards): Exp16 on SQLite or PostgreSQL.
+    //   SQLite: the game, world and ready-proof stores open the file through OpenCappedAcquire(DbMode::V17) (exactly 17;
+    //   a v16 file is refused with BelowRequired) and validate it with ValidateParty17Handle; the world store is
+    //   WorldStore::OpenParty17 (the only SQLite store whose CommitKillParty16 is not Unsupported).
+    //   PostgreSQL (party-PG lane): the same exact-identity protected capped open as Exp16 (OpenCappedPg) but in
+    //   DbMode::V17 (exactly 17 + ValidatePgParty17SchemaInTx under the serializer, a v16 schema is refused with
+    //   BelowRequired); the stores are adopted only through Pg{World,Game,Registry}Store::AdoptCappedParty17 (exact
+    //   17..17 fence, party17 revalidation on every reconnect).
+    // OFF (default): every open is unchanged (V16 refuses a v17 database). Legacy or the social store with this ON:
+    // refused (not wired; fail closed).
     bool party17 = false;
 };
 

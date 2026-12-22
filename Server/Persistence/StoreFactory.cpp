@@ -66,6 +66,8 @@ private:
 #ifdef MMO_HAVE_POSTGRES
 // Each returned store connection holds shared deployment K itself, with qualified transaction fencing and
 // reconnect binding/identity/profile checks. The temporary dedicated lock session can close after open.
+// Schema17 (party-PG lane): options.party17 opens exactly 17 (DbMode::V17: version 17 + the Exp16 contract at 17 + the
+// party17 contract, a v16 schema is refused BelowRequired); OFF: the unchanged exact-16 open.
 std::unique_ptr<pg::Conn> OpenExp16Pg(const std::string& conninfo, const StoreOptions& options, std::string& error)
 {
     persist::PgTarget target;
@@ -75,8 +77,11 @@ std::unique_ptr<pg::Conn> OpenExp16Pg(const std::string& conninfo, const StoreOp
     if (!session) return nullptr;
     persist::OpenRefusal why = persist::OpenRefusal::None;
     auto connection = persist::OpenCappedPg(*session, target,
-        persist::CapPolicy{persist::DbMode::V16, persist::DbIdentity::Exact(options.dbInstanceId), false}, why, error);
-    if (!connection) error = std::string("Exp16 PostgreSQL open refused: ") + persist::ToString(why) + " (" + error + ")";
+        persist::CapPolicy{options.party17 ? persist::DbMode::V17 : persist::DbMode::V16,
+                           persist::DbIdentity::Exact(options.dbInstanceId), false}, why, error);
+    if (!connection)
+        error = std::string(options.party17 ? "Party17 PostgreSQL open refused: " : "Exp16 PostgreSQL open refused: ") +
+                persist::ToString(why) + " (" + error + ")";
     return connection;
 }
 
@@ -113,12 +118,13 @@ std::unique_ptr<persist::Database> OpenExp16Sqlite(const std::string& path, cons
     return db;
 }
 
-// Schema17 (lane D2): party17 is an explicit Exp16 + SQLite open path only. nullptr = allowed.
+// Schema17 (lane D2 + party-PG lane): party17 is an explicit Exp16 open path on SQLite (OpenCappedAcquire V17) or
+// PostgreSQL (OpenCappedPg V17 + the AdoptCappedParty17 adopters). nullptr = allowed.
 const char* Party17Refusal(const StoreOptions& options, BackendKind kind)
 {
     if (!options.party17) return nullptr;
     if (options.experienceProfile != ExperienceProfile::Exp16) return "party awards refused: the Exp16 profile is required";
-    if (kind != BackendKind::Sqlite) return "party awards refused: only the SQLite schema-17 open path is wired";
+    if (kind != BackendKind::Sqlite && kind != BackendKind::Postgres) return "party awards refused: unknown backend";
     return nullptr;
 }
 
@@ -166,7 +172,8 @@ std::unique_ptr<IReadyProofPublisher> OpenReadyProofPublisher(const std::string&
         if (options.experienceProfile == ExperienceProfile::Exp16) {
             auto connection = OpenExp16Pg(bounded, options, error);
             if (!connection) return nullptr;  // retain the actual opener refusal, not a null-adoption diagnosis
-            r = PgRegistryStore::AdoptCapped(std::move(connection), options.experienceProfile, error);
+            r = options.party17 ? PgRegistryStore::AdoptCappedParty17(std::move(connection), error)
+                                : PgRegistryStore::AdoptCapped(std::move(connection), options.experienceProfile, error);
         } else r = PgRegistryStore::Open(bounded, options.experienceProfile, error);
         if (!r) return nullptr;
         return std::make_unique<PgProofPublisher>(std::move(r));
@@ -309,7 +316,8 @@ std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, const StoreO
         if (options.experienceProfile == ExperienceProfile::Exp16) {
             auto connection = OpenExp16Pg(bounded, options, error);
             if (!connection) return nullptr;
-            st = PgWorldStore::AdoptCapped(std::move(connection), options.experienceProfile, error);
+            st = options.party17 ? PgWorldStore::AdoptCappedParty17(std::move(connection), error)
+                                 : PgWorldStore::AdoptCapped(std::move(connection), options.experienceProfile, error);
         } else st = PgWorldStore::Open(bounded, options.experienceProfile, error);  // schema16 E1: profile-validated
         if (st) st->SetRequireRegistration(options.requireRegistration);
         return st;
@@ -371,7 +379,8 @@ std::unique_ptr<persist::IGameStore> OpenGameStore(const std::string& url, uint3
         if (options.experienceProfile == ExperienceProfile::Exp16) {
             auto connection = OpenExp16Pg(bounded, options, error);
             if (!connection) return nullptr;
-            st = PgGameStore::AdoptCapped(std::move(connection), kdfIterations, 16, options.experienceProfile, error);
+            st = options.party17 ? PgGameStore::AdoptCappedParty17(std::move(connection), kdfIterations, error)
+                                 : PgGameStore::AdoptCapped(std::move(connection), kdfIterations, 16, options.experienceProfile, error);
         } else st = PgGameStore::Open(bounded, kdfIterations, options.experienceProfile, error);  // schema16 E3: profile-validated
         if (st) st->SetRequireRegistration(options.requireRegistration);
         return st;

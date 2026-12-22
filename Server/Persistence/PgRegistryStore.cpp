@@ -327,6 +327,22 @@ std::unique_ptr<PgRegistryStore> PgRegistryStore::AdoptCapped(std::unique_ptr<pg
     return std::unique_ptr<PgRegistryStore>(new PgRegistryStore(std::move(c), options, profile));
 }
 
+std::unique_ptr<PgRegistryStore> PgRegistryStore::AdoptCappedParty17(std::unique_ptr<pg::Conn> c, std::string& error,
+                                                                   RegistryOptions options)
+{
+    if (!c || !c->Fence() || !c->Healthy() || !c->Idle()) {
+        error = "registry adoption requires a healthy idle deployment-capped connection";
+        return nullptr;
+    }
+    if (c->Fence()->minVersion != kPgParty17SchemaVersion || c->Fence()->maxVersion != kPgParty17SchemaVersion) {
+        error = "Party17 registry adoption requires an exact schema17 deployment cap";
+        return nullptr;
+    }
+    if (!ValidatePgParty17Schema(*c, error)) return nullptr;
+    c->ChainOnConnect([](pg::Conn& reopened, std::string& why) { return ValidatePgParty17Schema(reopened, why); });
+    return std::unique_ptr<PgRegistryStore>(new PgRegistryStore(std::move(c), options, ExperienceProfile::Exp16));
+}
+
 registry::RegistryTx& PgRegistryStore::Tx() { return *tx_; }
 
 } // namespace mmo::store

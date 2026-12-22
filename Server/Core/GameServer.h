@@ -322,16 +322,18 @@ public:
         }
         expProfile = opt.expProfile;
         // Schema17 party award (lane D2): an explicit gate. It requires the Exp16 profile (already through the
-        // candidate gate above) and a SQLite --db; the store open below then requires a genuine schema-17 file
-        // (StoreOptions::party17 -> OpenCappedAcquire(DbMode::V17): a v16 file is refused, nothing written).
+        // candidate gate above) and a SQLite or PostgreSQL --db; the store open below then requires a genuine
+        // schema-17 database (StoreOptions::party17 -> SQLite OpenCappedAcquire(DbMode::V17) / PostgreSQL
+        // OpenCappedPg(DbMode::V17) + party17 validation: a v16 database is refused, nothing written).
         partyAwards = false;
         partyAwardStats = PartyAwardStats{};
         if (opt.partyAwards)
         {
             const char* why = nullptr;
             if (opt.expProfile != mmo::store::ExperienceProfile::Exp16) why = "--party-awards requires --exp-profile exp16";
-            else if (mmo::store::ParseBackendUrl(dbPath).kind != mmo::store::BackendKind::Sqlite)
-                why = "--party-awards requires a SQLite schema-17 database (PostgreSQL is not wired)";
+            else if (const auto kind = mmo::store::ParseBackendUrl(dbPath).kind;
+                     kind != mmo::store::BackendKind::Sqlite && kind != mmo::store::BackendKind::Postgres)
+                why = "--party-awards requires a SQLite or PostgreSQL schema-17 database";
             if (why)
             {
                 printf("[PARTY17] startup refused: %s\n", why);

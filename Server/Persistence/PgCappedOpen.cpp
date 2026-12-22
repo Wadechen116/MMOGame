@@ -190,6 +190,12 @@ OpenRefusal IdentityVerdict(const DbIdentity& want, const PgProbe& p)
 OpenRefusal VersionVerdict(DbMode mode, int v)
 {
     if (v < 0) return OpenRefusal::Io;
+    // Schema17 (party award): V17 is an explicit exact-17 read-only open. 17 is above the migration list
+    // (PgLatestSchemaVersion() == 16): it is reached only by UpgradePgParty17Explicit, so V17 is decided first.
+    if (mode == DbMode::V17) {
+        if (v > store::kPgParty17SchemaVersion) return OpenRefusal::NewerThanBuild;
+        return v < store::kPgParty17SchemaVersion ? OpenRefusal::BelowRequired : OpenRefusal::None;
+    }
     if (v > store::PgLatestSchemaVersion()) return OpenRefusal::NewerThanBuild;
     if (mode == DbMode::V16) {
         if (v > store::kPgExp16SchemaVersion) return OpenRefusal::AboveCap;
@@ -202,6 +208,16 @@ OpenRefusal VersionVerdict(DbMode mode, int v)
     if (mode == DbMode::V15 && v > kV15Schema) return OpenRefusal::AboveCap;
     if (mode == DbMode::V15 && v < kV15Schema) return OpenRefusal::BelowRequired;
     return OpenRefusal::None;
+}
+
+// The exact protected read-only contract of a capped exact-version open (V16: the Exp16 contract; V17: the Exp16
+// contract at 17 plus the party17 contract). Inside the caller's REPEATABLE READ READ ONLY transaction.
+bool ValidateExactContractInTx(int version, pg::Conn& c, std::string& detail)
+{
+    if (version == store::kPgExp16SchemaVersion) return store::ValidatePgExp16SchemaInTx(c, detail);
+    if (version == store::kPgParty17SchemaVersion) return store::ValidatePgParty17SchemaInTx(c, detail);
+    detail = "no exact contract for this version";
+    return false;
 }
 
 }  // namespace
@@ -519,8 +535,9 @@ std::unique_ptr<pg::Conn> OpenCappedPg(DeploymentSession& session, const PgTarge
     detail.clear();
     // 0. Policy / target (before any connection).
     // V16 is an explicit exact16 read-only open; creation/migration remain exclusive to their offline tools.
-    if (policy.mode != DbMode::V1 && policy.mode != DbMode::V15 && policy.mode != DbMode::V16) { detail = "mode not supported by the PostgreSQL opener"; return nullptr; }
-    if ((policy.mode == DbMode::V15 || policy.mode == DbMode::V16) && policy.expected.legacy) { detail = "V15/V16 requires an exact db_instance_id"; return nullptr; }
+    // V17 (schema17 party award) is the same explicit exact read-only open at 17 plus the party17 contract.
+    if (policy.mode != DbMode::V1 && policy.mode != DbMode::V15 && policy.mode != DbMode::V16 && policy.mode != DbMode::V17) { detail = "mode not supported by the PostgreSQL opener"; return nullptr; }
+    if ((policy.mode == DbMode::V15 || policy.mode == DbMode::V16 || policy.mode == DbMode::V17) && policy.expected.legacy) { detail = "V15/V16/V17 requires an exact db_instance_id"; return nullptr; }
     if (!policy.expected.legacy && !ValidDbInstanceId(policy.expected.id)) { detail = "malformed db_instance_id"; return nullptr; }
     if (policy.allowCreate && !(policy.mode == DbMode::V1 && policy.expected.legacy)) {
         detail = "create is allowed only in V1 with legacy identity";
@@ -576,6 +593,9 @@ std::unique_ptr<pg::Conn> OpenCappedPg(DeploymentSession& session, const PgTarge
     }
     // Decision (R3 §2.4, version-aware inventory, C1 verdict names).
     const DbMode mode = policy.mode;
+    // Exact protected modes: V16 (16) and V17 (17); both read-only, REPEATABLE READ validated, never migrated.
+    const bool exact = mode == DbMode::V16 || mode == DbMode::V17;
+    const int exactVersion = mode == DbMode::V17 ? store::kPgParty17SchemaVersion : store::kPgExp16SchemaVersion;
     bool create = false;
     int from = 0;
     if (!p.versionTable) {
@@ -586,7 +606,7 @@ std::unique_ptr<pg::Conn> OpenCappedPg(DeploymentSession& session, const PgTarge
         if (p.versionBad) { why = OpenRefusal::Config; detail = "corrupt schema version table"; return nullptr; }
         if (OpenRefusal r = VersionVerdict(mode, p.version); r != OpenRefusal::None) { why = r; detail = "schema version outside the cap"; return nullptr; }
         if (!p.missing.empty()) { why = OpenRefusal::Config; detail = "schema incomplete for its version: " + p.missing.front(); return nullptr; }
-        if ((mode == DbMode::V15 || mode == DbMode::V16) && p.identity == PgIdentityState::Absent) { why = OpenRefusal::IdentityMissing; detail = "identity table missing"; return nullptr; }
+        if ((mode == DbMode::V15 || exact) && p.identity == PgIdentityState::Absent) { why = OpenRefusal::IdentityMissing; detail = "identity table missing"; return nullptr; }
         if (OpenRefusal r = IdentityVerdict(policy.expected, p); r != OpenRefusal::None) { why = r; detail = "identity refused"; return nullptr; }
         from = p.version;
     }
@@ -614,12 +634,12 @@ std::unique_ptr<pg::Conn> OpenCappedPg(DeploymentSession& session, const PgTarge
     pg::CapFence fence;
     fence.deployKey = key;
     fence.schema = schema;
-    fence.minVersion = mode == DbMode::V1 ? kV1SchemaCap : (mode == DbMode::V16 ? store::kPgExp16SchemaVersion : kV15Schema);
+    fence.minVersion = mode == DbMode::V1 ? kV1SchemaCap : (exact ? exactVersion : kV15Schema);
     fence.maxVersion = fence.minVersion;
     fence.legacy = policy.expected.legacy;
     fence.id = policy.expected.id;
     {
-        if (!c->Run(mode == DbMode::V16 ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN ISOLATION LEVEL READ COMMITTED")) {
+        if (!c->Run(exact ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN ISOLATION LEVEL READ COMMITTED")) {
             why = OpenRefusal::Io; return io("guard BEGIN failed");
         }
         bool ok = true;
@@ -628,7 +648,7 @@ std::unique_ptr<pg::Conn> OpenCappedPg(DeploymentSession& session, const PgTarge
         PgProbe g;
         ok = ok && ProbeStateInTx(*c, schema, g) == ProbeStatus::Ok && g.versionTable && !g.versionBad &&
              g.version == fence.minVersion && g.missing.empty() && IdentityVerdict(policy.expected, g) == OpenRefusal::None;
-        if (ok && mode == DbMode::V16) ok = store::ValidatePgExp16SchemaInTx(*c, detail);
+        if (ok && exact) ok = ValidateExactContractInTx(exactVersion, *c, detail);
         if (!ok || !Commit(*c)) { Rollback(*c); why = c->Healthy() ? OpenRefusal::Config : OpenRefusal::Io; detail = "final guard refused"; return nullptr; }
     }
     // 7. Release S (session); K stays for the connection lifetime.
@@ -651,7 +671,8 @@ std::unique_ptr<pg::Conn> OpenCappedPg(DeploymentSession& session, const PgTarge
                 return false;
             }
         }
-        const bool v16 = fence.minVersion == store::kPgExp16SchemaVersion;
+        // v16 = any exact protected cap (16, or 17 for party17): serializer-protected readonly revalidation.
+        const bool v16 = fence.minVersion == store::kPgExp16SchemaVersion || fence.minVersion == store::kPgParty17SchemaVersion;
         // Take serializer protection before the validation snapshot. Failure poisons/closes this connection,
         // releasing its session grants; successful reconnect explicitly releases S after the readonly commit.
         if (v16 && !conn.Exec("SELECT pg_advisory_lock_shared($1::int8)", {pg::Param::I(pg::kSchemaSerializerKey)}).Ok()) {
@@ -663,9 +684,9 @@ std::unique_ptr<pg::Conn> OpenCappedPg(DeploymentSession& session, const PgTarge
         PgProbe pr;
         DbIdentity want = fence.legacy ? DbIdentity::Legacy() : DbIdentity::Exact(fence.id);
         bool ok = ProbeStateInTx(conn, fence.schema, pr) == ProbeStatus::Ok && IdentityVerdict(want, pr) == OpenRefusal::None;
-        if (ok && fence.minVersion == store::kPgExp16SchemaVersion) {
+        if (ok && v16) {
             ok = pr.versionTable && !pr.versionBad && pr.version == fence.minVersion && pr.missing.empty() &&
-                 store::ValidatePgExp16SchemaInTx(conn, e);
+                 ValidateExactContractInTx(fence.minVersion, conn, e);
         }
         if (!Commit(conn)) { e = "identity recheck failed"; return false; }
         if (v16 && (!One(conn, "SELECT pg_advisory_unlock_shared($1::int8)", {pg::Param::I(pg::kSchemaSerializerKey)}, got) || got != "t")) {
