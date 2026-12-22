@@ -385,6 +385,8 @@ static std::atomic<bool> g_loseNextReply{false};
 static std::mutex g_mu;
 static std::vector<mmo::store::RequestId> g_partyCalls;
 static std::vector<mmo::store::PartyKillStatus> g_partyStatus;
+static std::atomic<int64_t> g_staleAfterFor{0};  // reply line whose after-values are stale -> Reload
+static std::atomic<int64_t> g_badAfterFor{0};    // reply line whose after-values fail ToProgress -> Reload
 class LostReplyStore final : public mmo::store::IWorldStore {
 public:
     explicit LostReplyStore(std::unique_ptr<mmo::store::IWorldStore> in) : in_(std::move(in)) {}
@@ -403,6 +405,13 @@ public:
         g_partyStatus.push_back(std::holds_alternative<mmo::store::KillPartyOutcome>(r) ? std::get<mmo::store::KillPartyOutcome>(r).status
                                                                                     : mmo::store::PartyKillStatus::Unsupported);
         if (g_loseNextReply.exchange(false)) return mmo::store::WErr::Io;
+        // Sender gating (feedback mode): corrupt ONE recipient's committed after-values in the reply only (the DB row
+        // stays committed), so that recipient's KillApply decision is Reload while the outcome is still fresh Committed.
+        if (auto* o = std::get_if<mmo::store::KillPartyOutcome>(&r); o && o->status == mmo::store::PartyKillStatus::Committed)
+            for (auto& l : o->lines) {
+                if (l.characterId != 0 && l.characterId == g_staleAfterFor.load()) l.after.dataVersionAfter += 7;  // AfterVersion
+                if (l.characterId != 0 && l.characterId == g_badAfterFor.load()) l.after.levelAfter = 0;  // ToProgress fails
+            }
         return r;
     }
     R<mmo::store::PickupOutcome> CommitPickup(const mmo::store::Fence& f, uint64_t s, const mmo::store::PickupRequest& p) override { return in_->CommitPickup(f, s, p); }
@@ -442,6 +451,13 @@ struct GameServerTestPeer {
     static GameServer::PartyAwardStats Stats() { return gs().partyAwardStats; }
     static GameServer::Exp16Stats E16() { return gs().exp16Stats; }
     static GameServer::RewardFeedbackStats Fb() { return gs().rewardFeedbackStats; }
+    // TEST-ONLY sender seams (feedback mode): the per-session sequence state and a direct 1054 emit (retry path).
+    static bool FbHas(uint32_t sid) { return gs().rewardFeedback.count(sid) != 0; }
+    static uint64_t FbNextSeq(uint32_t sid) { return gs().rewardFeedback.at(sid).nextSeq; }
+    static bool FbExhausted(uint32_t sid) { return gs().rewardFeedback.at(sid).sequenceExhausted; }
+    static void FbPresetNextSeq(uint32_t sid, uint64_t seq) { gs().rewardFeedback.at(sid).nextSeq = seq; }
+    static void EmitHint(uint32_t sid, int64_t id, const mmo::store::RequestId& q, const mmo::store::PartyAwardApplied& line)
+    { gs().EmitPartyRewardHint(sid, id, q, line); }
     static void Pump() { gs().PumpIngress(); }
     static void Settle(int rounds = 4)
     {
@@ -1070,6 +1086,90 @@ static int RunFeedback(const std::string& dir)
     std::printf("[PARTY-FB] next committed kill after the replay: seq 3 => %s\n", g_fail == f0 ? "PASS" : "FAIL");
     for (auto& m : members) P::Disband(m.id);
     for (auto& m : members) { P::net().InjectDisconnect(m.sid); P::Settle(); SettleUntilIdle(m.id); }
+    // ---- 1b. sender gating: a fresh Committed kill whose recipient decides Reload (stale after-values) or whose
+    // after-values fail ToProgress gets NO 1054; the applied recipient still gets exactly its own. One 1051 each.
+    f0 = g_fail;
+    {
+        auto g = JoinMembers(3, 10);  // [0] killer applies, [1] stale after -> Reload, [2] invalid after -> ToProgress fails
+        std::vector<int64_t> gids;
+        for (auto& m : g) gids.push_back(m.id);
+        CHECK(P::MakeParty(gids));
+        for (auto& m : g) RequestFeedback(m.sid);
+        g_staleAfterFor = g[1].id;
+        g_badAfterFor = g[2].id;
+        const auto st0 = P::Stats();
+        const auto fb0 = P::Fb();
+        std::map<int64_t, DbRow> before;
+        const auto ev = FeedbackKill(g, 100, 9, false, before);
+        g_staleAfterFor = 0;
+        g_badAfterFor = 0;
+        const auto st1 = P::Stats();
+        CHECK(st1.applied == st0.applied + 1 && st1.reloaded == st0.reloaded + 2);
+        for (auto& m : g) CHECK(Frames(ev, m.sid, PacketType::S2C_MonsterDie64).size() == 1);
+        const auto h0 = Bodies(ev, g[0].sid, PacketType::S2C_PartyRewardHint);
+        CHECK(h0.size() == 1);
+        PartyRewardFeedbackWire::Receipt rc;
+        if (h0.size() == 1) { CHECK(PartyRewardFeedbackWire::Decode(kFbCtx, h0[0].data(), h0[0].size(), rc)); CHECK(rc.sequence == 1); }
+        CHECK(Frames(ev, g[1].sid, PacketType::S2C_PartyRewardHint).empty());  // Reload: no 1054
+        CHECK(Frames(ev, g[2].sid, PacketType::S2C_PartyRewardHint).empty());  // ToProgress failure: no 1054
+        CHECK(P::Fb().hints == fb0.hints + 1);
+        std::printf("[PARTY-FB] gating: applied gets 1054, Reload(stale after) none, invalid after (ToProgress) none => %s\n",
+            g_fail == f0 ? "PASS" : "FAIL");
+        // ---- 1c. retry of the SAME RequestId resends the immutable original bytes even with changed caller values ----
+        f0 = g_fail;
+        mmo::store::RequestId req{};
+        { std::lock_guard<std::mutex> l(g_mu); if (!g_partyCalls.empty()) req = g_partyCalls[0]; }
+        mmo::store::PartyAwardApplied changed{};
+        changed.characterId = g[0].id;
+        changed.expIntended = changed.expApplied = 123456;
+        changed.goldIntended = 777; changed.goldApplied = 5;  // different amounts AND a capped flag
+        const auto fbr = P::Fb();
+        size_t mk = g_net.Mark();
+        P::EmitHint(g[0].sid, g[0].id, req, changed);
+        auto rev = Bodies(g_net.Since(mk), g[0].sid, PacketType::S2C_PartyRewardHint);
+        CHECK(rev.size() == 1 && h0.size() == 1 && rev[0] == h0[0]);  // byte-identical
+        CHECK(P::Fb().resent == fbr.resent + 1 && P::Fb().hints == fbr.hints);
+        CHECK(P::FbNextSeq(g[0].sid) == 2);  // the retry allocated nothing
+        std::printf("[PARTY-FB] retry of the same RequestId: byte-identical original 1054, no new sequence => %s\n",
+            g_fail == f0 ? "PASS" : "FAIL");
+        // ---- 1d. sequence exhaustion: UINT64_MAX is assigned once, then no further hint, never 0, never reuse; a
+        // repeated Ready on the same live connection does not reset it ----
+        f0 = g_fail;
+        const uint32_t sid = g[0].sid;
+        P::FbPresetNextSeq(sid, UINT64_MAX - 1);  // TEST-ONLY preset
+        auto line = changed;
+        line.expIntended = line.expApplied = 10;
+        line.goldIntended = line.goldApplied = 1;
+        std::vector<uint64_t> seqs;
+        auto emitNew = [&](uint64_t lo) {
+            const size_t m0 = g_net.Mark();
+            P::EmitHint(sid, g[0].id, mmo::store::RequestId{ 0xFEEDULL, lo }, line);
+            for (const auto& b : Bodies(g_net.Since(m0), sid, PacketType::S2C_PartyRewardHint)) {
+                PartyRewardFeedbackWire::Receipt x;
+                CHECK(PartyRewardFeedbackWire::Decode(kFbCtx, b.data(), b.size(), x));
+                seqs.push_back(x.sequence);
+            }
+        };
+        emitNew(1);  // UINT64_MAX - 1
+        emitNew(2);  // UINT64_MAX (last)
+        emitNew(3);  // exhausted: nothing
+        emitNew(4);  // exhausted: nothing (old code: wrap 0 rejected, then 1 reused)
+        CHECK((seqs == std::vector<uint64_t>{ UINT64_MAX - 1, UINT64_MAX }));
+        CHECK(P::FbHas(sid) && P::FbExhausted(sid));
+        mk = g_net.Mark();
+        RequestFeedback(sid);  // Ready again on the same live connection
+        const auto rdy = Bodies(g_net.Since(mk), sid, PacketType::S2C_PartyRewardReady);
+        CHECK(rdy.size() == 1 && rdy[0] != kReady);  // cannot offer new hints any more
+        CHECK(P::FbHas(sid) && P::FbExhausted(sid));  // tombstone kept
+        emitNew(5);
+        emitNew(6);
+        CHECK((seqs == std::vector<uint64_t>{ UINT64_MAX - 1, UINT64_MAX }));
+        for (uint64_t q : seqs) CHECK(q != 0 && q != 1);
+        std::printf("[PARTY-FB] sequence exhaustion at UINT64_MAX: no wrap, no 0, no reuse, Ready keeps it => %s\n",
+            g_fail == f0 ? "PASS" : "FAIL");
+        for (auto& m : g) P::Disband(m.id);
+        for (auto& m : g) { P::net().InjectDisconnect(m.sid); P::Settle(); SettleUntilIdle(m.id); }
+    }
     P::Shutdown();
     // ---- 2. feature OFF (default) on the same v17 store with --party-awards: C2S 52 gets no 1055, kills no 1054 ----
     f0 = g_fail;

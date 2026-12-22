@@ -918,7 +918,18 @@ private:
         std::weak_ptr<NetworkSession> session;
         int64_t characterId = 0;
         uint64_t nextSeq = 1;
-        std::deque<std::pair<mmo::store::RequestId, uint64_t>> sent;
+        struct CachedHint { mmo::store::RequestId request; PartyRewardFeedbackWire::Bytes bytes; };
+        bool sequenceExhausted = false;
+        // At most one allocation of UINT64_MAX. Never increment it or reset on Ready.
+        bool AllocateSequence(uint64_t& sequence)
+        {
+            if (sequenceExhausted || nextSeq == 0) return false;
+            sequence = nextSeq;
+            if (nextSeq == UINT64_MAX) sequenceExhausted = true;
+            else ++nextSeq;
+            return true;
+        }
+        std::deque<CachedHint> sent;
     };
     static constexpr size_t kRewardFeedbackRemember = 256;
     std::unordered_map<uint32_t, RewardFeedbackState> rewardFeedback;  // sessionId -> Ready state
@@ -1417,7 +1428,10 @@ private:
         const bool entered = p && p->characterCreated && p->characterDbId != 0;
         const bool build2 = AcceptedClientBuild(session->sessionId) == GameplayV2Wire::Build &&
             helloStates.find(session->sessionId)->second.session.lock().get() == session.get();
-        const bool ready = wellFormed && current && entered && build2 && partyAwards;
+        const auto previous = rewardFeedback.find(session->sessionId);
+        const bool exhausted = previous != rewardFeedback.end() &&
+            previous->second.session.lock().get() == session.get() && previous->second.sequenceExhausted;
+        const bool ready = wellFormed && current && entered && build2 && partyAwards && !exhausted;
         uint8_t body[4] = { 0, 0, 0, 0 };
         if (ready)
         {
@@ -1425,10 +1439,12 @@ private:
             if (st.session.lock().get() != session.get() || st.characterId != p->characterDbId)
             {
                 const uint64_t keepSeq = st.session.lock().get() == session.get() ? st.nextSeq : 1;  // never reuse on this connection
+                const bool keepExhausted = st.session.lock().get() == session.get() && st.sequenceExhausted;
                 st = RewardFeedbackState{};
                 st.session = session;
                 st.characterId = p->characterDbId;
                 st.nextSeq = keepSeq;
+                st.sequenceExhausted = keepExhausted;
             }
             body[0] = 1;   // version 1
             body[2] = 17;  // schema 17
@@ -1436,7 +1452,7 @@ private:
         }
         else
         {
-            if (auto it = rewardFeedback.find(session->sessionId); it != rewardFeedback.end() && it->second.session.lock().get() == session.get())
+            if (auto it = rewardFeedback.find(session->sessionId); it != rewardFeedback.end() && it->second.session.lock().get() == session.get() && !it->second.sequenceExhausted)
                 rewardFeedback.erase(it);
             rewardFeedbackStats.unavailable++;
         }
@@ -1469,33 +1485,40 @@ private:
             rewardFeedbackStats.skipped++;
             return;
         }
-        uint64_t seq = 0;
-        for (const auto& e : st.sent)
-            if (e.first == request) seq = e.second;
-        const bool resend = seq != 0;
-        if (!resend)
-        {
-            seq = st.nextSeq++;
-            st.sent.emplace_back(request, seq);
-            if (st.sent.size() > kRewardFeedbackRemember) st.sent.pop_front();
-        }
-        PartyRewardFeedbackWire::Receipt r;
-        r.requestHi = request.hi;
-        r.requestLo = request.lo;
-        r.sequence = seq;
-        r.experience = (uint64_t)(std::max)(line.expApplied, (int64_t)0);
-        r.gold = (uint32_t)(std::min)((std::max)(line.goldApplied, (int64_t)0), (int64_t)UINT32_MAX);
-        if (line.expApplied < line.expIntended) r.flags |= 1;    // EXP capped
-        if (line.goldApplied < line.goldIntended) r.flags |= 2;  // gold capped
-        PartyRewardFeedbackWire::Bytes bytes{};
-        if (!PartyRewardFeedbackWire::Encode(c, r, bytes))
+        // A retry reuses immutable encoded bytes, even if caller data changed.
+        for (const auto& cached : st.sent)
+            if (cached.request == request)
+            {
+                SendPacket(s, PacketType::S2C_PartyRewardHint, cached.bytes.data(), cached.bytes.size());
+                rewardFeedbackStats.resent++;
+                return;
+            }
+        if (line.characterId != characterId || line.expApplied < 0 || line.goldApplied < 0 ||
+            line.goldApplied > (int64_t)UINT32_MAX)
         {
             rewardFeedbackStats.skipped++;
             return;
         }
+        PartyRewardFeedbackWire::Receipt r;
+        r.requestHi = request.hi;
+        r.requestLo = request.lo;
+        r.experience = (uint64_t)line.expApplied;
+        r.gold = (uint32_t)line.goldApplied;
+        if (line.expApplied < line.expIntended) r.flags |= 1;
+        if (line.goldApplied < line.goldIntended) r.flags |= 2;
+        // Validate before spending sequence credit. Encode also checks the context.
+        r.sequence = st.nextSeq;
+        PartyRewardFeedbackWire::Bytes bytes{};
+        if (st.sequenceExhausted || !PartyRewardFeedbackWire::Encode(c, r, bytes) ||
+            !st.AllocateSequence(r.sequence))
+        {
+            rewardFeedbackStats.skipped++;
+            return;
+        }
+        st.sent.push_back({request, bytes});
+        if (st.sent.size() > kRewardFeedbackRemember) st.sent.pop_front();
         SendPacket(s, PacketType::S2C_PartyRewardHint, bytes.data(), bytes.size());
-        if (resend) rewardFeedbackStats.resent++;
-        else rewardFeedbackStats.hints++;
+        rewardFeedbackStats.hints++;
     }
 
     void HandlePartyCapabilities(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
@@ -4698,9 +4721,6 @@ private:
                 BroadcastMonsterDie(k.monsterWire, killerApplied ? k.killerSession : 0, killerApplied ? killerExp : 0,
                     killerApplied ? killerGold : 0);
                 partyAwardStats.deathBroadcasts++;
-                // S2C 1054 (opt-in): one private hint per committed line, to that participant's own posted session.
-                for (const auto& x : decided)
-                    if (x.line) EmitPartyRewardHint(x.m->session, x.m->characterId, rep.request, *x.line);
                 for (auto& x : decided)
                 {
                     const int64_t id = x.m->characterId;
@@ -4718,6 +4738,8 @@ private:
                         p->gold = g.gold;
                         p->dataVersion = g.dataVersion;
                         if (auto session = NetworkManager::GetInstance().GetSession(x.sid)) SendExpUpdate(session);  // 1050
+                        // Only successful Apply owns a current participant binding and valid after-values.
+                        EmitPartyRewardHint(x.sid, id, rep.request, *x.line);
                         if (p->level != previousLevel)
                         {
                             p->RecalculateStats();
