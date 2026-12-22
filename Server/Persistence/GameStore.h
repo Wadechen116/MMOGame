@@ -251,6 +251,13 @@ public:
     // before COMMIT. Unknown actor character -> ForeignKey; NotOwner / LeaseExpired -> no rank change.
     virtual Result<Unit> SetGuildRank(GuildId guild, CharacterId member, GuildRank rank, const CharacterFence& f) = 0;
     virtual Result<Unit> TransferGuildLeader(GuildId guild, CharacterId newLeader, const CharacterFence& f) = 0;
+    // Fenced kick by an online actor (f.characterId); the target is not fenced and may be offline. Authorized in the
+    // SAME transaction after locking the guild row, by GuildKickRules.h GuildKickDecision on the durable ranks:
+    // actor Leader or Officer; officers kick Members only; the leader kicks Officers/Members; never the leader, never
+    // self (NotAuthorized); target not a member -> NotInGuild; unknown guild -> NotFound; unknown actor -> ForeignKey.
+    // Deletes the target's guild_members row (the generation trigger makes any later re-join a new generation).
+    // Durable op id like the other fenced writes; fresh-clock fence recheck right before COMMIT.
+    virtual Result<Unit> KickGuildMember(GuildId guild, CharacterId target, const CharacterFence& f) = 0;
 
     // ---- fenced map transfer through a portal (one transaction, durable op like the other fenced writes) ----
     // Saves rec in full (inventory, equipment, gold, stats; data_version StaleSnapshot rule of the fenced save) with

@@ -346,6 +346,10 @@ public:
         if (f.characterId == g_faults.target.load()) g_faults.guildAdminGate.Pass();
         return in_->TransferGuildLeader(g, m, f);
     }
+    R<persist::Unit> KickGuildMember(persist::GuildId g, persist::CharacterId m, const persist::CharacterFence& f) override
+    {
+        return in_->KickGuildMember(g, m, f);
+    }
     bool ArmNextOp(const persist::CharacterOp& op) override { return in_->ArmNextOp(op); }
     persist::OpApplied LastOpApplied() const override { return in_->LastOpApplied(); }
 

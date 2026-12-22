@@ -77,6 +77,8 @@ public:
                                                 const persist::CharacterFence& f) override;
     persist::Result<persist::Unit> TransferGuildLeader(persist::GuildId guild, persist::CharacterId newLeader,
                                                        const persist::CharacterFence& f) override;
+    persist::Result<persist::Unit> KickGuildMember(persist::GuildId guild, persist::CharacterId target,
+                                                   const persist::CharacterFence& f) override;
 
     persist::Result<persist::Unit> TransferCharacterMap(const persist::CharacterRecord& rec, const persist::CharacterFence& f,
                                                         uint32_t targetMap, float x, float y) override;

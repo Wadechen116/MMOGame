@@ -5,6 +5,7 @@
 #include "GameData.h"
 #include "GuildReconcile.h"
 #include "PersistenceService.h"
+#include "GuildKickRules.h"
 
 #include <Protocol.h>
 
@@ -31,6 +32,7 @@ inline bool RefusedWhileReconciling(PacketType type)
     case PacketType::C2S_GuildLeave:
     case PacketType::C2S_GuildSetRank:
     case PacketType::C2S_GuildTransferLeader:
+    case PacketType::C2S_GuildKick:
         return true;
     default:
         return false;
@@ -141,6 +143,73 @@ inline const char* GuildAdminErrorMessage(persist::Error e)
     case persist::Error::NotInGuild: return "Target is not in your guild";
     case persist::Error::NotFound: return "Guild not found";
     case persist::Error::InvalidInput: return "Invalid rank";
+    default: return "Server error";
+    }
+}
+
+// ---- Guild kick (C2S_GuildKick) ----
+// Game-thread precheck from the cache, same shape as PrecheckGuildAdmin: the wire id is an ONLINE session id (an
+// offline member cannot be addressed until the protocol carries DB ids), resolved here once to its characterDbId.
+// The rank rule is persist::GuildKickDecision on the cached ranks; the DAL re-decides on the durable ranks in-tx.
+enum class GuildKickCheck { Ok, NotInGuild, NoPermission, Self, TargetOffline, TargetNotMember, TargetOutranks };
+
+struct GuildKickTarget {
+    GuildKickCheck check = GuildKickCheck::Ok;
+    uint32_t guildId = 0;
+    int64_t targetCharacter = 0;
+};
+
+inline int PersistRankOf(GuildRank r)
+{
+    return r == GuildRank::Master ? int(persist::GuildRank::Leader) :
+           r == GuildRank::Officer ? int(persist::GuildRank::Officer) : int(persist::GuildRank::Member);
+}
+
+inline GuildKickTarget PrecheckGuildKick(const PlayerEntity& actor, uint32_t targetSession)
+{
+    GuildKickTarget r;
+    r.guildId = actor.guildId;
+    Guild* guild = actor.guildId ? GuildManager::GetInstance().GetGuild(actor.guildId) : nullptr;
+    if (!guild) { r.check = GuildKickCheck::NotInGuild; return r; }
+    int actorRank = -1;
+    for (const auto& m : guild->members)
+        if (m.characterDbId == actor.characterDbId) actorRank = PersistRankOf(m.rank);
+    if (actorRank < 0) { r.check = GuildKickCheck::NotInGuild; return r; }
+    if (actorRank != int(persist::GuildRank::Officer) && actorRank != int(persist::GuildRank::Leader))
+    { r.check = GuildKickCheck::NoPermission; return r; }
+    PlayerEntity* target = PlayerManager::GetInstance().GetPlayer(targetSession);
+    if (!target || !target->characterCreated || target->characterDbId == 0) { r.check = GuildKickCheck::TargetOffline; return r; }
+    if (target->characterDbId == actor.characterDbId) { r.check = GuildKickCheck::Self; return r; }
+    int targetRank = -1;
+    for (const auto& m : guild->members)
+        if (m.characterDbId == target->characterDbId) targetRank = PersistRankOf(m.rank);
+    if (targetRank < 0 || target->guildId != actor.guildId) { r.check = GuildKickCheck::TargetNotMember; return r; }
+    if (persist::GuildKickDecision(actorRank, targetRank, false) != persist::Error::Ok)
+    { r.check = GuildKickCheck::TargetOutranks; return r; }
+    r.targetCharacter = target->characterDbId;
+    return r;
+}
+
+inline const char* GuildKickCheckMessage(GuildKickCheck c)
+{
+    switch (c) {
+    case GuildKickCheck::NotInGuild: return "Not in a guild";
+    case GuildKickCheck::NoPermission: return "Only the guild leader or an officer can kick";
+    case GuildKickCheck::Self: return "Cannot kick yourself";
+    case GuildKickCheck::TargetOffline: return "Target is not online";
+    case GuildKickCheck::TargetNotMember: return "Target is not in your guild";
+    case GuildKickCheck::TargetOutranks: return "You cannot kick a member of equal or higher rank";
+    default: return "";
+    }
+}
+
+// Definitive DAL refusals of a kick (lease loss is handled separately: 410 + disconnect).
+inline const char* GuildKickErrorMessage(persist::Error e)
+{
+    switch (e) {
+    case persist::Error::NotAuthorized: return "You cannot kick that member";
+    case persist::Error::NotInGuild: return "Target is not in your guild";
+    case persist::Error::NotFound: return "Guild not found";
     default: return "Server error";
     }
 }

@@ -2,6 +2,7 @@
 
 #include "Crypto.h"
 #include "SqliteGameStore.h"
+#include "GuildKickRules.h"
 
 #include <algorithm>
 #include <cctype>
@@ -273,6 +274,15 @@ bool PersistenceService::PostGuildTransferLeader(Ticket t, GuildId guild, Charac
     r.guild = guild;
     r.rec.id = actor;
     r.target = newLeader;
+    return Enqueue(std::move(r), true);
+}
+
+bool PersistenceService::PostGuildKick(Ticket t, GuildId guild, CharacterId actor, CharacterId member)
+{
+    Request r = MakeRequest(Reply::Kind::GuildKick, t, {}, {});
+    r.guild = guild;
+    r.rec.id = actor;
+    r.target = member;
     return Enqueue(std::move(r), true);
 }
 
@@ -603,6 +613,18 @@ Error PersistenceService::UnfencedGuildAdminCheck(IGameStore& store, GuildId g, 
     return Error::Ok;
 }
 
+Error PersistenceService::UnfencedGuildKickCheck(IGameStore& store, GuildId g, CharacterId actor, CharacterId target)
+{
+    auto loaded = store.LoadGuild(g);
+    if (!loaded) return loaded.error();
+    int actorRank = -1, targetRank = -1;
+    for (const auto& m : loaded.value().members) {
+        if (m.characterId == actor) actorRank = int(m.rank);
+        if (m.characterId == target) targetRank = int(m.rank);
+    }
+    return GuildKickDecision(actorRank, targetRank, actor == target);
+}
+
 void PersistenceService::LoadGuildOf(IGameStore& store, Reply& rep, CharacterId c)
 {
     auto g = store.FindGuildByCharacter(c);
@@ -736,6 +758,24 @@ Reply PersistenceService::Process(IGameStore& db, Request& r)
                     return transfer ? db.TransferGuildLeader(r.guild, r.target, ff)
                                     : db.SetGuildRank(r.guild, r.target, r.rank, ff);  // authorizes in-tx
                 }).error();
+        }
+        if (LeasesOn() && (rep.error == Error::NotOwner || rep.error == Error::LeaseExpired)) DropLease(r.rec.id);
+        LoadGuild(db, rep, r.guild);
+        break;
+    }
+    case Reply::Kind::GuildKick: {
+        rep.character.id = r.rec.id;  // the actor
+        rep.guildId = r.guild;
+        rep.target = r.target;
+        CharacterFence f;
+        if (!LeasesOn()) {
+            rep.error = UnfencedGuildKickCheck(db, r.guild, r.rec.id, r.target);
+            if (rep.error == Error::Ok) rep.error = db.RemoveGuildMember(r.guild, r.target).error();
+        } else if (Error fe = FenceOf(r.rec.id, f); fe != Error::Ok) {
+            rep.error = fe;
+        } else {
+            rep.error = FencedWithRetry<Unit>(db, f, Canonical(r.kind, IdOnly(r.rec.id), r.guild, {}, r.target, 0),
+                [&](const CharacterFence& ff) { return db.KickGuildMember(r.guild, r.target, ff); }).error();  // in-tx auth
         }
         if (LeasesOn() && (rep.error == Error::NotOwner || rep.error == Error::LeaseExpired)) DropLease(r.rec.id);
         LoadGuild(db, rep, r.guild);

@@ -248,6 +248,7 @@ public:
     R<persist::Unit> RemoveGuildMember(persist::GuildId g, persist::CharacterId m, const persist::CharacterFence& f) override { g_storeCalls++; return in_->RemoveGuildMember(g, m, f); }
     R<persist::Unit> SetGuildRank(persist::GuildId g, persist::CharacterId m, persist::GuildRank k, const persist::CharacterFence& f) override { g_storeCalls++; return in_->SetGuildRank(g, m, k, f); }
     R<persist::Unit> TransferGuildLeader(persist::GuildId g, persist::CharacterId m, const persist::CharacterFence& f) override { g_storeCalls++; return in_->TransferGuildLeader(g, m, f); }
+    R<persist::Unit> KickGuildMember(persist::GuildId g, persist::CharacterId m, const persist::CharacterFence& f) override { g_storeCalls++; return in_->KickGuildMember(g, m, f); }
     bool ArmNextOp(const persist::CharacterOp& op) override { return in_->ArmNextOp(op); }
     persist::OpApplied LastOpApplied() const override { return in_->LastOpApplied(); }
 private:

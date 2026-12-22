@@ -1,5 +1,6 @@
 #include "ExpiryClock.h"
 #include "SqliteGameStore.h"
+#include "GuildKickRules.h"
 
 #include "CharacterLeaseRules.h"
 #include "RegistrationRules.h"
@@ -745,6 +746,37 @@ Result<Unit> SqliteGameStore::TransferGuildLeader(GuildId g, CharacterId m, cons
     if (replay) { lastOp_ = op; return Unit{}; }  // already applied: nothing written (dtor rolls back)
     if (Error e = GuildLeaderActorIn(h, g, f.characterId); e != Error::Ok) return e;  // current durable leader only
     auto res = guilds_.TransferLeader(g, m);
+    if (!res) return res.error();
+    if (Error e = OpRecordIn(h, f, curOp_, 0, op); e != Error::Ok) return e;
+    if (Error e = RecheckFenceIn(h, f); e != Error::Ok) return e;  // dtor rolls back
+    if (!t.Commit()) return Error::Io;
+    lastOp_ = op;
+    if (DropReplyForTest()) return Error::Io;
+    return Unit{};
+}
+
+Result<Unit> SqliteGameStore::KickGuildMember(GuildId g, CharacterId target, const CharacterFence& f)
+{
+    TakeOp();
+    if (!lease::ValidFence(f)) return Error::InvalidInput;
+    sqlite3* h = db_->Handle();
+    ImmediateTx t(h);  // BEGIN IMMEDIATE: write lock held, so the rank check and the delete are serialized
+    if (!t.begun()) return t.failure();
+    if (Error e = CheckFenceIn(h, f); e != Error::Ok) return e == Error::NotFound ? Error::ForeignKey : e;
+    OpApplied op;
+    bool replay = false;
+    if (Error e = OpLookupIn(h, f, curOp_, op, replay); e != Error::Ok) return e;
+    if (replay) { lastOp_ = op; return Unit{}; }  // already applied: nothing written (dtor rolls back)
+    Q q(h, "SELECT COALESCE((SELECT rank FROM guild_members WHERE guild_id = ?1 AND character_id = ?2), -1),"
+           " COALESCE((SELECT rank FROM guild_members WHERE guild_id = ?1 AND character_id = ?3), -1)"
+           " FROM guilds WHERE id = ?1");
+    if (!q.ok()) return Error::Io;
+    q.B(1, g).B(2, f.characterId).B(3, target);
+    int rc = q.Step();
+    if (rc == SQLITE_DONE) return Error::NotFound;
+    if (rc != SQLITE_ROW) return Error::Io;
+    if (Error e = GuildKickDecision(int(q.I(0)), int(q.I(1)), target == f.characterId); e != Error::Ok) return e;
+    auto res = guilds_.RemoveMember(g, target);  // nested SAVEPOINT; target is never the leader here
     if (!res) return res.error();
     if (Error e = OpRecordIn(h, f, curOp_, 0, op); e != Error::Ok) return e;
     if (Error e = RecheckFenceIn(h, f); e != Error::Ok) return e;  // dtor rolls back

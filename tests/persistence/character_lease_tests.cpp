@@ -161,6 +161,7 @@ public:
     Result<Unit> RemoveGuildMember(GuildId g, CharacterId m, const CharacterFence& f) override { return s_->RemoveGuildMember(g, m, f); }
     Result<Unit> SetGuildRank(GuildId g, CharacterId m, GuildRank r, const CharacterFence& f) override { return s_->SetGuildRank(g, m, r, f); }
     Result<Unit> TransferGuildLeader(GuildId g, CharacterId m, const CharacterFence& f) override { return s_->TransferGuildLeader(g, m, f); }
+    Result<Unit> KickGuildMember(GuildId g, CharacterId m, const CharacterFence& f) override { return s_->KickGuildMember(g, m, f); }
 private:
     std::unique_ptr<IGameStore> s_;
 };

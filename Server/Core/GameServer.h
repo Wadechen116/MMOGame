@@ -2003,6 +2003,9 @@ private:
         case PacketType::C2S_GuildLeave:
             HandleGuildLeave(session, payload, size);
             break;
+        case PacketType::C2S_GuildKick:
+            HandleGuildKick(session, payload, size);
+            break;
         case PacketType::C2S_GuildSetRank:
             HandleGuildSetRank(session, payload, size);
             break;
@@ -2486,9 +2489,10 @@ private:
             }
             if (rep.kind == mmo::persist::Reply::Kind::GuildCreate || rep.kind == mmo::persist::Reply::Kind::GuildJoin ||
                 rep.kind == mmo::persist::Reply::Kind::GuildLeave || rep.kind == mmo::persist::Reply::Kind::GuildSetRank ||
-                rep.kind == mmo::persist::Reply::Kind::GuildTransferLeader)
+                rep.kind == mmo::persist::Reply::Kind::GuildTransferLeader || rep.kind == mmo::persist::Reply::Kind::GuildKick)
             {
-                if (rep.kind == mmo::persist::Reply::Kind::GuildSetRank || rep.kind == mmo::persist::Reply::Kind::GuildTransferLeader)
+                if (rep.kind == mmo::persist::Reply::Kind::GuildSetRank || rep.kind == mmo::persist::Reply::Kind::GuildTransferLeader ||
+                    rep.kind == mmo::persist::Reply::Kind::GuildKick)
                     guildAdminInflight.End(rep.character.id);
                 // Lease lost on the fenced GuildCreate: drop snapshots first, so EndFence posts nothing.
                 if (mmo::core::IsLeaseLoss(rep.error)) OnCharacterLeaseLost(rep.character.id, rep.error);
@@ -6808,6 +6812,35 @@ private:
         }
     }
 
+    // Guild kick: same serialization as PostGuildAdmin (shares guildAdminInflight: one admin request per actor).
+    void HandleGuildKick(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        C2S_GuildKick req;
+        std::memcpy(&req, data, sizeof(req));  // size validated by InspectClientPacket
+        auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
+        if (!player || player->characterDbId == 0) return;
+        if (guildAdminInflight.Busy(player->characterDbId))
+        {
+            SendError(session, 409, "Busy: a guild change is in progress, try again");
+            return;
+        }
+        if (busySessions.count(session->sessionId)) return;
+        const mmo::core::GuildKickTarget pre = mmo::core::PrecheckGuildKick(*player, req.targetId);
+        if (pre.check != mmo::core::GuildKickCheck::Ok)
+        {
+            SendError(session, 409, mmo::core::GuildKickCheckMessage(pre.check));
+            return;
+        }
+        guildAdminInflight.TryBegin(player->characterDbId);
+        mmo::persist::Ticket t = TrackRequest(session);
+        if (!persistence->PostGuildKick(t, pre.guildId, player->characterDbId, pre.targetCharacter))
+        {
+            UntrackRequest(t);
+            guildAdminInflight.End(player->characterDbId);
+            SendError(session, 503, "Server busy, try again");
+        }
+    }
+
     void HandleGuildSetRank(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
     {
         C2S_GuildSetRank req;
@@ -6861,12 +6894,13 @@ private:
                     rep.error == mmo::persist::Error::AlreadyInGuild ? "Already in a guild" : "Server error");
             return;
         }
-        const bool admin = rep.kind == K::GuildSetRank || rep.kind == K::GuildTransferLeader;
+        const bool admin = rep.kind == K::GuildSetRank || rep.kind == K::GuildTransferLeader || rep.kind == K::GuildKick;
         if (rep.error != mmo::persist::Error::Ok && admin)
         {
             if (plan.applyGuild) SyncGuild(guildId, rep.guildExists, rep.guild);  // resync cache with the DB
             if (session && !mmo::core::IsLeaseLoss(rep.error))  // lease loss: 410 + disconnect via OnCharacterLeaseLost
-                SendError(session, 409, mmo::core::GuildAdminErrorMessage(rep.error));
+                SendError(session, 409, rep.kind == K::GuildKick ? mmo::core::GuildKickErrorMessage(rep.error)
+                                                                 : mmo::core::GuildAdminErrorMessage(rep.error));
             return;
         }
         if (rep.error != mmo::persist::Error::Ok)
@@ -6893,8 +6927,28 @@ private:
                 if (PlayerEntity* p = FindOnlineCharacter(rep.character.id, sid))
                     if (p->guildId == guildId) p->guildId = 0;
             }
+            else if (rep.kind == K::GuildKick)
+            {
+                // A committed kick is definitive for the target: drop its binding (chat) and tell it now.
+                GuildManager::GetInstance().DetachCharacter(rep.target, 0);
+                uint32_t sid = 0;
+                if (PlayerEntity* p = FindOnlineCharacter(rep.target, sid))
+                    if (p->guildId == guildId) { p->guildId = 0; SendGuildCleared(sid); }
+            }
             if (session)SendError(session, 503, "Server error, resynchronizing character");
             return;
+        }
+        // Kick: the target's session and name are read BEFORE the sync drops it from the cached guild.
+        uint32_t kickedSession = 0;
+        std::string kickedName;
+        if (rep.kind == K::GuildKick)
+        {
+            kickedSession = OnlineSessionOf(rep.target);
+            if (Guild* g = GuildManager::GetInstance().GetGuild(guildId))
+                for (auto& m : g->members)
+                    if (m.characterDbId == rep.target) kickedName = m.name;
+            if (kickedName.empty())
+                if (auto* p = PlayerManager::GetInstance().GetPlayer(kickedSession)) kickedName = p->name;
         }
         std::vector<uint32_t> before = SyncGuild(guildId, rep.guildExists, rep.guild);
         const uint32_t actor = OnlineSessionOf(rep.character.id);
@@ -6935,6 +6989,15 @@ private:
                     SendGuildMemberUpdate(sid, guildId, 1, actor, actorName.c_str(), (uint8_t)GuildRank::Member);
                 if (actor) SendGuildCleared(actor);
             }
+            break;
+        case K::GuildKick:
+            // Removal reuses S2C_GuildMemberUpdate action 1 (the same "member removed" a leave sends); the kicked
+            // player (if online) also gets the guild cleared. The DB row is already gone and the sync above dropped
+            // it from the cache and reset its player->guildId.
+            printf("[GUILD] %u: character %lld kicked character %lld\n", guildId, (long long)rep.character.id, (long long)rep.target);
+            for (uint32_t sid : before)
+                SendGuildMemberUpdate(sid, guildId, 1, kickedSession, kickedName.c_str(), (uint8_t)GuildRank::Member);
+            if (kickedSession) SendGuildCleared(kickedSession);
             break;
         case K::GuildSetRank:
         case K::GuildTransferLeader:

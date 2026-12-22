@@ -729,6 +729,92 @@ inline void RunLeases(IGameStore& s, const Hooks& h)
         }
     }
 
+    // ---- fenced KickGuildMember (GAPS #3a): full actor x target matrix on durable ranks, in-tx; refusals change nothing
+    {
+        const char* names[] = {"KkLead", "KkOffA", "KkOffB", "KkMemA", "KkMemB", "KkOut"};
+        CharacterId c[6] = {};
+        bool made = true;
+        for (int i = 0; i < 6; i++) {
+            auto r = s.CreateCharacter(acc.value(), names[i], 1);
+            GS_CHECK(r.ok());
+            if (r) c[i] = r.value(); else made = false;
+        }
+        auto gid = made ? s.CreateGuild(c[0], "KickGuild") : Result<GuildId>(Error::Io);
+        GS_CHECK(gid.ok());
+        if (made && gid) {
+            const GuildId g = gid.value();
+            const CharacterId L = c[0], O1 = c[1], O2 = c[2], M1 = c[3], M2 = c[4], Out = c[5];
+            for (CharacterId x : {O1, O2, M1, M2}) GS_CHECK(s.AddGuildMember(g, x, 50).ok());
+            GS_CHECK(s.SetGuildRank(g, O1, GuildRank::Officer).ok() && s.SetGuildRank(g, O2, GuildRank::Officer).ok());
+            CharacterFence fx[6];
+            for (int i = 0; i < 6; i++) {
+                auto l = s.AcquireCharacterLease(c[i], A, 30000);
+                GS_CHECK(l.ok());
+                fx[i].characterId = c[i]; fx[i].owner = A; fx[i].epoch = l ? l.value().epoch : 1;
+            }
+            auto snap = [&] {
+                auto gr = s.LoadGuild(g);
+                if (!gr) return std::string("ERR");
+                std::string out = std::to_string(gr.value().leaderId);
+                for (const auto& m : gr.value().members) out += "," + std::to_string(m.characterId) + ":" + std::to_string(int(m.rank));
+                return out;
+            };
+            const std::string before = snap();
+            // Members and non-members may not kick anyone.
+            GS_CHECK(s.KickGuildMember(g, M2, fx[3]).error() == Error::NotAuthorized);
+            GS_CHECK(s.KickGuildMember(g, O1, fx[3]).error() == Error::NotAuthorized);
+            GS_CHECK(s.KickGuildMember(g, L, fx[3]).error() == Error::NotAuthorized);
+            GS_CHECK(s.KickGuildMember(g, M1, fx[5]).error() == Error::NotAuthorized);
+            GS_CHECK(s.KickGuildMember(g, Out, fx[5]).error() == Error::NotAuthorized);
+            // Officers: not the leader, not another officer, not themselves.
+            GS_CHECK(s.KickGuildMember(g, L, fx[1]).error() == Error::NotAuthorized);
+            GS_CHECK(s.KickGuildMember(g, O2, fx[1]).error() == Error::NotAuthorized);
+            GS_CHECK(s.KickGuildMember(g, O1, fx[1]).error() == Error::NotAuthorized);
+            GS_CHECK(s.KickGuildMember(g, Out, fx[1]).error() == Error::NotInGuild);
+            // Leader: not itself; non-member target; unknown guild; foreign fence; unknown actor; invalid fence.
+            GS_CHECK(s.KickGuildMember(g, L, fx[0]).error() == Error::NotAuthorized);
+            GS_CHECK(s.KickGuildMember(g, Out, fx[0]).error() == Error::NotInGuild);
+            GS_CHECK(s.KickGuildMember(g + 99999, M1, fx[0]).error() == Error::NotFound);
+            CharacterFence foreign = fx[0];
+            foreign.owner = B;
+            GS_CHECK(s.KickGuildMember(g, M1, foreign).error() == Error::NotOwner);
+            CharacterFence ghost = fx[0];
+            ghost.characterId = Out + 99999;
+            GS_CHECK(s.KickGuildMember(g, M1, ghost).error() == Error::ForeignKey);
+            CharacterFence zero = fx[0];
+            zero.epoch = 0;
+            GS_CHECK(s.KickGuildMember(g, M1, zero).error() == Error::InvalidInput);
+            GS_CHECK(snap() == before);
+            // Officer kicks a member; the kicked member is out, can no longer kick, and may re-join.
+            GS_CHECK(s.KickGuildMember(g, M1, fx[1]).ok());
+            GS_CHECK(s.FindGuildByCharacter(M1).error() == Error::NotInGuild);
+            GS_CHECK(s.KickGuildMember(g, M1, fx[1]).error() == Error::NotInGuild);  // already gone
+            GS_CHECK(s.AddGuildMember(g, M1, 50, fx[3]).ok());
+            GS_CHECK(s.FindGuildByCharacter(M1).ok() && s.FindGuildByCharacter(M1).value() == g);
+            // Leader kicks an officer and a member.
+            GS_CHECK(s.KickGuildMember(g, O2, fx[0]).ok());
+            GS_CHECK(s.KickGuildMember(g, M2, fx[0]).ok());
+            GS_CHECK(s.FindGuildByCharacter(O2).error() == Error::NotInGuild && s.FindGuildByCharacter(M2).error() == Error::NotInGuild);
+            // A demoted officer is refused against the durable rank (stale cache cannot help).
+            GS_CHECK(s.SetGuildRank(g, O1, GuildRank::Member, fx[0]).ok());
+            GS_CHECK(s.KickGuildMember(g, M1, fx[1]).error() == Error::NotAuthorized);
+            // A former leader (after a transfer, now officer) may kick members only, the new leader may kick it.
+            GS_CHECK(s.TransferGuildLeader(g, M1, fx[0]).ok());
+            GS_CHECK(s.KickGuildMember(g, M1, fx[0]).error() == Error::NotAuthorized);
+            GS_CHECK(s.KickGuildMember(g, O1, fx[0]).ok());
+            GS_CHECK(s.KickGuildMember(g, L, fx[3]).ok());
+            auto gr = s.LoadGuild(g);
+            GS_CHECK(gr.ok() && gr.value().leaderId == M1 && gr.value().members.size() == 1);
+            // Expired actor lease: LeaseExpired, no change.
+            GS_CHECK(s.AddGuildMember(g, M2, 50, fx[4]).ok());
+            GS_CHECK(s.RenewCharacterLease(fx[3], 300).ok());
+            sleepMs(900);
+            GS_CHECK(s.KickGuildMember(g, M2, fx[3]).error() == Error::LeaseExpired);
+            GS_CHECK(s.FindGuildByCharacter(M2).ok());
+            for (int i = 0; i < 6; i++) (void)s.ReleaseCharacterLease(fx[i]);
+        }
+    }
+
     // ---- two connections race Acquire: exactly one owner, the other sees LeaseHeld
     if (IGameStore* second = h.leaseSecond ? h.leaseSecond : h.second) {
         IGameStore& t = *second;

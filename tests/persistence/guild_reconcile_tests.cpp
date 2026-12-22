@@ -366,6 +366,126 @@ static void TestGuildAdmin(PersistenceService& svc)
     CHECK(r[7].error == Error::NotAuthorized && r[7].guild.leaderId == M);
 }
 
+// GAPS #3a/#3b: guild kick. Pure rank rule, cache precheck, reply plan, and the worker path (leases off).
+static void TestGuildKick(PersistenceService& svc)
+{
+    using core::GuildKickCheck;
+    // Pure rule (GuildKickRules.h): actor x target, ranks Member 0 / Officer 1 / Leader 2, -1 = not a member.
+    const int Mm = 0, Of = 1, Ld = 2, No = -1;
+    CHECK(persist::GuildKickDecision(Ld, Mm, false) == Error::Ok);
+    CHECK(persist::GuildKickDecision(Ld, Of, false) == Error::Ok);
+    CHECK(persist::GuildKickDecision(Of, Mm, false) == Error::Ok);
+    CHECK(persist::GuildKickDecision(Of, Of, false) == Error::NotAuthorized);
+    CHECK(persist::GuildKickDecision(Of, Ld, false) == Error::NotAuthorized);
+    CHECK(persist::GuildKickDecision(Ld, Ld, false) == Error::NotAuthorized);
+    CHECK(persist::GuildKickDecision(Mm, Mm, false) == Error::NotAuthorized);
+    CHECK(persist::GuildKickDecision(Mm, No, false) == Error::NotAuthorized);
+    CHECK(persist::GuildKickDecision(No, Mm, false) == Error::NotAuthorized);
+    CHECK(persist::GuildKickDecision(Ld, No, false) == Error::NotInGuild);
+    CHECK(persist::GuildKickDecision(Of, No, false) == Error::NotInGuild);
+    CHECK(persist::GuildKickDecision(Ld, Ld, true) == Error::NotAuthorized);
+    CHECK(persist::GuildKickDecision(Of, Of, true) == Error::NotAuthorized);
+    CHECK(persist::GuildKickDecision(Ld, Mm, true) == Error::NotAuthorized);  // self flag wins
+
+    // Cache: guild 40 = leader 401 (s41), officer 402 (s42), officer 403 (s43), member 404 (s44), member 405 offline;
+    // outsider 406 (s46).
+    auto& gm = GuildManager::GetInstance();
+    GuildRecord rec = MakeGuild(40, "Kickers", {{401, "KLead"}, {402, "KOffA"}, {403, "KOffB"}, {404, "KMem"}, {405, "KGone"}});
+    rec.members[1].rank = persist::GuildRank::Officer;
+    rec.members[2].rank = persist::GuildRank::Officer;
+    PlayerEntity* lead = Online(41, 401, 1);
+    PlayerEntity* offA = Online(42, 402, 2);
+    Online(43, 403, 3);
+    PlayerEntity* mem = Online(44, 404, 4);
+    PlayerEntity* out = Online(46, 406, 6);
+    core::SyncGuildCache(40, true, rec);
+    auto pre = core::PrecheckGuildKick(*lead, 44);
+    CHECK(pre.check == GuildKickCheck::Ok && pre.guildId == 40 && pre.targetCharacter == 404);
+    CHECK(core::PrecheckGuildKick(*lead, 42).check == GuildKickCheck::Ok);
+    CHECK(core::PrecheckGuildKick(*offA, 44).check == GuildKickCheck::Ok);
+    CHECK(core::PrecheckGuildKick(*offA, 43).check == GuildKickCheck::TargetOutranks);
+    CHECK(core::PrecheckGuildKick(*offA, 41).check == GuildKickCheck::TargetOutranks);
+    CHECK(core::PrecheckGuildKick(*offA, 42).check == GuildKickCheck::Self);
+    CHECK(core::PrecheckGuildKick(*lead, 41).check == GuildKickCheck::Self);
+    CHECK(core::PrecheckGuildKick(*mem, 42).check == GuildKickCheck::NoPermission);
+    CHECK(core::PrecheckGuildKick(*mem, 44).check == GuildKickCheck::NoPermission);
+    CHECK(core::PrecheckGuildKick(*out, 44).check == GuildKickCheck::NotInGuild);
+    CHECK(core::PrecheckGuildKick(*lead, 45).check == GuildKickCheck::TargetOffline);  // 405 offline: no session id
+    CHECK(core::PrecheckGuildKick(*lead, 0).check == GuildKickCheck::TargetOffline);
+    CHECK(core::PrecheckGuildKick(*lead, 46).check == GuildKickCheck::TargetNotMember);
+    CHECK(core::RefusedWhileReconciling(PacketType::C2S_GuildKick));
+    CHECK(std::string(core::GuildKickCheckMessage(GuildKickCheck::NoPermission)) == "Only the guild leader or an officer can kick");
+    CHECK(std::string(core::GuildKickErrorMessage(Error::NotAuthorized)) == "You cannot kick that member");
+
+    // Reply plan: NotAuthorized definitive, Io unknown (hold + reload).
+    Reply kr = GuildReply(Reply::Kind::GuildKick, 401, Error::NotAuthorized, Error::Ok);
+    kr.guildId = 40;
+    GuildReplyPlan p = core::PlanGuildReply(kr, false);
+    CHECK(!p.unknownOutcome && !p.holdAndReload && p.applyGuild && !p.refund && !p.endFence);
+    kr.error = Error::Io;
+    p = core::PlanGuildReply(kr, false);
+    CHECK(p.unknownOutcome && p.holdAndReload && !p.applyGuild);
+
+    // Applying the post-kick snapshot drops the kicked online player's guild binding.
+    GuildRecord after = rec;
+    after.members.erase(after.members.begin() + 3);  // 404 kicked
+    core::SyncGuildCache(40, true, after);
+    CHECK(mem->guildId == 0 && lead->guildId == 40 && offA->guildId == 40);
+    CHECK(core::PrecheckGuildKick(*lead, 44).check == GuildKickCheck::TargetNotMember);
+
+    gm.Erase(40);
+    for (uint32_t s : {41u, 42u, 43u, 44u, 46u}) PlayerManager::GetInstance().RemovePlayer(s);
+
+    // Worker path (leases disabled): authorization against a fresh LoadGuild.
+    CHECK(svc.PostRegister(950, "gkick1", "password1") && svc.PostRegister(951, "gkick2", "password1") &&
+          svc.PostRegister(952, "gkick3", "password1") && svc.PostRegister(953, "gkick4", "password1"));
+    auto r = WaitReplies(svc, 4);
+    CHECK(r.size() == 4);
+    if (r.size() != 4) return;
+    CHECK(svc.PostSelectOrCreate(954, r[0].account, "KkwLead", 0) && svc.PostSelectOrCreate(955, r[1].account, "KkwOff", 0) &&
+          svc.PostSelectOrCreate(956, r[2].account, "KkwMem", 0) && svc.PostSelectOrCreate(957, r[3].account, "KkwOut", 0));
+    r = WaitReplies(svc, 4);
+    CHECK(r.size() == 4);
+    if (r.size() != 4) return;
+    const CharacterId L = r[0].character.id, O = r[1].character.id, M = r[2].character.id, X = r[3].character.id;
+    CharacterRecord paid = r[0].character;
+    paid.gold = 0;
+    CHECK(svc.PostGuildCreate(958, paid, 0, "KickWork"));
+    r = WaitReplies(svc, 1);
+    CHECK(r.size() == 1 && r[0].error == Error::Ok);
+    if (r.size() != 1) return;
+    const GuildId g = r[0].guildId;
+    CHECK(svc.PostGuildJoin(959, g, O, 50) && svc.PostGuildJoin(960, g, M, 50));
+    WaitReplies(svc, 2);
+    CHECK(svc.PostGuildSetRank(961, g, L, O, persist::GuildRank::Officer));
+    WaitReplies(svc, 1);
+    auto has = [](const Reply& rep, CharacterId c) {
+        for (const auto& m : rep.guild.members) if (m.characterId == c) return true;
+        return false;
+    };
+    CHECK(svc.PostGuildKick(962, g, M, O));   // member may not kick
+    CHECK(svc.PostGuildKick(963, g, O, L));   // officer may not kick the leader
+    CHECK(svc.PostGuildKick(964, g, O, O));   // self
+    CHECK(svc.PostGuildKick(965, g, O, X));   // not a member
+    CHECK(svc.PostGuildKick(966, g, X, M));   // outsider
+    CHECK(svc.PostGuildKick(967, g, O, M));   // ok: officer kicks member
+    CHECK(svc.PostGuildKick(968, g, O, M));   // already gone
+    CHECK(svc.PostGuildKick(969, g, L, O));   // ok: leader kicks officer
+    CHECK(svc.PostGuildKick(970, g + 9999, L, O));  // unknown guild
+    r = WaitReplies(svc, 9);
+    CHECK(r.size() == 9);
+    if (r.size() != 9) return;
+    CHECK(r[0].kind == Reply::Kind::GuildKick && r[0].error == Error::NotAuthorized && r[0].guildError == Error::Ok && has(r[0], O));
+    CHECK(r[1].error == Error::NotAuthorized);
+    CHECK(r[2].error == Error::NotAuthorized);
+    CHECK(r[3].error == Error::NotInGuild);
+    CHECK(r[4].error == Error::NotAuthorized);
+    CHECK(r[5].error == Error::Ok && r[5].character.id == O && r[5].target == M && !has(r[5], M) && has(r[5], O));
+    CHECK(r[6].error == Error::NotInGuild);
+    CHECK(r[7].error == Error::Ok && !has(r[7], O) && has(r[7], L) && r[7].guild.members.size() == 1);
+    CHECK(r[8].error == Error::NotFound);
+}
+
 int main(int argc, char** argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -383,6 +503,7 @@ int main(int argc, char** argv)
         TestReloadGuildCache();
         TestGuildCreateStale(saves);
         TestGuildAdmin(*svc);
+        TestGuildKick(*svc);
         CHECK(saves.HoldCount() == 0 && saves.FenceCount() == 0);
     }
     std::printf("guild_reconcile_tests: %d passed, %d failed\n", g_pass, g_fail);

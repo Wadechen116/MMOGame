@@ -55,6 +55,7 @@ public:
     Result<Unit> RemoveGuildMember(GuildId g, CharacterId m, const CharacterFence& f) override { return s_->RemoveGuildMember(g, m, f); }
     Result<Unit> SetGuildRank(GuildId g, CharacterId m, GuildRank r, const CharacterFence& f) override { return s_->SetGuildRank(g, m, r, f); }
     Result<Unit> TransferGuildLeader(GuildId g, CharacterId m, const CharacterFence& f) override { return s_->TransferGuildLeader(g, m, f); }
+    Result<Unit> KickGuildMember(GuildId g, CharacterId m, const CharacterFence& f) override { return s_->KickGuildMember(g, m, f); }
     Result<CharacterIdLookup> LookupCharacterIdByName(const std::string& n) override { return s_->LookupCharacterIdByName(n); }
     Result<std::vector<CharacterNameEntry>> LookupCharacterNames(const std::vector<CharacterId>& ids) override { return s_->LookupCharacterNames(ids); }
     Result<AppliedOpLookup> LookupAppliedOp(CharacterId c, uint64_t op) override { return s_->LookupAppliedOp(c, op); }

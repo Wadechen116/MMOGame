@@ -63,7 +63,9 @@ struct Reply {
                       // Fenced portal map transfer (appended).
                       TransferCharacterMap,
                       // Map-transfer handoff tickets, schema v12 (appended).
-                      IssueTransferTicket, ClaimTransferTicket, FinalizeTransferClaim };
+                      IssueTransferTicket, ClaimTransferTicket, FinalizeTransferClaim,
+                      // Guild kick by an officer/leader (appended).
+                      GuildKick };
     Kind kind = Kind::Save;
     Ticket ticket = 0;
     Error error = Error::Ok;
@@ -79,7 +81,7 @@ struct Reply {
     GuildRecord guild;
     int64_t goldDelta = 0;        // GuildCreate: gold already deducted in the posted record (refund on failure)
     uint64_t leaseEpoch = 0;      // SelectOrCreate with leases: epoch of the acquired character lease
-    CharacterId target = 0;       // GuildSetRank / GuildTransferLeader: durable target character (actor = character.id)
+    CharacterId target = 0;       // GuildSetRank / GuildTransferLeader / GuildKick: durable target character (actor = character.id)
     // LookupCharacterByName: the queried name (as posted) and the result (valid only if error == Ok).
     std::string lookupName;
     CharacterIdLookup lookup;
@@ -172,6 +174,9 @@ public:
     // the single worker serializes every guild write of this process.
     bool PostGuildSetRank(Ticket t, GuildId guild, CharacterId actor, CharacterId member, GuildRank rank);
     bool PostGuildTransferLeader(Ticket t, GuildId guild, CharacterId actor, CharacterId newLeader);
+    // Kick `member` out of `guild` by `actor` (officer or leader; GuildKickRules.h). With leases the fenced DAL
+    // authorizes the actor in the same transaction; without leases the rule is checked against a fresh LoadGuild.
+    bool PostGuildKick(Ticket t, GuildId guild, CharacterId actor, CharacterId member);
     // Server-originated (save budget, never coalesced): gold += delta for an offline character (e.g. refund).
     bool PostAddGold(Ticket t, CharacterId id, int64_t delta);
     // Server-originated (save budget): loads the authoritative CharacterRecord by id (Reply::character) and its
@@ -289,6 +294,7 @@ private:
     void Grant(CharacterId id, uint64_t epoch, SteadyTime rpcStart, const CharacterLease& l);
     void DropLease(CharacterId id);
     static void LoadGuild(IGameStore& store, Reply& rep, GuildId g);
+    static Error UnfencedGuildKickCheck(IGameStore& store, GuildId g, CharacterId actor, CharacterId target);
     static Error UnfencedGuildAdminCheck(IGameStore& store, GuildId g, CharacterId actor, CharacterId target,
                                          bool transfer, GuildRank rank);
     static void LoadGuildOf(IGameStore& store, Reply& rep, CharacterId c);

@@ -1,5 +1,6 @@
 #include "ExpiryClock.h"
 #include "PgGameStore.h"
+#include "GuildKickRules.h"
 
 #include "CharacterLeaseRules.h"
 #include "Crypto.h"
@@ -1067,6 +1068,35 @@ PResult<Unit> PgGameStore::TransferLeader(GuildId g, CharacterId newLeader, cons
     if (!t.Commit()) return Error::Io;
     lastOp_ = op;
     if (fence && DropReplyForTest()) return Error::Io;
+    return Unit{};
+}
+
+PResult<Unit> PgGameStore::KickGuildMember(GuildId g, CharacterId target, const persist::CharacterFence& f)
+{
+    TakeOp();
+    if (!persist::lease::ValidFence(f)) return Error::InvalidInput;
+    pg::Tx t(*conn_);
+    if (!t.begun()) return TxFail(*conn_);
+    // Lock order: actor characters -> character_leases -> guild row (FOR UPDATE) -> guild_members.
+    if (Error e = FenceIn(*conn_, f); e != Error::Ok) return e == Error::NotFound ? Error::ForeignKey : e;
+    persist::OpApplied op;
+    bool replay = false;
+    if (Error e = OpLookupIn(*conn_, f, curOp_, op, replay); e != Error::Ok) return e;
+    if (replay) { lastOp_ = op; return Unit{}; }  // already applied: nothing written (dtor rolls back)
+    int locked = LockGuild(*conn_, g);
+    if (locked < 0) return Error::Io;
+    if (locked == 0) return Error::NotFound;
+    int actorRank = RankIn(*conn_, g, f.characterId);
+    int targetRank = RankIn(*conn_, g, target);
+    if (actorRank == -2 || targetRank == -2) return Error::Io;
+    if (Error e = persist::GuildKickDecision(actorRank, targetRank, target == f.characterId); e != Error::Ok) return e;
+    if (!conn_->Exec("DELETE FROM guild_members WHERE guild_id=$1 AND character_id=$2", {Param::I(g), Param::I(target)}).Ok())
+        return Error::Io;
+    if (Error e = OpRecordIn(*conn_, f, curOp_, 0, op); e != Error::Ok) return e;
+    if (Error e = RecheckFenceIn(*conn_, f); e != Error::Ok) return e;  // final check before COMMIT
+    if (!t.Commit()) return Error::Io;
+    lastOp_ = op;
+    if (DropReplyForTest()) return Error::Io;
     return Unit{};
 }
 

@@ -66,6 +66,7 @@ public:
     Result<Unit> RemoveGuildMember(GuildId g, CharacterId m, const CharacterFence& f) override;
     Result<Unit> SetGuildRank(GuildId g, CharacterId m, GuildRank r, const CharacterFence& f) override;
     Result<Unit> TransferGuildLeader(GuildId g, CharacterId m, const CharacterFence& f) override;
+    Result<Unit> KickGuildMember(GuildId g, CharacterId target, const CharacterFence& f) override;
 
     // Registration enforcement (RegistrationRules.h; default OFF = standalone). When ON, Acquire/RenewCharacterLease
     // first require the owner boot to be the active registration of an enabled Map node; otherwise Unregistered.
