@@ -104,6 +104,9 @@ public:
     std::string LastErrorMessage() const;
     // True once the per-transaction cap guard of this handle failed (sticky). Always false for uncapped handles.
     bool OwnershipLost() const;
+    // R-07: true iff a CapToken is installed on this handle (persist::OpenCapped*), lost or not. Offline-seam and
+    // default-open handles are uncapped. FromCapped adopters require IsCapped() && !OwnershipLost().
+    bool IsCapped() const;
 
 private:
     friend class CapOpenAccess;  // CappedOpen.cpp: OpenCapped + offline seam construct handles directly
@@ -123,6 +126,7 @@ namespace detail {
 // roll back and report OwnershipLost (never a domain error, never a retry on the same handle).
 bool CapGuardCheck(sqlite3* h);
 bool CapOwnershipLost(sqlite3* h);  // sticky flag only, no query
+bool CapInstalled(sqlite3* h);      // R-07: a CapToken is installed (lost or not), no query
 }  // namespace detail
 
 class AccountRepo {

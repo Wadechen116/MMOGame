@@ -513,9 +513,12 @@ bool CapOwnershipLost(sqlite3* h)
     return st && st->lost;
 }
 
+bool CapInstalled(sqlite3* h) { return h && sqlite3_get_clientdata(h, kCapKey) != nullptr; }
+
 }  // namespace detail
 
 bool Database::OwnershipLost() const { return db_ && detail::CapOwnershipLost(db_); }
+bool Database::IsCapped() const { return db_ && detail::CapInstalled(db_); }
 
 // ---------------- OpenCapped ----------------
 

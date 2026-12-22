@@ -401,6 +401,8 @@ std::unique_ptr<SqliteSocialStore> SqliteSocialStore::Open(const std::string& pa
 std::unique_ptr<SqliteSocialStore> SqliteSocialStore::FromCapped(std::unique_ptr<persist::Database> db,
                                                                  const SocialConfig& config, std::string& error)
 {
+    // R-07: fail closed unless the handle carries a live CapToken (never adopt an uncapped / poisoned handle).
+    if (db && (!db->IsCapped() || db->OwnershipLost())) { error = "FromCapped: handle is not capped"; return nullptr; }
     return OpenProfile(std::move(db), ExperienceProfile::Legacy, config, error);
 }
 

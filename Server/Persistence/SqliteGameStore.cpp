@@ -310,6 +310,8 @@ Result<std::unique_ptr<SqliteGameStore>> SqliteGameStore::Open(const std::string
 std::unique_ptr<SqliteGameStore> SqliteGameStore::FromCapped(std::unique_ptr<Database> db, uint32_t kdfIterations)
 {
     if (!db) return nullptr;
+    // R-07: fail closed unless the handle carries a live CapToken (never adopt an uncapped / poisoned handle).
+    if (!db->IsCapped() || db->OwnershipLost()) return nullptr;
     // Schema16 E3: a Legacy store never runs on schema 16 (only OpenProfile(Exp16) does).
     const int v = db->SchemaVersion();
     if (v < 0 || v > kProductionSchemaVersion) return nullptr;

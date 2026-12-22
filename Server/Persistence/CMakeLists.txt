@@ -386,6 +386,11 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   target_link_libraries(c3a_autocommit_tests PRIVATE mmo_persistence mmo_sqlite)
   add_test(NAME c3a_autocommit_tests COMMAND c3a_autocommit_tests ${CMAKE_CURRENT_BINARY_DIR})
   set_tests_properties(c3a_autocommit_tests PROPERTIES TIMEOUT 300)
+  # R-07: FromCapped fails closed on an uncapped or poisoned handle.
+  add_executable(r07_fromcapped_tests ${MMO_ROOT}/tests/persistence/r07_fromcapped_tests.cpp)
+  target_link_libraries(r07_fromcapped_tests PRIVATE mmo_persistence mmo_sqlite)
+  add_test(NAME r07_fromcapped_tests COMMAND r07_fromcapped_tests ${CMAKE_CURRENT_BINARY_DIR})
+  set_tests_properties(r07_fromcapped_tests PROPERTIES TIMEOUT 120)
   # v15 phase 3 C3c: error surfacing (BeginV15 / Registry / Social OwnershipLost + process latch). SQLite always;
   # PostgreSQL cases when built with libpq AND MMO_PG_CONNINFO is set (otherwise reported NOT TESTED).
   add_executable(c3c_error_surface_tests ${MMO_ROOT}/tests/persistence/c3c_error_surface_tests.cpp
