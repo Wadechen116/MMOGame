@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(MMOGame LANGUAGES C CXX)
+include(cmake/ReproducibleMsvc.cmake)
 # Subdirectories register process tests while they are configured. Define the
 # server switch before entering them so fresh and cached builds see it alike.
 option(MMO_BUILD_SERVER "Build the current Windows Winsock server adapter" ${WIN32})
