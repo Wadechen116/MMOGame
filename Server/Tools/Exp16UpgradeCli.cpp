@@ -184,8 +184,9 @@ std::uintmax_t FileSizeOr0(const std::string& p) { std::error_code ec; auto s = 
 
 struct Args {
     std::map<std::string, std::string> kv;
-    bool confirm = false, dryRun = false, help = false;
+    bool confirm = false, dryRun = false, help = false, invalidateClaims = false;
 };
+const char* kInvalidateFlag = "--invalidate-expired-claims";
 
 bool Parse(const std::vector<std::string>& a, Args& out, std::string& error)
 {
@@ -195,6 +196,11 @@ bool Parse(const std::vector<std::string>& a, Args& out, std::string& error)
         const std::string& s = a[i];
         if (s == kConfirmFlag) { if (out.confirm) { error = "duplicate " + s; return false; } out.confirm = true; continue; }
         if (s == "--dry-run") { if (out.dryRun) { error = "duplicate " + s; return false; } out.dryRun = true; continue; }
+        if (s == kInvalidateFlag) {
+            if (out.invalidateClaims) { error = "duplicate " + s; return false; }
+            out.invalidateClaims = true;
+            continue;
+        }
         if (s == "--help" || s == "-h") { out.help = true; continue; }
         bool valued = false;
         for (const char* k : kValued) valued = valued || s == k;
@@ -216,7 +222,12 @@ void Usage(std::ostream& o)
          "exit codes: 0 ok, 2 usage, 3 lock busy, 4 backup failed (nothing migrated), 10 already migrated,\n"
          "            20 refused (leases/tickets in flight), 30 COMMITTED but connection unusable, 40 outcome unknown,\n"
          "            50 not changed (rolled back / refused / failed)\n"
-         "Restoring the pre-upgrade backup later loses ALL progress made after it (characters, items, trades).\n";
+         "Restoring the pre-upgrade backup later loses ALL progress made after it (characters, items, trades).\n"
+         "--invalidate-expired-claims (optional, every mode): ALSO invalidate (state 1 -> 3, ended = DB now) claimed transfer\n"
+         "  tickets whose ticket TTL AND finalize_by have passed and whose matching claim lease is expired or released, in\n"
+         "  the SAME transaction as the migration, after the verified backup. Any live lease, live issued ticket or\n"
+         "  claimed ticket inside a deadline -> 20; missing/mismatching claim lease, fence or metadata -> 50. Without the\n"
+         "  flag every claimed ticket refuses (20). Characters, items, leases and party rows are never changed by it.\n";
 }
 
 int Done(std::ostream& o, int code, const std::string& msg)
@@ -252,8 +263,15 @@ int MapOffline(std::ostream& o, OfflineStatus s, const offline::Exp16UpgradeRepo
     (void)tickets;
     switch (s) {
     case OfflineStatus::Ok:
+    {
+        std::string inv;
+        for (const auto& id : rep.invalidatedClaims) inv += (inv.empty() ? "" : ",") + id;
         return Done(o, kExitOk, "upgraded to schema 16: " + std::to_string(rep.rows) + " character(s), " +
-                                    std::to_string(rep.changed) + " exp value(s) rescaled, every data_version bumped");
+                                    std::to_string(rep.changed) + " exp value(s) rescaled, every data_version bumped" +
+                                    (rep.invalidatedClaims.empty() ? std::string()
+                                                                   : "; expired claimed ticket(s) invalidated in the same transaction: " +
+                                                                         std::to_string(rep.invalidatedClaims.size()) + " [" + inv + "]"));
+    }
     case OfflineStatus::AlreadyMigrated:
 #if MMO_EXP16_CLI_MUTANT == 2
         return Done(o, kExitOk, "already");
@@ -268,6 +286,8 @@ int MapOffline(std::ostream& o, OfflineStatus s, const offline::Exp16UpgradeRepo
                     "upgrade COMMITTED, connection unusable (the file IS at schema 16; do not re-run blindly; "
                     "reopen normally): " + rep.detail);
 #endif
+    case OfflineStatus::ClaimIntegrity:
+        return Done(o, kExitNotChanged, "refused, nothing changed (rolled back): claimed-ticket integrity problem, not guessed: " + rep.detail);
     case OfflineStatus::Exp16Refused:
 #if MMO_EXP16_CLI_MUTANT != 5
         if (leases > 0 || tickets > 0)
@@ -313,7 +333,27 @@ std::unique_ptr<deploy::FileDeployLock> LockExclusive(const std::string& p, std:
 }
 
 // ---------------------------------------------------------------- SQLite dry run
-int SqliteDryRun(const std::string& db, std::ostream& o)
+// R-28: read-only claim policy listing on the held handle. Returns -1 to continue (Eligible or Clean), else an exit
+// code (20 Blocked / 50 Integrity / 50 Io). Prints the eligible ids and every blocker either way.
+int ClaimVerdict(Database& h, const std::string& db, const deploy::FileDeployLock& lock, std::ostream& o, bool dryRun)
+{
+    persist::claims::Input in;
+    persist::claims::Plan plan;
+    const OfflineStatus s = offline::InspectExpiredClaims(h, db, lock, in, plan);
+    if (s != OfflineStatus::Ok) return Done(o, kExitNotChanged, std::string("claimed-ticket inspection failed: ") + offline::ToString(s));
+    o << "  expired-claim policy: " << plan.Summary(in) << "\n";
+    switch (plan.verdict) {
+    case persist::claims::Verdict::Integrity:
+        return Done(o, kExitNotChanged, std::string(dryRun ? "the upgrade would be refused (claimed-ticket integrity, not guessed)"
+                                                           : "refused before backup, nothing changed (claimed-ticket integrity, not guessed)"));
+    case persist::claims::Verdict::Blocked:
+        return Done(o, kExitRefusedInFlight, std::string(dryRun ? "the upgrade would be refused now" : "refused before backup, nothing changed") +
+                                                 " (" + std::to_string(plan.blockers.size()) + " blocker(s) listed above)");
+    default: return -1;
+    }
+}
+
+int SqliteDryRun(const std::string& db, std::ostream& o, bool invalidateClaims)
 {
     if (!FileExists(db)) return Done(o, kExitNotChanged, "database does not exist: " + db);
     if (FileSizeOr0(db + "-wal") > 0 || FileExists(db + "-journal"))
@@ -365,8 +405,19 @@ int SqliteDryRun(const std::string& db, std::ostream& o)
     for (const auto& p : plan.plans) atFull += p.atFull ? 1 : 0;
     o << "  plan: " << rows.size() << " character(s), " << plan.changed << " exp value(s) rescaled, " << atFull
       << " at 100% progress (level kept), every data_version + 1\n";
-    if (leases != 0 || tickets != 0)
-        return Done(o, kExitRefusedInFlight, "the upgrade would be refused now: " + Counts(leases, tickets));
+    if (leases != 0 || tickets != 0) {
+        if (!invalidateClaims || leases < 0 || tickets < 0) {
+            persist::claims::Input in;  // listing only (same policy as the opt-in); the verdict stays 20 without the flag
+            persist::claims::Plan cplan;
+            if (offline::InspectExpiredClaims(*h, db, *lock, in, cplan) == OfflineStatus::Ok)
+                o << "  expired-claim policy (NOT enabled; " << kInvalidateFlag << " not given): " << cplan.Summary(in) << "\n";
+            return Done(o, kExitRefusedInFlight, "the upgrade would be refused now: " + Counts(leases, tickets));
+        }
+        const int c = ClaimVerdict(*h, db, *lock, o, true);
+        if (c >= 0) return c;
+        return Done(o, kExitOk, "dry run: the upgrade would proceed AND invalidate the eligible claimed ticket(s) listed above "
+                                "in the same transaction (NOT EXECUTED, nothing written)");
+    }
     return Done(o, kExitOk, "dry run: the upgrade would proceed (nothing written)");
 #endif
 }
@@ -427,7 +478,7 @@ bool VerifiedSqliteBackupImpl(const std::string& db, const std::string& backup, 
 }
 
 // ---------------------------------------------------------------- SQLite upgrade
-int SqliteUpgrade(const std::string& db, const std::string& backup, std::ostream& o)
+int SqliteUpgrade(const std::string& db, const std::string& backup, std::ostream& o, bool invalidateClaims)
 {
     if (!FileExists(db)) return Done(o, kExitNotChanged, "database does not exist: " + db);
     if (FileExists(backup)) return Done(o, kExitUsage, "--backup-out already exists (never overwritten): " + backup);
@@ -459,8 +510,14 @@ int SqliteUpgrade(const std::string& db, const std::string& backup, std::ostream
             CountInFlight(h->Handle(), l, t);
             if (l < 0 || t < 0) return Done(o, kExitNotChanged, "could not count leases / tickets");
 #if MMO_EXP16_CLI_MUTANT != 5
-            if (l > 0 || t > 0) return Done(o, kExitRefusedInFlight, "refused before backup, nothing changed: " + Counts(l, t));
+            if ((l > 0 || t > 0) && !invalidateClaims)
+                return Done(o, kExitRefusedInFlight, "refused before backup, nothing changed: " + Counts(l, t));
 #endif
+            if ((l > 0 || t > 0) && invalidateClaims) {
+                o << "  " << Counts(l, t) << "\n";
+                const int c = ClaimVerdict(*h, db, *lock, o, false);
+                if (c >= 0) return c;  // the final decision is re-made inside the migration transaction
+            }
         }
         char* err = nullptr;
         if (sqlite3_exec(h->Handle(), "PRAGMA wal_checkpoint(TRUNCATE)", nullptr, nullptr, &err) != SQLITE_OK) {
@@ -484,7 +541,9 @@ int SqliteUpgrade(const std::string& db, const std::string& backup, std::ostream
     OfflineStatus s = offline::OpenOffline(db, *lock, h);
     if (s != OfflineStatus::Ok) return Done(o, kExitNotChanged, std::string("offline reopen failed: ") + offline::ToString(s));
     offline::Exp16UpgradeReport rep;
-    s = offline::MigrateV15ToV16(*h, db, *lock, kMigratedBy, h1, &rep);
+    persist::claims::ExpiredClaimOptions claimOptions;
+    claimOptions.invalidateExpiredClaims = invalidateClaims;
+    s = offline::MigrateV15ToV16(*h, db, *lock, kMigratedBy, h1, &rep, claimOptions);
     long long l = 0, t = 0;
     if (s == OfflineStatus::Exp16Refused) CountInFlight(h->Handle(), l, t);
     if (s == OfflineStatus::CommittedCleanupFailed) h.reset();  // discard the handle (header contract)
@@ -524,7 +583,9 @@ int PgUpgrade(const Args& a, std::ostream& o)
                     std::string("exclusive PG deployment lock not acquired: ") + deploy::ToString(ls) + " " + e);
     store::PgExp16Report rep;
     PgResultView v;
-    v.ok = store::UpgradePgSchemaExplicit(*session, 16, true, rep, e);
+    persist::claims::ExpiredClaimOptions claimOptions;
+    claimOptions.invalidateExpiredClaims = a.invalidateClaims;
+    v.ok = store::UpgradePgSchemaExplicit(*session, 16, true, rep, e, claimOptions);
     v.outcome = rep.outcome == store::PgExp16Outcome::Committed ? PgResultView::Committed
               : rep.outcome == store::PgExp16Outcome::Unknown   ? PgResultView::Unknown
                                                                 : PgResultView::NotCommitted;
@@ -534,6 +595,7 @@ int PgUpgrade(const Args& a, std::ostream& o)
     case store::PgExp16Refusal::ActiveLeases: v.why = PgResultView::ActiveLeases; break;
     case store::PgExp16Refusal::TransfersInFlight: v.why = PgResultView::TransfersInFlight; break;
     case store::PgExp16Refusal::CommittedCleanupFailed: v.why = PgResultView::CommittedCleanupFailed; break;
+    case store::PgExp16Refusal::ClaimIntegrity: v.why = PgResultView::ClaimIntegrity; break;
     default: v.why = PgResultView::Other; break;
     }
     v.connectionPoisoned = rep.connectionPoisoned;
@@ -541,6 +603,7 @@ int PgUpgrade(const Args& a, std::ostream& o)
     v.fromVersion = rep.fromVersion;
     v.alreadyVerified = rep.alreadyVerified;
     v.rows = rep.rows;
+    v.invalidatedClaims = static_cast<long long>(rep.invalidatedClaims.size());
     v.detail = std::string(store::ToString(rep.why)) + " / " + store::ToString(rep.outcome) + (e.empty() ? "" : ": " + e);
     return MapPgResult(v, o);
 #endif
@@ -577,6 +640,9 @@ int MapPgResult(const PgResultView& r, std::ostream& o)
             return Done(o, kExitCommittedCleanupFailed, "upgrade COMMITTED, connection unusable: " + r.detail);
         if (r.ok && r.why == PgResultView::None)
             return Done(o, kExitOk, "upgraded to schema 16: " + std::to_string(r.rows) + " character(s)" +
+                                        (r.invalidatedClaims > 0 ? ", " + std::to_string(r.invalidatedClaims) +
+                                                                       " expired claimed ticket(s) invalidated in the same transaction"
+                                                                 : std::string()) +
                                         (r.committedByReprobe ? " (commit confirmed by re-probe)" : ""));
         // Committed but neither clean nor cleanup-failed: inconsistent report -> never claim nothing changed.
 #if MMO_EXP16_CLI_MUTANT == 7
@@ -587,7 +653,8 @@ int MapPgResult(const PgResultView& r, std::ostream& o)
     }
     if (r.outcome == PgResultView::Unknown)
         return Done(o, kExitUnknown, "outcome unknown, re-probe / do not retry blindly (inspect <schema>.mmo_schema_version "
-                                     "and <schema>.mmo_exp_profile): " + r.detail);
+                                     "and <schema>.mmo_exp_profile; with --invalidate-expired-claims also the listed transfer_tickets states; "
+                                     "never restore automatically): " + r.detail);
     if (r.why == PgResultView::WrongVersion && r.fromVersion == 16) {
 #if MMO_EXP16_CLI_MUTANT != 9
 #if MMO_EXP16_CLI_MUTANT == 15
@@ -672,10 +739,10 @@ int RunExp16UpgradeCli(const std::vector<std::string>& args, std::ostream& out, 
         if (!a.kv.count("--db")) return Done(out, kExitUsage, "--db <path> is required");
         if (a.dryRun) {
             if (a.kv.count("--backup-out")) return Done(out, kExitUsage, "--dry-run takes no --backup-out");
-            return SqliteDryRun(a.kv.at("--db"), out);
+            return SqliteDryRun(a.kv.at("--db"), out, a.invalidateClaims);
         }
         if (!a.kv.count("--backup-out")) return Done(out, kExitUsage, "--backup-out <new file> is required");
-        return SqliteUpgrade(a.kv.at("--db"), a.kv.at("--backup-out"), out);
+        return SqliteUpgrade(a.kv.at("--db"), a.kv.at("--backup-out"), out, a.invalidateClaims);
     }
     if (backend == "pg") return PgUpgrade(a, out);
     return Done(out, kExitUsage, "--backend must be sqlite or pg");

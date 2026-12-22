@@ -35,6 +35,7 @@ bool g_skipPrecheck = false;
 
 const char* kMigratedBy = "mmo_party17_upgrade";
 const char* kConfirmFlag = "--i-have-stopped-all-servers";
+const char* kInvalidateFlag = "--invalidate-expired-claims";
 
 bool FileExists(const std::string& p) { std::error_code ec; return fs::exists(fs::u8path(p), ec); }
 std::uintmax_t FileSizeOr0(const std::string& p) { std::error_code ec; auto s = fs::file_size(fs::u8path(p), ec); return ec ? 0 : s; }
@@ -42,7 +43,7 @@ bool HasSidecars(const std::string& db) { return FileSizeOr0(db + "-wal") > 0 ||
 
 struct Args {
     std::map<std::string, std::string> kv;
-    bool confirm = false, dryRun = false, help = false;
+    bool confirm = false, dryRun = false, help = false, invalidateClaims = false;
 };
 
 bool Parse(const std::vector<std::string>& a, Args& out, std::string& error)
@@ -53,6 +54,11 @@ bool Parse(const std::vector<std::string>& a, Args& out, std::string& error)
         const std::string& s = a[i];
         if (s == kConfirmFlag) { if (out.confirm) { error = "duplicate " + s; return false; } out.confirm = true; continue; }
         if (s == "--dry-run") { if (out.dryRun) { error = "duplicate " + s; return false; } out.dryRun = true; continue; }
+        if (s == kInvalidateFlag) {
+            if (out.invalidateClaims) { error = "duplicate " + s; return false; }
+            out.invalidateClaims = true;
+            continue;
+        }
         if (s == "--help" || s == "-h") { out.help = true; continue; }
         bool valued = false;
         for (const char* k : kValued) valued = valued || s == k;
@@ -74,7 +80,12 @@ void Usage(std::ostream& o)
          "exit codes: 0 ok, 2 usage, 3 lock busy, 4 backup failed (nothing migrated), 10 already at 17,\n"
          "            20 refused (leases/tickets in flight), 30 COMMITTED but connection unusable, 40 outcome unknown,\n"
          "            50 not changed (rolled back / refused / failed)\n"
-         "Restore the pre-upgrade backup only BEFORE reopening the servers; afterwards fix forward.\n";
+         "Restore the pre-upgrade backup only BEFORE reopening the servers; afterwards fix forward.\n"
+         "--invalidate-expired-claims (optional, every mode): ALSO invalidate (state 1 -> 3, ended = DB now) claimed transfer\n"
+         "  tickets whose ticket TTL AND finalize_by have passed and whose matching claim lease is expired or released, in\n"
+         "  the SAME transaction as the migration, after the verified backup. Any live lease, live issued ticket or\n"
+         "  claimed ticket inside a deadline -> 20; missing/mismatching claim lease, fence or metadata -> 50. Without the\n"
+         "  flag every claimed ticket refuses (20). Characters, items, leases and party rows are never changed by it.\n";
 }
 
 int Done(std::ostream& o, int code, const std::string& msg)
@@ -116,7 +127,7 @@ std::unique_ptr<deploy::FileDeployLock> LockExclusive(const std::string& p, std:
 
 // Read-only verdict under the exclusive lock on an immutable handle (nothing is written). Returns an exit code, or -1
 // when the file is a genuine, quiescent v16 and the upgrade may proceed.
-int Inspect(const std::string& db, std::ostream& o, bool dryRun)
+int Inspect(const std::string& db, std::ostream& o, bool dryRun, bool invalidateClaims)
 {
     int code = 0;
     auto lock = LockExclusive(db, o, code);
@@ -147,24 +158,42 @@ int Inspect(const std::string& db, std::ostream& o, bool dryRun)
     CountInFlight(h->Handle(), leases, tickets);
     if (leases < 0 || tickets < 0) return Done(o, kExitNotChanged, "could not count leases / tickets");
     o << "  " << Counts(leases, tickets) << "\n";
-    if (leases > 0 || tickets > 0)
-        return Done(o, kExitRefusedInFlight, std::string(dryRun ? "the upgrade would be refused now: " : "refused before backup, nothing changed: ") +
-                                                 Counts(leases, tickets));
+    if (leases > 0 || tickets > 0) {
+        // R-28 listing (same policy and inputs as the in-transaction gate); the verdict depends on the opt-in.
+        persist::claims::Input in;
+        persist::claims::Plan plan;
+        const OfflineStatus cs = offline::InspectExpiredClaims(*h, db, *lock, in, plan);
+        if (cs != OfflineStatus::Ok) return Done(o, kExitNotChanged, std::string("claimed-ticket inspection failed: ") + offline::ToString(cs));
+        o << "  expired-claim policy" << (invalidateClaims ? "" : std::string(" (NOT enabled; ") + kInvalidateFlag + " not given)")
+          << ": " << plan.Summary(in) << "\n";
+        if (!invalidateClaims)
+            return Done(o, kExitRefusedInFlight, std::string(dryRun ? "the upgrade would be refused now: " : "refused before backup, nothing changed: ") +
+                                                     Counts(leases, tickets));
+        if (plan.verdict == persist::claims::Verdict::Integrity)
+            return Done(o, kExitNotChanged, std::string(dryRun ? "the upgrade would be refused" : "refused before backup, nothing changed") +
+                                                " (claimed-ticket integrity, not guessed)");
+        if (plan.verdict == persist::claims::Verdict::Blocked)
+            return Done(o, kExitRefusedInFlight, std::string(dryRun ? "the upgrade would be refused now" : "refused before backup, nothing changed") +
+                                                     " (" + std::to_string(plan.blockers.size()) + " blocker(s) listed above)");
+        if (dryRun)
+            return Done(o, kExitOk, "dry run: genuine v16; the upgrade would proceed AND invalidate the eligible claimed ticket(s) "
+                                    "listed above in the same transaction (NOT EXECUTED, nothing written)");
+    }
     return -1;
 }
 
-int SqliteDryRun(const std::string& db, std::ostream& o)
+int SqliteDryRun(const std::string& db, std::ostream& o, bool invalidateClaims)
 {
     if (!FileExists(db)) return Done(o, kExitNotChanged, "database does not exist: " + db);
     if (HasSidecars(db))
         return Done(o, kExitNotChanged, "a -wal/-journal sidecar is present; a read-only dry run cannot read it. "
                                         "Run the real upgrade (it checkpoints first) or open the DB cleanly once.");
-    const int c = Inspect(db, o, true);
+    const int c = Inspect(db, o, true, invalidateClaims);
     if (c >= 0) return c;
     return Done(o, kExitOk, "dry run: genuine quiescent v16; the upgrade would proceed (nothing written)");
 }
 
-int SqliteUpgrade(const std::string& db, const std::string& backup, std::ostream& o)
+int SqliteUpgrade(const std::string& db, const std::string& backup, std::ostream& o, bool invalidateClaims)
 {
     if (!FileExists(db)) return Done(o, kExitNotChanged, "database does not exist: " + db);
     if (FileExists(backup)) return Done(o, kExitUsage, "--backup-out already exists (never overwritten): " + backup);
@@ -177,15 +206,25 @@ int SqliteUpgrade(const std::string& db, const std::string& backup, std::ostream
         if (HasSidecars(db)) {
             o << "pre-check skipped (-wal/-journal present; the immutable read cannot see it); the upgrade's own checks decide\n";
         } else {
-            const int c = Inspect(db, o, false);  // the lock is released again before the upgrade re-takes it
+            const int c = Inspect(db, o, false, invalidateClaims);  // the lock is released again before the upgrade re-takes it
             if (c >= 0) return c;
         }
     }
-    const u17::Result r = u17::RunSqliteParty17Upgrade(db, backup, kMigratedBy);
+    persist::claims::ExpiredClaimOptions claimOptions;
+    claimOptions.invalidateExpiredClaims = invalidateClaims;
+    const u17::Result r = u17::RunSqliteParty17Upgrade(db, backup, kMigratedBy, claimOptions);
     switch (r.code) {
     case u17::kOk:
         o << "backup verified: " << backup << " sha256 " << r.backupSha256 << " (" << r.backupBytes << " bytes)\n";
-        return Done(o, kExitOk, "upgraded to schema 17 (additive party tables + marker); " + r.detail);
+    {
+        std::string inv;
+        for (const auto& id : r.invalidatedClaims) inv += (inv.empty() ? "" : ",") + id;
+        return Done(o, kExitOk, "upgraded to schema 17 (additive party tables + marker)" +
+                                    (r.invalidatedClaims.empty() ? std::string()
+                                                                 : "; expired claimed ticket(s) invalidated in the same transaction: " +
+                                                                       std::to_string(r.invalidatedClaims.size()) + " [" + inv + "]") +
+                                    "; " + r.detail);
+    }
     case u17::kUsage: return Done(o, kExitUsage, r.detail);
     case u17::kLockBusy: return Done(o, kExitLockBusy, r.detail);
     case u17::kBackupFailed: return Done(o, kExitBackupFailed, "nothing migrated: " + r.detail);
@@ -228,7 +267,9 @@ int PgUpgrade(const Args& a, std::ostream& o)
                     std::string("exclusive PG deployment lock not acquired: ") + deploy::ToString(ls) + " " + e);
     store::PgParty17Report rep;
     PgView v;
-    v.ok = store::UpgradePgParty17Explicit(*session, true, rep, e);
+    persist::claims::ExpiredClaimOptions claimOptions;
+    claimOptions.invalidateExpiredClaims = a.invalidateClaims;
+    v.ok = store::UpgradePgParty17Explicit(*session, true, rep, e, claimOptions);
     v.outcome = rep.outcome == store::PgExp16Outcome::Committed ? PgView::Committed
               : rep.outcome == store::PgExp16Outcome::Unknown   ? PgView::Unknown
                                                                 : PgView::NotCommitted;
@@ -237,6 +278,7 @@ int PgUpgrade(const Args& a, std::ostream& o)
     v.alreadyVerified = rep.alreadyVerified;
     v.refusedInFlight = rep.refusedInFlight;
     v.fromVersion = rep.fromVersion;
+    v.invalidatedClaims = static_cast<long long>(rep.invalidatedClaims.size());
     v.detail = std::string(store::ToString(rep.outcome)) + (e.empty() ? "" : ": " + e);
     return MapPgResult(v, o);
 #endif
@@ -248,12 +290,17 @@ int MapPgResult(const PgView& r, std::ostream& o)
     if (r.outcome == PgView::Committed) {
         if (r.connectionPoisoned) return Done(o, kExitCommittedCleanupFailed, "upgrade COMMITTED, connection unusable: " + r.detail);
         if (r.ok)
-            return Done(o, kExitOk, std::string("upgraded to schema 17") + (r.committedByReprobe ? " (commit confirmed by re-probe)" : ""));
+            return Done(o, kExitOk, std::string("upgraded to schema 17") +
+                                        (r.invalidatedClaims > 0 ? ", " + std::to_string(r.invalidatedClaims) +
+                                                                       " expired claimed ticket(s) invalidated in the same transaction"
+                                                                 : std::string()) +
+                                        (r.committedByReprobe ? " (commit confirmed by re-probe)" : ""));
         return Done(o, kExitUnknown, "outcome unknown (inconsistent committed report), re-probe / do not retry blindly: " + r.detail);
     }
     if (r.outcome == PgView::Unknown)
         return Done(o, kExitUnknown, "outcome unknown, re-probe / do not retry blindly (inspect <schema>.mmo_schema_version "
-                                     "and <schema>.mmo_party17): " + r.detail);
+                                     "and <schema>.mmo_party17; with --invalidate-expired-claims also the listed transfer_tickets "
+                                     "states; never restore automatically): " + r.detail);
     if (r.fromVersion == 17) {
         if (!r.alreadyVerified || r.connectionPoisoned)
             return Done(o, kExitNotChanged, "schema 17 tag but NOT a genuine v17 (or the verifying connection was poisoned); "
@@ -280,10 +327,10 @@ int RunParty17UpgradeCli(const std::vector<std::string>& args, std::ostream& out
         if (!a.kv.count("--db")) return Done(out, kExitUsage, "--db <path> is required");
         if (a.dryRun) {
             if (a.kv.count("--backup-out")) return Done(out, kExitUsage, "--dry-run takes no --backup-out");
-            return SqliteDryRun(a.kv.at("--db"), out);
+            return SqliteDryRun(a.kv.at("--db"), out, a.invalidateClaims);
         }
         if (!a.kv.count("--backup-out")) return Done(out, kExitUsage, "--backup-out <new file> is required");
-        return SqliteUpgrade(a.kv.at("--db"), a.kv.at("--backup-out"), out);
+        return SqliteUpgrade(a.kv.at("--db"), a.kv.at("--backup-out"), out, a.invalidateClaims);
     }
     if (backend == "pg") return PgUpgrade(a, out);
     return Done(out, kExitUsage, "--backend must be sqlite or pg");

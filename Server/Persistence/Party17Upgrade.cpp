@@ -33,7 +33,8 @@ Result Done(int code, std::string why)
 }
 }  // namespace
 
-Result RunSqliteParty17Upgrade(const std::string& db, const std::string& backupOut, const std::string& migratedBy)
+Result RunSqliteParty17Upgrade(const std::string& db, const std::string& backupOut, const std::string& migratedBy,
+                               const claims::ExpiredClaimOptions& claimOptions)
 {
     if (migratedBy.empty() || migratedBy.size() > 200) return Done(kUsage, "migratedBy must be 1..200 chars");
     if (!Exists(db)) return Done(kUsage, "database does not exist");
@@ -77,12 +78,15 @@ Result RunSqliteParty17Upgrade(const std::string& db, const std::string& backupO
     OfflineStatus s = offline::OpenOffline(db, *lock, h);
     if (s != OfflineStatus::Ok) return Done(kNotChanged, std::string("offline reopen: ") + offline::ToString(s));
     std::string why;
-    s = offline::MigrateV16ToV17(*h, db, *lock, migratedBy, ev.sha256, &why);
+    std::vector<std::string> invalidated;
+    s = offline::MigrateV16ToV17(*h, db, *lock, migratedBy, ev.sha256, &why, claimOptions, &invalidated);
     Result r;
     r.backupSha256 = ev.sha256;
     r.backupBytes = ev.bytes;
     r.code = s == OfflineStatus::Ok ? kOk : s == OfflineStatus::AlreadyMigrated ? kAlreadyMigrated : kNotChanged;
     r.refusedInFlight = s == OfflineStatus::ActiveLeases || s == OfflineStatus::TransfersInFlight;
+    r.claimIntegrity = s == OfflineStatus::ClaimIntegrity;
+    if (s == OfflineStatus::Ok) r.invalidatedClaims = std::move(invalidated);
     r.detail = std::string(offline::ToString(s)) + (why.empty() ? "" : ": " + why);
     return r;
 }

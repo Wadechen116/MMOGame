@@ -33,6 +33,7 @@
 // Restore / rollback scope: restoring the pre-upgrade backup loses ALL later changes (characters, items, trades).
 #include "Exp16Migration.h"
 #include "Exp16Profile.h"
+#include "ExpiredClaimPolicy.h"
 #include "PgCappedOpen.h"
 #include "PgConn.h"
 
@@ -47,7 +48,8 @@ enum class PgExp16Refusal {
     None, Config, BackupNotConfirmed, Binding, DeployLockNotHeld, IdentityMismatch, WrongVersion, ActiveLeases,
     CurveNotApproved, DuplicateId, BadRow, DataVersionOverflow, RowChanged, Io, UnknownCommit,
     TransfersInFlight,       // a claimed or issued-and-unexpired transfer ticket exists
-    CommittedCleanupFailed   // COMMITTED; the schema serializer release was uncertain -> connection poisoned
+    CommittedCleanupFailed,  // COMMITTED; the schema serializer release was uncertain -> connection poisoned
+    ClaimIntegrity           // R-28 opt-in: claimed ticket with illegal metadata / missing or mismatching lease/fence
 };
 const char* ToString(PgExp16Refusal r);
 
@@ -67,6 +69,10 @@ struct PgExp16Report {
     int64_t rows = 0;     // characters migrated
     int64_t atFull = 0;   // rows at 100% progress (kept at the same level)
     std::vector<Exp16Migration::RowError> rowErrors;  // BadRow: every refused row
+    // R-28: transfer ids (lowercase hex) set 1 -> 3 in this transaction (meaningful when outcome == Committed) and the
+    // claim policy summary (also on a refusal).
+    std::vector<std::string> invalidatedClaims;
+    std::string claimSummary;
 };
 
 // toVersion must be kPgExp16SchemaVersion (16). Returns true iff outcome == Committed (why is None, or
@@ -74,11 +80,21 @@ struct PgExp16Report {
 // Any uncertain session-S state (acquire reply lost, unlock failed, early exit with a non-idle connection) poisons the
 // connection (pg::Conn::Poison: PQfinish frees the session locks; the Conn is unusable for good). Also refused before
 // any DDL: active character leases and transfer tickets in flight (claimed, or issued and unexpired).
+//
+// R-28 option (b): claimOptions default keeps the gate above unchanged. With invalidateExpiredClaims the gate (after the
+// LOCK TABLE, in the SAME SERIALIZABLE transaction, one DB-clock reading) applies claims::Evaluate
+// (ExpiredClaimPolicy.h): Blocked -> ActiveLeases / TransfersInFlight, Integrity -> ClaimIntegrity, Eligible -> UPDATE
+// state 1 -> 3, ended_db_ms = that DB now, affected == 1 each, then the full old gate must pass; everything commits or
+// rolls back with the migration. A lost COMMIT acknowledgement is re-probed for BOTH the schema marker AND the
+// invalidated tickets (all 3 = committed, all still 1 = not committed, anything else = Unknown). No automatic retry or
+// restore. The PG backup remains the operator's hash-only statement (not restore-proven).
 bool UpgradePgSchemaExplicit(persist::DeploymentSession& session, int toVersion, bool operatorConfirmedBackup,
-                             PgExp16Report& report, std::string& error);
+                             PgExp16Report& report, std::string& error,
+                             const persist::claims::ExpiredClaimOptions& claimOptions = persist::claims::ExpiredClaimOptions{});
 // Same, on a caller-supplied connection (tests: binding negatives). `c` must pass VerifyBinding against the session.
 bool UpgradePgSchemaExplicitOnConn(pg::Conn& c, persist::DeploymentSession& session, int toVersion,
-                                   bool operatorConfirmedBackup, PgExp16Report& report, std::string& error);
+                                   bool operatorConfirmedBackup, PgExp16Report& report, std::string& error,
+                                   const persist::claims::ExpiredClaimOptions& claimOptions = persist::claims::ExpiredClaimOptions{});
 
 // Pure checks: Exp16Profile.h (Exp16CurveFnv64Hex, Exp16CurvesApproved, Exp16UniqueIds, the pinned digests).
 
@@ -90,7 +106,8 @@ enum class Fault {
     CommitLostNoCommit,   // ROLLBACK sent instead of COMMIT, reported as lost -> re-probe must find v15
     CommitLostNoProbe,    // like CommitAckLost, and the re-probe fails -> Unknown
     SessionSUnlockFails,  // every session-S unlock is treated as failed -> connection poisoned
-    SessionSAcquireUncertain  // the session-S acquire reply is treated as lost -> connection poisoned, Io
+    SessionSAcquireUncertain, // the session-S acquire reply is treated as lost -> connection poisoned, Io
+    AfterClaimInvalidation    // R-28: after the opted-in ticket UPDATEs, before DDL / COMMIT (both 15->16 and 16->17)
 };
 void SetFault(Fault f);  // also resets FaultHits()
 int FaultHits();         // times the armed fault point was reached since the last SetFault
@@ -99,7 +116,10 @@ void SetCurveHook(std::function<void(ExperienceProgressionRules::Curve& oldCurve
                                      ExperienceProgressionRules::Curve& newCurve)> hook);
 void SetChunkRows(int n);
 void SetBeforeCommitHook(std::function<void()> hook);  // runs after the version update, before COMMIT is sent
-PgExp16Outcome RunReprobe(persist::DeploymentSession& session, std::string& detail);  // rows per UPDATE/INSERT chunk (default 2000)
+PgExp16Outcome RunReprobe(persist::DeploymentSession& session, std::string& detail);
+// R-28: the same re-probe, additionally requiring the given transfer ids (lowercase hex) to be all state 3 (Committed)
+// or all state 1 (NotCommitted); a mix -> Unknown.
+PgExp16Outcome RunReprobeWithTickets(persist::DeploymentSession& session, const std::vector<std::string>& ids, std::string& detail);  // rows per UPDATE/INSERT chunk (default 2000)
 }  // namespace exp16_testing
 
 

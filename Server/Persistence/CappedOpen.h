@@ -10,6 +10,7 @@
 #include "DeployLock.h"
 #include "Persistence.h"
 #include "Exp16Migration.h"
+#include "ExpiredClaimPolicy.h"
 
 #include <cstdint>
 #include <memory>
@@ -144,6 +145,9 @@ enum class OfflineStatus : uint8_t {
     IdentityTargetMismatch,
     ActiveLeases,
     TransfersInFlight,
+    // R-28 (appended): --invalidate-expired-claims opt-in found a claimed ticket with illegal metadata or a missing /
+    // mismatching claim lease or fence (ExpiredClaimPolicy.h). Nothing written; never guessed. CLI exit 50.
+    ClaimIntegrity,
 };
 const char* ToString(OfflineStatus s);
 
@@ -216,10 +220,15 @@ struct Exp16UpgradeReport {
     std::size_t changed = 0;  // rows whose exp value changed (every row's data_version is bumped)
     std::vector<Exp16Migration::RowError> planErrors;  // Exp16Migration refusals (input order = id order)
     std::string detail;       // human-readable reason of a refusal
+    // R-28: with ExpiredClaimOptions::invalidateExpiredClaims, the transfer ids (lowercase hex) set 1 -> 3 in the
+    // migration transaction (meaningful only when the call returned Ok / CommittedCleanupFailed) and the policy summary.
+    std::vector<std::string> invalidatedClaims;
+    std::string claimSummary;
 };
 OfflineStatus MigrateV15ToV16(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
                               const std::string& migratedBy, const std::string& backupSha256,
-                              Exp16UpgradeReport* report = nullptr);
+                              Exp16UpgradeReport* report = nullptr,
+                              const claims::ExpiredClaimOptions& claimOptions = claims::ExpiredClaimOptions{});
 // 4. Fresh init: the file must NOT exist. Creates it, migrates 0 -> version (14, 15 or 16) in ONE transaction, sets WAL.
 //    version 16: the 0 -> 15 steps, then the same v16 DDL + profile row as MigrateV15ToV16 (foreign_keys OFF).
 //    version 15: identity must be Exact (row written in the same transaction). version 14: Exact writes the table +
@@ -242,7 +251,21 @@ OfflineStatus WriteIdentity(Database& db, const std::string& path, const deploy:
 //     caller writes and verifies it; see Party17Upgrade.h). Rerun on a genuine v17 -> AlreadyMigrated (read-only);
 //     a v17 tag whose contract/marker differs -> WrongVersion. Any other status: nothing committed (file stays 16).
 OfflineStatus MigrateV16ToV17(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
-                              const std::string& migratedBy, const std::string& backupSha256, std::string* detail = nullptr);
+                              const std::string& migratedBy, const std::string& backupSha256, std::string* detail = nullptr,
+                              const claims::ExpiredClaimOptions& claimOptions = claims::ExpiredClaimOptions{},
+                              std::vector<std::string>* invalidatedClaims = nullptr);
+
+// R-28 option (b), shared by both offline upgrades (default OFF: without the opt-in both keep the old gate, where any
+// claimed ticket refuses). With claimOptions.invalidateExpiredClaims, the gate inside the SAME IMMEDIATE migration
+// transaction reads the DB clock once, gathers every claimed ticket with its character's lease row, live lease and
+// live issued counts, and applies claims::Evaluate: Integrity -> ClaimIntegrity, Blocked -> ActiveLeases /
+// TransfersInFlight (MigrateV15ToV16 reports these as Exp16Refused, like before), Eligible -> UPDATE state 1 -> 3,
+// ended_db_ms = that DB now, affected == 1 per ticket, then the full old gate must pass. Only then the schema DDL runs;
+// ticket writes and the migration commit or roll back together. A rerun at the target schema returns AlreadyMigrated
+// before the gate (no ticket write).
+// Read-only twin for the CLI pre-check / dry run: the same gathering + Evaluate in one read transaction (ROLLBACK).
+OfflineStatus InspectExpiredClaims(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
+                                   claims::Input& in, claims::Plan& plan);
 // Read-only genuine-v17 check on the held maintenance handle/lock: Ok, WrongVersion, or a lock/handle/Io status.
 OfflineStatus VerifyParty17(Database& db, const std::string& path, const deploy::FileDeployLock& lock);
 
@@ -269,7 +292,9 @@ bool ApprovedCurves(const ExperienceProgressionRules::Curve& oldCurve, const Exp
 UpgradePlan PlanUpgrade(const std::vector<ScannedRow>& rows, const ExperienceProgressionRules::Curve& oldCurve,
                         const ExperienceProgressionRules::Curve& newCurve);
 // TEST ONLY fault injection for MigrateV15ToV16 (process-global, reset to None after it fires once).
-enum class Fault : uint8_t { None, AfterDdl, AfterRows, BeforeCommit, AfterCommitCleanup };
+// AfterClaimInvalidation (R-28, appended): after the opted-in ticket UPDATEs, before the schema DDL / COMMIT; fires in
+// BOTH MigrateV15ToV16 and MigrateV16ToV17 (shared gate).
+enum class Fault : uint8_t { None, AfterDdl, AfterRows, BeforeCommit, AfterCommitCleanup, AfterClaimInvalidation };
 void SetFaultForTest(Fault f, std::size_t afterRows = 0);
 }  // namespace exp16
 

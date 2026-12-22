@@ -20,6 +20,8 @@
 // PostgreSQL: the operator supplies a pg_dump-style file and its SHA-256; the tool verifies the file exists, is
 // non-empty and hashes to that digest; the dump's semantic content remains the operator's statement
 // (UpgradePgParty17Explicit operatorConfirmedBackup). --dry-run is SQLite only.
+// --invalidate-expired-claims (R-28 option (b), default OFF): same contract as mmo_exp16_upgrade (Exp16UpgradeCli.h,
+// ExpiredClaimPolicy.h); the eligible claimed tickets are set 1 -> 3 in the 16 -> 17 transaction after the backup.
 #include <functional>
 #include <iosfwd>
 #include <string>
@@ -48,6 +50,7 @@ struct PgView {
     enum Outcome { NotCommitted, Committed, Unknown } outcome = NotCommitted;
     bool ok = false, connectionPoisoned = false, committedByReprobe = false, alreadyVerified = false, refusedInFlight = false;
     int fromVersion = -1;
+    long long invalidatedClaims = 0;  // R-28: tickets invalidated 1 -> 3 in the committed transaction
     std::string detail;
 };
 int MapPgResult(const PgView& r, std::ostream& out);

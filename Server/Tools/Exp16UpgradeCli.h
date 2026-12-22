@@ -8,6 +8,12 @@
 //   mmo_exp16_upgrade --backend pg --pg-target "<host=.. port=.. dbname=.. schema=.. [user=..] [identity=..]>"
 //                     --pg-schema <schema> --pg-backup <pg_dump file> --pg-backup-sha256 <64 lowercase hex>
 //                     --i-have-stopped-all-servers
+//   Any mode also accepts --invalidate-expired-claims (R-28 option (b), default OFF; see ExpiredClaimPolicy.h): after
+//   the verified backup and in the SAME migration transaction, claimed tickets whose ticket TTL and finalize_by both
+//   passed and whose matching claim lease is expired / released are set 1 -> 3 (ended = DB now). Live lease / live
+//   issued ticket / claimed ticket inside a deadline -> 20; missing or mismatching lease/fence/metadata -> 50. An
+//   opted-in migration therefore ALSO invalidates those tickets (not only the schema change). PG: an unknown commit
+//   is re-probed for BOTH the schema marker and the expected ticket states; no automatic retry and no restore.
 //
 // SQLite: under an EXCLUSIVE deployment lock the tool checkpoints and CLOSES the database, copies it to --backup-out
 // (create-new, never overwrite), fsyncs the copy, re-reads and re-hashes BOTH files, requires them byte-identical and
@@ -67,10 +73,11 @@ bool VerifyPgBackupFile(const std::string& path, const std::string& expectedHex,
 // profile/contract -> 50. The same rule holds for SQLite (real run, dry run and the direct MigrateV15ToV16 API).
 struct PgResultView {
     enum Outcome { NotCommitted, Committed, Unknown } outcome = NotCommitted;
-    enum Why { None, WrongVersion, ActiveLeases, TransfersInFlight, CommittedCleanupFailed, Other } why = Other;
+    enum Why { None, WrongVersion, ActiveLeases, TransfersInFlight, CommittedCleanupFailed, Other, ClaimIntegrity } why = Other;
     bool ok = false, connectionPoisoned = false, committedByReprobe = false, alreadyVerified = false;
     int fromVersion = -1;
     long long rows = 0;
+    long long invalidatedClaims = 0;  // R-28: tickets invalidated 1 -> 3 in the committed transaction
     std::string detail;
 };
 int MapPgResult(const PgResultView& r, std::ostream& out);

@@ -117,7 +117,7 @@ namespace {
 // Refuses an active character lease (DB-clock expiry in the future) and a transfer ticket in flight (claimed, state 1,
 // not finalized; or issued, state 0, not yet expired by the DB clock). Expired leases / expired issued tickets pass.
 // The exclusive deployment lock alone does not prove "no authority outstanding". msg: refusal text, or the Io step.
-enum class PgQuiet { Ok, Io, ActiveLeases, TransfersInFlight };
+enum class PgQuiet { Ok, Io, ActiveLeases, TransfersInFlight, ClaimIntegrity };
 PgQuiet PgQuiescentInTx(pg::Conn& c, const std::string& S, std::string& msg)
 {
     auto ls = c.Exec("SELECT count(*) FROM " + S + ".character_leases WHERE expires_db_ms > " + kNow16);
@@ -131,6 +131,108 @@ PgQuiet PgQuiescentInTx(pg::Conn& c, const std::string& S, std::string& msg)
         return PgQuiet::TransfersInFlight;
     }
     return PgQuiet::Ok;
+}
+
+#ifndef MMO_R28_MUTANT
+#define MMO_R28_MUTANT 0
+#endif
+// R-28 option (b) gate (PgExp16Upgrade.h). Without the opt-in: exactly PgQuiescentInTx. Caller holds the SERIALIZABLE
+// transaction with character_leases + transfer_tickets ACCESS EXCLUSIVE locked.
+PgQuiet PgClaimAwareGateInTx(pg::Conn& c, const std::string& S, const persist::claims::ExpiredClaimOptions& o,
+                             std::string& msg, std::vector<std::string>& invalidated, std::string& summary)
+{
+    invalidated.clear();
+    if (!o.invalidateExpiredClaims) return PgQuiescentInTx(c, S, msg);
+    namespace cl = persist::claims;
+    cl::Input in;
+    {
+        auto n = c.Exec(std::string("SELECT ") + kNow16);
+        if (!n.Ok() || n.Rows() != 1 || n.IsNull(0, 0)) { msg = "claim gate: DB clock"; return PgQuiet::Io; }
+        in.nowDbMs = n.I(0, 0);
+    }
+    {
+        auto l = c.Exec("SELECT count(*) FROM " + S + ".character_leases WHERE expires_db_ms > $1", {Param::I(in.nowDbMs)});
+        if (!l.Ok() || l.Rows() != 1) { msg = "claim gate: lease count"; return PgQuiet::Io; }
+        in.liveLeases = l.I(0, 0);
+        auto t = c.Exec("SELECT count(*) FROM " + S + ".transfer_tickets WHERE state = 0 AND expires_db_ms > $1", {Param::I(in.nowDbMs)});
+        if (!t.Ok() || t.Rows() != 1) { msg = "claim gate: issued count"; return PgQuiet::Io; }
+        in.liveIssued = t.I(0, 0);
+    }
+    auto r = c.Exec("SELECT encode(t.transfer_id, 'hex'), t.character_id, t.expires_db_ms, t.finalize_by_db_ms, t.claimed_db_ms,"
+                    " (t.claim_attempt IS NOT NULL AND octet_length(t.claim_attempt) = 16)::int, t.claim_node, t.claim_boot,"
+                    " t.claim_epoch, (l.character_id IS NOT NULL)::int, coalesce(l.owner_node, 0), coalesce(l.owner_boot, 0),"
+                    " coalesce(l.epoch, 0), coalesce(l.expires_db_ms, 0)"
+                    " FROM " + S + ".transfer_tickets t LEFT JOIN " + S + ".character_leases l ON l.character_id = t.character_id"
+                    " WHERE t.state = 1 ORDER BY t.transfer_id");
+    if (!r.Ok()) { msg = "claim gate: claimed scan"; return PgQuiet::Io; }
+    for (int i = 0; i < r.Rows(); ++i) {
+        cl::ClaimedTicket t;
+        t.transferIdHex = r.Text(i, 0);
+        t.characterId = r.I(i, 1);
+        t.expiresDbMs = r.I(i, 2);
+        t.finalizeByDbMs = r.I(i, 3);
+        t.claimedDbMs = r.I(i, 4);
+        t.attemptOk = r.I(i, 5) == 1;
+        t.claimNode = r.I(i, 6);
+        t.claimBoot = r.I(i, 7);
+        t.claimEpoch = r.I(i, 8);
+        t.leaseExists = r.I(i, 9) == 1;
+        t.leaseNode = r.I(i, 10);
+        t.leaseBoot = r.I(i, 11);
+        t.leaseEpoch = r.I(i, 12);
+        t.leaseExpiresDbMs = r.I(i, 13);
+        in.claimed.push_back(std::move(t));
+    }
+    const cl::Plan plan = cl::Evaluate(in);
+    summary = plan.Summary(in);
+    msg = summary;
+    switch (plan.verdict) {
+    case cl::Verdict::Integrity: return PgQuiet::ClaimIntegrity;
+    case cl::Verdict::Blocked: return in.liveLeases > 0 ? PgQuiet::ActiveLeases : PgQuiet::TransfersInFlight;
+    case cl::Verdict::Clean: break;
+    case cl::Verdict::Eligible: {
+        std::vector<std::string> done;
+        for (std::size_t i : plan.eligible) {
+            auto u = c.Exec("UPDATE " + S + ".transfer_tickets SET state = 3, ended_db_ms = $2"
+                            " WHERE transfer_id = decode($1, 'hex') AND state = 1",
+                            {Param::T(in.claimed[i].transferIdHex), Param::I(in.nowDbMs)});
+            if (!u.Ok() || u.Affected() != 1) {
+                msg = "claim gate: invalidation of ticket " + in.claimed[i].transferIdHex + " did not change exactly one row";
+                return PgQuiet::Io;
+            }
+            done.push_back(in.claimed[i].transferIdHex);
+        }
+#if MMO_R28_MUTANT == 9  // mutant 9: the invalidation is committed on its own (atomicity with the migration broken)
+        if (!c.Run("COMMIT") || !c.Run("BEGIN ISOLATION LEVEL SERIALIZABLE")) { msg = "mutant 9"; return PgQuiet::Io; }
+#endif
+        if (FaultHit(exp16_testing::Fault::AfterClaimInvalidation)) { msg = "fault AfterClaimInvalidation"; return PgQuiet::Io; }
+        invalidated = std::move(done);
+        break;
+    }
+    }
+    std::string m2;
+    const PgQuiet q = PgQuiescentInTx(c, S, m2);
+    if (q != PgQuiet::Ok) {
+        invalidated.clear();
+        msg = "claim gate postcondition: " + m2;
+        return PgQuiet::Io;
+    }
+    return PgQuiet::Ok;
+}
+
+// R-28 re-probe part: inside the caller's read-only snapshot. 3 = all ids state 3, 1 = all ids state 1, 0 = other.
+int TicketsAllInState(pg::Conn& c, const std::string& S, const std::vector<std::string>& ids)
+{
+    if (ids.empty()) return -1;
+    int all3 = 1, all1 = 1;
+    for (const auto& id : ids) {
+        auto r = c.Exec("SELECT state FROM " + S + ".transfer_tickets WHERE transfer_id = decode($1, 'hex')", {Param::T(id)});
+        if (!r.Ok() || r.Rows() != 1 || r.IsNull(0, 0)) return 0;
+        const int64_t st = r.I(0, 0);
+        if (st != 3) all3 = 0;
+        if (st != 1) all1 = 0;
+    }
+    return all3 ? 3 : all1 ? 1 : 0;
 }
 }  // namespace
 
@@ -154,6 +256,7 @@ const char* ToString(PgExp16Refusal r)
     case PgExp16Refusal::Binding: return "Binding";
     case PgExp16Refusal::UnknownCommit: return "UnknownCommit";
     case PgExp16Refusal::TransfersInFlight: return "TransfersInFlight";
+    case PgExp16Refusal::ClaimIntegrity: return "ClaimIntegrity";
     case PgExp16Refusal::CommittedCleanupFailed: return "CommittedCleanupFailed";
     }
     return "Unknown";
@@ -193,7 +296,8 @@ bool SchemaBoundInTx(pg::Conn& c, const std::string& schema)
 // a READ ONLY REPEATABLE READ snapshot taken after the wait, then ROLLBACK and a checked unlock. Any failure
 // (lock timeout, disconnect, failed unlock, unexpected state) -> Unknown. Committed iff version 16 AND one profile
 // row; NotCommitted iff version 15 AND no profile table.
-PgExp16Outcome Reprobe(persist::DeploymentSession& session, std::string& detail)
+PgExp16Outcome Reprobe(persist::DeploymentSession& session, std::string& detail,
+                       const std::vector<std::string>& claimIds = std::vector<std::string>())
 {
     const persist::PgTarget& t = session.Target();
     const std::string& S = t.schemas[0];
@@ -215,18 +319,26 @@ PgExp16Outcome Reprobe(persist::DeploymentSession& session, std::string& detail)
                 auto n = c->Exec("SELECT count(*) FROM " + S + ".mmo_exp_profile");
                 if (n.Ok() && n.Rows() == 1 && n.I(0, 0) == 1) out = PgExp16Outcome::Committed;
             }
+            // R-28: the ticket outcome must agree with the schema outcome (else Unknown; no guessing).
+            if (!claimIds.empty() && out != PgExp16Outcome::Unknown) {
+                const int tk = TicketsAllInState(*c, S, claimIds);
+                if ((out == PgExp16Outcome::Committed && tk != 3) || (out == PgExp16Outcome::NotCommitted && tk != 1)) {
+                    out = PgExp16Outcome::Unknown;
+                    detail = "re-probe: schema and invalidated-ticket states disagree";
+                }
+            }
         }
         auto rb = c->Exec("ROLLBACK");
         if (!rb.Ok() || !c->Idle()) { detail = "re-probe: ROLLBACK failed"; return PgExp16Outcome::Unknown; }
         if (!sguard.Release()) { detail = "re-probe: serializer release failed"; return PgExp16Outcome::Unknown; }
     }
-    if (out == PgExp16Outcome::Unknown) detail = "re-probe could not decide";
+    if (out == PgExp16Outcome::Unknown && detail.empty()) detail = "re-probe could not decide";
     return out;
 }
 }  // namespace
 
 bool UpgradePgSchemaExplicit(persist::DeploymentSession& session, int toVersion, bool operatorConfirmedBackup,
-                             PgExp16Report& rep, std::string& error)
+                             PgExp16Report& rep, std::string& error, const persist::claims::ExpiredClaimOptions& claimOptions)
 {
     rep = PgExp16Report{};
     std::string e;
@@ -236,20 +348,23 @@ bool UpgradePgSchemaExplicit(persist::DeploymentSession& session, int toVersion,
         error = "exp16 upgrade: cannot connect; nothing was changed";
         return false;
     }
-    return UpgradePgSchemaExplicitOnConn(*c, session, toVersion, operatorConfirmedBackup, rep, error);
+    return UpgradePgSchemaExplicitOnConn(*c, session, toVersion, operatorConfirmedBackup, rep, error, claimOptions);
 }
 
 bool UpgradePgSchemaExplicitOnConn(pg::Conn& c, persist::DeploymentSession& session, int toVersion,
-                                   bool operatorConfirmedBackup, PgExp16Report& rep, std::string& error)
+                                   bool operatorConfirmedBackup, PgExp16Report& rep, std::string& error,
+                                   const persist::claims::ExpiredClaimOptions& claimOptions)
 {
     rep = PgExp16Report{};
     auto refuse = [&](PgExp16Refusal why, const std::string& msg) {
+        rep.invalidatedClaims.clear();  // nothing committed
         rep.why = why;
         rep.outcome = PgExp16Outcome::NotCommitted;
         error = std::string("exp16 upgrade refused (") + ToString(why) + "): " + msg + "; not committed, nothing was changed";
         return false;
     };
     auto io = [&](const std::string& what) {
+        rep.invalidatedClaims.clear();  // COMMIT not sent: nothing committed
         rep.why = PgExp16Refusal::Io;
         rep.outcome = PgExp16Outcome::NotCommitted;
         error = "exp16 upgrade failed (" + what + "): " + c.LastError() + "; COMMIT was not sent, not committed";
@@ -342,11 +457,12 @@ bool UpgradePgSchemaExplicitOnConn(pg::Conn& c, persist::DeploymentSession& sess
     // No active character lease, no map transfer in flight (shared gate, also used by 16 -> 17).
     {
         std::string msg;
-        switch (PgQuiescentInTx(c, S, msg)) {
+        switch (PgClaimAwareGateInTx(c, S, claimOptions, msg, rep.invalidatedClaims, rep.claimSummary)) {
         case PgQuiet::Ok: break;
         case PgQuiet::Io: return io(msg);
         case PgQuiet::ActiveLeases: return refuse(PgExp16Refusal::ActiveLeases, msg);
         case PgQuiet::TransfersInFlight: return refuse(PgExp16Refusal::TransfersInFlight, msg);
+        case PgQuiet::ClaimIntegrity: return refuse(PgExp16Refusal::ClaimIntegrity, msg);
         }
     }
 
@@ -460,15 +576,17 @@ bool UpgradePgSchemaExplicitOnConn(pg::Conn& c, persist::DeploymentSession& sess
     if (cr == CommitResult::RolledBack) {
         rep.why = PgExp16Refusal::Io;
         rep.outcome = PgExp16Outcome::NotCommitted;
+        rep.invalidatedClaims.clear();
         error = "exp16 upgrade failed: the server answered COMMIT with ROLLBACK; not committed, nothing was changed";
         return false;
     }
     if (cr == CommitResult::Unknown) {
         std::string d;
-        const PgExp16Outcome o = fault(F::CommitLostNoProbe) ? PgExp16Outcome::Unknown : Reprobe(session, d);
+        const PgExp16Outcome o = fault(F::CommitLostNoProbe) ? PgExp16Outcome::Unknown : Reprobe(session, d, rep.invalidatedClaims);
         if (o == PgExp16Outcome::NotCommitted) {
             rep.why = PgExp16Refusal::Io;
             rep.outcome = o;
+            rep.invalidatedClaims.clear();
             error = "exp16 upgrade: COMMIT acknowledgement lost; re-probe found version 15 without a profile: not committed";
             return false;
         }
@@ -497,7 +615,7 @@ bool UpgradePgSchemaExplicitOnConn(pg::Conn& c, persist::DeploymentSession& sess
 
 // ---------------------------------------------------------------- schema17 (party award) 16 -> 17
 namespace {
-PgExp16Outcome ReprobeParty17(persist::DeploymentSession& session, std::string& detail)
+PgExp16Outcome ReprobeParty17(persist::DeploymentSession& session, std::string& detail, const std::vector<std::string>& claimIds)
 {
     const persist::PgTarget& t = session.Target();
     const std::string& S = t.schemas[0];
@@ -515,21 +633,29 @@ PgExp16Outcome ReprobeParty17(persist::DeploymentSession& session, std::string& 
         if (v.Ok() && v.Rows() == 1 && !v.IsNull(0, 0) && p.Ok() && p.Rows() == 1) {
             if (v.I(0, 0) == 16 && p.Text(0, 0) == "f") out = PgExp16Outcome::NotCommitted;
             else if (v.I(0, 0) == 17 && p.Text(0, 0) == "t") out = PgExp16Outcome::Committed;
+            if (!claimIds.empty() && out != PgExp16Outcome::Unknown) {  // R-28: tickets must agree with the schema
+                const int tk = TicketsAllInState(*c, S, claimIds);
+                if ((out == PgExp16Outcome::Committed && tk != 3) || (out == PgExp16Outcome::NotCommitted && tk != 1)) {
+                    out = PgExp16Outcome::Unknown;
+                    detail = "re-probe: schema and invalidated-ticket states disagree";
+                }
+            }
         }
         auto rb = c->Exec("ROLLBACK");
         if (!rb.Ok() || !c->Idle()) { detail = "re-probe: ROLLBACK failed"; return PgExp16Outcome::Unknown; }
         if (!sguard.Release()) { detail = "re-probe: serializer release failed"; return PgExp16Outcome::Unknown; }
     }
-    if (out == PgExp16Outcome::Unknown) detail = "re-probe could not decide";
+    if (out == PgExp16Outcome::Unknown && detail.empty()) detail = "re-probe could not decide";
     return out;
 }
 }  // namespace
 
 bool UpgradePgParty17Explicit(persist::DeploymentSession& session, bool operatorConfirmedBackup, PgParty17Report& rep,
-                              std::string& error)
+                              std::string& error, const persist::claims::ExpiredClaimOptions& claimOptions)
 {
     rep = PgParty17Report{};
     auto refuse = [&](const std::string& msg) {
+        rep.invalidatedClaims.clear();
         rep.outcome = PgExp16Outcome::NotCommitted;
         error = "party17 upgrade refused: " + msg + "; not committed, nothing was changed";
         return false;
@@ -544,6 +670,7 @@ bool UpgradePgParty17Explicit(persist::DeploymentSession& session, bool operator
     if (!conn) return refuse("cannot connect");
     pg::Conn& c = *conn;
     auto io = [&](const std::string& what) {
+        rep.invalidatedClaims.clear();
         rep.outcome = PgExp16Outcome::NotCommitted;
         error = "party17 upgrade failed (" + what + "): " + c.LastError() + "; COMMIT was not sent, not committed";
         return false;
@@ -604,8 +731,9 @@ bool UpgradePgParty17Explicit(persist::DeploymentSession& session, bool operator
 #if MMO_PARTY17_MUTANT != 2  // mutant 2: the PG 16 -> 17 quiescence gate removed
     {
         std::string msg;
-        const PgQuiet q = PgQuiescentInTx(c, S, msg);
+        const PgQuiet q = PgClaimAwareGateInTx(c, S, claimOptions, msg, rep.invalidatedClaims, rep.claimSummary);
         if (q == PgQuiet::Io) return io(msg);
+        if (q == PgQuiet::ClaimIntegrity) { rep.claimIntegrity = true; return refuse(msg); }
         if (q != PgQuiet::Ok) { rep.refusedInFlight = true; return refuse(msg); }
     }
 #endif
@@ -624,8 +752,9 @@ bool UpgradePgParty17Explicit(persist::DeploymentSession& session, bool operator
     if (cr == CommitResult::RolledBack) return io("COMMIT answered ROLLBACK");
     if (cr == CommitResult::Unknown) {
         std::string d;
-        const PgExp16Outcome o = ReprobeParty17(session, d);
+        const PgExp16Outcome o = ReprobeParty17(session, d, rep.invalidatedClaims);
         if (o != PgExp16Outcome::Committed) {
+            if (o == PgExp16Outcome::NotCommitted) rep.invalidatedClaims.clear();
             rep.outcome = o;
             error = o == PgExp16Outcome::NotCommitted ? "party17 upgrade: COMMIT ack lost; re-probe found 16: not committed"
                                                       : "party17 upgrade: COMMIT OUTCOME UNKNOWN (" + d + "); check " + S + ".mmo_schema_version";
@@ -641,6 +770,10 @@ bool UpgradePgParty17Explicit(persist::DeploymentSession& session, bool operator
 
 namespace exp16_testing {
 PgExp16Outcome RunReprobe(persist::DeploymentSession& session, std::string& detail) { return Reprobe(session, detail); }
+PgExp16Outcome RunReprobeWithTickets(persist::DeploymentSession& session, const std::vector<std::string>& ids, std::string& detail)
+{
+    return Reprobe(session, detail, ids);
+}
 }  // namespace exp16_testing
 
 }  // namespace mmo::store

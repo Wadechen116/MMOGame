@@ -13,6 +13,7 @@
 #include "PgExp16Upgrade.h"
 
 #include <string>
+#include <vector>
 
 namespace mmo::store {
 
@@ -23,9 +24,14 @@ struct PgParty17Report {
     bool connectionPoisoned = false;  // session S state uncertain; the connection was Poison()ed
     bool committedByReprobe = false;
     bool refusedInFlight = false;     // the quiescence gate refused (active lease / ticket in flight); not committed
+    bool claimIntegrity = false;      // R-28 opt-in: integrity refusal (missing/mismatching lease, fence or metadata)
+    std::vector<std::string> invalidatedClaims;  // R-28: ids set 1 -> 3 (meaningful when outcome == Committed)
+    std::string claimSummary;
 };
 
+// claimOptions: R-28 option (b), same contract as UpgradePgSchemaExplicit (PgExp16Upgrade.h); default OFF.
 bool UpgradePgParty17Explicit(persist::DeploymentSession& session, bool operatorConfirmedBackup, PgParty17Report& report,
-                              std::string& error);
+                              std::string& error,
+                              const persist::claims::ExpiredClaimOptions& claimOptions = persist::claims::ExpiredClaimOptions{});
 
 }  // namespace mmo::store

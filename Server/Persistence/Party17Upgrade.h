@@ -12,6 +12,9 @@
 // Operational rule (approved defaults): restore only before reopening the servers; after reopen, fix forward.
 #include <cstdint>
 #include <string>
+#include <vector>
+
+#include "ExpiredClaimPolicy.h"
 
 namespace mmo::persist::party17upgrade {
 
@@ -31,8 +34,16 @@ struct Result {
     std::string detail;
     // code == kNotChanged because the in-transaction quiescence gate refused (active lease / ticket in flight).
     bool refusedInFlight = false;
+    // R-28: code == kNotChanged because the opted-in claim policy found an integrity problem (exit 50, never guessed).
+    bool claimIntegrity = false;
+    // R-28: transfer ids (lowercase hex) invalidated 1 -> 3 in the committed migration (code == kOk only).
+    std::vector<std::string> invalidatedClaims;
 };
 
-Result RunSqliteParty17Upgrade(const std::string& db, const std::string& backupOut, const std::string& migratedBy);
+// claimOptions default: old behaviour (any claimed ticket refuses). With invalidateExpiredClaims the backup is still
+// written and verified FIRST; the eligibility re-check and the only ticket write (1 -> 3, ended = DB now) run inside
+// MigrateV16ToV17's transaction (CappedOpen.h, R-28).
+Result RunSqliteParty17Upgrade(const std::string& db, const std::string& backupOut, const std::string& migratedBy,
+                               const claims::ExpiredClaimOptions& claimOptions = claims::ExpiredClaimOptions{});
 
 }  // namespace mmo::persist::party17upgrade

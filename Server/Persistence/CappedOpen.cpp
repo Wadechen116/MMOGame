@@ -651,6 +651,7 @@ const char* ToString(OfflineStatus s)
     case OfflineStatus::IdentityTargetMismatch: return "IdentityTargetMismatch";
     case OfflineStatus::ActiveLeases: return "ActiveLeases";
     case OfflineStatus::TransfersInFlight: return "TransfersInFlight";
+    case OfflineStatus::ClaimIntegrity: return "ClaimIntegrity";
     }
     return "Unknown";
 }
@@ -1204,8 +1205,133 @@ UpgradePlan PlanUpgrade(const std::vector<ScannedRow>& rows, const ExperiencePro
 
 }  // namespace exp16
 
+// ---------------- R-28 option (b): opt-in invalidation of expired claimed tickets ----------------
+#ifndef MMO_R28_MUTANT
+#define MMO_R28_MUTANT 0
+#endif
+namespace {
+// Gathers claims::Input with ONE DB-clock reading. Read-only; the caller owns the transaction.
+bool GatherClaimsInTx(sqlite3* h, claims::Input& in)
+{
+    in = claims::Input{};
+    {
+        Stmt n(h, "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)");
+        if (n.Step() != SQLITE_ROW || n.Type(0) != SQLITE_INTEGER) return false;
+        in.nowDbMs = n.Int(0);
+    }
+    {
+        Stmt l(h, "SELECT count(*) FROM character_leases WHERE expires_db_ms > ?1");
+        if (!l.valid()) return false;
+        l.Bind(1, in.nowDbMs);
+        if (l.Step() != SQLITE_ROW) return false;
+        in.liveLeases = l.Int(0);
+    }
+    {
+        Stmt t(h, "SELECT count(*) FROM transfer_tickets WHERE state = 0 AND expires_db_ms > ?1");
+        if (!t.valid()) return false;
+        t.Bind(1, in.nowDbMs);
+        if (t.Step() != SQLITE_ROW) return false;
+        in.liveIssued = t.Int(0);
+    }
+    Stmt c(h, "SELECT lower(hex(t.transfer_id)), t.character_id, t.expires_db_ms, t.finalize_by_db_ms, t.claimed_db_ms,"
+              " (t.claim_attempt IS NOT NULL AND typeof(t.claim_attempt) = 'blob' AND length(t.claim_attempt) = 16),"
+              " t.claim_node, t.claim_boot, t.claim_epoch, l.character_id IS NOT NULL,"
+              " coalesce(l.owner_node, 0), coalesce(l.owner_boot, 0), coalesce(l.epoch, 0), coalesce(l.expires_db_ms, 0)"
+              " FROM transfer_tickets t LEFT JOIN character_leases l ON l.character_id = t.character_id"
+              " WHERE t.state = 1 ORDER BY t.transfer_id");
+    if (!c.valid()) return false;
+    int rc;
+    while ((rc = c.Step()) == SQLITE_ROW) {
+        claims::ClaimedTicket t;
+        t.transferIdHex = c.Text(0);
+        t.characterId = c.Int(1);
+        t.expiresDbMs = c.Int(2);
+        t.finalizeByDbMs = c.Int(3);
+        t.claimedDbMs = c.Int(4);
+        t.attemptOk = c.Int(5) == 1;
+        t.claimNode = c.Int(6);
+        t.claimBoot = c.Int(7);
+        t.claimEpoch = c.Int(8);
+        t.leaseExists = c.Int(9) == 1;
+        t.leaseNode = c.Int(10);
+        t.leaseBoot = c.Int(11);
+        t.leaseEpoch = c.Int(12);
+        t.leaseExpiresDbMs = c.Int(13);
+        in.claimed.push_back(std::move(t));
+    }
+    return rc == SQLITE_DONE;
+}
+
+// The migration gate. Without the opt-in: exactly the old QuiescentInTx. With it: see CappedOpen.h (R-28).
+OfflineStatus ClaimAwareGateInTx(sqlite3* h, const claims::ExpiredClaimOptions& o, std::string& detail,
+                                 std::vector<std::string>* invalidated)
+{
+    if (invalidated) invalidated->clear();
+    if (!o.invalidateExpiredClaims) return QuiescentInTx(h, detail);
+    if (sqlite3_get_autocommit(h)) return OfflineStatus::Io;  // must run inside the migration transaction
+    claims::Input in;
+    if (!GatherClaimsInTx(h, in)) { detail = "claimed-ticket scan failed"; return OfflineStatus::Io; }
+    const claims::Plan plan = claims::Evaluate(in);
+    detail = plan.Summary(in);
+    switch (plan.verdict) {
+    case claims::Verdict::Integrity: return OfflineStatus::ClaimIntegrity;
+    case claims::Verdict::Blocked: return in.liveLeases > 0 ? OfflineStatus::ActiveLeases : OfflineStatus::TransfersInFlight;
+    case claims::Verdict::Clean: break;
+    case claims::Verdict::Eligible: {
+        Stmt u(h, "UPDATE transfer_tickets SET state = 3, ended_db_ms = ?2 WHERE lower(hex(transfer_id)) = ?1 AND state = 1");
+        if (!u.valid()) return OfflineStatus::Io;
+        std::vector<std::string> done;
+        for (std::size_t i : plan.eligible) {
+            sqlite3_reset(u.get());
+            u.Bind(1, in.claimed[i].transferIdHex);
+            u.Bind(2, in.nowDbMs);
+            if (u.Step() != SQLITE_DONE || sqlite3_changes(h) != 1) {
+                detail = "invalidation of ticket " + in.claimed[i].transferIdHex + " did not change exactly one row";
+                return OfflineStatus::Io;
+            }
+            done.push_back(in.claimed[i].transferIdHex);
+        }
+#if MMO_R28_MUTANT == 9  // mutant 9: the invalidation is committed on its own (atomicity with the migration broken)
+        if (!Exec(h, "COMMIT") || !Exec(h, "BEGIN IMMEDIATE")) return OfflineStatus::Io;
+#endif
+        if (exp16::FaultFires(exp16::Fault::AfterClaimInvalidation)) {
+            detail = "fault injected after the claimed-ticket invalidation";
+            return OfflineStatus::Io;
+        }
+        if (invalidated) *invalidated = std::move(done);
+        break;
+    }
+    }
+    // Postcondition: the old gate must now pass in full (no claimed ticket, no live lease / issued ticket).
+    std::string d2;
+    const OfflineStatus q = QuiescentInTx(h, d2);
+    if (q != OfflineStatus::Ok) {
+        if (invalidated) invalidated->clear();
+        detail += "\n    postcondition: " + d2;
+        return q == OfflineStatus::Io ? q : OfflineStatus::Io;
+    }
+    return OfflineStatus::Ok;
+}
+}  // namespace
+
+OfflineStatus InspectExpiredClaims(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
+                                   claims::Input& in, claims::Plan& plan)
+{
+    in = claims::Input{};
+    plan = claims::Plan{};
+    const OfflineStatus c = CheckLockAndHandle(db, path, lock);
+    if (c != OfflineStatus::Ok) return c;
+    sqlite3* h = db.Handle();
+    if (!sqlite3_get_autocommit(h) || !Exec(h, "BEGIN")) return OfflineStatus::Io;
+    const bool ok = GatherClaimsInTx(h, in);
+    if (!Exec(h, "ROLLBACK") || !sqlite3_get_autocommit(h) || !ok) return OfflineStatus::Io;
+    plan = claims::Evaluate(in);
+    return OfflineStatus::Ok;
+}
+
 OfflineStatus MigrateV15ToV16(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
-                              const std::string& migratedBy, const std::string& backupSha256, Exp16UpgradeReport* report)
+                              const std::string& migratedBy, const std::string& backupSha256, Exp16UpgradeReport* report,
+                              const claims::ExpiredClaimOptions& claimOptions)
 {
     Exp16UpgradeReport local;
     Exp16UpgradeReport& rep = report ? *report : local;
@@ -1254,7 +1380,8 @@ OfflineStatus MigrateV15ToV16(Database& db, const std::string& path, const deplo
         //     future (same clock expression as SqliteGameStore kDbNowSql). A valid lease is never modified here; the
         //     operator releases it or waits for it to expire.
         {
-            const OfflineStatus q = QuiescentInTx(h, rep.detail);
+            const OfflineStatus q = ClaimAwareGateInTx(h, claimOptions, rep.detail, &rep.invalidatedClaims);
+            if (claimOptions.invalidateExpiredClaims) rep.claimSummary = rep.detail;
             if (q == OfflineStatus::ActiveLeases || q == OfflineStatus::TransfersInFlight) return OfflineStatus::Exp16Refused;
             if (q != OfflineStatus::Ok) return q;
         }
@@ -1393,8 +1520,10 @@ OfflineStatus VerifyParty17(Database& db, const std::string& path, const deploy:
 }
 
 OfflineStatus MigrateV16ToV17(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
-                              const std::string& migratedBy, const std::string& backupSha256, std::string* detailOut)
+                              const std::string& migratedBy, const std::string& backupSha256, std::string* detailOut,
+                              const claims::ExpiredClaimOptions& claimOptions, std::vector<std::string>* invalidatedClaims)
 {
+    if (invalidatedClaims) invalidatedClaims->clear();
     std::string localDetail;
     std::string& why = detailOut ? *detailOut : localDetail;
     why.clear();
@@ -1423,8 +1552,8 @@ OfflineStatus MigrateV16ToV17(Database& db, const std::string& path, const deplo
         // Refused ActiveLeases / TransfersInFlight; the IMMEDIATE transaction rolls back, nothing was written.
 #if MMO_PARTY17_MUTANT != 1  // mutant 1: the 16 -> 17 quiescence gate removed
         {
-            const OfflineStatus q = QuiescentInTx(h, why);
-            if (q != OfflineStatus::Ok) return q;
+            const OfflineStatus q = ClaimAwareGateInTx(h, claimOptions, why, invalidatedClaims);
+            if (q != OfflineStatus::Ok) { if (invalidatedClaims) invalidatedClaims->clear(); return q; }
         }
 #endif
         if (!Exec(h, detail::Party17Ddl())) { why = std::string("v17 DDL failed: ") + sqlite3_errmsg(h); return OfflineStatus::Io; }
