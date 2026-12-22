@@ -371,6 +371,60 @@ int SqliteDryRun(const std::string& db, std::ostream& o)
 #endif
 }
 
+// Shared implementation; existing Exp16 mutation controls and backup-copy seam intentionally stay here.
+bool VerifiedSqliteBackupImpl(const std::string& db, const std::string& backup, const offline::DbState& state,
+                              SqliteBackupEvidence& evidence, std::string& error, std::ostream* diagnostics = nullptr)
+{
+    evidence = SqliteBackupEvidence{};
+    error.clear();
+    std::string e, h0, h1, hb;
+    std::uint64_t n0 = 0, n1 = 0, nb = 0;
+    bool same = false;
+    try {
+        if (!CopyNewDurable(db, backup, h0, n0, e)) { error = e; return false; }
+        if (g_afterCopyHook) g_afterCopyHook(backup);
+        if (!HashFile(db, h1, n1, e) || !HashFile(backup, hb, nb, e) || !SameBytes(db, backup, same, e))
+            { error = e; return false; }
+    } catch (const persist::crypto::CryptoError& x) {
+        { error = std::string("SHA-256 backend failed: ") + x.what(); return false; }
+    }
+#if MMO_EXP16_CLI_MUTANT != 1
+    if (h0 != h1 || n0 != n1)
+        { error = "database changed while backing up (" + h0 + " -> " + h1 + "); nothing migrated"; return false; }
+    if (hb != h1 || nb != n1 || !same)
+        { error = "backup is NOT byte-identical (db " + h1 + ", backup " + hb + "); nothing migrated"; return false; }
+#else
+    (void)same;
+#endif
+    // 2b. The backup must open read-only at the same schema + identity.
+    {
+        // The backup's own lock file is created here and removed again below (only if it did not exist before).
+        std::string bakLockPath, le;
+        if (deploy::CanonicalLockPath(backup, bakLockPath, le) != deploy::LockStatus::Acquired)
+            { error = "backup lock path: " + le; return false; }
+        const bool lockPreExisted = FileExists(bakLockPath);
+        struct RemoveLock {
+            std::string p; bool keep;
+            ~RemoveLock() { if (!keep) { std::error_code ec; fs::remove(fs::u8path(p), ec); } }
+        } removeLock{bakLockPath, lockPreExisted};  // declared before the lock: runs after it is released
+        int c2 = 0;
+        std::ostringstream ignored;
+        auto bl = LockExclusive(backup, diagnostics ? *diagnostics : ignored, c2);
+        if (!bl) { error = "cannot lock the backup for verification"; return false; }
+        std::unique_ptr<Database> bh;
+        offline::DbState bs;
+        OfflineStatus s = offline::OpenOfflineReadOnlyImmutable(backup, *bl, bh);
+        if (s == OfflineStatus::Ok) s = offline::ReadState(*bh, backup, *bl, bs);
+#if MMO_EXP16_CLI_MUTANT != 1
+        if (s != OfflineStatus::Ok || bs.version != state.version || bs.identityRow != state.identityRow || bs.identity != state.identity)
+            { error = std::string("backup does not open as the same database: ") + offline::ToString(s); return false; }
+#endif
+    }
+    evidence.sha256 = h1;
+    evidence.bytes = n1;
+    return true;
+}
+
 // ---------------------------------------------------------------- SQLite upgrade
 int SqliteUpgrade(const std::string& db, const std::string& backup, std::ostream& o)
 {
@@ -417,51 +471,12 @@ int SqliteUpgrade(const std::string& db, const std::string& backup, std::ostream
     if (FileSizeOr0(db + "-wal") > 0 || FileExists(db + "-journal"))
         return Done(o, kExitBackupFailed, "a -wal/-journal sidecar remained after checkpoint+close; not backing up");
 
-    // 2. Backup (streamed in kFileChunkBytes chunks, bounded memory): copy create-new + hash + fsync, then re-read and
-    //    re-hash BOTH files and byte-compare them.
-    std::string e, h0, h1, hb;
-    std::uint64_t n0 = 0, n1 = 0, nb = 0;
-    bool same = false;
-    try {
-        if (!CopyNewDurable(db, backup, h0, n0, e)) return Done(o, kExitBackupFailed, e);
-        if (g_afterCopyHook) g_afterCopyHook(backup);
-        if (!HashFile(db, h1, n1, e) || !HashFile(backup, hb, nb, e) || !SameBytes(db, backup, same, e))
-            return Done(o, kExitBackupFailed, e);
-    } catch (const persist::crypto::CryptoError& x) {
-        return Done(o, kExitBackupFailed, std::string("SHA-256 backend failed: ") + x.what());
-    }
-#if MMO_EXP16_CLI_MUTANT != 1
-    if (h0 != h1 || n0 != n1)
-        return Done(o, kExitBackupFailed, "database changed while backing up (" + h0 + " -> " + h1 + "); nothing migrated");
-    if (hb != h1 || nb != n1 || !same)
-        return Done(o, kExitBackupFailed, "backup is NOT byte-identical (db " + h1 + ", backup " + hb + "); nothing migrated");
-#else
-    (void)same;
-#endif
-    // 2b. The backup must open read-only at the same schema + identity.
-    {
-        // The backup's own lock file is created here and removed again below (only if it did not exist before).
-        std::string bakLockPath, le;
-        if (deploy::CanonicalLockPath(backup, bakLockPath, le) != deploy::LockStatus::Acquired)
-            return Done(o, kExitBackupFailed, "backup lock path: " + le);
-        const bool lockPreExisted = FileExists(bakLockPath);
-        struct RemoveLock {
-            std::string p; bool keep;
-            ~RemoveLock() { if (!keep) { std::error_code ec; fs::remove(fs::u8path(p), ec); } }
-        } removeLock{bakLockPath, lockPreExisted};  // declared before the lock: runs after it is released
-        int c2 = 0;
-        auto bl = LockExclusive(backup, o, c2);
-        if (!bl) return Done(o, kExitBackupFailed, "cannot lock the backup for verification");
-        std::unique_ptr<Database> bh;
-        offline::DbState bs;
-        OfflineStatus s = offline::OpenOfflineReadOnlyImmutable(backup, *bl, bh);
-        if (s == OfflineStatus::Ok) s = offline::ReadState(*bh, backup, *bl, bs);
-#if MMO_EXP16_CLI_MUTANT != 1
-        if (s != OfflineStatus::Ok || bs.version != state.version || bs.identityRow != state.identityRow || bs.identity != state.identity)
-            return Done(o, kExitBackupFailed, std::string("backup does not open as the same database: ") + offline::ToString(s));
-#endif
-    }
-    o << "backup verified: " << backup << " sha256 " << h1 << " (" << n1 << " bytes)\n";
+    // 2. Same durable backup implementation, shared with explicit identity provisioning.
+    SqliteBackupEvidence verified;
+    std::string backupError;
+    if (!VerifiedSqliteBackupImpl(db, backup, state, verified, backupError, &o)) return Done(o, kExitBackupFailed, backupError);
+    const std::string& h1 = verified.sha256;
+    o << "backup verified: " << backup << " sha256 " << h1 << " (" << verified.bytes << " bytes)\n";
 
     // 3. Migrate with the verified digest.
     std::unique_ptr<Database> h;
@@ -530,6 +545,29 @@ int PgUpgrade(const Args& a, std::ostream& o)
 #endif
 }
 }  // namespace
+
+bool CreateVerifiedSqliteBackup(const std::string& source, const std::string& backup,
+                               const deploy::FileDeployLock& sourceLock, const offline::DbState& expected,
+                               SqliteBackupEvidence& evidence, std::string& error)
+{
+    evidence = SqliteBackupEvidence{};
+    error.clear();
+    if (FileExists(backup)) { error = "backup already exists (never overwritten)"; return false; }
+    if (FileSizeOr0(source + "-wal") > 0 || FileExists(source + "-journal")) {
+        error = "source is not checkpointed/closed; WAL or journal remains"; return false;
+    }
+    std::unique_ptr<Database> h;
+    auto status = offline::OpenOfflineReadOnlyImmutable(source, sourceLock, h);
+    offline::DbState state;
+    if (status == OfflineStatus::Ok) status = offline::ReadState(*h, source, sourceLock, state);
+    if (status != OfflineStatus::Ok || state.version != expected.version || state.identityTable != expected.identityTable ||
+        state.identityRow != expected.identityRow || state.identity != expected.identity || state.createdBy != expected.createdBy) {
+        error = std::string("locked source differs from expected pre-backup state: ") + offline::ToString(status);
+        return false;
+    }
+    h.reset();
+    return VerifiedSqliteBackupImpl(source, backup, state, evidence, error);
+}
 
 int MapPgResult(const PgResultView& r, std::ostream& o)
 {

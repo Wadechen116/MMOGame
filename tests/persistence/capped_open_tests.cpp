@@ -5,6 +5,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 #include "CappedOpen.h"
+#include "Crypto.h"
 #include "DeployLock.h"
 #include "IWorldStore.h"
 #include "PartyAuthorityStore.h"
@@ -19,6 +20,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <tuple>
 
 #ifdef _WIN32
 #include <process.h>
@@ -34,6 +36,9 @@ namespace fs = std::filesystem;
 using deploy::FileDeployLock;
 using deploy::LockStatus;
 using offline::OfflineStatus;
+
+// Fixture setup must fail the test, never feed an invalid fixture to negative cases.
+struct FixtureFailure {};
 
 static int g_fail = 0, g_pass = 0, g_nt = 0;
 static void Check(bool ok, const std::string& name, const std::string& detail = "")
@@ -99,30 +104,143 @@ static std::unique_ptr<FileDeployLock> Lock(const std::string& db, deploy::LockM
     LockStatus st;
     std::string e;
     auto l = FileDeployLock::Acquire(db, m, st, e);
-    if (!l) std::printf("  lock acquire failed: %s %s\n", deploy::ToString(st), e.c_str());
+    if (!l) {
+        Check(false, "fixture/lock-required", db + " " + deploy::ToString(st) + " " + e);
+        throw FixtureFailure{};
+    }
     return l;
 }
 static std::unique_ptr<FileDeployLock> Shared(const std::string& db) { return Lock(db, deploy::LockMode::Shared); }
 static std::unique_ptr<FileDeployLock> Excl(const std::string& db) { return Lock(db, deploy::LockMode::Exclusive); }
 
-// Fixture DBs (made only through the test opener or the offline seam, then closed).
-static std::string MakeAt(const std::string& tag, int version)
+// Cache only closed canonical setup images. Cases never receive a template path/handle.
+struct FixtureTemplate { std::string path, sha256; };
+using FixtureKey = std::tuple<int, bool, std::string>;
+static std::map<FixtureKey, FixtureTemplate> g_templates;
+static void FixtureRequire(bool ok, const std::string& name, const std::string& detail = "")
 {
-    std::string p = NewPath(tag);
-    auto r = Database::OpenAtVersionForTest(p, version);
-    if (!r) std::printf("  fixture %s v%d failed\n", tag.c_str(), version);
-    return p;
+    if (!ok) { Check(false, "fixture/" + name, detail); throw FixtureFailure{}; }
 }
+static std::string FixtureHash(const std::string& path)
+{
+    std::ifstream file(fs::u8path(path), std::ios::binary);
+    FixtureRequire(file.is_open(), "hash-open", path);
+    std::ostringstream bytes; bytes << file.rdbuf();
+    const std::string data = bytes.str();
+    std::error_code error;
+    const auto size = fs::file_size(fs::u8path(path), error);
+    FixtureRequire(!file.bad() && !bytes.fail() && !error && !data.empty() && data.size() == size,
+                   "hash-read", path);
+    try {
+        const auto hash = crypto::Sha256(reinterpret_cast<const uint8_t*>(data.data()), data.size());
+        return crypto::ToHex(hash.data(), hash.size());
+    } catch (const crypto::CryptoError& error) {
+        FixtureRequire(false, "hash-backend", error.what());
+        return {};  // FixtureRequire always throws on false.
+    }
+}
+static void NoPendingFixtureWal(const std::string& path)
+{
+    std::error_code error;
+    const bool journal = fs::exists(fs::u8path(path + "-journal"), error);
+    FixtureRequire(!error && !journal, "pending-journal", path);
+    const bool wal = fs::exists(fs::u8path(path + "-wal"), error);
+    FixtureRequire(!error, "wal-stat", path);
+    if (wal) {
+        const auto bytes = fs::file_size(fs::u8path(path + "-wal"), error);
+        FixtureRequire(!error && bytes == 0, "pending-wal", path);
+    }
+}
+// Reject every existing destination entry, including dangling symlinks and stat errors.
+// The caller holds the destination deployment lock before this preflight.
+struct FixtureDestinationConflict {};
+static bool FixtureDestinationEmpty(const std::string& path)
+{
+    for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
+        std::error_code error;
+        const auto status = fs::symlink_status(fs::u8path(path + suffix), error);
+        if (status.type() != fs::file_type::not_found ||
+            (error && error != std::errc::no_such_file_or_directory)) return false;
+    }
+    return true;
+}
+static const FixtureTemplate& TemplateFor(int version, bool identified, const std::string& id)
+{
+    const FixtureKey key{version, identified, id};
+    const auto found = g_templates.find(key);
+    if (found != g_templates.end()) return found->second;
+    const std::string folder = g_dir + "/templates";
+    std::error_code error;
+    fs::create_directories(fs::u8path(folder), error);
+    FixtureRequire(!error, "template-directory", error.message());
+    const std::string path = folder + "/canonical_" + std::to_string(g_templates.size()) + ".db";
+    std::string sealedHash;
+    {
+        auto lock = Excl(path);
+        FixtureRequire(FixtureDestinationEmpty(path), "template-create-new", path);
+        std::unique_ptr<Database> db;
+        if (identified) {
+            const auto status = offline::InitFresh(path, *lock, version, DbIdentity::Exact(id), "capped_open_tests", db);
+            FixtureRequire(status == OfflineStatus::Ok && db, "init-fresh", offline::ToString(status));
+        } else {
+            // InitFresh deliberately refuses13 and legacy15. Keep the original genuine migration opener.
+            auto opened = Database::OpenAtVersionForTest(path, version);
+            FixtureRequire(opened.ok(), "open-at-version", std::to_string(version));
+            db = std::move(opened.value());
+        }
+        FixtureRequire(db && db->SchemaVersion() == version && sqlite3_get_autocommit(db->Handle()),
+                       "template-state", path);
+        int frames = -1, completed = -1;
+        FixtureRequire(sqlite3_wal_checkpoint_v2(db->Handle(), nullptr, SQLITE_CHECKPOINT_TRUNCATE,
+                                               &frames, &completed) == SQLITE_OK,
+                       "template-checkpoint", path);
+        db.reset();
+        NoPendingFixtureWal(path);
+        sealedHash = FixtureHash(path);
+    }  // No cached Database or lock survives template setup.
+    return g_templates.emplace(key, FixtureTemplate{path, sealedHash}).first->second;
+}
+static std::string CloneFixtureTo(const std::string& path, int version, bool identified, const std::string& id)
+{
+    const auto& source = TemplateFor(version, identified, id);
+    {
+        auto sourceLock = Excl(source.path);
+        auto destinationLock = Excl(path);
+        if (!FixtureDestinationEmpty(path)) throw FixtureDestinationConflict{};
+        NoPendingFixtureWal(source.path);
+        FixtureRequire(FixtureHash(source.path) == source.sha256, "template-source-changed", source.path);
+        std::error_code error;
+        const bool copied = fs::copy_file(fs::u8path(source.path), fs::u8path(path), fs::copy_options::none, error);
+        FixtureRequire(copied && !error, "clone-create-new", error.message());
+        FixtureRequire(FixtureHash(path) == source.sha256, "clone-hash", path);
+        std::unique_ptr<Database> db;
+        const auto opened = offline::OpenOfflineReadOnlyImmutable(path, *destinationLock, db);
+        FixtureRequire(opened == OfflineStatus::Ok && db, "clone-open", offline::ToString(opened));
+        offline::DbState state;
+        FixtureRequire(offline::ReadState(*db, path, *destinationLock, state) == OfflineStatus::Ok &&
+                           state.version == version && state.identityRow == identified && (!identified || state.identity == id),
+                       "clone-actual-state", path);
+        db.reset();
+        NoPendingFixtureWal(path);
+        FixtureRequire(FixtureHash(source.path) == source.sha256, "template-changed-during-clone", source.path);
+    }  // Each case receives only its own closed, independently locked/verified file.
+    return path;
+}
+static std::string CloneFixture(const std::string& tag, int version, bool identified, const std::string& id)
+{
+    const std::string path = NewPath(tag);
+    try { return CloneFixtureTo(path, version, identified, id); }
+    catch (const FixtureDestinationConflict&) {
+        FixtureRequire(false, "clone-destination-not-empty", path);
+        return {};  // FixtureRequire always throws on false.
+    }
+}
+static std::string MakeAt(const std::string& tag, int version) { return CloneFixture(tag, version, false, ""); }
 static const std::string kId = "test_db_instance_0001";
 static const std::string kId2 = "test_db_instance_0002";
 static std::string MakeIdentified(const std::string& tag, int version, const std::string& id = kId)
 {
-    std::string p = NewPath(tag);
-    auto x = Excl(p);
-    std::unique_ptr<Database> db;
-    OfflineStatus s = offline::InitFresh(p, *x, version, DbIdentity::Exact(id), "capped_open_tests", db);
-    if (s != OfflineStatus::Ok) std::printf("  InitFresh %s failed: %s\n", tag.c_str(), offline::ToString(s));
-    return p;
+    return CloneFixture(tag, version, true, id);
 }
 
 struct OpenOut {
@@ -732,24 +850,82 @@ static void TestInventory()
 }
 #endif
 
+// One mutable clone is deliberately changed; its sibling and all sources must stay pristine.
+static void TestFixtureIsolation()
+{
+    const auto a = MakeAt("clone_control", 14), b = MakeAt("clone_sibling", 14);
+    const std::string sibling = Bytes(b);
+    auto lockA = Excl(a), lockB = Excl(b);
+    {
+        Raw raw(a);
+        FixtureRequire(raw.Exec("CREATE TABLE fixture_clone_probe(v INTEGER); INSERT INTO fixture_clone_probe VALUES(7)").empty(),
+                       "isolation-mutation");
+        Check(raw.Text("SELECT v FROM fixture_clone_probe") == "7", "fixture/clone-mutation-positive-control");
+    }
+    {
+        Raw raw(b);
+        Check(raw.Text("SELECT count(*) FROM sqlite_schema WHERE name='fixture_clone_probe'") == "0" && Bytes(b) == sibling,
+              "fixture/mutable-clone-isolated-from-sibling");
+    }
+    // Attempt the actual clone operation against occupied destinations. Every refusal
+    // must preserve the entry bytes and must not create a DB beside stale sidecars.
+    for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
+        const std::string destination = NewPath("clone_occupied_control");
+        const std::string occupied = destination + suffix;
+        const std::string marker = "existing destination marker";
+        {
+            std::ofstream file(fs::u8path(occupied), std::ios::binary);
+            file << marker;
+            FixtureRequire(file.good(), "occupied-control-write", occupied);
+        }
+        bool refused = false;
+        try { (void)CloneFixtureTo(destination, 14, false, ""); }
+        catch (const FixtureDestinationConflict&) { refused = true; }
+        Check(refused && Bytes(occupied) == marker && (*suffix == '\0' || !Exists(destination)),
+              std::string("fixture/clone-refuses-existing-destination") + (*suffix ? suffix : "-main"));
+    }
+    bool pristine = true;
+    for (const auto& entry : g_templates) {
+        auto lock = Excl(entry.second.path);
+        NoPendingFixtureWal(entry.second.path);
+        pristine = pristine && FixtureHash(entry.second.path) == entry.second.sha256;
+    }
+    Check(pristine, "fixture/all-template-source-sha256-unchanged-after-cases");
+}
+
 int main(int argc, char** argv)
 {
     const std::string base = argc > 1 ? argv[1] : ".";
     g_dir = base + "/capped_open_" + std::to_string(MMO_GETPID());
     std::error_code ec;
     fs::create_directories(fs::u8path(g_dir), ec);
-    TestDdl();
-    TestImmutability();
-    TestOpenCapped();
-    TestTxRecheck();
-    TestOffline();
-    TestOfflineHandle();
+    const struct TestCase { const char* name; void (*run)(); } cases[] = {
+        {"TestDdl", TestDdl},
+        {"TestImmutability", TestImmutability},
+        {"TestOpenCapped", TestOpenCapped},
+        {"TestTxRecheck", TestTxRecheck},
+        {"TestOffline", TestOffline},
+        {"TestOfflineHandle", TestOfflineHandle},
 #ifdef MMO_SOURCE_ROOT
-    TestInventory();
-#else
-    NotTested("T-inv", "MMO_SOURCE_ROOT not defined");
+        {"TestInventory", TestInventory},
 #endif
-    NotTested("T-cap-actual-handle", "no advisory Probe exists until C3; OpenCapped reads on its own handle (covered by T-cap-*)");
+        {"TestFixtureIsolation", TestFixtureIsolation},
+    };
+    size_t current = 0;
+    const size_t count = sizeof(cases) / sizeof(cases[0]);
+    try {
+        for (; current < count; ++current) cases[current].run();
+#ifndef MMO_SOURCE_ROOT
+        NotTested("T-inv", "MMO_SOURCE_ROOT not defined");
+#endif
+        NotTested("T-cap-actual-handle", "no advisory Probe exists until C3; OpenCapped reads on its own handle (covered by T-cap-*)");
+    } catch (const FixtureFailure&) {
+        // Setup already recorded FAIL. Do not count unexecuted dependent cases as passes or skips.
+        std::printf("ABORTED: %s (required fixture failed)\n", cases[current].name);
+        for (size_t next = current + 1; next < count; ++next)
+            std::printf("NOT EXECUTED: %s (suite aborted)\n", cases[next].name);
+        std::printf("NOT EXECUTED: T-cap-actual-handle (suite aborted)\n");
+    }
     std::printf("capped_open_tests: %d passed, %d failed, %d not tested\n", g_pass, g_fail, g_nt);
     if (g_fail == 0) fs::remove_all(fs::u8path(g_dir), ec);
     else std::printf("kept fixtures in %s\n", g_dir.c_str());

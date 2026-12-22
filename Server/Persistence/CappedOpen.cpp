@@ -529,6 +529,9 @@ const char* ToString(OfflineStatus s)
     case OfflineStatus::HandleMismatch: return "HandleMismatch";
     case OfflineStatus::Exp16Refused: return "Exp16Refused";
     case OfflineStatus::CommittedCleanupFailed: return "CommittedCleanupFailed";
+    case OfflineStatus::IdentityTargetMismatch: return "IdentityTargetMismatch";
+    case OfflineStatus::ActiveLeases: return "ActiveLeases";
+    case OfflineStatus::TransfersInFlight: return "TransfersInFlight";
     }
     return "Unknown";
 }
@@ -572,8 +575,8 @@ OfflineStatus OpenOffline(const std::string& path, const deploy::FileDeployLock&
     return OfflineStatus::Ok;
 }
 
-OfflineStatus OpenOfflineReadOnlyImmutable(const std::string& path, const deploy::FileDeployLock& lock,
-                                           std::unique_ptr<Database>& out)
+static OfflineStatus OpenOfflineReadOnlyImpl(const std::string& path, const deploy::FileDeployLock& lock,
+                                           std::unique_ptr<Database>& out, bool immutable)
 {
     out.reset();
     OfflineStatus c = CheckLock(path, lock);
@@ -596,7 +599,7 @@ OfflineStatus OpenOfflineReadOnlyImmutable(const std::string& path, const deploy
         if (std::isalnum(ch) || ch == '/' || ch == '.' || ch == '_' || ch == '-' || ch == ':') uri += char(ch);
         else { uri += '%'; uri += hex[ch >> 4]; uri += hex[ch & 15]; }
     }
-    uri += "?mode=ro&immutable=1";
+    uri += immutable ? "?mode=ro&immutable=1" : "?mode=ro";
     sqlite3* raw = RawOpenFlags(uri, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX);
     if (!raw) return OfflineStatus::Io;
     std::unique_ptr<Database> db = CapOpenAccess::Wrap(raw);
@@ -604,6 +607,103 @@ OfflineStatus OpenOfflineReadOnlyImmutable(const std::string& path, const deploy
     c = CheckLockAndHandle(*db, path, lock);
     if (c != OfflineStatus::Ok) return c;
     out = std::move(db);
+    return OfflineStatus::Ok;
+}
+
+OfflineStatus OpenOfflineReadOnlyImmutable(const std::string& path, const deploy::FileDeployLock& lock,
+                                           std::unique_ptr<Database>& out)
+{
+    return OpenOfflineReadOnlyImpl(path, lock, out, true);
+}
+namespace {
+constexpr const char* kMaintenanceReadKey = "mmo.identity.maintenance.read-state";
+struct WalReadState {
+    bool present = false;
+    std::uintmax_t bytes = 0;
+    std::filesystem::file_time_type modified{};
+};
+struct MaintenanceReadGuard { std::string canonicalBase; WalReadState wal; };
+void FreeMaintenanceReadGuard(void* pointer) { delete static_cast<MaintenanceReadGuard*>(pointer); }
+bool SameWalState(const WalReadState& a, const WalReadState& b)
+{
+    return a.present == b.present && a.bytes == b.bytes && a.modified == b.modified;
+}
+bool SidecarStatus(const std::filesystem::path& path, bool& absent, std::filesystem::file_status& status)
+{
+    std::error_code error;
+    status = std::filesystem::symlink_status(path, error);
+    absent = status.type() == std::filesystem::file_type::not_found &&
+             (!error || error == std::errc::no_such_file_or_directory);
+    return absent || !error;
+}
+bool MaintenanceSidecars(const std::string& base, WalReadState& wal)
+{
+    wal = WalReadState{};
+    bool absent = false;
+    std::filesystem::file_status status;
+    // A hot or even empty journal cannot safely be ignored by immutable reads.
+    if (!SidecarStatus(std::filesystem::u8path(base + "-journal"), absent, status) || !absent) return false;
+    const auto path = std::filesystem::u8path(base + "-wal");
+    if (!SidecarStatus(path, absent, status)) return false;
+    if (absent) return true;
+    if (!std::filesystem::is_regular_file(status)) return false;  // symlinks/directories/devices fail closed
+    std::error_code sizeError, timeError;
+    wal.bytes = std::filesystem::file_size(path, sizeError);
+    wal.modified = std::filesystem::last_write_time(path, timeError);
+    if (sizeError || timeError) return false;
+    wal.present = true;
+    return true;
+}
+bool MaintenanceCanonicalBase(const deploy::FileDeployLock& lock, std::string& base)
+{
+    static const std::string suffix = ".deploy.lock";
+    const auto& resource = lock.LockPath();
+    if (resource.size() <= suffix.size() || resource.compare(resource.size() - suffix.size(), suffix.size(), suffix) != 0)
+        return false;
+    base = resource.substr(0, resource.size() - suffix.size());
+    for (char& ch : base) if (ch == '\\') ch = '/';
+    return !base.empty() && (base[0] == '/' || (base.size() >= 3 && std::isalpha(static_cast<unsigned char>(base[0])) && base[1] == ':' && base[2] == '/'));
+}
+}  // namespace
+
+OfflineStatus OpenOfflineReadOnly(const std::string& path, const deploy::FileDeployLock& lock,
+                                 std::unique_ptr<Database>& out)
+{
+    out.reset();
+    const auto checked = CheckLock(path, lock);
+    if (checked != OfflineStatus::Ok) return checked;
+    if (!FileExists(path)) return OfflineStatus::Missing;
+    std::string base;
+    WalReadState before, after;
+    if (!MaintenanceCanonicalBase(lock, base) || !MaintenanceSidecars(base, before)) return OfflineStatus::Io;
+    // Plain read-only SQLite WAL open may still create an empty WAL. Only a verified clean main file uses
+    // immutable=1; actual nonempty committed WAL is NEVER ignored. All uncooperative writers must be stopped.
+    const bool clean = !before.present || before.bytes == 0;
+    const auto opened = OpenOfflineReadOnlyImpl(path, lock, out, clean);
+    if (opened != OfflineStatus::Ok) return opened;
+    if (!MaintenanceSidecars(base, after) || !SameWalState(before, after)) { out.reset(); return OfflineStatus::Io; }
+    if (sqlite3_get_clientdata(out->Handle(), kMaintenanceReadKey)) { out.reset(); return OfflineStatus::Io; }
+    auto* guard = new MaintenanceReadGuard{base, before};
+    // Vendored SQLite3.50.4 clientdata (available since3.44) consumes/destroys guard even on registration OOM.
+    // It uses a separate key and never replaces the existing cap token or any other library's clientdata.
+    if (sqlite3_set_clientdata(out->Handle(), kMaintenanceReadKey, guard, FreeMaintenanceReadGuard) != SQLITE_OK) {
+        out.reset();
+        return OfflineStatus::Io;
+    }
+    return OfflineStatus::Ok;
+}
+
+OfflineStatus VerifyOfflineReadOnlySnapshot(Database& db, const std::string& path,
+                                          const deploy::FileDeployLock& lock)
+{
+    const auto checked = CheckLockAndHandle(db, path, lock);
+    if (checked != OfflineStatus::Ok) return checked;
+    const auto* guard = static_cast<MaintenanceReadGuard*>(sqlite3_get_clientdata(db.Handle(), kMaintenanceReadKey));
+    if (!guard) return OfflineStatus::Ok;  // documented skip on a nonadaptive (e.g. writable maintenance) handle
+    std::string base;
+    WalReadState current;
+    if (!MaintenanceCanonicalBase(lock, base) || base != guard->canonicalBase ||
+        !MaintenanceSidecars(base, current) || !SameWalState(guard->wal, current)) return OfflineStatus::Io;
     return OfflineStatus::Ok;
 }
 
@@ -661,8 +761,84 @@ OfflineStatus VerifyExp16(Database& db, const std::string& path, const deploy::F
     return result;
 }
 
+namespace {
+bool IdentityV15ContractDump(sqlite3* h, std::string& out)
+{
+    out.clear();
+    Stmt rows(h, "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE tbl_name IN"
+                 " ('mmo_db_identity','character_leases','transfer_tickets') AND sql IS NOT NULL ORDER BY type,name");
+    int rc;
+    while ((rc = rows.Step()) == SQLITE_ROW) {
+        for (int c = 0; c < 4; ++c) { out += rows.Text(c); out += '\x1f'; }
+        out += '\n';
+    }
+    return rc == SQLITE_DONE;
+}
+bool IdentityV15CanonicalContract(std::string& out)
+{
+    static const std::string cached = [] {
+        std::string result;
+        sqlite3* memory = RawOpenFlags(":memory:", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MEMORY);
+        if (!memory) return result;
+        bool ok = Exec(memory, "BEGIN");
+        for (int version = 0; ok && version < kV15Schema; ++version) {
+            const char* sql = detail::MigrationSql(version);
+            ok = sql && Exec(memory, sql);
+        }
+        if (!ok || !IdentityV15ContractDump(memory, result)) result.clear();
+        Exec(memory, "ROLLBACK");
+        sqlite3_close_v2(memory);
+        return result;
+    }();
+    out = cached;
+    return !out.empty();
+}
+}  // namespace
+
+OfflineStatus ValidateIdentityV15InTx(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
+                                    const std::string& expectedId, IdentityV15Report* report)
+{
+    if (report) *report = IdentityV15Report{};
+    const OfflineStatus checked = CheckLockAndHandle(db, path, lock);
+    if (checked != OfflineStatus::Ok) return checked;
+    if (!ValidDbInstanceId(expectedId)) return OfflineStatus::InvalidId;
+    sqlite3* h = db.Handle();
+    if (sqlite3_get_autocommit(h)) return OfflineStatus::Io;  // caller owns the snapshot
+    GuardRead guard;
+    if (!ReadGuard(h, guard)) return OfflineStatus::Io;
+    if (report) {
+        report->state.version = guard.version;
+        report->state.identityTable = guard.table;
+        report->state.identityRow = guard.rows > 0;
+        report->state.identity = guard.id;
+        report->state.createdBy = guard.createdBy;
+    }
+    if (guard.version != kV15Schema) return OfflineStatus::WrongVersion;
+    std::string actual, canonical;
+    if (!IdentityV15ContractDump(h, actual) || !IdentityV15CanonicalContract(canonical)) return OfflineStatus::Io;
+    if (actual != canonical) return OfflineStatus::IdentityTargetMismatch;
+    if (guard.rows > 1) return OfflineStatus::IdentityMismatch;
+    if (guard.rows == 1) {
+        Stmt row(h, "SELECT k,db_instance_id,created_by FROM mmo_db_identity");
+        if (row.Step() != SQLITE_ROW) return OfflineStatus::Io;
+        if (row.Type(0) != SQLITE_INTEGER || row.Int(0) != 1 || row.Type(1) != SQLITE_TEXT ||
+            !ValidDbInstanceId(row.Text(1)) || row.Type(2) != SQLITE_TEXT || row.Text(2).empty() ||
+            row.Text(1) != expectedId || row.Step() != SQLITE_DONE) return OfflineStatus::IdentityMismatch;
+    }
+    Stmt leases(h, "SELECT count(*) FROM character_leases WHERE expires_db_ms > CAST(unixepoch('subsec') * 1000 AS INTEGER)");
+    Stmt tickets(h, "SELECT count(*) FROM transfer_tickets WHERE state=1"
+                    " OR (state=0 AND expires_db_ms > CAST(unixepoch('subsec') * 1000 AS INTEGER))");
+    if (leases.Step() != SQLITE_ROW || leases.Type(0) != SQLITE_INTEGER || tickets.Step() != SQLITE_ROW ||
+        tickets.Type(0) != SQLITE_INTEGER) return OfflineStatus::Io;
+    const auto active = leases.Int(0), pending = tickets.Int(0);
+    if (report) { report->activeLeases = active; report->transfersInFlight = pending; }
+    if (active > 0) return OfflineStatus::ActiveLeases;
+    if (pending > 0) return OfflineStatus::TransfersInFlight;
+    return guard.rows == 1 ? OfflineStatus::AlreadyMigrated : OfflineStatus::Ok;
+}
+
 OfflineStatus WriteIdentity(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
-                            const std::string& id, const std::string& createdBy)
+                            const std::string& id, const std::string& createdBy, IdentityWritePolicy policy)
 {
     OfflineStatus c = CheckLockAndHandle(db, path, lock);
     if (c != OfflineStatus::Ok) return c;
@@ -670,12 +846,19 @@ OfflineStatus WriteIdentity(Database& db, const std::string& path, const deploy:
     sqlite3* h = db.Handle();
     ImmediateTx t(h);
     if (!t.begun()) return OfflineStatus::Io;
-    GuardRead g;
-    if (!ReadGuard(h, g)) return OfflineStatus::Io;
-    if (g.version > detail::LatestSchemaVersion()) return OfflineStatus::NewerThanBuild;
-    if (g.version != kV1SchemaCap && g.version != kV15Schema) return OfflineStatus::WrongVersion;
-    if (g.rows > 0) return OfflineStatus::IdentityPresent;
-    if (!Exec(h, detail::IdentityDdl()) || !InsertIdentity(h, id, createdBy)) return OfflineStatus::Io;
+    if (policy == IdentityWritePolicy::QuiescentExistingV15) {
+        const auto status = ValidateIdentityV15InTx(db, path, lock, id);
+        if (status != OfflineStatus::Ok) return status;
+        // Canonical metadata already exists; strict policy inserts only, never repairs/creates DDL.
+        if (!InsertIdentity(h, id, createdBy)) return OfflineStatus::Io;
+    } else {
+        GuardRead g;
+        if (!ReadGuard(h, g)) return OfflineStatus::Io;
+        if (g.version > detail::LatestSchemaVersion()) return OfflineStatus::NewerThanBuild;
+        if (g.version != kV1SchemaCap && g.version != kV15Schema) return OfflineStatus::WrongVersion;
+        if (g.rows > 0) return OfflineStatus::IdentityPresent;
+        if (!Exec(h, detail::IdentityDdl()) || !InsertIdentity(h, id, createdBy)) return OfflineStatus::Io;
+    }
     return t.Commit() ? OfflineStatus::Ok : OfflineStatus::Io;
 }
 

@@ -16,10 +16,14 @@
 // PostgreSQL: the operator supplies a pg_dump-style file and its SHA-256; the tool verifies the file exists, is
 // non-empty and hashes to that digest. It CANNOT prove the dump's semantic content (that it is a complete, restorable
 // dump of THIS database); that remains the operator's statement (UpgradePgSchemaExplicit operatorConfirmedBackup).
+#include <cstdint>
 #include <functional>
 #include <iosfwd>
 #include <string>
 #include <vector>
+
+namespace mmo::deploy { class FileDeployLock; }
+namespace mmo::persist::offline { struct DbState; }
 
 namespace mmo::tools::exp16cli {
 
@@ -38,6 +42,15 @@ enum ExitCode : int {
 const char* ExitName(int code);
 
 int RunExp16UpgradeCli(const std::vector<std::string>& args, std::ostream& out, std::ostream& err);
+
+// Shared durable backup primitive for explicit offline operator tools. Requires the actual source's held
+// EXCLUSIVE deployment lock, an already checkpointed/closed main file and matching expected state. Does not
+// checkpoint or write the source. Uses the same streamed create-new/fsync/hash/byte-compare and locked immutable
+// backup reopen as the Exp16 upgrader; a failure never authorizes a following identity/migration write.
+struct SqliteBackupEvidence { std::string sha256; std::uint64_t bytes = 0; };
+bool CreateVerifiedSqliteBackup(const std::string& source, const std::string& backup,
+                               const deploy::FileDeployLock& sourceLock, const persist::offline::DbState& expected,
+                               SqliteBackupEvidence& evidence, std::string& error);
 
 // Pure helpers (exposed for tests).
 bool Sha256File(const std::string& path, std::string& hexOut, std::string& error);

@@ -126,10 +126,172 @@ struct Raw {
 
 static const std::string kId = "exp16_cli_test_instance_01";
 
+// Cache only the closed, empty canonical v15 setup; migration, seeding and CLI work stay per case.
+struct FixtureFailure {};
+static void FixtureRequire(bool ok, const std::string& what)
+{
+    if (!ok) { Check(false, "fixture/" + what); throw FixtureFailure{}; }
+}
+static std::unique_ptr<deploy::FileDeployLock> FixtureEx(const std::string& p)
+{
+    deploy::LockStatus status;
+    std::string error;
+    auto lock = deploy::FileDeployLock::Acquire(p, deploy::LockMode::Exclusive, status, error);
+    FixtureRequire(lock != nullptr, "exclusive-lock " + p + " " + error);
+    return lock;
+}
+static void FixtureNoSidecars(const std::string& p, bool allowEmptyWal = false)
+{
+    for (const char* suffix : {"-wal", "-shm", "-journal"}) {
+        std::error_code error;
+        const auto path = fs::u8path(p + suffix);
+        const bool exists = fs::exists(path, error);
+        FixtureRequire(!error, "sidecar-stat " + p);
+        if (exists && allowEmptyWal && std::string(suffix) == "-wal") {
+            const auto size = fs::file_size(path, error);
+            FixtureRequire(!error && size == 0, "pending-wal " + p);
+        } else FixtureRequire(!exists, "unexpected-sidecar " + p + suffix);
+    }
+}
+static std::string FixtureHash(const std::string& p)
+{
+    std::string hash, error;
+    FixtureRequire(cli::Sha256File(p, hash, error), "hash " + p + " " + error);
+    return hash;
+}
+static std::string FixtureSchema(Database& db)
+{
+    std::string schema;
+    auto row = [](void* context, int columns, char** values, char**) -> int {
+        auto& out = *static_cast<std::string*>(context);
+        for (int i = 0; i < columns; ++i) {
+            const std::string value = values[i] ? values[i] : "<null>";
+            out += std::to_string(value.size()) + ":" + value;
+        }
+        out += "\n";
+        return 0;
+    };
+    FixtureRequire(sqlite3_exec(db.Handle(), "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name",
+                               row, &schema, nullptr) == SQLITE_OK && !schema.empty(), "schema-read");
+    return schema;
+}
+static std::string FixtureInspect(const std::string& p, const deploy::FileDeployLock& lock)
+{
+    std::unique_ptr<Database> db;
+    FixtureRequire(offline::OpenOfflineReadOnlyImmutable(p, lock, db) == OfflineStatus::Ok && db, "immutable-open");
+    offline::DbState state;
+    FixtureRequire(offline::ReadState(*db, p, lock, state) == OfflineStatus::Ok && state.version == 15 &&
+                       state.identityRow && state.identity == kId, "actual-v15-identity");
+    sqlite3_stmt* statement = nullptr;
+    const int prepared = sqlite3_prepare_v2(db->Handle(),
+        "SELECT (SELECT count(*) FROM accounts)+(SELECT count(*) FROM characters)+"
+        "(SELECT count(*) FROM character_leases)+(SELECT count(*) FROM transfer_tickets)", -1, &statement, nullptr);
+    const bool empty = prepared == SQLITE_OK && sqlite3_step(statement) == SQLITE_ROW &&
+                       sqlite3_column_int64(statement, 0) == 0 && sqlite3_step(statement) == SQLITE_DONE;
+    sqlite3_finalize(statement);
+    FixtureRequire(empty, "canonical-empty-setup");
+    return FixtureSchema(*db);  // db closes before the caller can copy or mutate anything.
+}
+struct FixtureTemplate { std::string path, hash, schema; };
+static FixtureTemplate g_template;  // Paths and sealed evidence only; never retain a DB handle or lock.
+// Refuse even dangling symlinks and directories; checking never opens/replays SQLite.
+static bool FixtureDestinationAbsent(const std::string& p)
+{
+    for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
+        std::error_code error;
+        const auto status = fs::symlink_status(fs::u8path(p + suffix), error);
+        if (error && error != std::errc::no_such_file_or_directory) return false;
+        if (status.type() != fs::file_type::not_found) return false;
+    }
+    return true;
+}
+static bool TryCloneV15(const std::string& p);
+static void TestFixtureDestinationControls()
+{
+    for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
+        const std::string p = NewPath("fixture_destination");
+        Check(FixtureDestinationAbsent(p), "fixture/new-destination-accepted");
+        const std::string target = p + suffix;
+        { std::ofstream file(fs::u8path(target), std::ios::binary); file << "collision-evidence"; }
+        FixtureRequire(Bytes(target) == "collision-evidence", "negative-control-write");
+        Check(!TryCloneV15(p), std::string("fixture/actual-clone-destination-refused") + suffix);
+        Check(Bytes(target) == "collision-evidence", "fixture/refused-evidence-unchanged");
+        Check(std::string(suffix).empty() || !Exists(p), "fixture/refusal-no-main-created");
+        std::error_code error;
+        FixtureRequire(fs::remove(fs::u8path(target), error) && !error, "negative-control-cleanup");
+    }
+    const std::string directory = NewPath("fixture_destination_directory");
+    std::error_code error;
+    FixtureRequire(fs::create_directory(fs::u8path(directory), error) && !error, "directory-control-create");
+    Check(!TryCloneV15(directory), "fixture/actual-clone-directory-refused");
+    Check(fs::is_directory(fs::u8path(directory)), "fixture/refused-directory-preserved");
+    FixtureRequire(fs::remove(fs::u8path(directory), error) && !error, "directory-control-cleanup");
+}
+static bool TryCloneV15(const std::string& p)
+{
+    // Reject known collisions before acquiring a lock on a potentially non-file path.
+    // Repeat under EX below so this preflight cannot authorize a raced destination.
+    if (!FixtureDestinationAbsent(p)) return false;
+    if (g_template.path.empty()) {
+        const std::string folder = g_dir + "/templates";
+        std::error_code error;
+        fs::create_directories(fs::u8path(folder), error);
+        FixtureRequire(!error, "template-directory");
+        const std::string source = folder + "/canonical15.db";
+        auto lock = FixtureEx(source);
+        FixtureNoSidecars(source);
+        FixtureRequire(!fs::exists(fs::u8path(source), error) && !error, "template-create-new");
+        std::unique_ptr<Database> db;
+        FixtureRequire(offline::InitFresh(source, *lock, 15, DbIdentity::Exact(kId),
+                                         "exp16_upgrade_cli_tests", db) == OfflineStatus::Ok && db,
+                       "template-init-fresh");
+        FixtureRequire(db->SchemaVersion() == 15 && sqlite3_get_autocommit(db->Handle()), "template-closed-transaction");
+        int frames = -1, completed = -1;
+        FixtureRequire(sqlite3_wal_checkpoint_v2(db->Handle(), nullptr, SQLITE_CHECKPOINT_TRUNCATE,
+                                                &frames, &completed) == SQLITE_OK, "template-checkpoint");
+        db.reset();
+        FixtureNoSidecars(source, true);
+        const std::string schema = FixtureInspect(source, *lock);
+        FixtureNoSidecars(source, true);
+        g_template = {source, FixtureHash(source), schema};
+    }
+    auto sourceLock = FixtureEx(g_template.path);
+    auto destinationLock = FixtureEx(p);
+    FixtureNoSidecars(g_template.path, true);
+    if (!FixtureDestinationAbsent(p)) return false;
+    FixtureRequire(FixtureHash(g_template.path) == g_template.hash, "template-source-unchanged");
+    std::error_code error;
+    FixtureRequire(fs::copy_file(fs::u8path(g_template.path), fs::u8path(p), fs::copy_options::none, error) && !error,
+                   "clone-create-new");
+    FixtureRequire(FixtureHash(p) == g_template.hash, "clone-exact-hash");
+    FixtureRequire(FixtureInspect(p, *destinationLock) == g_template.schema, "clone-actual-schema");
+    FixtureNoSidecars(p);
+    FixtureRequire(FixtureHash(p) == g_template.hash && FixtureHash(g_template.path) == g_template.hash,
+                   "clone-and-template-unchanged-after-inspect");
+    return true;
+}
+static std::string CloneV15(const std::string& p)
+{
+    FixtureRequire(TryCloneV15(p), "destination-and-sidecars-absent");
+    return p;
+}
+
+static void TestFixtureCloneIsolation()
+{
+    const std::string first = CloneV15(NewPath("fixture_isolation_a"));
+    const std::string second = CloneV15(NewPath("fixture_isolation_b"));
+    Check(first != second && FixtureHash(first) == FixtureHash(second), "fixture/distinct-clones-equal-preimage");
+    { Raw db(first); FixtureRequire(db.Exec("PRAGMA user_version=14").empty(), "isolation-private-mutation"); }
+    Check(FixtureHash(first) != g_template.hash, "fixture/private-clone-mutated");
+    Check(FixtureHash(second) == g_template.hash && FixtureHash(g_template.path) == g_template.hash,
+          "fixture/other-clone-and-template-isolated");
+}
+
 static std::string MakeV(const std::string& tag, int version, bool seed = true)
 {
     const std::string p = NewPath(tag);
-    {
+    if (version == 15) CloneV15(p);
+    else {
         deploy::LockStatus st;
         std::string e;
         auto x = deploy::FileDeployLock::Acquire(p, deploy::LockMode::Exclusive, st, e);
@@ -700,12 +862,15 @@ int main(int argc, char** argv)
     const std::string base = argc > 1 ? argv[1] : ".";
     g_dir = base + "/exp16_cli_" + std::to_string(MMO_GETPID());
     fs::create_directories(fs::u8path(g_dir));
+    try {
     TestLargeDb();  // first: its peak-memory growth is measured against a process that has not hashed anything big
     if (std::getenv("MMO_EXP16_CLI_LARGE_ONLY")) {  // manual stress mode (not ctest)
         std::printf("SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
         if (g_fail == 0) { std::error_code ec; fs::remove_all(fs::u8path(g_dir), ec); }
         return g_fail == 0 ? 0 : 1;
     }
+    TestFixtureDestinationControls();
+    TestFixtureCloneIsolation();
     TestSha256Stream();
     TestAlreadyValidation();
     TestCharacterDomainSnapshot();
@@ -728,6 +893,9 @@ int main(int argc, char** argv)
     std::string seen;
     for (int c : g_codes) seen += std::to_string(c) + " ";
     Check(g_codes.size() == 9, "X-observed-all-9-distinct-codes", seen);
+    } catch (const FixtureFailure&) {
+        std::printf("Fixture setup failed; dependent cases were not executed.\n");
+    }
     std::printf("SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
     if (g_fail == 0) { std::error_code ec; fs::remove_all(fs::u8path(g_dir), ec); }
     return g_fail == 0 ? 0 : 1;

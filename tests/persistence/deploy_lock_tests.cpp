@@ -39,6 +39,9 @@
 
 using namespace mmo::deploy;
 
+// A required fixture failure must remain FAIL, while stopping dependent dereferences.
+struct FixtureFailure { const char* remaining; };
+
 static int g_fail = 0, g_pass = 0, g_nt = 0;
 static void Check(bool ok, const char* name, const std::string& detail = "")
 {
@@ -353,6 +356,7 @@ int main(int argc, char** argv)
     LockStatus s = LockStatus::Error;
     std::string e;
 
+    try {
     // Canonical identity: a "./" alias and a relative-looking path give the same lock path.
     {
         std::string a, b;
@@ -564,7 +568,10 @@ int main(int argc, char** argv)
     // flock is per open file description: closing ANOTHER fd of the lock file in the holder does not drop it.
     {
         auto held = Take(db, LockMode::Shared, s);
-        Check(held && Probe(db, "E") == 3, "flock_held_before_other_fd_close");
+        Check(held && Probe(db, "E") == 3, "flock_held_before_other_fd_close", ToString(s));
+        if (!held) throw FixtureFailure{
+            "flock_other_fd_opened_and_closed; flock_not_dropped_by_other_fd_close; "
+            "fcntl_control_*; drvfs_9p_refused_unsupported; pg_*"};
         const int fd2 = open(held->LockPath().c_str(), O_RDONLY | O_CLOEXEC);
         Check(fd2 >= 0 && close(fd2) == 0, "flock_other_fd_opened_and_closed");
         Check(Probe(db, "E") == 3, "flock_not_dropped_by_other_fd_close");
@@ -603,6 +610,10 @@ int main(int argc, char** argv)
     {
         // A second handle of the same file closed in the holder process does not release a LockFileEx lock.
         auto held = Take(db, LockMode::Shared, s);
+        if (!held) {
+            Check(false, "win_other_handle_fixture_lock", ToString(s));
+            throw FixtureFailure{"win_other_handle_opened_and_closed; win_lock_not_dropped_by_other_handle_close; pg_*"};
+        }
         HANDLE h2 = CreateFileW(W(held->LockPath()).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                 nullptr, OPEN_EXISTING, 0, nullptr);
         Check(h2 != INVALID_HANDLE_VALUE && CloseHandle(h2), "win_other_handle_opened_and_closed");
@@ -615,6 +626,11 @@ int main(int argc, char** argv)
 #else
     NotTested("pg_*", "built without libpq");
 #endif
+
+    } catch (const FixtureFailure& failure) {
+        // The failed precondition was counted before throwing; never reclassify it as a skip.
+        std::printf("ABORTED: required fixture lock unavailable; dependent cases NOT EXECUTED: %s\n", failure.remaining);
+    }
 
     std::printf("SUMMARY: %d passed, %d failed, %d not tested\n", g_pass, g_fail, g_nt);
     if (g_fail == 0) {

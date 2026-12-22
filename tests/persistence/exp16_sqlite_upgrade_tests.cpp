@@ -18,6 +18,7 @@
 #include <limits>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -124,15 +125,121 @@ static std::unique_ptr<FileDeployLock> Excl(const std::string& db) { return Lock
 
 static const std::string kId = "exp16_test_instance_01";
 
-static std::string MakeFresh(const std::string& tag, int version)
+// Only fixture setup is cached. Every migration/open/refusal below still runs
+// on its own freshly copied database, lock and handle. No live handle is cached.
+static void FixtureRequire(bool ok, const std::string& detail)
 {
-    std::string p = NewPath(tag);
+    if (!ok) {
+        Check(false, "fixture-prerequisite", detail);
+        throw std::runtime_error(detail);
+    }
+}
+static void RequireStandalone(const std::string& p)
+{
+    std::error_code ec;
+    const auto main = fs::symlink_status(fs::u8path(p), ec);
+    FixtureRequire(!ec && fs::is_regular_file(main), "template/clone main must be a regular file: " + p);
+    for (const char* suffix : {"-wal", "-shm", "-journal"}) {
+        ec.clear();
+        const auto side = fs::symlink_status(fs::u8path(p + suffix), ec);
+        const bool absent = side.type() == fs::file_type::not_found &&
+                            (!ec || ec == std::errc::no_such_file_or_directory);
+        FixtureRequire(absent, "refuse sidecar or stat error; no recovery/repair: " + p + suffix);
+    }
+    FixtureRequire(!Bytes(p).empty(), "template/clone main must be readable and nonempty: " + p);
+}
+static std::string MakeFreshDirect(const std::string& tag, int version)
+{
+    const std::string p = NewPath(tag);
     auto x = Excl(p);
     std::unique_ptr<Database> db;
-    OfflineStatus s = x ? offline::InitFresh(p, *x, version, DbIdentity::Exact(kId), "exp16_sqlite_upgrade_tests", db)
-                        : OfflineStatus::Io;
-    if (s != OfflineStatus::Ok) std::printf("  InitFresh %s v%d failed: %s\n", tag.c_str(), version, offline::ToString(s));
+    const OfflineStatus status = x ? offline::InitFresh(p, *x, version, DbIdentity::Exact(kId),
+                                                       "exp16_sqlite_upgrade_tests", db) : OfflineStatus::Io;
+    FixtureRequire(status == OfflineStatus::Ok && db != nullptr,
+                   "official InitFresh v" + std::to_string(version) + ": " + offline::ToString(status));
+    // Finish official initialization while still holding EX, then close before
+    // sealing/copying the main file. Never copy a WAL-dependent image.
+    int frames = -1, checkpointed = -1;
+    FixtureRequire(sqlite3_wal_checkpoint_v2(db->Handle(), nullptr, SQLITE_CHECKPOINT_TRUNCATE,
+                                           &frames, &checkpointed) == SQLITE_OK,
+                   "fixture initialization checkpoint failed");
+    db.reset();
+    RequireStandalone(p);
     return p;
+}
+// Refuse destination collisions before creating the main file. A dangling link,
+// directory, sidecar or stat failure is a collision too; never clean/repair it.
+static bool CopyFixtureMain(const std::string& source, const std::string& destination)
+{
+    for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
+        std::error_code ec;
+        const auto status = fs::symlink_status(fs::u8path(destination + suffix), ec);
+        if (status.type() != fs::file_type::not_found ||
+            (ec && ec != std::errc::no_such_file_or_directory)) return false;
+    }
+    std::error_code ec;
+    return fs::copy_file(fs::u8path(source), fs::u8path(destination), fs::copy_options::none, ec) && !ec;
+}
+struct FixtureTemplate { std::string path, sha256; };
+static FixtureTemplate g_v15Template; // Paths/hashes only; no handle or lock survives a call.
+static std::string MakeFresh(const std::string& tag, int version)
+{
+    // Fresh16 schema comparison and direct API rejection tests retain real InitFresh.
+    if (version != 15) return MakeFreshDirect(tag, version);
+    if (g_v15Template.path.empty()) {
+        const std::string path = MakeFreshDirect("canonical_empty_v15", 15);
+        g_v15Template = {path, Sha(path)};
+    }
+    const std::string p = NewPath(tag);
+    auto sourceLock = Excl(g_v15Template.path);
+    auto destinationLock = Excl(p);
+    FixtureRequire(sourceLock && destinationLock, "clone requires distinct source and destination EX locks");
+    RequireStandalone(g_v15Template.path);
+    FixtureRequire(Sha(g_v15Template.path) == g_v15Template.sha256, "sealed v15 template changed before copy");
+    FixtureRequire(CopyFixtureMain(g_v15Template.path, p),
+                   "refuse occupied destination/main sidecars or create-new copy failure");
+    RequireStandalone(p);
+    FixtureRequire(Sha(p) == g_v15Template.sha256, "fresh v15 clone does not match sealed template");
+    RequireStandalone(g_v15Template.path);
+    FixtureRequire(Sha(g_v15Template.path) == g_v15Template.sha256, "sealed v15 template changed during copy");
+    return p;
+}
+static void TestFixtureCloneIsolation()
+{
+    const std::string first = MakeFresh("clone_isolation_first", 15);
+    const std::string second = MakeFresh("clone_isolation_second", 15);
+    Check(first != second && Sha(first) == Sha(second), "fixture-clones-distinct-equal-preimages");
+    for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
+        const std::string target = NewPath("clone_occupied_destination");
+        auto destinationLock = Excl(target);
+        auto sourceLock = Excl(g_v15Template.path);
+        FixtureRequire(destinationLock && sourceLock, "collision control requires source/destination EX locks");
+        const std::string occupied = target + suffix;
+        { std::ofstream out(fs::u8path(occupied), std::ios::binary); out << "owned-negative-control";
+          FixtureRequire(bool(out), "create collision control failed"); }
+        const std::string before = Bytes(occupied);
+        const bool refused = !CopyFixtureMain(g_v15Template.path, target);
+        Check(refused && Bytes(occupied) == before &&
+              (std::string(suffix).empty() || !Exists(target)) &&
+              Sha(g_v15Template.path) == g_v15Template.sha256,
+              "fixture-reject-destination" + std::string(suffix) + "-without-change");
+    }
+
+    {
+        auto x = Excl(first);
+        FixtureRequire(x != nullptr, "isolation mutation requires its own EX lock");
+        Raw r(first);
+        FixtureRequire(r.Exec("INSERT INTO accounts(id,username,password_hash) VALUES(1,'clonecheck','x')").empty(),
+                       "clone isolation control mutation failed");
+    }
+    RequireStandalone(first);
+    RequireStandalone(second);
+    Check(Sha(first) != Sha(second) && Sha(second) == g_v15Template.sha256,
+          "fixture-clone-mutation-isolated");
+    auto x = Excl(g_v15Template.path);
+    FixtureRequire(x != nullptr, "template verification requires EX lock");
+    RequireStandalone(g_v15Template.path);
+    Check(Sha(g_v15Template.path) == g_v15Template.sha256, "fixture-template-unchanged-after-clone-mutation");
 }
 
 // Seeds accounts / characters / an inventory row / a guild / a lease / legacy kill receipts on a CLOSED v15 file.
@@ -889,6 +996,9 @@ int main(int argc, char** argv)
     g_dir = base + "/exp16_sqlite_" + std::to_string(MMO_GETPID());
     std::error_code ec;
     fs::create_directories(fs::u8path(g_dir), ec);
+    try {
+    FixtureRequire(!ec, "fixture directory creation failed: " + ec.message());
+    TestFixtureCloneIsolation();
     TestSchemaEquivalence();
     TestOpeners();
     TestMigrateCannotReach16();
@@ -899,6 +1009,11 @@ int main(int argc, char** argv)
     TestFaults();
     TestGuards();
     TestTicketsAndOps();
+    } catch (const std::exception& error) {
+        // FixtureRequire already counted FAIL. Abort dependent cases, retain evidence.
+        if (g_fail == 0) Check(false, "fixture-exception", error.what());
+        std::printf("fixture setup aborted dependent cases: %s\n", error.what());
+    }
     std::printf("exp16_sqlite_upgrade_tests: %d passed, %d failed\n", g_pass, g_fail);
     if (g_fail == 0) fs::remove_all(fs::u8path(g_dir), ec);
     else std::printf("kept fixtures in %s\n", g_dir.c_str());

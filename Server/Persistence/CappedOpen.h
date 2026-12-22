@@ -129,6 +129,10 @@ enum class OfflineStatus : uint8_t {
     // MigrateV15ToV16: the upgrade COMMITTED (the file is at 16 with its profile) but restoring foreign_keys = ON on
     // this connection failed. Do NOT reuse this handle; close it and reopen through OpenCapped(V16).
     CommittedCleanupFailed,
+    // Explicit identity15 provisioning only; existing migration/default WriteIdentity paths are unchanged.
+    IdentityTargetMismatch,
+    ActiveLeases,
+    TransfersInFlight,
 };
 const char* ToString(OfflineStatus s);
 
@@ -140,8 +144,31 @@ struct DbState {
     std::string createdBy;  // valid when identityRow
 };
 
+// Narrow explicit provisioning contract. Validates ONLY the schema15 identity/lease/ticket schema objects,
+// raw identity row and DB-clock authority counts, not every application table or unrelated extension.
+struct IdentityV15Report {
+    DbState state;
+    int64_t activeLeases = -1, transfersInFlight = -1;
+};
+// Caller owns an existing transaction/snapshot; no BEGIN/COMMIT/ROLLBACK or journal-mode change here.
+// Requires the actual handle/path's held EXCLUSIVE lock. Ok = empty identity, AlreadyMigrated = exact id;
+// all other results refuse. Same implementation is called inside strict WriteIdentity's BEGIN IMMEDIATE.
+OfflineStatus ValidateIdentityV15InTx(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
+                                    const std::string& expectedId, IdentityV15Report* report = nullptr);
+
 // 1. Raw open: no create, no migration, no journal-mode change. On Ok `out` is set.
 OfflineStatus OpenOffline(const std::string& path, const deploy::FileDeployLock& lock, std::unique_ptr<Database>& out);
+// Adaptive WAL-aware read-only maintenance handle under the held EXCLUSIVE lock and stop-all-writers assumption:
+// clean/zero WAL uses immutable main-file reads (no SQLite-created empty WAL); nonempty WAL is actually read.
+// Journal presence/stat errors/nonregular sidecars refuse. SHM coordination is permitted for nonempty WAL.
+// Canonical sidecar state is recorded; caller must verify it AFTER its actual snapshot, not only after lazy open.
+OfflineStatus OpenOfflineReadOnly(const std::string& path, const deploy::FileDeployLock& lock,
+                                 std::unique_ptr<Database>& out);
+// Checks recorded canonical WAL presence/size/mtime and journal absence after the caller's snapshot.
+// Observed change -> Io. This is not atomic protection against uncooperative writers. A handle not created by
+// adaptive OpenOfflineReadOnly has no token and returns Ok as a documented SKIP of this check, not read proof.
+OfflineStatus VerifyOfflineReadOnlySnapshot(Database& db, const std::string& path,
+                                          const deploy::FileDeployLock& lock);
 // 1b. C3f: TRUE read-only open (SQLITE_OPEN_READONLY, URI mode=ro&immutable=1: no lock, no -wal/-shm, no write) of
 //     a file nobody else writes, e.g. a just-written backup verified under its own exclusive lock. On Ok `out` is set.
 OfflineStatus OpenOfflineReadOnlyImmutable(const std::string& path, const deploy::FileDeployLock& lock,
@@ -191,8 +218,10 @@ OfflineStatus InitFresh(const std::string& path, const deploy::FileDeployLock& l
 // Internal: write the identity row (creating the table + triggers if absent) on an existing DB at schema 14 or 15
 // that has NO row yet, in one BEGIN IMMEDIATE transaction. Used by InitFresh / MigrateV14ToV15 and for an operator
 // assigning an id to a legacy 14 DB.
+enum class IdentityWritePolicy { LegacyDefault, QuiescentExistingV15 };
 OfflineStatus WriteIdentity(Database& db, const std::string& path, const deploy::FileDeployLock& lock,
-                            const std::string& id, const std::string& createdBy);
+                            const std::string& id, const std::string& createdBy,
+                            IdentityWritePolicy policy = IdentityWritePolicy::LegacyDefault);
 
 namespace exp16 {
 // Pure parts of MigrateV15ToV16 (no DB), exposed for tests.
