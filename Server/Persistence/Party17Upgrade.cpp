@@ -82,6 +82,7 @@ Result RunSqliteParty17Upgrade(const std::string& db, const std::string& backupO
     r.backupSha256 = ev.sha256;
     r.backupBytes = ev.bytes;
     r.code = s == OfflineStatus::Ok ? kOk : s == OfflineStatus::AlreadyMigrated ? kAlreadyMigrated : kNotChanged;
+    r.refusedInFlight = s == OfflineStatus::ActiveLeases || s == OfflineStatus::TransfersInFlight;
     r.detail = std::string(offline::ToString(s)) + (why.empty() ? "" : ": " + why);
     return r;
 }

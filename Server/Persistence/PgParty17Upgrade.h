@@ -22,6 +22,7 @@ struct PgParty17Report {
     bool alreadyVerified = false;     // fromVersion 17: the full v17 contract verified read-only
     bool connectionPoisoned = false;  // session S state uncertain; the connection was Poison()ed
     bool committedByReprobe = false;
+    bool refusedInFlight = false;     // the quiescence gate refused (active lease / ticket in flight); not committed
 };
 
 bool UpgradePgParty17Explicit(persist::DeploymentSession& session, bool operatorConfirmedBackup, PgParty17Report& report,

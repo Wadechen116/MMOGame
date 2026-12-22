@@ -690,3 +690,57 @@ if(MMO_HAVE_POSTGRES)
     endif()
   endif()
 endif()
+
+# Schema17: offline operator CLI mmo_party17_upgrade (Server/Tools), mirroring mmo_exp16_upgrade (same flags + exit
+# codes) over RunSqliteParty17Upgrade / UpgradePgParty17Explicit. Logic in a library so the tests drive it in-process.
+add_library(mmo_party17_cli STATIC ${MMO_ROOT}/Server/Tools/Party17UpgradeCli.cpp)
+target_include_directories(mmo_party17_cli PUBLIC ${MMO_ROOT}/Server/Tools)
+target_link_libraries(mmo_party17_cli PUBLIC mmo_party17_upgrade mmo_exp16_cli mmo_persistence mmo_sqlite)
+target_compile_features(mmo_party17_cli PRIVATE cxx_std_17)
+if(MMO_HAVE_POSTGRES)
+  target_link_libraries(mmo_party17_cli PUBLIC mmo_pg_capped)
+  target_compile_definitions(mmo_party17_cli PRIVATE MMO_P17_CLI_HAVE_PG=1)
+endif()
+# Target name differs from the library mmo_party17_upgrade; the binary is still mmo_party17_upgrade(.exe).
+add_executable(mmo_party17_upgrade_exe ${MMO_ROOT}/Server/Tools/mmo_party17_upgrade.cpp)
+set_target_properties(mmo_party17_upgrade_exe PROPERTIES OUTPUT_NAME mmo_party17_upgrade)
+target_link_libraries(mmo_party17_upgrade_exe PRIVATE mmo_party17_cli)
+foreach(_t mmo_party17_cli mmo_party17_upgrade_exe)
+  if(MSVC)
+    target_compile_options(${_t} PRIVATE /W4 /WX /utf-8)
+  else()
+    target_compile_options(${_t} PRIVATE -Wall -Wextra -Werror)
+  endif()
+endforeach()
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  # Real files + real deployment locks: run on Windows (or a local Linux FS), not /mnt/c 9p.
+  # Mutant check: configure with -DMMO_EXP16_CLI_MUTANT=1 (shared backup byte-compare/reopen skipped); this suite must FAIL.
+  add_executable(party17_upgrade_cli_tests ${MMO_ROOT}/tests/persistence/party17_upgrade_cli_tests.cpp)
+  target_link_libraries(party17_upgrade_cli_tests PRIVATE mmo_party17_cli mmo_persistence mmo_sqlite)
+  target_compile_features(party17_upgrade_cli_tests PRIVATE cxx_std_17)
+  if(MSVC)
+    target_compile_options(party17_upgrade_cli_tests PRIVATE /W4 /WX /utf-8)
+  else()
+    target_compile_options(party17_upgrade_cli_tests PRIVATE -Wall -Wextra -Werror)
+  endif()
+  if(MMO_HAVE_POSTGRES)
+    target_compile_definitions(party17_upgrade_cli_tests PRIVATE MMO_P17_CLI_HAVE_PG=1)
+  endif()
+  add_test(NAME party17_upgrade_cli_tests COMMAND party17_upgrade_cli_tests sqlite ${CMAKE_CURRENT_BINARY_DIR})
+  set_tests_properties(party17_upgrade_cli_tests PROPERTIES TIMEOUT 300)
+  # The real executable refuses without confirmation (exit 2 + exact text), checked by the exp16 wrapper.
+  add_test(NAME mmo_party17_upgrade_refuses_unconfirmed
+           COMMAND ${CMAKE_COMMAND} "-DEXE=$<TARGET_FILE:mmo_party17_upgrade_exe>"
+                   "-DARGS=--backend|sqlite|--db|nonexistent.db|--backup-out|x.bak" -DEXPECT_RC=2
+                   "-DEXPECT_RE=RESULT USAGE \\(exit 2\\): refused: confirm with --i-have-stopped-all-servers"
+                   -P ${MMO_ROOT}/tests/persistence/exp16_cli_exit_check.cmake)
+  if(MMO_HAVE_POSTGRES)
+    # PG end to end on private schemas: skips with 77 unless MMO_PG_CONNINFO is set (never a shared schema).
+    add_test(NAME party17_upgrade_cli_pg_tests COMMAND party17_upgrade_cli_tests pg)
+    set_tests_properties(party17_upgrade_cli_pg_tests PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  endif()
+  if(WIN32 AND MMO_HAVE_POSTGRES)
+    set(_p17cli_tests party17_upgrade_cli_tests mmo_party17_upgrade_refuses_unconfirmed party17_upgrade_cli_pg_tests)
+    set_tests_properties(${_p17cli_tests} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_mmo_pq_root}/bin")
+  endif()
+endif()

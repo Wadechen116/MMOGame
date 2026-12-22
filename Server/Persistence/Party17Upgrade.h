@@ -29,6 +29,8 @@ struct Result {
     std::string backupSha256;
     std::uint64_t backupBytes = 0;
     std::string detail;
+    // code == kNotChanged because the in-transaction quiescence gate refused (active lease / ticket in flight).
+    bool refusedInFlight = false;
 };
 
 Result RunSqliteParty17Upgrade(const std::string& db, const std::string& backupOut, const std::string& migratedBy);

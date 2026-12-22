@@ -606,7 +606,7 @@ bool UpgradePgParty17Explicit(persist::DeploymentSession& session, bool operator
         std::string msg;
         const PgQuiet q = PgQuiescentInTx(c, S, msg);
         if (q == PgQuiet::Io) return io(msg);
-        if (q != PgQuiet::Ok) return refuse(msg);
+        if (q != PgQuiet::Ok) { rep.refusedInFlight = true; return refuse(msg); }
     }
 #endif
     if (!detail17::RunPgParty17DdlInTx(c, S, e)) return io("v17 DDL: " + e);

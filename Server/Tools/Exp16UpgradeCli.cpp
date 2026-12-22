@@ -395,6 +395,7 @@ bool VerifiedSqliteBackupImpl(const std::string& db, const std::string& backup, 
         { error = "backup is NOT byte-identical (db " + h1 + ", backup " + hb + "); nothing migrated"; return false; }
 #else
     (void)same;
+    (void)state;  // mutant 1: the backup reopen check below is skipped too
 #endif
     // 2b. The backup must open read-only at the same schema + identity.
     {
