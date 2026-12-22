@@ -468,10 +468,18 @@ void PersistenceService::Run(std::mutex& openMu, std::condition_variable& openCv
                   : message.find("SchemaUpgradeRequired") != std::string::npos ? Error::SchemaUpgradeRequired
                   : message.find("SchemaTooNew") != std::string::npos          ? Error::SchemaTooNew
                                                                                  : Error::Io;
+        } else if (cfg_.expProfile != store::ExperienceProfile::Legacy) {
+            err = Error::InvalidInput;  // schema16 E3: the default SQLite path is Legacy only
         } else {
             auto sq = SqliteGameStore::Open(cfg_.dbPath, cfg_.kdfIterations);
             err = sq.error();
             if (sq) store = std::move(sq.value());
+        }
+        // Schema16 E3: the store must run the configured profile (never a silent Legacy store under Exp16 or the
+        // reverse); a mismatch closes the store before any request.
+        if (store && store->ExpProfile() != cfg_.expProfile) {
+            store.reset();
+            err = Error::Io;
         }
     } catch (...) {
         store.reset();

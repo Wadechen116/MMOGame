@@ -6,7 +6,7 @@ option(MMO_BUILD_SERVER "Build the current Windows Winsock server adapter" ${WIN
 include(CTest)
 add_subdirectory(ClientCore)
 if(BUILD_TESTING)
-    foreach(suite IN ITEMS monster_attack_rules skill_attack_rules monster_aggro_rules party_experience_rules experience_progression_rules unsigned_ratio_rules level_difference_exp_rules gameplay_v2_wire)
+    foreach(suite IN ITEMS monster_attack_rules skill_attack_rules monster_aggro_rules party_experience_rules experience_progression_rules unsigned_ratio_rules level_difference_exp_rules gameplay_v2_wire exp16_wire_dispatch)
         if(NOT TARGET ${suite}_tests)
             add_executable(${suite}_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/${suite}_tests.cpp)
             set_target_properties(${suite}_tests PROPERTIES AUTOMOC OFF

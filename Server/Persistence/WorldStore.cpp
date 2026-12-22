@@ -415,6 +415,58 @@ WorldStore::WorldStore(persist::Database& db, ExperienceProfile p)
 {
 }
 
+// Schema16 E3: the Exp16 open validation, shared by WorldStore::Open(Exp16) and SqliteGameStore::OpenProfile(Exp16)
+// (moved verbatim from WorldStore::Open; one definition, no duplicated schema text).
+bool ValidateExp16Handle(persist::Database& db, std::string& error)
+{
+    error.clear();
+    sqlite3* h = db.Handle();
+    if (!h || !sqlite3_get_autocommit(h)) { error = "Exp16 validation needs an idle handle"; return false; }
+    persist::DbMode mode = persist::DbMode::V1;
+    if (!persist::detail::CapModeOf(h, mode) || mode != persist::DbMode::V16) {
+        error = "Exp16 profile refused: the handle is not from OpenCapped(DbMode::V16)";
+        return false;
+    }
+    const auto curve = Exp16Migration::BuildNewCurve();
+    if (!curve || curve.MaxLevel() != Exp16KillReceipt::kMaxLevel) { error = "Exp16 profile refused: curve 16 invalid"; return false; }
+    std::string canon;
+    if (!persist::detail::Exp16CanonicalContractDump(canon)) { error = "Exp16 profile refused: canonical schema unavailable"; return false; }
+    // Read-only validation in one read transaction (DEFERRED BEGIN; the cap guard runs on it as for every top txn).
+    if (sqlite3_exec(h, "BEGIN", nullptr, nullptr, nullptr) != SQLITE_OK) { error = "Exp16 validation: BEGIN failed"; return false; }
+    struct End {
+        sqlite3* h;
+        bool active = true;
+        ~End() { if (active) sqlite3_exec(h, "ROLLBACK", nullptr, nullptr, nullptr); }
+    } end{h};
+    if (!persist::detail::CapGuardCheck(h)) { error = "Exp16 profile refused: cap guard"; return false; }
+    int version = -1;
+    {
+        Q v(h, "PRAGMA user_version");
+        if (v.Step() != SQLITE_ROW) { error = "Exp16 validation: read failed"; return false; }
+        version = int(v.I(0));
+    }
+    if (version != persist::kExp64SchemaVersion) { error = "Exp16 profile refused: schema " + std::to_string(version); return false; }
+    bool profileOk = false;
+    if (!persist::detail::Exp16ProfileRowOk(h, profileOk)) { error = "Exp16 validation: profile read failed"; return false; }
+    if (!profileOk) { error = "Exp16 profile refused: mmo_exp_profile missing or not the approved row"; return false; }
+    std::string dump;
+    if (!persist::detail::Exp16ContractDump(h, dump)) { error = "Exp16 validation: schema read failed"; return false; }
+    if (dump != canon) { error = "Exp16 profile refused: v16 contract tables/triggers/CHECKs differ from the canonical schema"; return false; }
+    {
+        Q c(h, "SELECT count(*) FROM characters WHERE exp_curve_version IS NOT 16 OR level NOT BETWEEN 1 AND 1000"
+               " OR typeof(level) != 'integer' OR typeof(exp) != 'integer' OR exp < 0"
+               " OR typeof(exp_curve_version) != 'integer'");
+        if (c.Step() != SQLITE_ROW) { error = "Exp16 validation: characters read failed"; return false; }
+        if (c.I(0) != 0) { error = "Exp16 profile refused: characters outside curve 16"; return false; }
+    }
+    if (sqlite3_exec(h, "ROLLBACK", nullptr, nullptr, nullptr) != SQLITE_OK || !sqlite3_get_autocommit(h)) {
+        error = "Exp16 validation: ROLLBACK failed";
+        return false;
+    }
+    end.active = false;
+    return true;
+}
+
 std::unique_ptr<WorldStore> WorldStore::Open(persist::Database& db, ExperienceProfile profile, std::string& error)
 {
     error.clear();
@@ -426,37 +478,7 @@ std::unique_ptr<WorldStore> WorldStore::Open(persist::Database& db, ExperiencePr
         return std::unique_ptr<WorldStore>(new WorldStore(db, ExperienceProfile::Legacy));
     }
     if (profile != ExperienceProfile::Exp16) { error = "unknown profile"; return nullptr; }
-    persist::DbMode mode = persist::DbMode::V1;
-    if (!persist::detail::CapModeOf(h, mode) || mode != persist::DbMode::V16) {
-        error = "Exp16 profile refused: the handle is not from OpenCapped(DbMode::V16)";
-        return nullptr;
-    }
-    const auto curve = Exp16Migration::BuildNewCurve();
-    if (!curve || curve.MaxLevel() != Exp16KillReceipt::kMaxLevel) { error = "Exp16 profile refused: curve 16 invalid"; return nullptr; }
-    std::string canon;
-    if (!persist::detail::Exp16CanonicalContractDump(canon)) { error = "Exp16 profile refused: canonical schema unavailable"; return nullptr; }
-    // Read-only validation in one read transaction (DEFERRED BEGIN; the cap guard runs on it as for every top txn).
-    if (sqlite3_exec(h, "BEGIN", nullptr, nullptr, nullptr) != SQLITE_OK) { error = "Exp16 validation: BEGIN failed"; return nullptr; }
-    struct End { sqlite3* h; ~End() { sqlite3_exec(h, "ROLLBACK", nullptr, nullptr, nullptr); } } end{h};
-    if (!persist::detail::CapGuardCheck(h)) { error = "Exp16 profile refused: cap guard"; return nullptr; }
-    int version = -1;
-    {
-        Q v(h, "PRAGMA user_version");
-        if (v.Step() != SQLITE_ROW) { error = "Exp16 validation: read failed"; return nullptr; }
-        version = int(v.I(0));
-    }
-    if (version != persist::kExp64SchemaVersion) { error = "Exp16 profile refused: schema " + std::to_string(version); return nullptr; }
-    bool profileOk = false;
-    if (!persist::detail::Exp16ProfileRowOk(h, profileOk)) { error = "Exp16 validation: profile read failed"; return nullptr; }
-    if (!profileOk) { error = "Exp16 profile refused: mmo_exp_profile missing or not the approved row"; return nullptr; }
-    std::string dump;
-    if (!persist::detail::Exp16ContractDump(h, dump)) { error = "Exp16 validation: schema read failed"; return nullptr; }
-    if (dump != canon) { error = "Exp16 profile refused: v16 contract tables/triggers/CHECKs differ from the canonical schema"; return nullptr; }
-    {
-        Q c(h, "SELECT count(*) FROM characters WHERE exp_curve_version IS NOT 16 OR level NOT BETWEEN 1 AND 1000");
-        if (c.Step() != SQLITE_ROW) { error = "Exp16 validation: characters read failed"; return nullptr; }
-        if (c.I(0) != 0) { error = "Exp16 profile refused: characters outside curve 16"; return nullptr; }
-    }
+    if (!ValidateExp16Handle(db, error)) return nullptr;
     return std::unique_ptr<WorldStore>(new WorldStore(db, ExperienceProfile::Exp16));
 }
 

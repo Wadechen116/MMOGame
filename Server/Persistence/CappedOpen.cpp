@@ -448,6 +448,23 @@ std::unique_ptr<Database> OpenCapped(const std::string& path, const CapPolicy& p
             bool profileOk = false;
             if (!ReadProfileOk(raw, profileOk)) { why = OpenRefusal::Io; detailMsg = "profile read failed"; return nullptr; }
             if (!profileOk) { why = OpenRefusal::ProfileMismatch; detailMsg = "mmo_exp_profile missing or not approved"; return nullptr; }
+            // Validate before SetWal can persist a journal-mode/header change on a refused database.
+            std::string actual, canonical;
+            if (!detail::Exp16ContractDump(raw, actual) || !detail::Exp16CanonicalContractDump(canonical)) {
+                why = OpenRefusal::Io; detailMsg = "v16 contract read failed"; return nullptr;
+            }
+            if (actual != canonical) {
+                why = OpenRefusal::ProfileMismatch; detailMsg = "v16 contract differs from approved schema"; return nullptr;
+            }
+            Stmt rows(raw, "SELECT count(*) FROM characters WHERE exp_curve_version IS NOT 16"
+                           " OR typeof(exp_curve_version) != 'integer' OR typeof(level) != 'integer'"
+                           " OR level NOT BETWEEN 1 AND 1000 OR typeof(exp) != 'integer' OR exp < 0");
+            if (rows.Step() != SQLITE_ROW) {
+                why = OpenRefusal::Io; detailMsg = "v16 character validation failed"; return nullptr;
+            }
+            if (rows.Int(0) != 0) {
+                why = OpenRefusal::ProfileMismatch; detailMsg = "characters outside approved v16 domain"; return nullptr;
+            }
         }
         if (policy.mode == DbMode::V1 && g.version < kV1SchemaCap) {
             if (!MigrateInTx(raw, g.version, kV1SchemaCap)) { why = OpenRefusal::Io; detailMsg = "migration failed"; return nullptr; }

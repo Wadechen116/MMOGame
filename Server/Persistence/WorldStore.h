@@ -20,6 +20,12 @@
 
 namespace mmo::store {
 
+// Schema16 E3: the read-only Exp16 open validation of a SQLite handle (shared by WorldStore::Open(Exp16) and
+// persist::SqliteGameStore::OpenProfile(Exp16)): the handle must come from OpenCapped(DbMode::V16), be idle, and hold
+// schema 16, the exact approved mmo_exp_profile row, the canonical v16 contract (tables / triggers / CHECKs) and only
+// characters on curve 16. Runs in one read transaction that is rolled back; writes nothing. false + error on refusal.
+bool ValidateExp16Handle(persist::Database& db, std::string& error);
+
 class WorldStore final : public IWorldStore {
 public:
     // Uses db's connection (one store per connection; one thread). db must outlive the store.

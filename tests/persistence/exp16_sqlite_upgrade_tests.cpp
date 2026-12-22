@@ -293,7 +293,8 @@ static void TestOpeners()
         std::string d;
         std::unique_ptr<FileDeployLock> l;
         auto db = OpenCappedAcquire(p, CapPolicy{DbMode::V16, DbIdentity::Exact(kId), false}, l, why, d);
-        auto st = db ? SqliteGameStore::FromCapped(std::move(db), 1000) : nullptr;
+        std::string pe;  // schema16 E3: a store on a V16 handle is the Exp16 profile (FromCapped = Legacy refuses v16)
+        auto st = db ? SqliteGameStore::OpenProfile(std::move(db), mmo::store::ExperienceProfile::Exp16, 1000, pe) : nullptr;
         auto a = st ? st->CreateAccount("v16user", "password1") : Result<AccountId>(Error::Io);
         auto c = a ? st->CreateCharacter(a.value(), "V16char", 1) : Result<CharacterId>(Error::Io);
         auto rec = c ? st->LoadCharacter(c.value()) : Result<CharacterRecord>(Error::Io);
@@ -526,7 +527,8 @@ static void TestStaleAfterUpgrade()
     std::string d;
     std::unique_ptr<FileDeployLock> l;
     auto db = OpenCappedAcquire(p, CapPolicy{DbMode::V16, DbIdentity::Exact(kId), false}, l, why, d);
-    auto st = db ? SqliteGameStore::FromCapped(std::move(db), 1000) : nullptr;
+    std::string pe;  // schema16 E3: Exp16 store on the V16 handle
+    auto st = db ? SqliteGameStore::OpenProfile(std::move(db), mmo::store::ExperienceProfile::Exp16, 1000, pe) : nullptr;
     if (!st) { Check(false, "T7-v16-open", ToString(why)); return; }
     auto fenced = st->SaveCharacter(oldRec, fence);
     Check(!fenced.ok(), "T7-old-fence-stale-save-refused", fenced.ok() ? "ACCEPTED" : ToString(fenced.error()));
@@ -595,7 +597,8 @@ static void TestStaleAfterUpgrade()
     {
         std::unique_ptr<FileDeployLock> l2;
         auto db2 = OpenCappedAcquire(p, CapPolicy{DbMode::V16, DbIdentity::Exact(kId), false}, l2, why, d);
-        auto st2 = db2 ? SqliteGameStore::FromCapped(std::move(db2), 1000) : nullptr;
+        std::string pe2;  // schema16 E3: Exp16 store on the V16 handle
+        auto st2 = db2 ? SqliteGameStore::OpenProfile(std::move(db2), mmo::store::ExperienceProfile::Exp16, 1000, pe2) : nullptr;
         auto saved = st2 ? st2->SaveCharacter(unchangedRec) : Result<Unit>(Error::Io);
         auto after = st2 ? st2->LoadCharacter(cid0) : Result<CharacterRecord>(Error::Io);
         Raw r(p);
@@ -706,7 +709,9 @@ static V15Session OpenStore(const std::string& p, DbMode m)
     OpenRefusal why;
     std::string d;
     auto db = OpenCappedAcquire(p, CapPolicy{m, DbIdentity::Exact(kId), false}, s.lock, why, d);
-    if (db) s.st = SqliteGameStore::FromCapped(std::move(db), 1000);
+    std::string pe;  // schema16 E3: V16 handle -> Exp16 store; V15 -> Legacy (FromCapped) unchanged
+    if (db) s.st = m == DbMode::V16 ? SqliteGameStore::OpenProfile(std::move(db), mmo::store::ExperienceProfile::Exp16, 1000, pe)
+                                    : SqliteGameStore::FromCapped(std::move(db), 1000);
     else std::printf("  open %s failed: %s %s\n", p.c_str(), ToString(why), d.c_str());
     return s;
 }

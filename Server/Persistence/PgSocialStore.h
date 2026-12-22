@@ -6,6 +6,7 @@
 // bypass a quota). DB clock = clock_timestamp() in its own statement after the locks. Deadlock / serialization /
 // lock timeout / lost connection = failed primitive -> RetryLater. One instance = one connection = one thread.
 #include "PgConn.h"
+#include "ExperienceProfile.h"
 #include "SocialStoreCommon.h"
 
 #include <memory>
@@ -20,6 +21,11 @@ public:
                                                std::string& error);
     // v15 phase 3 C2: wraps a store::OpenCappedPg connection (must carry the cap fence and a valid config; else nullptr).
     static std::unique_ptr<PgSocialStore> AdoptCapped(std::unique_ptr<pg::Conn> c, const social::SocialConfig& config);
+    static std::unique_ptr<PgSocialStore> Open(const std::string& conninfo, ExperienceProfile profile,
+        const social::SocialConfig& config, std::string& error);
+    static std::unique_ptr<PgSocialStore> AdoptCapped(std::unique_ptr<pg::Conn> c, ExperienceProfile profile,
+        const social::SocialConfig& config, std::string& error);
+    ExperienceProfile ExpProfile() const { return profile_; }
     ~PgSocialStore() override;
 
     pg::Conn& Connection() { return *conn_; }  // tests only
@@ -28,7 +34,8 @@ protected:
     social::SocialTx& Tx() override;
 
 private:
-    PgSocialStore(std::unique_ptr<pg::Conn> c, const social::SocialConfig& config);
+    PgSocialStore(std::unique_ptr<pg::Conn> c, const social::SocialConfig& config, ExperienceProfile profile);
+    const ExperienceProfile profile_;
     std::unique_ptr<pg::Conn> conn_;
     std::unique_ptr<social::SocialTx> tx_;
 };

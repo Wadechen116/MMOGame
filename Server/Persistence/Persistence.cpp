@@ -1032,6 +1032,18 @@ CharacterRecord ReadCharRow(const Stmt& s)
     r.dataVersion = s.Int(16);
     return r;
 }
+
+// Schema16 E3 (Exp16 only): the extra column read after kCharCols, and the checked row domain of curve 16.
+constexpr const char* kCharColsExp16 =
+    "id, account_id, name, class_id, level, exp, hp, mp, gold, map_id, x, y, str, dex, intel, vit, data_version, exp_curve_version";
+bool Exp16RowInDomain(const Stmt& s)
+{
+    if (sqlite3_column_type(s.get(), 4) != SQLITE_INTEGER || sqlite3_column_type(s.get(), 5) != SQLITE_INTEGER ||
+        sqlite3_column_type(s.get(), 17) != SQLITE_INTEGER)
+        return false;
+    const int64_t level = s.Int(4), exp = s.Int(5);
+    return s.Int(17) == 16 && level >= 1 && level <= 1000 && exp >= 0;  // exp is an int64: <= INT64_MAX by type
+}
 } // namespace
 
 Result<CharacterId> CharacterRepo::Create(AccountId account, const std::string& name, int32_t classId)
@@ -1059,12 +1071,15 @@ Result<std::vector<CharacterRecord>> CharacterRepo::ListByAccount(AccountId acco
     if (!t.begun()) return t.failure();
     std::vector<CharacterRecord> out;
     {
-        std::string sql = std::string("SELECT ") + kCharCols + " FROM characters WHERE account_id = ?1 ORDER BY id";
+        std::string sql = std::string("SELECT ") + (exp16_ ? kCharColsExp16 : kCharCols) + " FROM characters WHERE account_id = ?1 ORDER BY id";
         Stmt s(db_.Handle(), sql.c_str());
         if (!s.valid()) return Error::Io;
         s.Bind(1, account);
         int rc;
-        while ((rc = s.Step()) == SQLITE_ROW) out.push_back(ReadCharRow(s));
+        while ((rc = s.Step()) == SQLITE_ROW) {
+            if (exp16_ && !Exp16RowInDomain(s)) return Error::Io;  // schema16 E3: never a coerced / out-of-curve row
+            out.push_back(ReadCharRow(s));
+        }
         if (rc != SQLITE_DONE) return Error::Io;
     }
     if (!t.Commit()) return Error::Io;
@@ -1077,13 +1092,14 @@ Result<CharacterRecord> CharacterRepo::Load(CharacterId id)
     Txn snapshot(h);  // consistent snapshot across the three reads; nests inside a caller's txn
     if (!snapshot.begun()) return snapshot.failure();
 
-    std::string sql = std::string("SELECT ") + kCharCols + " FROM characters WHERE id = ?1";
+    std::string sql = std::string("SELECT ") + (exp16_ ? kCharColsExp16 : kCharCols) + " FROM characters WHERE id = ?1";
     Stmt s(h, sql.c_str());
     if (!s.valid()) return Error::Io;
     s.Bind(1, id);
     int rc = s.Step();
     if (rc == SQLITE_DONE) return Error::NotFound;
     if (rc != SQLITE_ROW) return Error::Io;
+    if (exp16_ && !Exp16RowInDomain(s)) return Error::Io;  // schema16 E3: never a coerced / out-of-curve row
     CharacterRecord r = ReadCharRow(s);
 
     Stmt inv(h, "SELECT slot, item_id, count FROM inventory WHERE character_id = ?1 ORDER BY slot");

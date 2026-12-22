@@ -388,6 +388,11 @@ struct GameServerTestPeer {
     static uint64_t Respawns() { return gs().vitalsStats.respawns; }
     static void SetAuto(uint64_t ms) { gs().respawnCfg.autoRespawnMs = ms; }
     static void AutoDue(uint64_t now) { gs().AutoRespawnDue(now); }
+    static void FreezePortal(uint32_t sid, bool frozen)
+    {
+        if (frozen) gs().portalFrozen.insert(sid);
+        else gs().portalFrozen.erase(sid);
+    }
     static void Disconnect(uint32_t sid) { gs().OnDisconnect(NetworkManager::GetInstance().GetSession(sid)); }
 };
 using P = GameServerTestPeer;
@@ -1345,10 +1350,10 @@ static void RunExpStoreMemoryOracle()
 //   loss = min(LegacyRequiredExp(K.level) * permille / 1000, K.exp)    (VitalsCore TryRespawn)
 //   final = (K.level, K.exp - loss), durable (save + reload), exactly one respawn.
 namespace expfix {
-enum class Scn { Normal, ReloadWhileDeferred, Disconnect, StaleGen };
+enum class Scn { Normal, ReloadWhileDeferred, Disconnect, StaleGen, PortalFrozen };
 static const char* ScnName(Scn s)
 {
-    return s == Scn::Normal ? "normal" : s == Scn::ReloadWhileDeferred ? "reload-while-deferred" : s == Scn::Disconnect ? "disconnect" : "stale-death-gen";
+    return s == Scn::Normal ? "normal" : s == Scn::ReloadWhileDeferred ? "reload-while-deferred" : s == Scn::Disconnect ? "disconnect" : s == Scn::PortalFrozen ? "portal-frozen" : "stale-death-gen";
 }
 static uint64_t PenaltyOf(const Mem& k, uint32_t permille)
 {
@@ -1417,6 +1422,8 @@ static bool RespawnCase(const char* name, Gate where, KillMode mode, Scn scn, ui
         for (int i = 0; i < 40 && P::Held(id); ++i) { P::FlushPersistence(); P::Pump(); }
         OCHECK(!P::Held(id));
         OCHECK(p->vitals.dead && p->vitals.deathGen == gen0 && P::PendingCount() == 1 && P::Respawns() == respawns0);
+    } else if (scn == Scn::PortalFrozen) {
+        P::FreezePortal(sid, true); // the intent was valid before a later portal transfer froze actions
     } else if (scn == Scn::Disconnect) {
         P::Disconnect(sid);
         OCHECK(P::PendingCount() == 0);              // the intent ends with its session
@@ -1443,13 +1450,27 @@ static bool RespawnCase(const char* name, Gate where, KillMode mode, Scn scn, ui
     const bool inMemory = mode != KillMode::Unknown && scn != Scn::Disconnect && !reloadedAfterCommit;
     const Mem K = inMemory ? LevelUp((uint64_t)C.level, (uint64_t)C.exp) : Mem{ (uint16_t)C.level, (uint64_t)C.exp, 0 };
     const uint64_t loss = PenaltyOf(K, permille);
+    if (scn == Scn::PortalFrozen) {
+        // Grant/reload has settled, but a portal freeze still forbids respawn and its EXP mutation.
+        // Keep the one intent, without charging or consuming it. Auto and ingress paths agree.
+        OCHECK(p && p->vitals.dead && p->exp == K.exp);
+        OCHECK(P::Respawns() == respawns0 && P::PendingCount() == 1);
+        const DbRow frozen = ReadRow(id);
+        OCHECK(frozen.ok && frozen.level == K.level && uint64_t(frozen.exp) == K.exp);
+        P::Pump();
+        OCHECK(P::Respawns() == respawns0 && P::PendingCount() == 1);
+        P::FreezePortal(sid, false);
+        P::Pump();
+        SettleUntilIdle(id);
+        P::SettleWorld();
+    }
     OCHECK(loss > 0);                                // a double or missing charge is visible
     Mem want = K;
-    if (scn == Scn::Normal || scn == Scn::ReloadWhileDeferred) want.exp = K.exp - loss;
+    if (scn == Scn::Normal || scn == Scn::ReloadWhileDeferred || scn == Scn::PortalFrozen) want.exp = K.exp - loss;
     p = online ? Player(sid) : nullptr;
     const uint64_t respawned = P::Respawns() - respawns0;
     OCHECK(P::PendingCount() == 0);
-    if (scn == Scn::Normal || scn == Scn::ReloadWhileDeferred) {
+    if (scn == Scn::Normal || scn == Scn::ReloadWhileDeferred || scn == Scn::PortalFrozen) {
         OCHECK(respawned == 1);                      // exactly once
         OCHECK(p && !p->vitals.dead);
         OCHECK(P::Defer().retried == st0.retried + 1);
@@ -1519,6 +1540,8 @@ static void RunRespawnRace()
     run("replay (latch before commit)", Gate::Before, KillMode::Replay, Scn::Normal, 44, cap - 5, 10, 1);
     run("unknown -> reload, cap discard", Gate::After, KillMode::Unknown, Scn::Normal, 44, cap - 5, 10, 1);
     run("unknown -> reload (latch before)", Gate::Before, KillMode::Unknown, Scn::Normal, 10, r10 - 1, 10, 100);
+    run("portal frozen before commit", Gate::Before, KillMode::Pass, Scn::PortalFrozen, 44, cap - 5, 10, 1);
+    run("portal frozen after commit", Gate::After, KillMode::Pass, Scn::PortalFrozen, 44, cap - 5, 10, 1);
     run("disconnect drops the intent", Gate::After, KillMode::Pass, Scn::Disconnect, 44, cap - 5, 10, 1);
     run("stale death generation drops the intent", Gate::After, KillMode::Pass, Scn::StaleGen, 44, cap - 5, 10, 1);
     std::printf("[EXPFIX-RACE] respawn race: %d/%d cases passed\n", total - failed, total);

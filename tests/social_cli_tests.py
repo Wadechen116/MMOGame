@@ -42,6 +42,13 @@ def main():
                       (changed("--db","postgres:host=127.0.0.1 password="+marker),2),
                       (changed("--db","postgres:postgresql://u:"+marker+"@localhost/db"),2),
                       (base+["--unknown",marker],2),(base+["--db-env","MMO_SOCIAL_SECRET_TEST"],2)))
+        cases.extend(((base+["--exp-profile","invalid"],2),
+                      (base+["--exp-profile","legacy","--help"],0),
+                      (base+["--exp-profile","exp16"],2),
+                      (base+["--exp-profile","exp16","--db-instance-id","schema16_trusted_id","--help"],0),
+                      (base+["--exp-profile","exp16","--db-instance-id",marker+"!"],2),
+                      (base+["--db-instance-id","x"],2),
+                      (base+["--exp-profile","legacy","--exp-profile","exp16"],2)))
         environment = os.environ.copy()
         environment["MMO_SOCIAL_SECRET_TEST"] = "postgres:password="+marker
         for index,(arguments,expected) in enumerate(cases):

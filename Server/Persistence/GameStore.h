@@ -48,6 +48,7 @@
 //   A retry after Io with the SAME op (same id + fingerprint) is therefore safe: it either applies once or reports
 //   the earlier commit. Never retry with a new op id. Calls without an op behave exactly as before.
 // One instance = one connection = one thread.
+#include "ExperienceProfile.h"
 #include "IWorldStore.h"  // store::NodeIdentity
 #include "Persistence.h"
 
@@ -195,6 +196,9 @@ public:
     virtual ~IGameStore() = default;
 
     virtual int SchemaVersion() const = 0;
+    // Schema16 E3: experience profile the store was opened with (chosen once at open; default Legacy). Exp16 stores
+    // (SqliteGameStore::OpenProfile / PgGameStore::Open/AdoptCapped with Exp16) run only on a validated schema 16.
+    virtual store::ExperienceProfile ExpProfile() const { return store::ExperienceProfile::Legacy; }
 
     virtual Result<AccountId> CreateAccount(const std::string& username, const std::string& password) = 0;
     virtual Result<AccountId> VerifyLogin(const std::string& username, const std::string& password) = 0;

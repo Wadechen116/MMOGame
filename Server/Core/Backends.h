@@ -27,7 +27,7 @@ inline BackendOpeners MakeBackendOpeners(const std::string& url, uint32_t kdfIte
     BackendOpeners o;
     o.game = [url, kdfIterations, options](std::string& error) { return store::OpenGameStore(url, kdfIterations, options, error); };
     o.world = [url, options](std::string& error) { return store::OpenWorldStore(url, options, error); };
-    o.proof = [url](std::string& error) { return store::OpenReadyProofPublisher(url, error); };
+    o.proof = [url, options](std::string& error) { return store::OpenReadyProofPublisher(url, options, error); };
     return o;
 }
 

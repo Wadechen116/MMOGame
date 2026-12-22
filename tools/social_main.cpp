@@ -16,6 +16,7 @@
 #include "SocialDaemon.h"
 #include "StoreSocialBackend.h"
 #include "StoreFactory.h"
+#include "CappedOpen.h"
 #include "RegistryControlClient.h"
 #include <openssl/rand.h>
 
@@ -89,6 +90,7 @@ void Usage()
               " --peer MAP_NODE [--peer MAP_NODE ...] --registry-ip NUMERIC_IP --registry-port PORT"
               " --registry-node-id N --registry-ca FILE --registry-cert FILE --registry-key FILE"
               " [--startup-ms 1000..600000] [--timeout-ms 1..60000]"
+              " [--exp-profile legacy|exp16] [--db-instance-id TRUSTED_ID]"
               " [--max-workers 1..16] [--max-queued 1..256] [--max-requests 1..4096]");
 }
 uint64_t SteadyMs()
@@ -105,6 +107,8 @@ int main(int argc, char** argv)
     SocialDaemonConfig daemonConfig;
     RegistryControlClient::Config registry;
     mmo::store::social::SocialConfig store;
+    mmo::store::StoreOptions storageOptions;
+    storageOptions.requireRegistration = true;
     std::string database, databaseEnv, advertise;
     uint32_t startupMs = 30000;
     std::set<std::string> seen;
@@ -115,6 +119,9 @@ int main(int argc, char** argv)
         const std::string value = argv[++i]; uint64_t number = 0; ServiceEndpoint endpoint;
         if (flag == "--db" && !seen.count("--db-env")) database = value;
         else if (flag == "--db-env" && !seen.count("--db")) databaseEnv = value;
+        else if (flag == "--exp-profile" && value == "legacy") storageOptions.experienceProfile = mmo::store::ExperienceProfile::Legacy;
+        else if (flag == "--exp-profile" && value == "exp16") storageOptions.experienceProfile = mmo::store::ExperienceProfile::Exp16;
+        else if (flag == "--db-instance-id" && mmo::persist::ValidDbInstanceId(value)) storageOptions.dbInstanceId = value;
         else if (flag == "--world-id" && Number(value,INT64_MAX,number)) store.world = number;
         else if (flag == "--node-id" && Number(value,INT64_MAX,number)) daemonConfig.tls.localNode = number;
         else if (flag == "--boot-id" && Number(value,INT64_MAX,number)) daemonConfig.tls.localBoot = number;
@@ -151,7 +158,9 @@ int main(int argc, char** argv)
         if (peer.node == daemonConfig.tls.localNode) { Usage(); return 2; }
     const auto parsed = mmo::store::ParseBackendUrl(database);
     if (parsed.kind == mmo::store::BackendKind::Invalid ||
-        (parsed.kind == mmo::store::BackendKind::Postgres && mmo::store::ConninfoHasPassword(parsed.target))) {
+        (parsed.kind == mmo::store::BackendKind::Postgres && mmo::store::ConninfoHasPassword(parsed.target)) ||
+        (parsed.kind == mmo::store::BackendKind::Sqlite && storageOptions.experienceProfile == mmo::store::ExperienceProfile::Exp16 &&
+         !mmo::persist::ValidDbInstanceId(storageOptions.dbInstanceId))) {
         std::puts("Social database configuration rejected"); return 2;
     }
     registry.tls.localNode = daemonConfig.tls.localNode; registry.tls.localBoot = daemonConfig.tls.localBoot;
@@ -189,8 +198,8 @@ int main(int argc, char** argv)
         // RegistryControlClient::Heartbeat() uses the configured Social role and
         // preserves the original request/counter freshness across reconnects.
         daemonConfig.authorityUsable = [&] { return !heartbeat->GetHealth().failed; };
-        daemonConfig.backendOpener = [database,store](std::string& error) -> std::unique_ptr<ISocialBackend> {
-            auto opened = mmo::store::OpenSocialStore(database,store,mmo::store::StoreOptions{true},error);
+        daemonConfig.backendOpener = [database,store,storageOptions](std::string& error) -> std::unique_ptr<ISocialBackend> {
+            auto opened = mmo::store::OpenSocialStore(database,store,storageOptions,error);
             return opened ? std::make_unique<StoreSocialBackend>(std::move(opened)) : nullptr;
         };
         std::string error;

@@ -10,6 +10,7 @@
 //   Renew/Release lock only the lease row (never a characters row after it), so the global lock order
 //   characters -> character_leases is kept.
 // One instance = one connection = one thread.
+#include "ExperienceProfile.h"
 #include "GameStore.h"
 #include "PgConn.h"
 
@@ -25,6 +26,16 @@ public:
     // v15 phase 3 C2: wraps a store::OpenCappedPg connection (must carry the cap fence and `version` must be inside
     // its range; else nullptr). No schema work. Not wired into any server yet.
     static std::unique_ptr<PgGameStore> AdoptCapped(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, int version);
+    // Schema16 E3: explicit experience profile, chosen once (mirrors PgWorldStore::Open/AdoptCapped(profile)).
+    //   Legacy: exactly the overloads above (ApplyPgSchema refuses a schema-16 database).
+    //   Exp16 : NO schema work; ValidatePgExp16Schema (the SAME read-only validation as PgWorldStore) must pass;
+    //           AdoptCapped additionally needs a cap fence that admits schema 16. Characters are then read with
+    //           exp_curve_version and refused unless curve 16, level 1..1000, exp >= 0. Refusal: nullptr + error.
+    static std::unique_ptr<PgGameStore> Open(const std::string& conninfo, uint32_t kdfIterations, ExperienceProfile profile,
+                                             std::string& error);
+    static std::unique_ptr<PgGameStore> AdoptCapped(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, int version,
+                                                    ExperienceProfile profile, std::string& error);
+    ExperienceProfile ExpProfile() const override { return profile_; }
 
     int SchemaVersion() const override { return schemaVersion_; }
     persist::Result<persist::AccountId> CreateAccount(const std::string& username, const std::string& password) override;
@@ -107,6 +118,7 @@ private:
     std::unique_ptr<pg::Conn> conn_;
     uint32_t iterations_;
     int schemaVersion_;
+    ExperienceProfile profile_ = ExperienceProfile::Legacy;  // schema16 E3: set once by Open/AdoptCapped(profile)
     std::string dummyHash_;
     bool requireRegistration_ = false;
     persist::OpApplied lastOp_;

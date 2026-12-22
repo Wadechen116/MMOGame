@@ -651,7 +651,7 @@ int PgLatestSchemaVersion() { return kPgLatest; }
 
 std::unique_ptr<PgWorldStore> PgWorldStore::AdoptCapped(std::unique_ptr<pg::Conn> c)
 {
-    if (!c || !c->Fence()) return nullptr;
+    if (!c || !c->Fence() || c->Fence()->maxVersion > kPgProductionSchemaVersion) return nullptr;
     return std::unique_ptr<PgWorldStore>(new PgWorldStore(std::move(c)));
 }
 
@@ -728,9 +728,11 @@ bool ValidatePgExp16Schema(pg::Conn& c, std::string& error)
 std::unique_ptr<PgWorldStore> PgWorldStore::Open(const std::string& conninfo, ExperienceProfile profile, std::string& error)
 {
     if (profile == ExperienceProfile::Legacy) return Open(conninfo, error);
+    if (profile != ExperienceProfile::Exp16) { error = "unknown profile"; return nullptr; }
     auto c = pg::Conn::Open(conninfo, error);
     if (!c) return nullptr;
     if (!ValidatePgExp16Schema(*c, error)) return nullptr;  // read-only; no schema work in Exp16 mode
+    c->ChainOnConnect([](pg::Conn& reopened, std::string& why) { return ValidatePgExp16Schema(reopened, why); });
     return std::unique_ptr<PgWorldStore>(new PgWorldStore(std::move(c), ExperienceProfile::Exp16));
 }
 
@@ -741,12 +743,14 @@ std::unique_ptr<PgWorldStore> PgWorldStore::AdoptCapped(std::unique_ptr<pg::Conn
         if (!s) error = "AdoptCapped: connection without a cap fence";
         return s;
     }
+    if (profile != ExperienceProfile::Exp16) { error = "unknown profile"; return nullptr; }
     if (!c || !c->Fence()) { error = "AdoptCapped: connection without a cap fence"; return nullptr; }
-    if (c->Fence()->minVersion > kPgExp16SchemaVersion || c->Fence()->maxVersion < kPgExp16SchemaVersion) {
+    if (c->Fence()->minVersion != kPgExp16SchemaVersion || c->Fence()->maxVersion != kPgExp16SchemaVersion) {
         error = "Exp16 profile refused: the capped connection's fence does not admit schema 16";
         return nullptr;
     }
     if (!ValidatePgExp16Schema(*c, error)) return nullptr;
+    c->ChainOnConnect([](pg::Conn& reopened, std::string& why) { return ValidatePgExp16Schema(reopened, why); });
     return std::unique_ptr<PgWorldStore>(new PgWorldStore(std::move(c), ExperienceProfile::Exp16));
 }
 

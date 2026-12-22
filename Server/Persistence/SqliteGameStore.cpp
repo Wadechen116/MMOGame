@@ -4,6 +4,7 @@
 #include "CharacterLeaseRules.h"
 #include "RegistrationRules.h"
 #include "RepoRules.h"
+#include "WorldStore.h"  // schema16 E3: store::ValidateExp16Handle (shared Exp16 open validation)
 #include "sqlite3.h"
 
 #include <algorithm>
@@ -309,7 +310,38 @@ Result<std::unique_ptr<SqliteGameStore>> SqliteGameStore::Open(const std::string
 std::unique_ptr<SqliteGameStore> SqliteGameStore::FromCapped(std::unique_ptr<Database> db, uint32_t kdfIterations)
 {
     if (!db) return nullptr;
+    // Schema16 E3: a Legacy store never runs on schema 16 (only OpenProfile(Exp16) does).
+    const int v = db->SchemaVersion();
+    if (v < 0 || v > kProductionSchemaVersion) return nullptr;
     return std::unique_ptr<SqliteGameStore>(new SqliteGameStore(std::move(db), kdfIterations));
+}
+
+std::unique_ptr<SqliteGameStore> SqliteGameStore::OpenProfile(std::unique_ptr<Database> db, store::ExperienceProfile profile,
+                                                              uint32_t kdfIterations, std::string& error,
+                                                              std::unique_ptr<deploy::FileDeployLock> lock)
+{
+    error.clear();
+    // Close the handle before releasing its deployment lock on refusal AND exception paths.
+    struct CloseBeforeUnlock {
+        std::unique_ptr<Database>& database;
+        std::unique_ptr<deploy::FileDeployLock>& deployment;
+        ~CloseBeforeUnlock() { database.reset(); deployment.reset(); }
+    } cleanup{db, lock};
+    if (!db || !db->Handle()) { error = "OpenProfile: no database handle"; return nullptr; }
+    if (profile == store::ExperienceProfile::Legacy) {
+        const int v = db->SchemaVersion();
+        if (v < 0 || v > kProductionSchemaVersion) { error = "Legacy profile refused on schema " + std::to_string(v); return nullptr; }
+    } else if (profile == store::ExperienceProfile::Exp16) {
+        if (!store::ValidateExp16Handle(*db, error)) return nullptr;
+    } else {
+        error = "unknown profile";
+        return nullptr;
+    }
+    std::unique_ptr<SqliteGameStore> st(new SqliteGameStore(std::move(db), kdfIterations));
+    st->lock_ = std::move(lock);
+    st->profile_ = profile;
+    st->chars_.SetExp16Profile(profile == store::ExperienceProfile::Exp16);
+    return st;
 }
 
 Result<GuildId> SqliteGameStore::SaveCharacterAndCreateGuild(const CharacterRecord& rec, const std::string& guildName)

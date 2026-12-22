@@ -909,8 +909,17 @@ inline void RunOps(IGameStore& s, const Hooks& h)
     const uint64_t base = 0x20000;
     const int n = kAppliedOpsPerCharacter + 6;
     for (int i = 0; i < n; i++) {
+        // Ring retention is independent of wall-clock speed; keep the existing actor leases alive.
+        if (i % 8 == 0) {
+            const auto renewA = s.RenewCharacterLease(f, 30000);
+            const auto renewB = s.RenewCharacterLease(f2, 30000);
+            GS_CHECK(renewA.ok() && renewB.ok());
+            if (!renewA || !renewB) return;
+        }
         GS_CHECK(s.ArmNextOp(op(base + uint64_t(i), 1000 + uint64_t(i))));
-        GS_CHECK(s.SaveCharacter(r, f).ok() && !s.LastOpApplied().alreadyApplied);
+        const auto ringSaved = s.SaveCharacter(r, f);
+        if (!ringSaved) std::printf("RING DIAG i=%d error=%s\n", i, ToString(ringSaved.error()));
+        GS_CHECK(ringSaved.ok() && !s.LastOpApplied().alreadyApplied);
     }
     const uint64_t oldestKept = base + uint64_t(n - kAppliedOpsPerCharacter);
     GS_CHECK(s.ArmNextOp(op(oldestKept, 1000 + (oldestKept - base))));

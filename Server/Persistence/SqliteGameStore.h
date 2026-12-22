@@ -1,5 +1,7 @@
 #pragma once
 // SQLite backend of IGameStore: owns a Database and delegates to the repos in Persistence.h.
+#include "DeployLock.h"
+#include "ExperienceProfile.h"
 #include "GameStore.h"
 
 #include <memory>
@@ -13,7 +15,18 @@ public:
     static Result<std::unique_ptr<SqliteGameStore>> Open(const std::string& path, uint32_t kdfIterations = 600000);
     // v15 phase 3 C3a: wraps a handle from OpenCapped/OpenCappedAcquire (every transaction runs the cap guard).
     // nullptr in -> nullptr out.
+    // Schema16 E3: refuses (nullptr) a handle above kProductionSchemaVersion (a v16 capped handle needs OpenProfile).
     static std::unique_ptr<SqliteGameStore> FromCapped(std::unique_ptr<Database> db, uint32_t kdfIterations = 600000);
+    // Schema16 E3: explicit experience profile, chosen once (mirrors store::WorldStore::Open).
+    //   Legacy: the handle's schema must be 0..kProductionSchemaVersion (a v16 file is refused); same store as before.
+    //   Exp16 : the handle must come from OpenCapped(DbMode::V16) and pass store::ValidateExp16Handle (the SAME
+    //           read-only validation as WorldStore::Open(Exp16)); characters are then read with exp_curve_version.
+    // `lock` (optional) is the deployment lock of the handle; the store keeps it until after the handle is closed.
+    // Refusal: nullptr + error; nothing is written (the handle and lock are released).
+    static std::unique_ptr<SqliteGameStore> OpenProfile(std::unique_ptr<Database> db, store::ExperienceProfile profile,
+                                                        uint32_t kdfIterations, std::string& error,
+                                                        std::unique_ptr<deploy::FileDeployLock> lock = nullptr);
+    store::ExperienceProfile ExpProfile() const override { return profile_; }
 
     int SchemaVersion() const override { return db_->SchemaVersion(); }
     Result<AccountId> CreateAccount(const std::string& u, const std::string& p) override { return accounts_.Create(u, p); }
@@ -78,6 +91,9 @@ public:
 private:
     SqliteGameStore(std::unique_ptr<Database> db, uint32_t kdf)
         : db_(std::move(db)), accounts_(*db_, kdf), chars_(*db_), guilds_(*db_) {}
+    // Declared before db_: destroyed AFTER the handle (the deployment lock outlives every use of the file).
+    std::unique_ptr<deploy::FileDeployLock> lock_;
+    store::ExperienceProfile profile_ = store::ExperienceProfile::Legacy;
     std::unique_ptr<Database> db_;
     AccountRepo accounts_;  // caches the dummy hash for login timing
     CharacterRepo chars_;

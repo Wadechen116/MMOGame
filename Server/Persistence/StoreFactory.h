@@ -48,6 +48,11 @@ struct StoreOptions {
     // Schema16 E1: experience profile of the world store, chosen once (default Legacy). Only the world store
     // validates it (WorldStore::Open / PgWorldStore::Open); a mismatch refuses the open, nothing is written.
     ExperienceProfile experienceProfile = ExperienceProfile::Legacy;
+    // Schema16 E3: Exp16 on SQLite only. The game and world stores then open the file through
+    // persist::OpenCappedAcquire(DbMode::V16, DbIdentity::Exact(dbInstanceId)) (shared deployment lock held by the
+    // store for its lifetime) and validate it (store::ValidateExp16Handle). Empty / malformed id -> refused. Trusted
+    // config only (never learned from the DB). Ignored by Legacy and by PostgreSQL (validated read-only on open).
+    std::string dbInstanceId;
 };
 
 // Old overloads: StoreOptions{} (enforcement OFF).
@@ -81,5 +86,7 @@ public:
     virtual WErr PublishReadyProof(const Fence& f, uint64_t registrationEpoch, uint64_t replayedThrough, uint32_t ttlMs) = 0;
 };
 std::unique_ptr<IReadyProofPublisher> OpenReadyProofPublisher(const std::string& url, std::string& error);
+std::unique_ptr<IReadyProofPublisher> OpenReadyProofPublisher(const std::string& url, const StoreOptions& options,
+                                                             std::string& error);
 
 } // namespace mmo::store

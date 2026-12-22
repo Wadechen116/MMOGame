@@ -1,6 +1,7 @@
 // SQLite primitives of the durable SocialStore. uint64 values are bit-cast into INTEGER (detail::S / detail::U).
 #include "SqliteSocialStore.h"
 #include "WorldStoreCommon.h"
+#include "WorldStore.h"
 
 #include "sqlite3.h"
 
@@ -377,8 +378,10 @@ private:
 
 } // namespace
 
-SqliteSocialStore::SqliteSocialStore(std::unique_ptr<persist::Database> db, const SocialConfig& config)
-    : SocialEngine(config), db_(std::move(db)), tx_(std::make_unique<SqliteSocialTx>(db_->Handle()))
+SqliteSocialStore::SqliteSocialStore(std::unique_ptr<persist::Database> db, const SocialConfig& config,
+    ExperienceProfile profile, std::unique_ptr<deploy::FileDeployLock> lock)
+    : SocialEngine(config), profile_(profile), lock_(std::move(lock)), db_(std::move(db)),
+      tx_(std::make_unique<SqliteSocialTx>(db_->Handle()))
 {
 }
 
@@ -392,15 +395,46 @@ std::unique_ptr<SqliteSocialStore> SqliteSocialStore::Open(const std::string& pa
     if (!Validate(config)) { error = "invalid social store configuration"; return nullptr; }
     auto db = persist::Database::Open(path);
     if (!db) { error = std::string("cannot open SQLite database: ") + persist::ToString(db.error()); return nullptr; }
-    return std::unique_ptr<SqliteSocialStore>(new SqliteSocialStore(std::move(db.value()), config));
+    return OpenProfile(std::move(db.value()), ExperienceProfile::Legacy, config, error);
 }
 
 std::unique_ptr<SqliteSocialStore> SqliteSocialStore::FromCapped(std::unique_ptr<persist::Database> db,
                                                                  const SocialConfig& config, std::string& error)
 {
+    return OpenProfile(std::move(db), ExperienceProfile::Legacy, config, error);
+}
+
+std::unique_ptr<SqliteSocialStore> SqliteSocialStore::OpenProfile(std::unique_ptr<persist::Database> db,
+    ExperienceProfile profile, const SocialConfig& config, std::string& error,
+    std::unique_ptr<deploy::FileDeployLock> lock)
+{
+    // Locals guarantee database-before-lock destruction on every refusal, independent of parameter destruction order.
+    auto ownedLock = std::move(lock);
+    auto ownedDb = std::move(db);
+    error.clear();
     if (!Validate(config)) { error = "invalid social store configuration"; return nullptr; }
-    if (!db) { error = "null capped database handle"; return nullptr; }
-    return std::unique_ptr<SqliteSocialStore>(new SqliteSocialStore(std::move(db), config));
+    if (profile != ExperienceProfile::Legacy && profile != ExperienceProfile::Exp16) {
+        error = "unknown social store experience profile"; return nullptr;
+    }
+    if (!ownedDb || ownedDb->OwnershipLost()) { error = "null or lost database handle"; return nullptr; }
+    if (ownedLock) {
+        const char* filename = sqlite3_db_filename(ownedDb->Handle(), "main");
+        std::string expected;
+        if (!filename || !*filename || deploy::CanonicalLockPath(filename, expected, error) != deploy::LockStatus::Acquired ||
+            expected != ownedLock->LockPath()) {
+            error = "social store deployment lock does not match its database handle";
+            return nullptr;
+        }
+    }
+    if (profile == ExperienceProfile::Exp16) {
+        if (!ValidateExp16Handle(*ownedDb, error)) return nullptr;
+    } else {
+        const int version = ownedDb->SchemaVersion();
+        if (version < 0 || version > persist::kProductionSchemaVersion) {
+            error = "Legacy social store refuses schema16"; return nullptr;
+        }
+    }
+    return std::unique_ptr<SqliteSocialStore>(new SqliteSocialStore(std::move(ownedDb), config, profile, std::move(ownedLock)));
 }
 
 } // namespace mmo::store

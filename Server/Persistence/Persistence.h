@@ -187,9 +187,16 @@ public:
     Result<Unit> Save(const CharacterRecord& rec);
     // Atomic gold += delta; InvalidInput if the result would be negative.
     Result<Unit> AddGold(CharacterId id, int64_t delta);
+    // Schema16 E3: set ONCE by SqliteGameStore::OpenProfile(Exp16) after the v16 validation, never per request.
+    // Exp16: Load / ListByAccount also read characters.exp_curve_version and refuse (Io, nothing returned) a row that
+    // is not curve 16, level 1..1000, exp 0..INT64_MAX stored as INTEGER (no REAL/TEXT coercion, no truncation).
+    // Legacy (default): the SQL and behaviour are unchanged.
+    void SetExp16Profile(bool on) { exp16_ = on; }
+    bool Exp16Profile() const { return exp16_; }
 
 private:
     Database& db_;
+    bool exp16_ = false;
 };
 
 enum class GuildRank : int32_t { Member = 0, Officer = 1, Leader = 2 };

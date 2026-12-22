@@ -8,6 +8,7 @@
 #endif
 
 #include "StoreFactory.h"
+#include "CappedOpen.h"  // schema16 E3: ValidDbInstanceId (Exp16 network gate)
 #include "../Platform/Platform.h"
 #include <PacketValidation.h>  // S2C_ItemLeave validator (Shared)
 #include <cstring>
@@ -32,6 +33,8 @@
 #include "RegistrationGate.h"
 #include "WorldAuthority.h"
 #include "Exp16Runtime.h"  // schema16 E1: Exp16 startup refusal, committed-after apply
+#include <Exp16WireDispatch.h>  // schema16 E2: typed 1050/1051/1052 frame preparation (Codex)
+static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 required build must be the wide wire build");
 #include "WorldService.h"
 #include "RegionStandby.h"  // StandbyBindRefusal
 #include "GuildCache.h"
@@ -207,8 +210,11 @@ public:
         uint32_t requiredClientBuild = ClientReleaseRules::kClientBuildId;
         // Schema16 E1: experience profile of this server (default Legacy; main.cpp --exp-profile legacy|exp16).
         // Given to the world store (WorldStore::Open / PgWorldStore::Open validate it; a mismatch refuses startup
-        // before any write). Exp16 is refused as a network server until the wide Build2 wire exists (no bypass).
+        // before any write). Exp16 starts only through the candidate gate (Exp16Runtime.h NetworkStartRefusal).
         mmo::store::ExperienceProfile expProfile = mmo::store::ExperienceProfile::Legacy;
+        // Schema16 E3: exact db_instance_id of a schema-16 SQLite database (trusted config; Exp16 + SQLite only:
+        // StoreOptions::dbInstanceId). Ignored by Legacy. Required by the Exp16 network gate. main.cpp --db-instance-id.
+        std::string dbInstanceId;
         // Pre-Hello limits. helloDeadlineMs: a connection without a Hello by then gets S2C_Error 408 + drained close
         // (5000 = the frozen contract's default). Heartbeats before the Hello are not acknowledged but are counted in
         // the pre-Hello budget (preHelloMaxFrames / preHelloMaxBytes, header included); over budget: Error 429 + close.
@@ -290,7 +296,18 @@ public:
         requiredClientBuild = opt.requiredClientBuild;
         // Schema16 E1 (Codex 055): the Exp16 network server refuses BEFORE registration, any store open, the world
         // authority, the Hello gate or the listener: the wide Build2 wire (1050/1051/1052) is not implemented.
-        if (const char* why = mmo::core::exp16::NetworkStartRefusal(opt.expProfile))
+        if (const char* why = mmo::core::exp16::RequiredBuildRefusal(opt.expProfile, opt.requiredClientBuild))
+        {
+            printf("[EXP16] startup refused: %s\n", why);
+            startupFailureCode = 2;
+            return false;
+        }
+        // Schema16 E3 CANDIDATE network gate (Exp16Runtime.h; not release approval): Exp16 needs build 2, SQLite and a
+        // valid db_instance_id here; the store open below then checks the exact id, the profile row and the v16 contract.
+        const char* networkRefusal = mmo::core::exp16::NetworkStartRefusal(opt.expProfile, opt.requiredClientBuild,
+            mmo::persist::ValidDbInstanceId(opt.dbInstanceId),
+            mmo::store::ParseBackendUrl(dbPath).kind == mmo::store::BackendKind::Sqlite);
+        if (const char* why = networkRefusal)
         {
             printf("[EXP16] startup refused: %s\n", why);
             startupFailureCode = 2;
@@ -371,12 +388,14 @@ public:
         mmo::persist::PersistenceService::Config cfg;
         cfg.dbPath = dbPath;
         cfg.kdfIterations = kdfIterations;
+        cfg.expProfile = expProfile;  // schema16 E3: the game store must report the same profile
         // --db accepts a file path, sqlite:<path> or postgres:<conninfo without password> (see StoreFactory.h).
         // Both stores come from the SAME url and the SAME StoreOptions (single call site): a mixed game/world
         // backend or enforcement setting is impossible.
         {
             mmo::store::StoreOptions storeOptions = reg.storeOptions;
-            storeOptions.experienceProfile = expProfile;  // the world store is opened only through Open(profile)
+            storeOptions.experienceProfile = expProfile;  // both stores are opened only through Open(profile)
+            storeOptions.dbInstanceId = opt.dbInstanceId;  // schema16 E3: Exp16 SQLite capped V16 identity
             const mmo::core::BackendOpeners openers = mmo::core::MakeBackendOpeners(dbPath, kdfIterations, storeOptions);
             cfg.opener = openers.game;
             worldOpener = openers.world;
@@ -2844,17 +2863,31 @@ private:
     uint32_t testLastHitMonsterId = 0;
 #endif
 
+    // F1: an autosave never runs while the character has a world grant deferred / in flight, a hold or an
+    // authoritative reload pending, or a lost lease. Such a save would carry a pre-grant snapshot (StaleSnapshot
+    // race) or be dropped by EndReload while SaveCharacter had already overwritten lastSaved, i.e. the dirty state
+    // would be cleared and the intent lost. Deferring touches nothing: lastSaved stays as it was, so the character
+    // stays dirty and the next AutosaveDirty retries it (no new queue, no dropped intent).
+    bool AutosaveDeferred(int64_t characterDbId) const
+    {
+        return WorldGrantBusy(characterDbId) || saves->IsHeld(characterDbId) || reloads.count(characterDbId) != 0 ||
+            saves->IsLeaseLost(characterDbId) || characterLeases.IsLost(characterDbId);
+    }
+    struct AutosaveStats { uint64_t queued = 0, deferred = 0; } autosaveStats;
     void AutosaveDirty()
     {
-        int saved = 0;
+        int saved = 0, deferred = 0;
         PlayerManager::GetInstance().ForEachPlayer([&](uint32_t id, PlayerEntity& p) {
             if (!p.characterCreated || p.characterDbId == 0) return;
             auto it = lastSaved.find(id);
             if (it != lastSaved.end() && SameRecord(it->second, ToRecord(p))) return;
+            if (AutosaveDeferred(p.characterDbId)) { deferred++; return; }  // still dirty: retried next autosave
             SaveCharacter(id, p);
             saved++;
         });
-        if (saved) printf("[AUTOSAVE] queued %d characters\n", saved);
+        autosaveStats.queued += (uint64_t)saved;
+        autosaveStats.deferred += (uint64_t)deferred;
+        if (saved || deferred) printf("[AUTOSAVE] queued %d characters, deferred %d (grant / hold / reload)\n", saved, deferred);
     }
 
     int ShutdownGracefully()
@@ -3657,8 +3690,69 @@ private:
         SendToSubjectAndObservers(sid, PacketType::S2C_LevelUp, &levelUp, sizeof(levelUp));
     }
 
+    // ---- Schema16 E2: wide Build2 senders (S2C 1050 / 1051 / 1052). Exp16 only; never a Legacy fallback. ----
+    // The send context is read from THIS connection right before preparation: the session must still be the
+    // network manager's current instance, live, entered, with an accepted Hello whose build supports the wide wire.
+    struct Exp16WireStats { uint64_t frames = 0, refused = 0, rankingBatches = 0, rankingRefused = 0; } exp16Wire;
+    Exp16WireDispatch::SendContext Exp16Context(const std::shared_ptr<NetworkSession>& s)
+    {
+        Exp16WireDispatch::SendContext c;
+        c.profile = expProfile == mmo::store::ExperienceProfile::Exp16 ? Exp16WireDispatch::Profile::Exp16 : Exp16WireDispatch::Profile::Legacy;
+        if (!s) return c;
+        const auto cur = NetworkManager::GetInstance().GetSession(s->sessionId);
+        c.currentSession = cur && cur.get() == s.get();
+        c.live = s->IsLive();
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(s->sessionId);
+        c.entered = p && p->characterCreated;
+        auto it = helloStates.find(s->sessionId);
+        if (it != helloStates.end() && it->second.phase == HelloPhase::Accepted && it->second.session.lock().get() == s.get())
+        {
+            c.helloAccepted = true;
+            c.acceptedBuild = it->second.acceptedClientBuild;
+        }
+        return c;
+    }
+    template <size_t N> void QueueWideFrame(const std::shared_ptr<NetworkSession>& s, const std::array<uint8_t, N>& bytes)
+    {
+        s->QueueSend(bytes.data(), bytes.size());  // complete frame (header included): queued once, never via SendPacket
+        exp16Wire.frames++;
+    }
+    // 1051: the same recipients and GM masking as the Legacy MonsterDie; each recipient gets its own checked frame.
+    void BroadcastMonsterDeath64(uint32_t wire, uint32_t killerSession, uint64_t exp, uint32_t gold)
+    {
+        GameplayV2Wire::MonsterDeath v;
+        v.monsterId = wire;
+        v.killerId = killerSession;
+        v.exp = exp;
+        v.gold = gold;
+        GameplayV2Wire::MonsterDeath masked = v;
+        masked.killerId = 0;
+        const bool hidden = killerSession && gmHiddenSessions.count(killerSession);
+        auto& net = NetworkManager::GetInstance();
+        std::unordered_set<uint32_t> sent;
+        auto sendTo = [&](uint32_t id) {
+            if (!sent.insert(id).second) return;
+            auto to = net.GetSession(id);
+            if (!to || !to->IsLive()) return;
+            const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(id);
+            if (!p || !p->characterCreated) return;
+            const bool mask = hidden && id != killerSession && p->gmLevel == 0 && !GmSameParty(id, killerSession);
+            Exp16WireDispatch::DeathFrame f;
+            if (Exp16WireDispatch::PrepareDeath(Exp16Context(to), mask ? masked : v, f)) QueueWideFrame(to, f.bytes);
+            else exp16Wire.refused++;
+        };
+        if (const MonsterEntity* m = MonsterManager::GetInstance().GetMonster(wire))
+            aoi.ForEachNearPoint(m->x, m->y, 1, [&](mmo::core::EntityKey k) {
+                if (mmo::core::KindOf(k) == mmo::core::EntityKind::Player && !IsMotion(mmo::core::IdOf(k))) sendTo(mmo::core::IdOf(k));
+            });
+        if (killerSession && !IsMotion(killerSession)) sendTo(killerSession);
+        for (const auto& kv : motion)
+            if (kv.second.seenMonsters.count(wire)) sendTo(kv.first);
+    }
+
     void BroadcastMonsterDie(uint32_t wire, uint32_t killerSession, uint64_t exp, uint32_t gold)
     {
+        if (expProfile == mmo::store::ExperienceProfile::Exp16) { BroadcastMonsterDeath64(wire, killerSession, exp, gold); return; }
         S2C_MonsterDie diePacket;
         diePacket.monsterId = wire;
         diePacket.killerId = killerSession;
@@ -4094,7 +4188,6 @@ private:
         namespace e16 = mmo::core::exp16;
         worldLedger->ResolveKill(k.monsterWire);
         if (w::MonsterLife* life = worldLedger->Monster(k.monsterWire)) life->version++;
-        BroadcastMonsterDie(k.monsterWire, 0, 0, 0);
         PlayerEntity* p = nullptr;
         uint32_t sid = 0;
         const e16::KillApplyInput in = Exp16KillApplyInput(k, rep.kill, p, sid);
@@ -4107,10 +4200,15 @@ private:
             e16::Progress g;
             if (!e16::ToProgress(*rep.kill.after, g)) { saves->HoldForReload(k.killerCharacterId, p->accountDbId); break; }  // unreachable: Decide checked
             const uint16_t previousLevel = p->level;
+            const uint32_t goldBefore = p->gold;
             p->level = g.level;
             p->exp = g.exp;
             p->gold = g.gold;
             p->dataVersion = g.dataVersion;
+            // 1051 presentation of the committed result: applied EXP / gold actually credited (never the request).
+            BroadcastMonsterDie(k.monsterWire, k.killerSession, (uint64_t)rep.kill.after->expApplied,
+                g.gold >= goldBefore ? g.gold - goldBefore : 0);
+            if (auto session = NetworkManager::GetInstance().GetSession(sid)) SendExpUpdate(session);  // 1050
             if (p->level != previousLevel)
             {
                 p->RecalculateStats();
@@ -4124,11 +4222,13 @@ private:
             break;
         }
         case e16::KillApply::Reload:
+            BroadcastMonsterDie(k.monsterWire, 0, 0, 0);  // non-reward death sync; the reload resends 1050
             printf("[EXP16] character %lld: committed kill not applied in memory (%s): hold + authoritative reload\n",
                 (long long)k.killerCharacterId, e16::ToString(d.why));
             saves->HoldForReload(k.killerCharacterId, p->accountDbId);
             break;
         case e16::KillApply::Nothing:
+            BroadcastMonsterDie(k.monsterWire, 0, 0, 0);
             break;
         }
         for (const auto& dr : k.drops) ShowWorldItem(dr.entityId, 1, (uint32_t)dr.itemId, dr.x, dr.y, true, k.killerSession);
@@ -4678,6 +4778,8 @@ private:
         uint32_t deathGen = 0;                  // vitals::Vitals::deathGen of the death the request was made for
     };
     static constexpr size_t kMaxPendingRespawns = 4096;
+    // Codex ruling (E3): one intent per session and at most MAX_PLAYERS sessions, so a full table is unreachable.
+    static_assert(kMaxPendingRespawns >= (size_t)MAX_PLAYERS, "pending respawn table must hold one intent per session");
     std::unordered_map<uint32_t, PendingRespawn> pendingRespawns;
     struct RespawnDeferStats { uint64_t deferred = 0, deduped = 0, retried = 0, dropped = 0, autoBlocked = 0; } respawnDefer;
 
@@ -4818,7 +4920,12 @@ private:
             if (auto session = NetworkManager::GetInstance().GetSession(sid); session && session->IsLive())
                 SendPlayerMoveTo(session, sid, p, 0);  // v1 self gets no PlayerMove at the flush (SelfAck only)
         if (auto session = NetworkManager::GetInstance().GetSession(sid); session && session->IsLive())
+        {
             SendPlayerUpdateIfChanged(session, p);  // hp > 0: alive again (deduped against the tracker drain)
+            // Exp16 death loss changes the authoritative EXP; respawn/vitals packets carry no EXP.
+            // Reuse the current-session/entered/accepted-Build2 sender for the post-penalty value.
+            if (wide) SendExpUpdate(session);
+        }
         if (r.needSave) SaveCharacter(sid, p);  // normal SaveCoordinator path
         vitalsStats.respawns++;
         printf("[RESPAWN] Session %u respawned at (%.1f,%.1f) hp=%d\n", sid, p.x, p.y, p.hp);
@@ -5509,6 +5616,8 @@ private:
         {
             uint64_t v = 0;
             if (t.size() != 2) return usage();
+            // Schema16 E2: /level is a Legacy-curve tool (MAX_LEVEL 100); refused under Exp16 (no silent remap).
+            if (expProfile == mmo::store::ExperienceProfile::Exp16) return { false, "refused:exp16", "/level is not available in the Exp16 profile" };
             if (gm::IsNegativeNumber(t[1]) || !gm::ParseU64(t[1], UINT64_MAX, v) || v < 1 || v > (uint64_t)MAX_LEVEL)
                 return { false, "refused:range", "Level must be 1-" + std::to_string(MAX_LEVEL) };
             if (Refused(p, vit::GatedAction::UseItem)) return { false, "refused:dead", "You are dead: respawn first" };
@@ -5551,6 +5660,7 @@ private:
             }
             if (name == "exp")
             {
+                if (expProfile == mmo::store::ExperienceProfile::Exp16) return { false, "refused:exp16", "/stat exp is not available in the Exp16 profile" };
                 const uint64_t maxV = p.GetRequiredExp() - 1;  // threshold >= 1 on the legacy curve
                 if (isMax) v = maxV;
                 if (v > maxV) return { false, "refused:range", "exp must be 0-" + std::to_string(maxV) + " at this level (use /level)" };
@@ -6783,6 +6893,36 @@ private:
         if (rankings.size() > LEADERBOARD_MAX_ENTRIES)
             rankings.resize(LEADERBOARD_MAX_ENTRIES);
 
+        if (expProfile == mmo::store::ExperienceProfile::Exp16)
+        {
+            // Schema16 E2: the whole batch is prepared and validated first (count header + exactly count 1052
+            // frames, never mixed with 74-byte entries); any failure sends nothing at all.
+            std::vector<GameplayV2Wire::RankingEntry> rows;
+            rows.reserve(rankings.size());
+            for (const auto& r : rankings)
+            {
+                GameplayV2Wire::RankingEntry e;
+                e.playerId = r.playerId;
+                std::memcpy(e.name.data(), r.name, (std::min)(e.name.size(), sizeof(r.name)));
+                e.level = r.level;
+                e.exp = r.exp;
+                std::memcpy(e.guild.data(), r.guildName, (std::min)(e.guild.size(), sizeof(r.guildName)));
+                rows.push_back(e);
+            }
+            Exp16WireDispatch::RankingBatch batch;
+            if (Exp16WireDispatch::PrepareRankings(Exp16Context(session), rows, batch))
+            {
+                session->QueueSend(batch.bytes.data(), batch.bytes.size());
+                exp16Wire.rankingBatches++;
+            }
+            else
+            {
+                exp16Wire.rankingRefused++;
+                printf("[EXP16] leaderboard batch refused for session %u (context or row encoding): nothing sent\n", session->sessionId);
+            }
+            return;
+        }
+
         S2C_LeaderboardData header;
         header.entryCount = rankings.size();
         SendPacket(session, PacketType::S2C_LeaderboardData, &header, sizeof(header));
@@ -7949,9 +8089,18 @@ private:
     {
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
         if (!player) return;
-        // Schema16 E1: Exp16 never uses the Legacy (u32) EXP packet; its sync is S2C 1050 ExpUpdate64 (step E2). No
-        // Exp16 network server can start in this build (exp16::NetworkStartRefusal), so nothing is lost here.
-        if (expProfile == mmo::store::ExperienceProfile::Exp16) return;
+        // Schema16 E2: Exp16 always uses S2C 1050 ExpUpdate64 (curve-16 requirement), never the Legacy u32 packet.
+        if (expProfile == mmo::store::ExperienceProfile::Exp16)
+        {
+            GameplayV2Wire::ExpUpdate v;
+            v.current = player->exp;
+            v.required = RequiredExpOf(*player);
+            v.level = player->level;
+            Exp16WireDispatch::ExpFrame f;
+            if (Exp16WireDispatch::PrepareExp(Exp16Context(session), v, f)) QueueWideFrame(session, f.bytes);
+            else exp16Wire.refused++;
+            return;
+        }
 
         S2C_ExpUpdate expUpdate;
         expUpdate.currentExp = mmo::exp64::CheckedV15ExpU32(player->exp, "S2C_ExpUpdate.currentExp");

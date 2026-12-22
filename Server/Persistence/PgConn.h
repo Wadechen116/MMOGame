@@ -102,6 +102,15 @@ public:
     // Runs after every successful reconnect in Reset() (after the fixed SETs). Returning false POISONS the connection.
     using ConnectHook = std::function<bool(Conn&, std::string& error)>;
     void SetOnConnect(ConnectHook hook) { onConnect_ = std::move(hook); }
+    // Keep deployment/binding checks before an added schema/profile check on reconnect.
+    void ChainOnConnect(ConnectHook hook)
+    {
+        auto previous = std::move(onConnect_);
+        onConnect_ = [previous = std::move(previous), hook = std::move(hook)](Conn& c, std::string& error) {
+            if (previous && !previous(c, error)) return false;
+            return !hook || hook(c, error);
+        };
+    }
     void InstallFence(const CapFence& f) { fence_ = std::make_unique<CapFence>(f); }
     const CapFence* Fence() const { return fence_.get(); }
     // Poisoned: closed for good. Healthy()/Idle() are false forever, Reset() does nothing; implies OwnershipLost().

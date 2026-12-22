@@ -3,6 +3,8 @@
 // Every operation is one top-level BEGIN IMMEDIATE transaction (one writer per file), so the lock order of
 // SocialStore.h holds trivially. Single host semantics reference only: never a shared cross-PC mailbox.
 #include "Persistence.h"
+#include "DeployLock.h"
+#include "ExperienceProfile.h"
 #include "SocialStoreCommon.h"
 
 #include <memory>
@@ -19,6 +21,11 @@ public:
     // alive longer than the store). No open, no migration. nullptr + error on a null handle or a bad config.
     static std::unique_ptr<SqliteSocialStore> FromCapped(std::unique_ptr<persist::Database> db,
                                                          const social::SocialConfig& config, std::string& error);
+    // Explicit schema/profile adoption. Exp16 requires a validated V16 capped handle; no schema work.
+    // The optional owned deployment lock is destroyed only after the database/transaction objects.
+    static std::unique_ptr<SqliteSocialStore> OpenProfile(std::unique_ptr<persist::Database> db, ExperienceProfile profile,
+        const social::SocialConfig& config, std::string& error, std::unique_ptr<deploy::FileDeployLock> lock = {});
+    ExperienceProfile ExpProfile() const { return profile_; }
     ~SqliteSocialStore() override;
 
     persist::Database& Db() { return *db_; }  // tests only
@@ -27,7 +34,10 @@ protected:
     social::SocialTx& Tx() override;
 
 private:
-    SqliteSocialStore(std::unique_ptr<persist::Database> db, const social::SocialConfig& config);
+    SqliteSocialStore(std::unique_ptr<persist::Database> db, const social::SocialConfig& config,
+        ExperienceProfile profile, std::unique_ptr<deploy::FileDeployLock> lock);
+    const ExperienceProfile profile_;
+    std::unique_ptr<deploy::FileDeployLock> lock_;
     std::unique_ptr<persist::Database> db_;
     std::unique_ptr<social::SocialTx> tx_;
 };

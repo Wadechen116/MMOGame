@@ -334,8 +334,8 @@ private:
 
 } // namespace
 
-PgSocialStore::PgSocialStore(std::unique_ptr<pg::Conn> c, const SocialConfig& config)
-    : SocialEngine(config), conn_(std::move(c)), tx_(std::make_unique<PgSocialTx>(*conn_))
+PgSocialStore::PgSocialStore(std::unique_ptr<pg::Conn> c, const SocialConfig& config, ExperienceProfile profile)
+    : SocialEngine(config), profile_(profile), conn_(std::move(c)), tx_(std::make_unique<PgSocialTx>(*conn_))
 {
 }
 
@@ -343,19 +343,58 @@ PgSocialStore::~PgSocialStore() { tx_.reset(); }
 
 std::unique_ptr<PgSocialStore> PgSocialStore::AdoptCapped(std::unique_ptr<pg::Conn> c, const SocialConfig& config)
 {
-    if (!c || !c->Fence() || !Validate(config)) return nullptr;
-    return std::unique_ptr<PgSocialStore>(new PgSocialStore(std::move(c), config));
+    std::string error;
+    return AdoptCapped(std::move(c), ExperienceProfile::Legacy, config, error);
+}
+
+std::unique_ptr<PgSocialStore> PgSocialStore::AdoptCapped(std::unique_ptr<pg::Conn> c, ExperienceProfile profile,
+    const SocialConfig& config, std::string& error)
+{
+    error.clear();
+    if (!Validate(config)) { error = "invalid social store configuration"; return nullptr; }
+    if (profile != ExperienceProfile::Legacy && profile != ExperienceProfile::Exp16) {
+        error = "unknown social store experience profile"; return nullptr;
+    }
+    if (!c || !c->Fence() || !c->Healthy() || !c->Idle()) {
+        error = "social store adoption requires an idle capped connection"; return nullptr;
+    }
+    if (profile == ExperienceProfile::Exp16) {
+        if (c->Fence()->minVersion != kPgExp16SchemaVersion || c->Fence()->maxVersion != kPgExp16SchemaVersion) {
+            error = "Exp16 social store requires an exact schema16 fence"; return nullptr;
+        }
+        if (!ValidatePgExp16Schema(*c, error)) return nullptr;
+        c->ChainOnConnect([](pg::Conn& connection, std::string& why) { return ValidatePgExp16Schema(connection, why); });
+    } else {
+        auto version = c->Exec("SELECT version FROM mmo_schema_version");
+        if (!version.Ok() || version.Rows() != 1 || version.IsNull(0, 0) || version.I(0, 0) > kPgProductionSchemaVersion) {
+            error = "Legacy social store refuses schema16 or unreadable version"; return nullptr;
+        }
+    }
+    return std::unique_ptr<PgSocialStore>(new PgSocialStore(std::move(c), config, profile));
 }
 
 SocialTx& PgSocialStore::Tx() { return *tx_; }
 
 std::unique_ptr<PgSocialStore> PgSocialStore::Open(const std::string& conninfo, const SocialConfig& config, std::string& error)
 {
+    return Open(conninfo, ExperienceProfile::Legacy, config, error);
+}
+
+std::unique_ptr<PgSocialStore> PgSocialStore::Open(const std::string& conninfo, ExperienceProfile profile,
+    const SocialConfig& config, std::string& error)
+{
+    error.clear();
     if (!Validate(config)) { error = "invalid social store configuration"; return nullptr; }
+    if (profile != ExperienceProfile::Legacy && profile != ExperienceProfile::Exp16) {
+        error = "unknown social store experience profile"; return nullptr;
+    }
     auto c = pg::Conn::Open(conninfo, error);
     if (!c) return nullptr;
-    if (!ApplyPgSchema(*c, error)) return nullptr;
-    return std::unique_ptr<PgSocialStore>(new PgSocialStore(std::move(c), config));
+    if (profile == ExperienceProfile::Exp16) {
+        if (!ValidatePgExp16Schema(*c, error)) return nullptr;
+        c->ChainOnConnect([](pg::Conn& connection, std::string& why) { return ValidatePgExp16Schema(connection, why); });
+    } else if (!ApplyPgSchema(*c, error)) return nullptr;
+    return std::unique_ptr<PgSocialStore>(new PgSocialStore(std::move(c), config, profile));
 }
 
 } // namespace mmo::store

@@ -3,8 +3,8 @@
 // Pure decisions only (no I/O, no GameServer state), so the GameServer call sites stay thin and every rule is
 // testable against real store outcomes (tests/persistence/exp16_runtime_tests.cpp).
 //
-//   NetworkStartRefusal : the Exp16 network server refuses to start until the wide Build2 wire (1050/1051/1052) is
-//                         implemented. Checked before the listener, the Hello gate or any world authority exists.
+//   NetworkStartRefusal : E3 candidate gate: Exp16 starts only with build 2 + SQLite + a valid db_instance_id
+//                         (store open then checks the exact id/profile/v16). Checked before the listener.
 //   DecideKillApply     : a committed Exp16 kill reply is applied in memory ONLY from the store's committed
 //                         after-values, and only when every freshness condition holds; otherwise hold + reload (or
 //                         nothing when the character is not here). GainExp is never part of the Exp16 path.
@@ -24,18 +24,39 @@ inline constexpr int64_t kMaxLevel = 1000;                                      
 inline constexpr uint64_t kMaxExp = (uint64_t)(std::numeric_limits<int64_t>::max)();  // signed DB storage
 inline constexpr int64_t kMaxGold = 0xffffffffLL;                                // legacy gold domain (u32 in memory)
 
-// True when this build can run the given profile as a NETWORK server. Exp16 needs the full wide Build2 wire
-// (S2C 1050 ExpUpdate64, 1051 MonsterDie64, 1052 LeaderboardEntry64), which step E1 does not implement.
-// There is deliberately no override parameter: no config or test mode turns this on.
+// Exp16 requires the Hello gate to demand exactly Build2 (the only build with the wide wire). Checked first.
+inline constexpr uint32_t kWideBuild = 2;
+// True when this build has the wire of the given profile. Step E2: the wide Build2 senders (S2C 1050 ExpUpdate64,
+// 1051 MonsterDie64, 1052 LeaderboardEntry64; GameServer + Shared/Exp16WireDispatch.h) exist; step E3: the game and
+// world stores open a validated schema-16 database with the Exp16 profile. So both profiles have their wire.
 inline bool NetworkWireReady(store::ExperienceProfile profile)
 {
-    return profile == store::ExperienceProfile::Legacy;
+    return profile == store::ExperienceProfile::Legacy || profile == store::ExperienceProfile::Exp16;
 }
-inline const char* NetworkStartRefusal(store::ExperienceProfile profile)
+// Step E3 CANDIDATE network gate (Codex 055 contract; NOT release approval: the paired real Build2 client acceptance
+// is NOT DONE). An explicit Exp16 network start is allowed only when ALL hold, checked before any store open, the
+// world authority, the Hello gate or the listener:
+//   - required client build is exactly 2 (also RequiredBuildRefusal);
+//   - the backend is SQLite (PostgreSQL: the db_instance_id is not yet verified by the PG Exp16 open -> refused);
+//   - a syntactically valid db_instance_id is configured (main.cpp --db-instance-id). The store open then requires
+//     the EXACT id, the approved Exp16 profile row and the full v16 contract (WorldStore / SqliteGameStore), so a
+//     wrong id, a v15 file or a wrong profile still refuses startup before the listener.
+// No test mode, no override parameter, no listener bypass. Legacy is unchanged (always nullptr here).
+inline const char* NetworkStartRefusal(store::ExperienceProfile profile, uint32_t requiredClientBuild,
+                                       bool dbInstanceIdValid, bool sqliteBackend)
 {
-    return NetworkWireReady(profile) ? nullptr
-        : "Exp16 profile refused: the wide Build2 wire (opcodes 1050, 1051, 1052) is not implemented in this server; "
-          "Exp16 must not run on the Legacy EXP packets";
+    if (profile == store::ExperienceProfile::Legacy) return nullptr;
+    if (!NetworkWireReady(profile)) return "unknown experience profile";
+    if (requiredClientBuild != kWideBuild) return "Exp16 profile refused: the required client build must be exactly 2 (wide Build2 wire)";
+    if (!sqliteBackend)
+        return "Exp16 profile refused: PostgreSQL Exp16 network start is not enabled (db_instance_id not verified by the PG open)";
+    if (!dbInstanceIdValid) return "Exp16 profile refused: --db-instance-id (exact id of the schema-16 database) is required";
+    return nullptr;
+}
+inline const char* RequiredBuildRefusal(store::ExperienceProfile profile, uint32_t requiredClientBuild)
+{
+    if (profile != store::ExperienceProfile::Exp16 || requiredClientBuild == kWideBuild) return nullptr;
+    return "Exp16 profile refused: the required client build must be exactly 2 (wide Build2 wire)";
 }
 
 // Curve 16 requirement of `level` (10*L^3 for 1 <= L <= 1000; equals curve16.ThresholdFor(L) for L < 1000; at the

@@ -36,6 +36,7 @@ const char* VitalsRefusalText(VitalsRefusal r)
     case VitalsRefusal::NotDead: return "not_dead";
     case VitalsRefusal::TooEarly: return "too_early";
     case VitalsRefusal::StaleRequest: return "stale_request";
+    case VitalsRefusal::PenaltyHook64Missing: return "penalty_hook64_missing";
     }
     return "?";
 }
@@ -167,11 +168,12 @@ RespawnResult TryRespawn64(Vitals& v, const RespawnConfig& cfg, const MapRespawn
                            uint64_t exp, uint64_t requiredExp)
 {
     RespawnResult r;
+    // Schema16 E3 (review V4): a legacy-only penalty policy cannot see wide values; fail closed for every value
+    // (no silent default-loss fallback) BEFORE RespawnStep changes anything.
+    if (cfg.xpPenaltyHook && !cfg.xpPenaltyHook64) { r.refusal = VitalsRefusal::PenaltyHook64Missing; return r; }
     if (!RespawnStep(v, cfg, map, nowMs, seq, r)) return r;
     uint64_t loss = std::min(PenaltyMulDiv(requiredExp, cfg.xpPenaltyPermille), exp);
     if (cfg.xpPenaltyHook64) loss = std::min(cfg.xpPenaltyHook64(exp, requiredExp, loss), exp);
-    else if (cfg.xpPenaltyHook && exp <= UINT32_MAX && requiredExp <= UINT32_MAX)
-        loss = std::min<uint64_t>(cfg.xpPenaltyHook((uint32_t)exp, (uint32_t)requiredExp, (uint32_t)loss), exp);
     r.xpLoss64 = loss;
     return r;
 }

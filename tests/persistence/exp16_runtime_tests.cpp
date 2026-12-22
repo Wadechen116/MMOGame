@@ -193,10 +193,16 @@ static bool FreshCase(WorldStore& s, sqlite3* h, Arena& a, const std::string& na
 
 static void TestPure()
 {
-    Check(e16::NetworkWireReady(ExperienceProfile::Legacy) && !e16::NetworkStartRefusal(ExperienceProfile::Legacy),
+    // Candidate network gate (E3): Legacy unchanged; Exp16 needs build 2 AND SQLite AND a valid db_instance_id.
+    Check(e16::NetworkWireReady(ExperienceProfile::Legacy) && !e16::NetworkStartRefusal(ExperienceProfile::Legacy, 1, false, false),
           "pure/legacy-network-start-allowed");
-    Check(!e16::NetworkWireReady(ExperienceProfile::Exp16) && e16::NetworkStartRefusal(ExperienceProfile::Exp16) != nullptr,
-          "pure/exp16-network-start-refused");
+    Check(e16::NetworkWireReady(ExperienceProfile::Exp16) && !e16::NetworkStartRefusal(ExperienceProfile::Exp16, 2, true, true),
+          "pure/exp16-network-start-allowed-all-conditions");
+    Check(e16::NetworkStartRefusal(ExperienceProfile::Exp16, 1, true, true) != nullptr &&
+          e16::NetworkStartRefusal(ExperienceProfile::Exp16, 3, true, true) != nullptr,
+          "pure/exp16-network-start-refused-wrong-build");
+    Check(e16::NetworkStartRefusal(ExperienceProfile::Exp16, 2, false, true) != nullptr, "pure/exp16-network-start-refused-no-id");
+    Check(e16::NetworkStartRefusal(ExperienceProfile::Exp16, 2, true, false) != nullptr, "pure/exp16-network-start-refused-pg");
     const auto curve = Exp16Migration::BuildNewCurve();
     bool same = (bool)curve;
     for (int64_t L = 1; L < 1000 && same; ++L) same = curve.ThresholdFor((std::size_t)L) == std::optional<uint64_t>(e16::RequiredExp(L));
@@ -267,8 +273,16 @@ static void TestVitals()
         vit::RespawnConfig cfg; cfg.minDeadMs = 0; cfg.xpPenaltyPermille = 100;
         cfg.xpPenaltyHook = [](uint32_t, uint32_t, uint32_t) { return 3u; };
         vit::Vitals v = vit::Init(0, 100, 0, 10, 5), v2 = v;
-        Check(vit::TryRespawn64(v, cfg, map, 10, 1, 1000, 1000).xpLoss64 == 3, "vitals/legacy-hook-in-u32");
-        Check(vit::TryRespawn64(v2, cfg, map, 10, 1, 0x300000000ull, 0x100000000ull).xpLoss64 == 0x100000000ull / 10, "vitals/legacy-hook-not-called-above-u32");
+        // Schema16 E3 (review V4): legacy hook without hook64 -> refused for every value, vitals untouched.
+        const auto r1 = vit::TryRespawn64(v, cfg, map, 10, 1, 1000, 1000);
+        const auto r2 = vit::TryRespawn64(v2, cfg, map, 10, 1, 0x300000000ull, 0x100000000ull);
+        Check(!r1.ok() && r1.refusal == vit::VitalsRefusal::PenaltyHook64Missing && v.dead && v.hp == 0 && !v.hasRespawnSeq,
+              "vitals/legacy-hook-only-refused-in-u32");
+        Check(!r2.ok() && r2.refusal == vit::VitalsRefusal::PenaltyHook64Missing && v2.dead && v2.hp == 0 && !v2.hasRespawnSeq,
+              "vitals/legacy-hook-only-refused-above-u32");
+        // Legacy TryRespawn (uint32 API) is unchanged: the legacy hook still decides.
+        vit::Vitals v4 = vit::Init(0, 100, 0, 10, 5);
+        Check(vit::TryRespawn(v4, cfg, map, 10, 1, 1000, 1000).xpLoss == 3, "vitals/legacy-api-hook-unchanged");
         cfg.xpPenaltyHook64 = [](uint64_t, uint64_t, uint64_t) { return (uint64_t)0x123456789ull; };
         vit::Vitals v3 = vit::Init(0, 100, 0, 10, 5);
         Check(vit::TryRespawn64(v3, cfg, map, 10, 1, 0x300000000ull, 0x100000000ull).xpLoss64 == 0x123456789ull, "vitals/hook64-used");

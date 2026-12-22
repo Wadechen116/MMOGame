@@ -270,8 +270,8 @@ private:
 
 } // namespace
 
-PgRegistryStore::PgRegistryStore(std::unique_ptr<pg::Conn> c, RegistryOptions options)
-    : RegistryEngine(options), conn_(std::move(c)), tx_(new PgRegistryTx(*conn_))
+PgRegistryStore::PgRegistryStore(std::unique_ptr<pg::Conn> c, RegistryOptions options, ExperienceProfile profile)
+    : RegistryEngine(options), conn_(std::move(c)), profile_(profile), tx_(new PgRegistryTx(*conn_))
 {
 }
 
@@ -279,16 +279,52 @@ PgRegistryStore::~PgRegistryStore() { tx_.reset(); }
 
 std::unique_ptr<PgRegistryStore> PgRegistryStore::Open(const std::string& conninfo, std::string& error, RegistryOptions options)
 {
+    return Open(conninfo, ExperienceProfile::Legacy, error, options);
+}
+
+std::unique_ptr<PgRegistryStore> PgRegistryStore::Open(const std::string& conninfo, ExperienceProfile profile,
+                                                     std::string& error, RegistryOptions options)
+{
+    if (profile != ExperienceProfile::Legacy && profile != ExperienceProfile::Exp16) {
+        error = "unknown registry experience profile";
+        return nullptr;
+    }
     auto c = pg::Conn::Open(conninfo, error);
     if (!c) return nullptr;
-    if (!ApplyPgSchema(*c, error)) return nullptr;
-    return std::unique_ptr<PgRegistryStore>(new PgRegistryStore(std::move(c), options));
+    if (profile == ExperienceProfile::Exp16) {
+        if (!ValidatePgExp16Schema(*c, error)) return nullptr;
+        c->ChainOnConnect([](pg::Conn& reopened, std::string& why) { return ValidatePgExp16Schema(reopened, why); });
+    } else if (!ApplyPgSchema(*c, error)) return nullptr;
+    return std::unique_ptr<PgRegistryStore>(new PgRegistryStore(std::move(c), options, profile));
 }
 
 std::unique_ptr<PgRegistryStore> PgRegistryStore::AdoptCapped(std::unique_ptr<pg::Conn> c, RegistryOptions options)
 {
-    if (!c || !c->Fence()) return nullptr;
-    return std::unique_ptr<PgRegistryStore>(new PgRegistryStore(std::move(c), options));
+    std::string error;
+    return AdoptCapped(std::move(c), ExperienceProfile::Legacy, error, options);
+}
+
+std::unique_ptr<PgRegistryStore> PgRegistryStore::AdoptCapped(std::unique_ptr<pg::Conn> c, ExperienceProfile profile,
+                                                            std::string& error, RegistryOptions options)
+{
+    if (!c || !c->Fence() || !c->Healthy() || !c->Idle()) {
+        error = "registry adoption requires a healthy idle deployment-capped connection";
+        return nullptr;
+    }
+    if (profile == ExperienceProfile::Legacy) {
+        if (c->Fence()->maxVersion > kPgProductionSchemaVersion) {
+            error = "Legacy registry adoption refuses a schema16 cap";
+            return nullptr;
+        }
+    } else if (profile == ExperienceProfile::Exp16) {
+        if (c->Fence()->minVersion != kPgExp16SchemaVersion || c->Fence()->maxVersion != kPgExp16SchemaVersion) {
+            error = "Exp16 registry adoption requires an exact schema16 deployment cap";
+            return nullptr;
+        }
+        if (!ValidatePgExp16Schema(*c, error)) return nullptr;
+        c->ChainOnConnect([](pg::Conn& reopened, std::string& why) { return ValidatePgExp16Schema(reopened, why); });
+    } else { error = "unknown registry experience profile"; return nullptr; }
+    return std::unique_ptr<PgRegistryStore>(new PgRegistryStore(std::move(c), options, profile));
 }
 
 registry::RegistryTx& PgRegistryStore::Tx() { return *tx_; }

@@ -116,6 +116,11 @@ public:
         // Optional backend opener, called on the worker thread (the store is used only there).
         // Empty: SqliteGameStore(dbPath, kdfIterations). Returning nullptr fails Start with Error::Io.
         std::function<std::unique_ptr<IGameStore>(std::string& error)> opener;
+        // Schema16 E3: experience profile of this process (chosen once). The opened store must report the SAME
+        // profile (IGameStore::ExpProfile), else Start fails (Io) and the store is closed before any request. Exp16
+        // needs an opener (StoreFactory with StoreOptions::experienceProfile = Exp16); the empty-opener default path
+        // (SqliteGameStore::Open) is Legacy only, so Exp16 without an opener fails Start with InvalidInput.
+        store::ExperienceProfile expProfile = store::ExperienceProfile::Legacy;
         // Character leases: 0 = disabled (single-process / legacy: unfenced saves). Otherwise node.node and
         // node.boot must be nonzero, ttl <= kMaxCharacterLeaseTtlMs, else Start fails with InvalidInput.
         store::NodeIdentity node;

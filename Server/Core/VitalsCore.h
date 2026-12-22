@@ -49,6 +49,9 @@ enum class VitalsRefusal : uint8_t
     NotDead = 2,         // respawn requested while alive
     TooEarly = 3,        // respawn before minDeadMs
     StaleRequest = 4,    // respawn seq older than the last accepted one
+    // Schema16 E3 (review V4): TryRespawn64 with a legacy xpPenaltyHook but no xpPenaltyHook64. Refused for EVERY
+    // value (never a value-dependent fallback to the default loss); nothing changed. Appended.
+    PenaltyHook64Missing = 5,
 };
 const char* VitalsRefusalText(VitalsRefusal r);
 
@@ -106,9 +109,9 @@ struct RespawnConfig
     uint32_t xpPenaltyPermille = 0; // of the level requirement; never more than the current exp
     // Optional override (zone rules, newbie protection): (exp, requiredExp, defaultLoss) -> loss.
     std::function<uint32_t(uint32_t exp, uint32_t requiredExp, uint32_t defaultLoss)> xpPenaltyHook;
-    // Wide (Exp16, schema16 E1) override used only by TryRespawn64. Unset there: xpPenaltyHook is used when both
-    // inputs fit uint32 (same result as TryRespawn); above uint32 the legacy hook is not called (it cannot see the
-    // value) and the default loss applies.
+    // Wide (Exp16, schema16 E1) override used only by TryRespawn64. Schema16 E3 (review V4): when xpPenaltyHook is set,
+    // TryRespawn64 REQUIRES this hook; without it the respawn is refused (PenaltyHook64Missing) for every value, before
+    // any state change. With neither hook the default loss applies.
     std::function<uint64_t(uint64_t exp, uint64_t requiredExp, uint64_t defaultLoss)> xpPenaltyHook64;
 };
 

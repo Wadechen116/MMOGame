@@ -67,14 +67,25 @@ CharacterRecord ReadCharRow(const pg::Result& s, int row)
     return r;
 }
 
+// Schema16 E3 (Exp16 only): kCharCols + exp_curve_version (column 17), and the checked row domain of curve 16.
+constexpr const char* kCharColsExp16 =
+    "id, account_id, name, class_id, level, exp, hp, mp, gold, map_id, x, y, str, dex, intel, vit, data_version, exp_curve_version";
+bool Exp16RowInDomain(const pg::Result& s, int row)
+{
+    if (s.IsNull(row, 4) || s.IsNull(row, 5) || s.IsNull(row, 17)) return false;
+    const int64_t level = s.I(row, 4), exp = s.I(row, 5);
+    return s.I(row, 17) == 16 && level >= 1 && level <= 1000 && exp >= 0;  // bigint exp: <= INT64_MAX by type
+}
+
 // Failure of a transaction start: the capped fence/guard refusal is OwnershipLost, anything else Io.
 Error TxFail(const pg::Conn& c) { return c.OwnershipLost() ? Error::OwnershipLost : Error::Io; }
 
-Error LoadCharacterIn(pg::Conn& c, CharacterId id, CharacterRecord& out)
+Error LoadCharacterIn(pg::Conn& c, CharacterId id, CharacterRecord& out, bool exp16 = false)
 {
-    auto s = c.Exec(std::string("SELECT ") + kCharCols + " FROM characters WHERE id=$1", {Param::I(id)});
+    auto s = c.Exec(std::string("SELECT ") + (exp16 ? kCharColsExp16 : kCharCols) + " FROM characters WHERE id=$1", {Param::I(id)});
     if (!s.Ok()) return Error::Io;
     if (s.Rows() == 0) return Error::NotFound;
+    if (exp16 && !Exp16RowInDomain(s, 0)) return Error::Io;  // schema16 E3
     out = ReadCharRow(s, 0);
     auto inv = c.Exec("SELECT slot, item_id, count FROM inventory WHERE character_id=$1 ORDER BY slot", {Param::I(id)});
     if (!inv.Ok()) return Error::Io;
@@ -331,7 +342,8 @@ Error CreateGuildIn(pg::Conn& c, CharacterId leader, const std::string& name, Gu
 
 std::unique_ptr<PgGameStore> PgGameStore::AdoptCapped(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, int version)
 {
-    if (!c || !c->Fence() || version < c->Fence()->minVersion || version > c->Fence()->maxVersion) return nullptr;
+    if (!c || !c->Fence() || version < 0 || version > kPgProductionSchemaVersion ||
+        version < c->Fence()->minVersion || version > c->Fence()->maxVersion) return nullptr;
     return std::unique_ptr<PgGameStore>(new PgGameStore(std::move(c), kdfIterations, version));
 }
 
@@ -344,6 +356,41 @@ std::unique_ptr<PgGameStore> PgGameStore::Open(const std::string& conninfo, uint
     if (!v.Ok() || v.Rows() != 1) { error = "cannot read schema version"; return nullptr; }
     const int version = int(v.I(0, 0));
     return std::unique_ptr<PgGameStore>(new PgGameStore(std::move(c), kdfIterations, version));
+}
+
+std::unique_ptr<PgGameStore> PgGameStore::Open(const std::string& conninfo, uint32_t kdfIterations, ExperienceProfile profile,
+                                              std::string& error)
+{
+    if (profile == ExperienceProfile::Legacy) return Open(conninfo, kdfIterations, error);
+    if (profile != ExperienceProfile::Exp16) { error = "unknown profile"; return nullptr; }
+    auto c = pg::Conn::Open(conninfo, error);
+    if (!c) return nullptr;
+    if (!ValidatePgExp16Schema(*c, error)) return nullptr;  // read-only; no schema work in Exp16 mode
+    c->ChainOnConnect([](pg::Conn& reopened, std::string& why) { return ValidatePgExp16Schema(reopened, why); });
+    std::unique_ptr<PgGameStore> st(new PgGameStore(std::move(c), kdfIterations, kPgExp16SchemaVersion));
+    st->profile_ = ExperienceProfile::Exp16;
+    return st;
+}
+
+std::unique_ptr<PgGameStore> PgGameStore::AdoptCapped(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, int version,
+                                                     ExperienceProfile profile, std::string& error)
+{
+    if (profile == ExperienceProfile::Legacy) {
+        auto s = AdoptCapped(std::move(c), kdfIterations, version);
+        if (!s) error = "AdoptCapped: connection without a cap fence or version outside it";
+        return s;
+    }
+    if (profile != ExperienceProfile::Exp16) { error = "unknown profile"; return nullptr; }
+    if (!c || !c->Fence()) { error = "AdoptCapped: connection without a cap fence"; return nullptr; }
+    if (version != kPgExp16SchemaVersion || c->Fence()->minVersion != kPgExp16SchemaVersion || c->Fence()->maxVersion != kPgExp16SchemaVersion) {
+        error = "Exp16 profile refused: the capped connection's fence does not admit schema 16";
+        return nullptr;
+    }
+    if (!ValidatePgExp16Schema(*c, error)) return nullptr;
+    c->ChainOnConnect([](pg::Conn& reopened, std::string& why) { return ValidatePgExp16Schema(reopened, why); });
+    std::unique_ptr<PgGameStore> st(new PgGameStore(std::move(c), kdfIterations, kPgExp16SchemaVersion));
+    st->profile_ = ExperienceProfile::Exp16;
+    return st;
 }
 
 // ---------------- accounts ----------------
@@ -447,10 +494,15 @@ PResult<std::vector<CharacterRecord>> PgGameStore::ListCharacters(AccountId acco
     if (!conn_->Healthy()) conn_->Reset();
     pg::Tx t(*conn_);  // C3b P5: one statement -> RC (a single statement is its own snapshot; RR adds nothing)
     if (!t.begun()) return TxFail(*conn_);
-    auto s = conn_->Exec(std::string("SELECT ") + kCharCols + " FROM characters WHERE account_id=$1 ORDER BY id", {Param::I(account)});
+    const bool exp16 = profile_ == ExperienceProfile::Exp16;
+    auto s = conn_->Exec(std::string("SELECT ") + (exp16 ? kCharColsExp16 : kCharCols) + " FROM characters WHERE account_id=$1 ORDER BY id",
+                         {Param::I(account)});
     if (!s.Ok() || !t.Commit()) return Error::Io;
     std::vector<CharacterRecord> out;
-    for (int k = 0; k < s.Rows(); k++) out.push_back(ReadCharRow(s, k));
+    for (int k = 0; k < s.Rows(); k++) {
+        if (exp16 && !Exp16RowInDomain(s, k)) return Error::Io;  // schema16 E3
+        out.push_back(ReadCharRow(s, k));
+    }
     return out;
 }
 
@@ -459,7 +511,7 @@ PResult<CharacterRecord> PgGameStore::LoadCharacter(CharacterId id)
     pg::Tx t(*conn_, pg::Iso::RepeatableReadReadOnly);  // consistent read snapshot (RR fence protocol when capped)
     if (!t.begun()) return TxFail(*conn_);
     CharacterRecord r;
-    if (Error e = LoadCharacterIn(*conn_, id, r); e != Error::Ok) return e;
+    if (Error e = LoadCharacterIn(*conn_, id, r, profile_ == ExperienceProfile::Exp16); e != Error::Ok) return e;
     if (!t.Commit()) return Error::Io;
     return r;
 }

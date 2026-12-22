@@ -98,6 +98,8 @@ public:
     }
 };
 
+static uint32_t g_helloBuild = ClientReleaseRules::kClientBuildId;  // build of the next Connect()'s Hello
+
 class NetworkManager
 {
 public:
@@ -170,7 +172,7 @@ public:
         inputs_.push_back({ Input::Kind::Connect, id, {}, {} });
         // Release gate: every connection handshakes first (a valid C2S_ClientHello, exact release and build).
         ClientReleaseRules::HelloBytes hello{};
-        ClientReleaseRules::EncodeHello(ClientReleaseRules::Hello(), hello);
+        ClientReleaseRules::EncodeHello(ClientReleaseRules::Hello(g_helloBuild), hello);  // E2: test-selected build
         inputs_.push_back({ Input::Kind::Packet, id, PacketType::C2S_ClientHello, std::vector<char>(hello.begin(), hello.end()) });
         return id;
     }
@@ -230,6 +232,7 @@ static std::string g_dbPath;
 // Latch: holds the NEXT CommitKill after the commit, before the reply (bounded wait).
 static std::condition_variable g_cv;
 static bool g_latchArmed = false, g_latchReached = false, g_latchClosed = false;
+static bool g_latchBeforeArmed = false;
 
 struct DbRow { bool ok = false; int64_t level = 0, exp = -1, gold = -1, dataVersion = -1; };
 static DbRow ReadRow(int64_t characterId)
@@ -270,6 +273,16 @@ public:
             if (g_lostValid && k.request.hi == g_lost.hi && k.request.lo == g_lost.lo) return mmo::store::WErr::Io;
         }
         const Deco mode = (Deco)g_deco.exchange((int)Deco::Pass);
+        {
+            // F1 latch BEFORE the store call (nothing committed yet).
+            std::unique_lock<std::mutex> l(g_mu);
+            if (g_latchBeforeArmed) {
+                g_latchBeforeArmed = false;
+                g_latchReached = true;
+                g_cv.notify_all();
+                g_cv.wait_for(l, std::chrono::seconds(30), [] { return !g_latchClosed; });
+            }
+        }
         auto r = in_->CommitKill(f, s, k);
         {
             std::unique_lock<std::mutex> l(g_mu);
@@ -337,7 +350,20 @@ struct GameServerTestPeer {
     static int FailureCode() { return gs().startupFailureCode; }
     static bool StoresOpen() { return gs().persistence != nullptr || gs().worldSvc != nullptr; }
     static void SetProfile(mmo::store::ExperienceProfile p) { gs().expProfile = p; }
+    static mmo::store::ExperienceProfile Profile() { return gs().expProfile; }
+    // Schema16 E3 (review S1): the killer dies through the normal vitals path (ChangeVitals -> NoteVitals).
+    static void KillPlayer(uint32_t sid)
+    {
+        PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid);
+        gs().ChangeVitals(sid, *p, -(int64_t)p->vitals.maxHp - 1, 0, mmo::core::vitals::HpSource::MonsterDamage);
+    }
     static GameServer::Exp16Stats Stats() { return gs().exp16Stats; }
+    static GameServer::Exp16WireStats Wire() { return gs().exp16Wire; }
+    static std::pair<bool, std::string> Gm(uint32_t sid, const std::string& line)
+    {
+        auto r = gs().GmExecute(NetworkManager::GetInstance().GetSession(sid), *PlayerManager::GetInstance().GetPlayer(sid), line.c_str());
+        return { r.ok, r.status };
+    }
     static void Pump() { gs().PumpIngress(); }
     static void Settle(int rounds = 4)
     {
@@ -365,6 +391,26 @@ struct GameServerTestPeer {
         return false;
     }
     static void Shutdown() { gs().ShutdownGracefully(); }
+    static void Autosave() { gs().AutosaveDirty(); }
+    static void RespawnPolicy()
+    {
+        gs().respawnCfg.minDeadMs = 0;
+        gs().respawnCfg.xpPenaltyPermille = 0;  // product rule: dying never deducts EXP (default 0)
+    }
+    static void RespawnDelay(uint64_t ms) { gs().respawnCfg.minDeadMs = ms; }
+    static void RequestRespawn(uint32_t sid)
+    {
+        gs().HandleRespawnRequest(net().GetSession(sid));
+    }
+    static void PumpWorldOnly() { if (gs().worldSvc) gs().worldSvc->Flush(); Pump(); }
+    static GameServer::AutosaveStats AutoStats() { return gs().autosaveStats; }
+    static uint64_t SaveCalls() { return gs().testSaveCharacterCalls; }
+    static bool Dirty(uint32_t sid)
+    {
+        auto it = gs().lastSaved.find(sid);
+        return it == gs().lastSaved.end() || !GameServer::SameRecord(it->second, gs().ToRecord(*PlayerManager::GetInstance().GetPlayer(sid)));
+    }
+    static bool GrantBusy(int64_t id) { return gs().WorldGrantBusy(id); }
     static void Place(uint32_t sid, float x, float y)
     {
         auto* p = PlayerManager::GetInstance().GetPlayer(sid);
@@ -508,11 +554,10 @@ static bool Case(const char* name, Deco deco, Mid mid, Want want, uint16_t L0, u
         CHECK((st.applied == st0.applied + 1) == want.apply);
     }
     // Every Exp16 MonsterDie is the non-reward form; no Legacy ExpUpdate is ever emitted on the Exp16 path.
-    for (const auto& e : Of(ev, sid, PacketType::S2C_MonsterDie)) {
-        const auto d = As<S2C_MonsterDie>(e);
-        CHECK(d.killerId == 0 && d.expReward == 0 && d.goldReward == 0);
-    }
+    // Exp16 never emits the Legacy EXP-bearing packets (E2: these Build1 sessions get no wide frame either).
+    CHECK(Of(ev, sid, PacketType::S2C_MonsterDie).empty());
     CHECK(Of(ev, sid, PacketType::S2C_ExpUpdate).empty());
+    CHECK(Of(ev, sid, PacketType::S2C_MonsterDie64).empty() && Of(ev, sid, PacketType::S2C_ExpUpdate64).empty());
     if (want.apply) {
         // Exactly the committed after-values (chosen unlike any legacy GainExp result): GainExp was not used.
         CHECK(m.level == after.levelAfter && m.exp == (uint64_t)after.expAfter && m.gold == (uint32_t)after.goldAfter &&
@@ -577,7 +622,7 @@ static int RunRefuseExp16(const std::string& dir)
     for (const char* sfx : { "", "-wal", "-shm" }) std::remove((db + sfx).c_str());
     GameServer::Options o = P::Base(db);
     o.expProfile = mmo::store::ExperienceProfile::Exp16;
-    o.requiredClientBuild = 2;  // even an explicit Build2 requirement does not unlock it
+    o.requiredClientBuild = 2;  // Build2 without --db-instance-id is still refused (candidate gate)
     const bool started = P::Init(o);
     std::error_code ec;
     const bool noFile = !std::filesystem::exists(std::filesystem::u8path(db), ec);
@@ -632,6 +677,625 @@ static int RunRefuseLegacyOnV16(const std::string& dir)
     return g_fail == 0 ? 0 : 1;
 }
 
+// ---------------------------------------------------------------- E2: wire acceptance ------------------------------
+static std::vector<NetEvent> Frames(const std::vector<NetEvent>& ev, uint32_t sid)
+{
+    std::vector<NetEvent> out;
+    for (const auto& e : ev) if (e.kind == NetEvent::Kind::Packet && e.session == sid) out.push_back(e);
+    return out;
+}
+// A kill of a Build2 session's character whose committed after-values carry `exp` at level 1000. Checks the exact
+// 1051 (killer) and 1050 frames: opcode, 20-byte body, decoded values; no Legacy EXP packet.
+static bool WireCase(const char* name, uint64_t exp, uint64_t applied)
+{
+    const int fail0 = g_fail;
+    char user[32], cname[32];
+    std::snprintf(user, sizeof(user), "w16u%d", ++g_caseN);
+    std::snprintf(cname, sizeof(cname), "W16c%d", g_caseN);
+    const uint32_t sid = Join(user, cname);
+    PlayerEntity* p = Player(sid);
+    CHECK(p && p->characterCreated);
+    if (!p) return false;
+    const int64_t id = p->characterDbId;
+    p->level = 3; p->exp = 10; p->gold = 5; p->RecalculateStats();
+    P::Save(sid);
+    SettleUntilIdle(id);
+    MonsterEntity* t = AliveMonster();
+    CHECK(t != nullptr);
+    if (!t) return false;
+    t->expReward = 20; t->goldReward = 3;
+    P::Place(sid, t->x, t->y);
+    P::FlushWorld();
+    { std::lock_guard<std::mutex> l(g_mu); g_after = mmo::store::KillAfter{1000, (int64_t)exp, (int64_t)applied, 0, 9, 0}; }
+    g_deco = (int)Deco::Fresh;
+    const auto st0 = P::Stats();
+    const size_t mk = g_net.Mark();
+    for (int i = 0; i < 200 && t->isAlive; ++i) { p->lastAttackTime = 0; p->hp = p->currentStats.maxHp; t->hp = 1; Attack(sid, t->id); }
+    CHECK(P::PumpUntilDecision(st0.applied + st0.reloaded + st0.nothing));
+    const auto ev = Frames(g_net.Since(mk), sid);
+    CHECK(P::Stats().applied == st0.applied + 1);
+    std::vector<NetEvent> d64, x64;
+    for (const auto& e : ev) {
+        CHECK(e.type != PacketType::S2C_MonsterDie && e.type != PacketType::S2C_ExpUpdate);  // never Legacy EXP packets
+        if (e.type == PacketType::S2C_MonsterDie64) d64.push_back(e);
+        if (e.type == PacketType::S2C_ExpUpdate64) x64.push_back(e);
+    }
+    CHECK(d64.size() == 1 && x64.size() == 1);
+    if (d64.size() == 1) {
+        GameplayV2Wire::MonsterDeath d;
+        CHECK(d64[0].payload.size() == 20 && GameplayV2Wire::DecodeDeath(2, d64[0].payload.data(), d64[0].payload.size(), d));
+        CHECK(d.monsterId == t->id && d.killerId == sid && d.exp == applied && d.gold == 4);  // gold 5 -> 9
+    }
+    if (x64.size() == 1) {
+        GameplayV2Wire::ExpUpdate x;
+        CHECK(x64[0].payload.size() == 20 && GameplayV2Wire::DecodeExp(2, x64[0].payload.data(), x64[0].payload.size(), x));
+        CHECK(x.current == exp && x.required == 10000000000ull && x.level == 1000);
+        // Mutation control: the same body is not a valid Build1 decode, and is not a death body.
+        GameplayV2Wire::ExpUpdate y;
+        CHECK(!GameplayV2Wire::DecodeExp(1, x64[0].payload.data(), x64[0].payload.size(), y));
+    }
+    CHECK(p->level == 1000 && p->exp == exp);
+    const bool ok = g_fail == fail0;
+    std::printf("[EXP16-WIRE] %-28s exp=%llu applied=%llu frames=%zu => %s\n", name, (unsigned long long)exp,
+        (unsigned long long)applied, ev.size(), ok ? "PASS" : "FAIL");
+    return ok;
+}
+static void CheckLeaderboard(uint32_t sid, bool expectBatch)
+{
+    const auto w0 = P::Wire();
+    const size_t mk = g_net.Mark();
+    P::net().Inject(sid, PacketType::C2S_Leaderboard, (uint8_t)0);
+    P::Pump();
+    const auto ev = Frames(g_net.Since(mk), sid);
+    if (!expectBatch) {
+        CHECK(ev.empty());
+        CHECK(P::Wire().rankingRefused == w0.rankingRefused + 1);
+        std::printf("[EXP16-WIRE] leaderboard refused as a whole: frames=%zu\n", ev.size());
+        return;
+    }
+    CHECK(!ev.empty() && ev[0].type == PacketType::S2C_LeaderboardData && ev[0].payload.size() == 4);
+    if (ev.empty()) return;
+    uint32_t count = 0;
+    std::memcpy(&count, ev[0].payload.data(), 4);
+    CHECK(count >= 1 && ev.size() == 1 + (size_t)count);  // exactly count entries, nothing else
+    uint16_t lastLevel = 0xffff; uint64_t lastExp = UINT64_MAX;
+    for (size_t i = 1; i < ev.size(); ++i) {
+        CHECK(ev[i].type == PacketType::S2C_LeaderboardEntry64 && ev[i].payload.size() == 78);  // never 74-byte entries
+        GameplayV2Wire::RankingEntry r;
+        CHECK(GameplayV2Wire::DecodeRanking(2, ev[i].payload.data(), ev[i].payload.size(), r));
+        const PlayerEntity* pl = Player(r.playerId);
+        CHECK(pl && r.level == pl->level && r.exp == pl->exp && std::strncmp(r.name.data(), pl->name, 32) == 0);
+        CHECK(r.level < lastLevel || (r.level == lastLevel && r.exp <= lastExp));
+        lastLevel = r.level; lastExp = r.exp;
+    }
+    CHECK(P::Wire().rankingBatches == w0.rankingBatches + 1);
+    std::printf("[EXP16-WIRE] leaderboard batch count=%u frames=%zu\n", count, ev.size());
+}
+
+static int RunWire(const std::string& dir)
+{
+    const std::string db = dir + "/gameserver_exp16_wire.db";
+    for (const char* sfx : { "", "-wal", "-shm" }) std::remove((db + sfx).c_str());
+    g_dbPath = db;
+    GameServer::Options o = P::Base(db);
+    o.requiredClientBuild = 2;  // the Hello gate demands exactly Build2
+    o.testWrapWorldStore = [](std::unique_ptr<mmo::store::IWorldStore> st) -> std::unique_ptr<mmo::store::IWorldStore> {
+        return std::make_unique<Exp16DecoStore>(std::move(st));
+    };
+    if (!P::Init(o)) { std::printf("FAIL: Initialize failed\n"); return 1; }
+    // Build mismatch: a Build1 client is refused at the Hello gate and never sees gameplay (wide or Legacy).
+    {
+        g_helloBuild = 1;
+        const size_t mk = g_net.Mark();
+        const uint32_t bad = Join("w16bad", "W16Bad");
+        g_helloBuild = 2;
+        bool gameplay = false, closed = false;
+        for (const auto& e : g_net.Since(mk)) {
+            if (e.session != bad) continue;
+            if (e.kind == NetEvent::Kind::Disconnect) closed = true;
+            if (e.kind == NetEvent::Kind::Packet && e.type != PacketType::S2C_HelloResult && e.type != PacketType::S2C_Error) gameplay = true;
+        }
+        CHECK(!gameplay && closed && Player(bad) == nullptr);
+        std::printf("[EXP16-WIRE] build1 client on a Build2 gate: gameplay=%d closed=%d\n", (int)gameplay, (int)closed);
+    }
+    g_helloBuild = 2;
+    P::SetProfile(mmo::store::ExperienceProfile::Exp16);  // networkless harness (Exp16 network start is refused)
+    int failed = 0, total = 0;
+    auto run = [&](const char* n, uint64_t e, uint64_t a) { ++total; if (!WireCase(n, e, a)) ++failed; };
+    run("UINT32_MAX", 0xffffffffull, 0xffffffffull);
+    run("UINT32_MAX+1", 0x100000000ull, 7);
+    run("2^53+1", (1ull << 53) + 1, (1ull << 53) + 1);
+    run("INT64_MAX", (uint64_t)INT64_MAX, (uint64_t)INT64_MAX);
+    std::printf("[EXP16-WIRE] paired values: %d/%d cases passed\n", total - failed, total);
+    // Leaderboard: whole batch, 4-byte count + 78-byte 1052 entries, order and exact wide EXP.
+    const uint32_t viewer = Join("w16lb", "W16Lb");
+    CheckLeaderboard(viewer, true);
+    // Mutation control: one invalid UTF-8 name refuses the WHOLE batch (no count frame, no partial entries).
+    PlayerEntity* v = Player(viewer);
+    char saved[MAX_NAME_LENGTH];
+    std::memcpy(saved, v->name, sizeof(saved));
+    v->name[0] = (char)0xff;
+    CheckLeaderboard(viewer, false);
+    std::memcpy(v->name, saved, sizeof(saved));
+    CheckLeaderboard(viewer, true);
+    // GM tools are refused under Exp16 (no Legacy-curve remap).
+    v->gmLevel = 3;
+    const auto g1 = P::Gm(viewer, "/level 5"), g2 = P::Gm(viewer, "/stat exp 5");
+    CHECK(!g1.first && g1.second == "refused:exp16");
+    CHECK(!g2.first && g2.second == "refused:exp16");
+    std::printf("[EXP16-WIRE] gm /level -> %s, /stat exp -> %s\n", g1.second.c_str(), g2.second.c_str());
+    P::Shutdown();
+    return g_fail == 0 ? 0 : 1;
+}
+
+static int RunRefuseExp16Build1(const std::string& dir)
+{
+    const std::string db = dir + "/gameserver_exp16_build1.db";
+    for (const char* sfx : { "", "-wal", "-shm" }) std::remove((db + sfx).c_str());
+    GameServer::Options o = P::Base(db);
+    o.expProfile = mmo::store::ExperienceProfile::Exp16;
+    o.requiredClientBuild = 1;
+    std::error_code ec;
+    CHECK(!P::Init(o));
+    CHECK(P::FailureCode() == 2 && !P::StoresOpen() && P::net().initCalls == 0 && !std::filesystem::exists(std::filesystem::u8path(db), ec));
+    std::printf("refuse-exp16-build1: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}
+
+// ---------------------------------------------------------------- F1: autosave vs world grant ----------------------
+// Legacy profile. While a kill grant is in flight (latched before / after the commit), while its reply is being
+// applied, and while a hold + reload is pending, AutosaveDirty must defer: no SaveCharacter, lastSaved unchanged,
+// the character stays dirty and is saved by a later autosave. Codex's L44 / cap case: L44, exp cap-5, award 10.
+// Known Legacy limit (recorded, not changed here): the Legacy store does not normalize level/exp durably; the
+// committed row is (L44, cap) and the level-up exists only in memory until the next successful save.
+enum class LatchAt { BeforeCommit, AfterCommit };
+static bool AutosaveCase(const char* name, LatchAt where)
+{
+    const int fail0 = g_fail;
+    char user[32], cname[32];
+    std::snprintf(user, sizeof(user), "f1u%d", ++g_caseN);
+    std::snprintf(cname, sizeof(cname), "F1c%d", g_caseN);
+    const uint32_t sid = Join(user, cname);
+    PlayerEntity* p = Player(sid);
+    CHECK(p && p->characterCreated);
+    if (!p) return false;
+    const int64_t id = p->characterDbId;
+    const uint64_t cap = mmo::exp64::kV15ExpCap;
+    p->level = 44; p->exp = cap - 5; p->RecalculateStats();
+    P::Save(sid);
+    SettleUntilIdle(id);
+    MonsterEntity* t = AliveMonster();
+    CHECK(t != nullptr);
+    if (!t) return false;
+    t->expReward = 10; t->goldReward = 0;
+    P::Place(sid, t->x, t->y);
+    P::FlushWorld();
+    {
+        std::lock_guard<std::mutex> l(g_mu);
+        g_latchBeforeArmed = where == LatchAt::BeforeCommit;
+        g_latchArmed = where == LatchAt::AfterCommit;
+        g_latchReached = false;
+        g_latchClosed = true;
+    }
+    for (int i = 0; i < 200 && t->isAlive; ++i) { p->lastAttackTime = 0; p->hp = p->currentStats.maxHp; t->hp = 1; Attack(sid, t->id); }
+    CHECK(!t->isAlive);
+    { std::unique_lock<std::mutex> l(g_mu); g_cv.wait_for(l, std::chrono::seconds(30), [] { return g_latchReached; }); CHECK(g_latchReached); }
+    // (1) grant in flight: make the character dirty (hp) and autosave -> deferred, dirty kept, no save.
+    CHECK(P::GrantBusy(id));
+    p->hp = (std::max)(1, p->hp - 3);
+    const auto a0 = P::AutoStats();
+    const uint64_t c0 = P::SaveCalls();
+    CHECK(P::Dirty(sid));
+    P::Autosave();
+    CHECK(P::SaveCalls() == c0 && P::AutoStats().deferred == a0.deferred + 1 && P::Dirty(sid));
+    // Release the latch; (2) reply applied (Legacy InMemory: GainExp + its own grant save).
+    { std::lock_guard<std::mutex> l(g_mu); g_latchClosed = false; }
+    g_cv.notify_all();
+    for (int i = 0; i < 400 && P::KillPending(t->id); ++i) P::PumpWorldOnly();
+    CHECK(!P::KillPending(t->id));
+    // (3) save-ACK / reload: hold + reload pending; a dirty character autosaved now is deferred, dirty kept.
+    P::Reload(sid);
+    p = Player(sid);
+    p->hp = (std::max)(1, p->hp - 1);
+    const auto a1 = P::AutoStats();
+    const uint64_t c1 = P::SaveCalls();
+    P::Autosave();
+    CHECK(P::SaveCalls() == c1 && P::AutoStats().deferred == a1.deferred + 1);
+    SettleUntilIdle(id);
+    // (4) after the reload: memory == DB; a later dirty change is saved by the next autosave (intent not dropped).
+    p = Player(sid);
+    const DbRow afterReload = ReadRow(id);
+    CHECK(afterReload.ok && p->level == afterReload.level && p->exp == (uint64_t)afterReload.exp && p->dataVersion == afterReload.dataVersion);
+    p->hp = (std::max)(1, p->hp - 1);
+    const uint64_t c2 = P::SaveCalls();
+    P::Autosave();
+    CHECK(P::SaveCalls() == c2 + 1 && !P::Dirty(sid));
+    SettleUntilIdle(id);
+    const DbRow fin = ReadRow(id);
+    CHECK(fin.ok && fin.level == p->level && (uint64_t)fin.exp == p->exp && fin.dataVersion == p->dataVersion);
+    const bool ok = g_fail == fail0;
+    std::printf("[F1] %-34s final L%u exp=%llu dv=%lld (db L%lld exp=%lld dv=%lld) => %s\n", name, (unsigned)p->level,
+        (unsigned long long)p->exp, (long long)p->dataVersion, (long long)fin.level, (long long)fin.exp, (long long)fin.dataVersion, ok ? "PASS" : "FAIL");
+    return ok;
+}
+static int RunAutosave(const std::string& dir)
+{
+    const std::string db = dir + "/gameserver_exp16_autosave.db";
+    for (const char* sfx : { "", "-wal", "-shm" }) std::remove((db + sfx).c_str());
+    g_dbPath = db;
+    GameServer::Options o = P::Base(db);
+    o.testWrapWorldStore = [](std::unique_ptr<mmo::store::IWorldStore> st) -> std::unique_ptr<mmo::store::IWorldStore> {
+        return std::make_unique<Exp16DecoStore>(std::move(st));
+    };
+    if (!P::Init(o)) { std::printf("FAIL: Initialize failed\n"); return 1; }
+    int failed = 0;
+    if (!AutosaveCase("L44 cap-5 +10, latch before commit", LatchAt::BeforeCommit)) ++failed;
+    if (!AutosaveCase("L44 cap-5 +10, latch after commit", LatchAt::AfterCommit)) ++failed;
+    std::printf("[F1] autosave vs grant: %d/2 cases passed\n", 2 - failed);
+    P::Shutdown();
+    return g_fail == 0 ? 0 : 1;
+}
+
+// ---------------------------------------------------------------- E3: end to end on a real v16 SQLite file ---------
+// The REAL GameServer (fake transport) on a real schema-16 SQLite database with Options.expProfile = Exp16: the game
+// store (SqliteGameStore::OpenProfile) and the world store (WorldStore::Open) both open through the capped V16 path
+// with the configured db_instance_id. The candidate network gate admits it (build 2 + SQLite + db_instance_id; no seam). No store
+// wrapper: every kill is the real WorldStore::CommitKill16; every save is the real Exp16 game store.
+static const char* kE3Id = "gs_exp16_e3_instance";
+static std::string MakeV16(const std::string& dir, const char* tag, int version)
+{
+    const std::string db = dir + "/gameserver_exp16_" + tag + "_" + std::to_string((long long)mmo::platform::NowMs()) + ".db";
+    mmo::deploy::LockStatus st;
+    std::string e;
+    auto x = mmo::deploy::FileDeployLock::Acquire(db, mmo::deploy::LockMode::Exclusive, st, e);
+    std::unique_ptr<mmo::persist::Database> h;
+    const auto s = x ? mmo::persist::offline::InitFresh(db, *x, version, mmo::persist::DbIdentity::Exact(kE3Id), "gameserver_exp16_tests", h)
+                     : mmo::persist::offline::OfflineStatus::Io;
+    CHECK(s == mmo::persist::offline::OfflineStatus::Ok);
+    return db;
+}
+static std::string Q1Db(const std::string& sql)
+{
+    sqlite3* h = nullptr;
+    std::string out = "<none>";
+    if (sqlite3_open_v2(g_dbPath.c_str(), &h, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+        sqlite3_busy_timeout(h, 5000);
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(h, sql.c_str(), -1, &st, nullptr) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
+            auto* t = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+            out = t ? t : "<null>";
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(h);
+    return out;
+}
+// Login + C2S_CreateCharacter with the existing name = select-or-create: loads the stored character (LoadCharacter).
+static uint32_t Relogin(const char* user, const char* charName)
+{
+    const uint32_t sid = P::net().Connect();
+    C2S_Login login{};
+    mmo::platform::CopyStr(login.username, user);
+    mmo::platform::CopyStr(login.password, "password1");
+    P::net().Inject(sid, PacketType::C2S_Login, login);
+    P::Settle();
+    C2S_CreateCharacter cc{};
+    mmo::platform::CopyStr(cc.name, charName);
+    cc.characterClass = (uint8_t)CharacterClass::Warrior;
+    P::net().Inject(sid, PacketType::C2S_CreateCharacter, cc);
+    P::Settle();
+    return sid;
+}
+// One value: Join -> level 1000 / exp = target - 20 saved -> kill (+20 exp, +3 gold) committed by the real Exp16
+// world store -> exact 1051 + 1050 frames and memory -> autosave -> logout -> login reload shows the value exactly.
+static bool E2eCase(const char* name, uint64_t target)
+{
+    const int fail0 = g_fail;
+    constexpr uint64_t kAward = 20;
+    char user[32], cname[32];
+    std::snprintf(user, sizeof(user), "e3u%d", ++g_caseN);
+    std::snprintf(cname, sizeof(cname), "E3c%d", g_caseN);
+    const uint32_t sid = Join(user, cname);
+    PlayerEntity* p = Player(sid);
+    CHECK(p && p->characterCreated);
+    if (!p) return false;
+    const int64_t id = p->characterDbId;
+    CHECK(Q1Db("SELECT exp_curve_version FROM characters WHERE id=" + std::to_string(id)) == "16");
+    p->level = 1000; p->exp = target - kAward; p->gold = 5; p->RecalculateStats();
+    P::Save(sid);
+    SettleUntilIdle(id);
+    const DbRow pre = ReadRow(id);
+    CHECK(pre.ok && pre.level == 1000 && (uint64_t)pre.exp == target - kAward && pre.gold == 5);
+    // kill -> commit -> 1051 + 1050
+    MonsterEntity* t = AliveMonster();
+    CHECK(t != nullptr);
+    if (!t) return false;
+    t->expReward = (decltype(t->expReward))kAward; t->goldReward = 3;
+    P::Place(sid, t->x, t->y);
+    P::FlushWorld();
+    const auto st0 = P::Stats();
+    const size_t mk = g_net.Mark();
+    for (int i = 0; i < 200 && t->isAlive; ++i) { p->lastAttackTime = 0; p->hp = p->currentStats.maxHp; t->hp = 1; Attack(sid, t->id); }
+    CHECK(P::PumpUntilDecision(st0.applied + st0.reloaded + st0.nothing));
+    CHECK(P::Stats().applied == st0.applied + 1);
+    const auto ev = Frames(g_net.Since(mk), sid);
+    std::vector<NetEvent> d64, x64;
+    for (const auto& e : ev) {
+        CHECK(e.type != PacketType::S2C_MonsterDie && e.type != PacketType::S2C_ExpUpdate);
+        if (e.type == PacketType::S2C_MonsterDie64) d64.push_back(e);
+        if (e.type == PacketType::S2C_ExpUpdate64) x64.push_back(e);
+    }
+    CHECK(d64.size() == 1 && x64.size() == 1);
+    if (d64.size() == 1) {
+        GameplayV2Wire::MonsterDeath d;
+        CHECK(d64[0].payload.size() == 20 && GameplayV2Wire::DecodeDeath(2, d64[0].payload.data(), d64[0].payload.size(), d));
+        CHECK(d.monsterId == t->id && d.killerId == sid && d.exp == kAward && d.gold == 3);
+    }
+    if (x64.size() == 1) {
+        GameplayV2Wire::ExpUpdate x;
+        CHECK(x64[0].payload.size() == 20 && GameplayV2Wire::DecodeExp(2, x64[0].payload.data(), x64[0].payload.size(), x));
+        CHECK(x.current == target && x.level == 1000 && x.required == 10000000000ull);
+    }
+    CHECK(p->level == 1000 && p->exp == target && p->gold == 8);
+    SettleUntilIdle(id);
+    const DbRow afterKill = ReadRow(id);
+    CHECK(afterKill.ok && afterKill.level == 1000 && (uint64_t)afterKill.exp == target && afterKill.gold == 8 &&
+          afterKill.dataVersion == pre.dataVersion + 1 && afterKill.dataVersion == p->dataVersion);
+    CHECK(Q1Db("SELECT exp_after || ':' || level_after || ':' || legacy_v15 FROM world_kills WHERE killer_character_id=" + std::to_string(id)) ==
+          std::to_string(target) + ":1000:0");
+    // autosave: a dirty change (hp) is saved by the autosave pass with the wide exp intact.
+    p->hp = (std::max)(1, p->hp - 1);
+    CHECK(P::Dirty(sid));
+    const uint64_t c0 = P::SaveCalls();
+    P::Autosave();
+    CHECK(P::SaveCalls() == c0 + 1 && !P::Dirty(sid));
+    SettleUntilIdle(id);
+    const DbRow afterAuto = ReadRow(id);
+    CHECK(afterAuto.ok && afterAuto.level == 1000 && (uint64_t)afterAuto.exp == target && afterAuto.dataVersion == p->dataVersion);
+    CHECK(Q1Db("SELECT typeof(exp) FROM characters WHERE id=" + std::to_string(id)) == "integer");
+    // Review V2: a leaderboard request with this wide value online never aborts and is one whole 4 + 78*n batch.
+    {
+        const size_t mk3 = g_net.Mark();
+        const auto w0 = P::Wire();
+        P::net().Inject(sid, PacketType::C2S_Leaderboard, (uint8_t)0);
+        P::Pump();
+        const auto lb = Frames(g_net.Since(mk3), sid);
+        CHECK(!lb.empty() && lb[0].type == PacketType::S2C_LeaderboardData && lb[0].payload.size() == 4);
+        uint32_t count = 0;
+        if (!lb.empty() && lb[0].payload.size() == 4) std::memcpy(&count, lb[0].payload.data(), 4);
+        CHECK(count >= 1 && lb.size() == 1 + (size_t)count && P::Wire().rankingBatches == w0.rankingBatches + 1);
+        bool sawSelf = false;
+        for (size_t i = 1; i < lb.size(); ++i) {
+            CHECK(lb[i].type == PacketType::S2C_LeaderboardEntry64 && lb[i].payload.size() == 78);
+            GameplayV2Wire::RankingEntry r;
+            if (GameplayV2Wire::DecodeRanking(2, lb[i].payload.data(), lb[i].payload.size(), r) && r.playerId == sid)
+                sawSelf = r.exp == target && r.level == 1000;
+        }
+        CHECK(sawSelf);
+    }
+    // logout -> login: the reloaded character shows the value exactly.
+    P::net().InjectDisconnect(sid);
+    P::Settle();
+    SettleUntilIdle(id);
+    CHECK(Player(sid) == nullptr);
+    const size_t mk2 = g_net.Mark();
+    const uint32_t sid2 = Relogin(user, cname);
+    SettleUntilIdle(id);
+    PlayerEntity* q = Player(sid2);
+    CHECK(q && q->characterCreated && q->characterDbId == id);
+    if (q) CHECK(q->level == 1000 && q->exp == target && q->gold == 8 && q->dataVersion == afterAuto.dataVersion);
+    size_t initialUpdates = 0;
+    bool selectedBeforeExp = false;
+    for (const auto& e : Frames(g_net.Since(mk2), sid2)) {
+        if (e.type == PacketType::S2C_CharacterCreated) selectedBeforeExp = true;
+        CHECK(e.type != PacketType::S2C_ExpUpdate);  // never a narrow EXP frame for a Build2 session under Exp16
+        if (e.type == PacketType::S2C_ExpUpdate64) {
+            ++initialUpdates;
+            CHECK(selectedBeforeExp);
+            GameplayV2Wire::ExpUpdate x;
+            CHECK(GameplayV2Wire::DecodeExp(2, e.payload.data(), e.payload.size(), x) && x.current == target && x.level == 1000);
+        }
+    }
+    CHECK(initialUpdates == 1);
+    const DbRow fin = ReadRow(id);
+    const bool ok = g_fail == fail0;
+    std::printf("[EXP16-E3] %-13s target=%llu mem L%u exp=%llu db L%lld exp=%lld dv=%lld => %s\n", name, (unsigned long long)target,
+        q ? (unsigned)q->level : 0u, q ? (unsigned long long)q->exp : 0ull, (long long)fin.level, (long long)fin.exp,
+        (long long)fin.dataVersion, ok ? "PASS" : "FAIL");
+    if (q) { P::net().InjectDisconnect(sid2); P::Settle(); SettleUntilIdle(id); }
+    return ok;
+}
+// Review S1: an Exp16 committed level-up while the killer is dead. GameServer sets p->hp = maxHp, then
+// LevelUpVitals -> ChangeVitals is refused on a dead Vitals and NoteVitals mirrors p.hp back to vitals.hp (0): the
+// saved row and memory both keep hp 0 / dead, at the new level.
+static bool E2eDeadLevelUp()
+{
+    const int fail0 = g_fail;
+    const uint32_t sid = Join("e3dead", "E3Dead");
+    PlayerEntity* p = Player(sid);
+    CHECK(p && p->characterCreated);
+    if (!p) return false;
+    const int64_t id = p->characterDbId;
+    const uint64_t req999 = 10ull * 999 * 999 * 999;
+    p->level = 999; p->exp = req999 - 10; p->gold = 0; p->RecalculateStats();
+    P::Save(sid);
+    SettleUntilIdle(id);
+    MonsterEntity* t = AliveMonster();
+    CHECK(t != nullptr);
+    if (!t) return false;
+    t->expReward = 20; t->goldReward = 0;
+    P::Place(sid, t->x, t->y);
+    P::FlushWorld();
+    const auto st0 = P::Stats();
+    for (int i = 0; i < 200 && t->isAlive; ++i) { p->lastAttackTime = 0; p->hp = p->currentStats.maxHp; t->hp = 1; Attack(sid, t->id); }
+    const auto st1 = P::Stats();
+    const bool undecided = st1.applied + st1.reloaded + st1.nothing == st0.applied + st0.reloaded + st0.nothing;
+    CHECK(undecided);  // the reply is still pending: the death below happens before the apply
+    P::KillPlayer(sid);
+    CHECK(p->vitals.dead && p->hp == 0);
+    CHECK(P::PumpUntilDecision(st0.applied + st0.reloaded + st0.nothing));
+    CHECK(P::Stats().applied == st0.applied + 1);
+    CHECK(p->level == 1000);  // exp after the level-up follows curve 16 (Exp16KillReceipt); compared with the row below
+    CHECK(p->vitals.dead && p->vitals.hp == 0 && p->hp == 0);
+    SettleUntilIdle(id);
+    const DbRow r = ReadRow(id);
+    CHECK(r.ok && r.level == 1000 && (uint64_t)r.exp == p->exp && r.dataVersion == p->dataVersion);
+    CHECK(Q1Db("SELECT exp_after FROM world_kills WHERE killer_character_id=" + std::to_string(id)) == std::to_string(p->exp));
+    CHECK(Q1Db("SELECT hp FROM characters WHERE id=" + std::to_string(id)) == "0");
+    const bool ok = g_fail == fail0;
+    std::printf("[EXP16-E3] dead-killer level-up: mem L%u exp=%llu hp=%d vitals.hp=%d dead=%d db hp=%s => %s\n", (unsigned)p->level, (unsigned long long)p->exp, p->hp,
+        p->vitals.hp, (int)p->vitals.dead, Q1Db("SELECT hp FROM characters WHERE id=" + std::to_string(id)).c_str(), ok ? "PASS" : "FAIL");
+    return ok;
+}
+static int RunE3E2e(const std::string& dir)
+{
+    const std::string db = MakeV16(dir, "e3", 16);
+    g_dbPath = db;
+    GameServer::Options o = P::Base(db);
+    o.expProfile = mmo::store::ExperienceProfile::Exp16;
+    o.requiredClientBuild = 2;
+    o.dbInstanceId = kE3Id;
+    g_helloBuild = 2;
+    // Negative controls first (candidate network gate, no seam): no db_instance_id / required build 1 / a postgres
+    // url are each refused before any store or listener.
+    {
+        GameServer::Options n = o; n.dbInstanceId.clear();
+        CHECK(!P::Init(n) && P::FailureCode() == 2 && !P::StoresOpen() && P::net().initCalls == 0);
+        n = o; n.requiredClientBuild = 1;
+        CHECK(!P::Init(n) && P::FailureCode() == 2 && !P::StoresOpen() && P::net().initCalls == 0);
+        n = o; n.dbInstanceId = "bad id!";
+        CHECK(!P::Init(n) && P::FailureCode() == 2 && !P::StoresOpen() && P::net().initCalls == 0);
+        n = P::Base("postgres:host=127.0.0.1 port=1 dbname=none"); n.expProfile = o.expProfile;
+        n.requiredClientBuild = 2; n.dbInstanceId = kE3Id;
+        CHECK(!P::Init(n) && P::FailureCode() == 2 && !P::StoresOpen() && P::net().initCalls == 0);
+    }
+    if (!P::Init(o)) { std::printf("FAIL: Initialize (Exp16, v16, build 2, db_instance_id) failed\n"); return 1; }
+    CHECK(P::Profile() == mmo::store::ExperienceProfile::Exp16);
+    int failed = 0, total = 0;
+    auto run = [&](const char* n, uint64_t v) { ++total; if (!E2eCase(n, v)) ++failed; };
+    run("UINT32_MAX", 0xffffffffull);
+    run("UINT32_MAX+1", 0x100000000ull);
+    run("2^53+1", (1ull << 53) + 1);
+    run("INT64_MAX", (uint64_t)INT64_MAX);
+    ++total; if (!E2eDeadLevelUp()) ++failed;
+    // Review V1 / V2 / S2: over the WHOLE run (kills, reloads, relogins, leaderboards) no Legacy EXP-bearing packet
+    // and no 74-byte Legacy leaderboard entry was sent to anyone.
+    size_t legacyDie = 0, legacyExp = 0, narrowEntries = 0;
+    for (const auto& e : g_net.Since(0)) {
+        if (e.kind != NetEvent::Kind::Packet) continue;
+        if (e.type == PacketType::S2C_MonsterDie) ++legacyDie;
+        if (e.type == PacketType::S2C_ExpUpdate) ++legacyExp;
+        if (e.type == PacketType::S2C_LeaderboardData && e.payload.size() != 4) ++narrowEntries;
+    }
+    CHECK(legacyDie == 0 && legacyExp == 0 && narrowEntries == 0);
+    std::printf("[EXP16-E3] whole run: legacy MonsterDie=%zu ExpUpdate=%zu 74-byte entries=%zu\n", legacyDie, legacyExp, narrowEntries);
+    std::printf("[EXP16-E3] end-to-end: %d/%d cases passed\n", total - failed, total);
+    P::Shutdown();
+    return g_fail == 0 ? 0 : 1;
+}
+// Regression: the real Exp16 respawn saves and publishes the deducted EXP once, at every wire boundary.
+static bool E3RespawnCase(uint64_t before)
+{
+    const int fail0 = g_fail;
+    char user[32], cname[32];
+    std::snprintf(user, sizeof(user), "rsu%d", ++g_caseN);
+    std::snprintf(cname, sizeof(cname), "Rsc%d", g_caseN);
+    const uint32_t sid = Join(user, cname);
+    PlayerEntity* p = Player(sid);
+    CHECK(p && p->characterCreated);
+    if (!p) return false;
+    const int64_t id = p->characterDbId;
+    p->level = 1000; p->exp = before; p->RecalculateStats();
+    P::Save(sid); SettleUntilIdle(id);
+    P::KillPlayer(sid);
+    CHECK(p->vitals.dead && p->hp == 0);
+    // A too-early request neither revives, deducts, saves nor publishes an EXP update.
+    P::RespawnDelay(1000000);
+    const size_t earlyMark = g_net.Mark();
+    const uint64_t earlySaves = P::SaveCalls();
+    P::RequestRespawn(sid);
+    CHECK(p->vitals.dead && p->exp == before && P::SaveCalls() == earlySaves);
+    CHECK(Frames(g_net.Since(earlyMark), sid).empty());
+    P::RespawnDelay(0);
+    const size_t mark = g_net.Mark();
+    P::RequestRespawn(sid);
+    const uint64_t after = before;  // product rule: no death penalty -> EXP and level unchanged
+    CHECK(!p->vitals.dead && p->hp > 0 && p->exp == before && p->level == 1000);
+    size_t updates = 0, respawns = 0;
+    for (const auto& e : Frames(g_net.Since(mark), sid)) {
+        CHECK(e.type != PacketType::S2C_ExpUpdate);
+        if (e.type == PacketType::S2C_PlayerRespawn) ++respawns;
+        if (e.type == PacketType::S2C_ExpUpdate64) {
+            ++updates;
+            GameplayV2Wire::ExpUpdate x;
+            CHECK(GameplayV2Wire::DecodeExp(2, e.payload.data(), e.payload.size(), x));
+            CHECK(x.current == after && x.required == 10000000000ull && x.level == 1000);
+        }
+    }
+    CHECK(respawns == 1 && updates == 1);
+    const size_t duplicateMark = g_net.Mark();
+    const uint64_t saves = P::SaveCalls();
+    P::RequestRespawn(sid);
+    CHECK(p->exp == after && !p->vitals.dead && P::SaveCalls() == saves);
+    for (const auto& e : Frames(g_net.Since(duplicateMark), sid))
+        CHECK(e.type != PacketType::S2C_PlayerRespawn && e.type != PacketType::S2C_ExpUpdate64);
+    SettleUntilIdle(id);
+    const auto row = ReadRow(id);
+    CHECK(row.ok && row.level == 1000 && row.exp == (int64_t)after && row.dataVersion == p->dataVersion);
+    P::net().InjectDisconnect(sid); P::Settle(); SettleUntilIdle(id);
+    const size_t reloginMark = g_net.Mark();
+    const uint32_t sid2 = Relogin(user, cname);
+    SettleUntilIdle(id);
+    PlayerEntity* q = Player(sid2);
+    CHECK(q && q->level == 1000 && q->exp == after);
+    size_t initialUpdates = 0;
+    for (const auto& e : Frames(g_net.Since(reloginMark), sid2)) {
+        CHECK(e.type != PacketType::S2C_ExpUpdate);
+        if (e.type == PacketType::S2C_ExpUpdate64) {
+            ++initialUpdates;
+            GameplayV2Wire::ExpUpdate x;
+            CHECK(GameplayV2Wire::DecodeExp(2, e.payload.data(), e.payload.size(), x));
+            CHECK(x.current == after && x.level == 1000);
+        }
+    }
+    CHECK(initialUpdates == 1);
+    P::net().InjectDisconnect(sid2); P::Settle(); SettleUntilIdle(id);
+    std::printf("[E3-RESPAWN] before=%llu after=%llu updates=%zu initial=%zu => %s\n",
+        (unsigned long long)before, (unsigned long long)after, updates, initialUpdates, g_fail == fail0 ? "PASS" : "FAIL");
+    return g_fail == fail0;
+}
+static int RunE3Respawn(const std::string& dir)
+{
+    g_dbPath = MakeV16(dir, "respawn", 16);
+    auto o = P::Base(g_dbPath);
+    o.expProfile = mmo::store::ExperienceProfile::Exp16;
+    o.requiredClientBuild = 2; o.dbInstanceId = kE3Id;
+    g_helloBuild = 2;
+    if (!P::Init(o)) { std::printf("FAIL Exp16 respawn init\n"); return 1; }
+    P::RespawnPolicy();
+    E3RespawnCase(0xffffffffull);
+    E3RespawnCase(0x100000000ull);
+    E3RespawnCase((1ull << 53) + 1);
+    E3RespawnCase((uint64_t)INT64_MAX);
+    P::Shutdown();
+    return g_fail == 0 ? 0 : 1;
+}
+// Exp16 on a v15 file / with the wrong db_instance_id refuses startup, the file is unchanged.
+static int RunE3Refuse(const std::string& dir, bool v15)
+{
+    const std::string db = MakeV16(dir, v15 ? "e3r15" : "e3rid", v15 ? 15 : 16);
+    const std::string before = Bytes(db);
+    GameServer::Options o = P::Base(db);
+    o.expProfile = mmo::store::ExperienceProfile::Exp16;
+    o.requiredClientBuild = 2;
+    o.dbInstanceId = v15 ? kE3Id : "gs_exp16_other_instance";
+    CHECK(!P::Init(o));
+    CHECK(P::net().initCalls == 0);
+    CHECK(!before.empty() && Bytes(db) == before);
+    std::printf("e3-refuse-%s: %d passed, %d failed\n", v15 ? "v15" : "identity", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 3) { std::printf("usage: gameserver_exp16_tests <refuse-exp16|control-legacy|refuse-legacy-on-v16|runtime> <scratch dir>\n"); return 2; }
@@ -641,6 +1305,13 @@ int main(int argc, char** argv)
     else if (mode == "control-legacy") rc = RunControlLegacy(dir);
     else if (mode == "refuse-legacy-on-v16") rc = RunRefuseLegacyOnV16(dir);
     else if (mode == "runtime") rc = RunRuntime(dir);
+    else if (mode == "wire") rc = RunWire(dir);
+    else if (mode == "autosave") rc = RunAutosave(dir);
+    else if (mode == "refuse-exp16-build1") rc = RunRefuseExp16Build1(dir);
+    else if (mode == "e3-e2e") rc = RunE3E2e(dir);
+    else if (mode == "e3-respawn") rc = RunE3Respawn(dir);
+    else if (mode == "e3-refuse-v15") rc = RunE3Refuse(dir, true);
+    else if (mode == "e3-refuse-identity") rc = RunE3Refuse(dir, false);
     std::printf("gameserver_exp16_tests %s: %d checks passed, %d failed\n", mode.c_str(), g_pass, g_fail);
     return rc;
 }

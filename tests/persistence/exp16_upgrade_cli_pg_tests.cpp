@@ -22,6 +22,8 @@
 #include <string>
 #include <vector>
 
+#include <optional>
+
 namespace cli = mmo::tools::exp16cli;
 
 static int g_fail = 0;
@@ -64,28 +66,40 @@ int main()
     const std::string S = t.schemas[0];
     // Catalog + data fingerprint of S: relations, constraints (+validated), triggers (+enabled), column defaults,
     // schema version, profile row, audit and character aggregates. A refused run must leave it byte-identical.
-    auto fingerprint = [&]() {
+    auto fingerprint = [&]() -> std::optional<std::string> {
         const std::string q =
             "SELECT concat_ws('|',"
-            " (SELECT string_agg(c.relname || ':' || c.relkind, ',' ORDER BY c.relname) FROM pg_class c JOIN pg_namespace n"
+            " (SELECT string_agg(c.relname || ':' || c.relkind::text, ',' ORDER BY c.relname) FROM pg_class c JOIN pg_namespace n"
             "   ON n.oid = c.relnamespace WHERE n.nspname = $1),"
-            " (SELECT string_agg(k.conname || ':' || k.convalidated || ':' || pg_get_constraintdef(k.oid), ',' ORDER BY k.conname)"
+            " (SELECT string_agg(k.conname || ':' || k.convalidated::text || ':' || pg_get_constraintdef(k.oid), ',' ORDER BY k.conname)"
             "   FROM pg_constraint k JOIN pg_namespace n ON n.oid = k.connamespace WHERE n.nspname = $1),"
-            " (SELECT string_agg(g.tgname || ':' || g.tgenabled, ',' ORDER BY g.tgname) FROM pg_trigger g JOIN pg_class c ON"
+            " (SELECT string_agg(g.tgname || ':' || g.tgenabled::text, ',' ORDER BY g.tgname) FROM pg_trigger g JOIN pg_class c ON"
             "   c.oid = g.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND NOT g.tgisinternal),"
             " (SELECT string_agg(c.relname || '.' || a.attname || '=' || coalesce(pg_get_expr(d.adbin, d.adrelid), '-'), ','"
             "   ORDER BY c.relname, a.attname) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n"
             "   ON n.oid = c.relnamespace LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum"
             "   WHERE n.nspname = $1 AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped))";
-        auto r = conn->Exec(q, {mmo::pg::Param::T(S)});
-        std::string f = r.Ok() && r.Rows() == 1 ? r.Text(0, 0) : std::string("?catalog");
+        auto r = conn->Exec(std::getenv("MMO_EXP16_CLI_TEST_BAD_FINGERPRINT") ? "SELECT (" : q,
+                            {mmo::pg::Param::T(S)});
+        if (!r.Ok() || r.Rows() != 1 || r.IsNull(0, 0)) {
+            Check(false, "PG-catalog-fingerprint-valid", conn->LastFailure());
+            return std::nullopt;
+        }
+        std::string f = r.Text(0, 0);
         for (const std::string& d : {"SELECT version::text FROM " + S + ".mmo_schema_version",
                                      "SELECT row_to_json(p)::text FROM " + S + ".mmo_exp_profile p",
                                      "SELECT count(*)::text FROM " + S + ".mmo_exp16_migration",
                                      "SELECT count(*) || ':' || coalesce(sum(exp), 0) || ':' || coalesce(sum(level), 0) || ':' ||"
                                      " coalesce(sum(data_version), 0) FROM " + S + ".characters"}) {
             auto x = conn->Exec(d);  // a renamed/missing table is part of the state: record the failure marker
-            f += "|" + (x.Ok() && x.Rows() == 1 ? x.Text(0, 0) : std::string("-"));
+            if (x.Ok() && x.Rows() == 1 && !x.IsNull(0, 0)) f += "|" + x.Text(0, 0);
+            else if (!x.Ok() && x.SqlState() == "42P01" &&
+                     (d.find(".mmo_exp_profile ") != std::string::npos || d.find(".mmo_exp16_migration") != std::string::npos))
+                f += "|-";  // only the two intentionally absent v16 tables may use a missing marker
+            else {
+                Check(false, "PG-data-fingerprint-valid", conn->LastFailure());
+                return std::nullopt;
+            }
         }
         return f;
     };
@@ -97,10 +111,15 @@ int main()
     auto tamperCase = [&](const Tamper& c, int afterRestore) {
         const bool on = runAll(c.on);
         Check(on, (c.name + "-fixture").c_str(), "");
-        const std::string before = on ? fingerprint() : std::string();
+        if (on && c.name == "PG-tampered-profile-50") {
+            auto row = conn->Exec("SELECT new_max_level FROM " + S + ".mmo_exp_profile");
+            Check(row.Ok() && row.Rows() == 1 && row.I(0, 0) == 999, "PG-tampered-profile-999-present", conn->LastFailure());
+        }
+        const auto before = on ? fingerprint() : std::nullopt;
         const int code = on ? run(base) : -1;
         Check(code == cli::kExitNotChanged, c.name.c_str(), std::to_string(code));
-        Check(on && fingerprint() == before, (c.name + "-schema-unchanged").c_str(), "");
+        const auto after = fingerprint();
+        Check(on && before && after && *after == *before, (c.name + "-schema-unchanged").c_str(), "");
         Check(runAll(c.off), (c.name + "-restored").c_str(), "");
         if (afterRestore >= 0) {
             const int again = run(base);
@@ -115,22 +134,31 @@ int main()
     Check(first == cli::kExitOk, "PG-upgrade-ok", std::to_string(first));
     const int second = run(base);
     Check(second == cli::kExitAlreadyMigrated, "PG-rerun-already-migrated", std::to_string(second));
-    const std::string genuine = fingerprint();
+    const auto genuine = fingerprint();
+    Check(genuine.has_value(), "PG-genuine-fingerprint-valid", "");
 
-    std::string def;
+    std::string def, profileDef;
     {
         auto r = conn->Exec("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'characters_level_v16'"
                             " AND conrelid = to_regclass($1)", {mmo::pg::Param::T(S + ".characters")});
         if (r.Ok() && r.Rows() == 1) def = r.Text(0, 0);
         Check(!def.empty(), "PG-constraint-definition-read", "");
     }
+    {
+        auto r = conn->Exec("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'mmo_exp_profile_new_max_level_check'"
+                            " AND conrelid = to_regclass($1)", {mmo::pg::Param::T(S + ".mmo_exp_profile")});
+        if (r.Ok() && r.Rows() == 1) profileDef = r.Text(0, 0);
+        Check(!profileDef.empty(), "PG-profile-constraint-definition-read", "");
+    }
     const std::string P = S + ".mmo_exp_profile", CH = S + ".characters";
     const Tamper cases[] = {
         {"PG-missing-profile-50", {"ALTER TABLE " + P + " RENAME TO mmo_exp_profile_tampered"},
          {"ALTER TABLE " + S + ".mmo_exp_profile_tampered RENAME TO mmo_exp_profile"}},
         {"PG-tampered-profile-50",
-         {"ALTER TABLE " + P + " DISABLE TRIGGER USER", "UPDATE " + P + " SET new_max_level = 999", "ALTER TABLE " + P + " ENABLE TRIGGER USER"},
-         {"ALTER TABLE " + P + " DISABLE TRIGGER USER", "UPDATE " + P + " SET new_max_level = 1000", "ALTER TABLE " + P + " ENABLE TRIGGER USER"}},
+         {"ALTER TABLE " + P + " DISABLE TRIGGER USER", "ALTER TABLE " + P + " DROP CONSTRAINT mmo_exp_profile_new_max_level_check",
+          "UPDATE " + P + " SET new_max_level = 999", "ALTER TABLE " + P + " ENABLE TRIGGER USER"},
+         {"ALTER TABLE " + P + " DISABLE TRIGGER USER", "UPDATE " + P + " SET new_max_level = 1000",
+          "ALTER TABLE " + P + " ADD CONSTRAINT mmo_exp_profile_new_max_level_check " + profileDef, "ALTER TABLE " + P + " ENABLE TRIGGER USER"}},
         {"PG-constraint-not-validated-50",
          {"ALTER TABLE " + CH + " DROP CONSTRAINT characters_level_v16", "ALTER TABLE " + CH + " ADD CONSTRAINT characters_level_v16 " + def + " NOT VALID"},
          {"ALTER TABLE " + CH + " VALIDATE CONSTRAINT characters_level_v16"}},
@@ -141,7 +169,8 @@ int main()
     for (const auto& c : cases) {
         if (c.name == "PG-constraint-not-validated-50" && def.empty()) continue;
         tamperCase(c, cli::kExitAlreadyMigrated);
-        Check(fingerprint() == genuine, (c.name + "-restore-equals-genuine").c_str(), "");
+        const auto restored = fingerprint();
+        Check(genuine && restored && *restored == *genuine, (c.name + "-restore-equals-genuine").c_str(), "");
     }
     std::printf("SUMMARY: %d failed\n", g_fail);
     return g_fail == 0 ? 0 : 1;

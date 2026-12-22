@@ -1,5 +1,7 @@
 #include "StoreFactory.h"
 
+#include "CappedOpen.h"
+#include "DeployLock.h"
 #include "RegistryStore.h"
 #include "SqliteGameStore.h"
 #include "SqliteSocialStore.h"
@@ -23,7 +25,9 @@ namespace {
 class OwnedSqliteStore final : public IWorldStore {
 public:
     // `s` must have been opened on *db (WorldStore::Open(*db, profile)); db is declared first, so it outlives s.
-    OwnedSqliteStore(std::unique_ptr<persist::Database> db, std::unique_ptr<WorldStore> s) : db_(std::move(db)), sp_(std::move(s)), s_(*sp_) {}
+    OwnedSqliteStore(std::unique_ptr<persist::Database> db, std::unique_ptr<WorldStore> s,
+                     std::unique_ptr<deploy::FileDeployLock> lock = nullptr)
+        : lock_(std::move(lock)), db_(std::move(db)), sp_(std::move(s)), s_(*sp_) {}
     void SetRequireRegistration(bool on) { s_.SetRequireRegistration(on); }
     WResult<Lease> Acquire(const RegionKey& r, const NodeIdentity& w, uint32_t t) override { return s_.Acquire(r, w, t); }
     WResult<Lease> Renew(const Fence& f, uint32_t t) override { return s_.Renew(f, t); }
@@ -38,6 +42,7 @@ public:
     WResult<std::vector<Event>> ReadEvents(const RegionKey& r, uint64_t a, uint32_t m) override { return s_.ReadEvents(r, a, m); }
     WResult<RegionHead> ReadRegionHead(const RegionKey& r) override { return s_.ReadRegionHead(r); }
 private:
+    std::unique_ptr<deploy::FileDeployLock> lock_;  // schema16 E3 (Exp16 SQLite): declared first, released last
     std::unique_ptr<persist::Database> db_;
     std::unique_ptr<WorldStore> sp_;
     WorldStore& s_;
@@ -45,9 +50,12 @@ private:
 
 class SqliteProofPublisher final : public IReadyProofPublisher {
 public:
-    explicit SqliteProofPublisher(std::unique_ptr<persist::Database> db) : db_(std::move(db)), r_(*db_) {}
+    explicit SqliteProofPublisher(std::unique_ptr<persist::Database> db,
+                                  std::unique_ptr<deploy::FileDeployLock> lock = {})
+        : lock_(std::move(lock)), db_(std::move(db)), r_(*db_) {}
     WErr PublishReadyProof(const Fence& f, uint64_t e, uint64_t through, uint32_t ttl) override { return r_.PublishReadyProof(f, e, through, ttl); }
 private:
+    std::unique_ptr<deploy::FileDeployLock> lock_;  // destroyed after registry engine and actual DB handle
     std::unique_ptr<persist::Database> db_;
     RegistryStore r_;
 };
@@ -62,13 +70,50 @@ private:
 };
 #endif
 
+// Schema16 E3: the Exp16 SQLite open shared by the game and world stores: capped V16 open with the configured exact
+// identity under a SHARED deployment lock (persist::OpenCappedAcquire); the caller then validates the handle through
+// its store's Open(profile). nullptr + error on any refusal (nothing written: OpenCapped never migrates V16).
+std::unique_ptr<persist::Database> OpenExp16Sqlite(const std::string& path, const StoreOptions& options,
+                                                   std::unique_ptr<deploy::FileDeployLock>& lock, std::string& error)
+{
+    if (!persist::ValidDbInstanceId(options.dbInstanceId)) {
+        error = "Exp16 profile refused: SQLite needs the exact db_instance_id of the schema-16 database (StoreOptions::dbInstanceId)";
+        return nullptr;
+    }
+    persist::OpenRefusal why = persist::OpenRefusal::None;
+    std::string detail;
+    auto db = persist::OpenCappedAcquire(path, persist::CapPolicy{persist::DbMode::V16, persist::DbIdentity::Exact(options.dbInstanceId), false},
+                                         lock, why, detail);
+    if (!db) {
+        error = std::string("Exp16 profile refused: capped V16 open: ") + persist::ToString(why) + (detail.empty() ? "" : " (" + detail + ")");
+        return nullptr;
+    }
+    return db;
+}
+
 } // namespace
 
 std::unique_ptr<IReadyProofPublisher> OpenReadyProofPublisher(const std::string& url, std::string& error)
 {
+    return OpenReadyProofPublisher(url, StoreOptions{}, error);
+}
+
+std::unique_ptr<IReadyProofPublisher> OpenReadyProofPublisher(const std::string& url, const StoreOptions& options,
+                                                             std::string& error)
+{
+    if (options.experienceProfile != ExperienceProfile::Legacy && options.experienceProfile != ExperienceProfile::Exp16) {
+        error = "unknown experience profile";
+        return nullptr;
+    }
     const BackendUrl b = ParseBackendUrl(url);
     switch (b.kind) {
     case BackendKind::Sqlite: {
+        if (options.experienceProfile == ExperienceProfile::Exp16) {
+            std::unique_ptr<deploy::FileDeployLock> lock;
+            auto db = OpenExp16Sqlite(b.target, options, lock, error);
+            if (!db || !ValidateExp16Handle(*db, error)) return nullptr;
+            return std::make_unique<SqliteProofPublisher>(std::move(db), std::move(lock));
+        }
         auto db = persist::Database::Open(b.target);
         if (!db) {
             error = std::string("cannot open SQLite database: ") + persist::ToString(db.error());
@@ -85,7 +130,7 @@ std::unique_ptr<IReadyProofPublisher> OpenReadyProofPublisher(const std::string&
         }
         std::string bounded;
         if (!pg::PrepareBoundedConninfo(b.target, bounded, error)) return nullptr;
-        auto r = PgRegistryStore::Open(bounded, error);
+        auto r = PgRegistryStore::Open(bounded, options.experienceProfile, error);
         if (!r) return nullptr;
         return std::make_unique<PgProofPublisher>(std::move(r));
     }
@@ -189,6 +234,16 @@ std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, const StoreO
     const BackendUrl b = ParseBackendUrl(url);
     switch (b.kind) {
     case BackendKind::Sqlite: {
+        if (options.experienceProfile == ExperienceProfile::Exp16) {
+            std::unique_ptr<deploy::FileDeployLock> lock;
+            auto db16 = OpenExp16Sqlite(b.target, options, lock, error);
+            if (!db16) return nullptr;
+            std::unique_ptr<WorldStore> ws = WorldStore::Open(*db16, ExperienceProfile::Exp16, error);
+            if (!ws) return nullptr;
+            auto st = std::make_unique<OwnedSqliteStore>(std::move(db16), std::move(ws), std::move(lock));
+            st->SetRequireRegistration(options.requireRegistration);
+            return st;
+        }
         auto db = persist::Database::Open(b.target);
         if (!db) {
             error = std::string("cannot open SQLite database: ") + persist::ToString(db.error());
@@ -237,6 +292,17 @@ std::unique_ptr<persist::IGameStore> OpenGameStore(const std::string& url, uint3
     const BackendUrl b = ParseBackendUrl(url);
     switch (b.kind) {
     case BackendKind::Sqlite: {
+        if (options.experienceProfile == ExperienceProfile::Exp16) {
+            // Schema16 E3: same capped V16 open + the same validation as the world store (OpenProfile(Exp16)).
+            std::unique_ptr<deploy::FileDeployLock> lock;
+            auto db16 = OpenExp16Sqlite(b.target, options, lock, error);
+            if (!db16) return nullptr;
+            auto st = persist::SqliteGameStore::OpenProfile(std::move(db16), ExperienceProfile::Exp16, kdfIterations, error, std::move(lock));
+            if (!st) return nullptr;
+            st->SetRequireRegistration(options.requireRegistration);
+            return st;
+        }
+        if (options.experienceProfile != ExperienceProfile::Legacy) { error = "unknown experience profile"; return nullptr; }
         auto st = persist::SqliteGameStore::Open(b.target, kdfIterations);
         if (!st) {
             error = std::string("cannot open SQLite database: ") + persist::ToString(st.error());
@@ -254,7 +320,7 @@ std::unique_ptr<persist::IGameStore> OpenGameStore(const std::string& url, uint3
     {
         std::string bounded;
         if (!pg::PrepareBoundedConninfo(b.target, bounded, error)) return nullptr;
-        auto st = PgGameStore::Open(bounded, kdfIterations, error);
+        auto st = PgGameStore::Open(bounded, kdfIterations, options.experienceProfile, error);  // schema16 E3: profile-validated
         if (st) st->SetRequireRegistration(options.requireRegistration);
         return st;
     }
@@ -275,9 +341,20 @@ std::unique_ptr<social::ISocialStore> OpenSocialStore(const std::string& url, co
 {
     social::SocialConfig cfg = config;
     cfg.requireRegistration = options.requireRegistration;
+    if (options.experienceProfile != ExperienceProfile::Legacy && options.experienceProfile != ExperienceProfile::Exp16) {
+        error = "unknown experience profile";
+        return nullptr;
+    }
+    if (!social::Validate(cfg)) { error = "invalid social store configuration"; return nullptr; }
     const BackendUrl b = ParseBackendUrl(url);
     switch (b.kind) {
     case BackendKind::Sqlite:
+        if (options.experienceProfile == ExperienceProfile::Exp16) {
+            std::unique_ptr<deploy::FileDeployLock> lock;
+            auto db = OpenExp16Sqlite(b.target, options, lock, error);
+            if (!db) return nullptr;
+            return SqliteSocialStore::OpenProfile(std::move(db), options.experienceProfile, cfg, error, std::move(lock));
+        }
         return SqliteSocialStore::Open(b.target, cfg, error);
     case BackendKind::Postgres:
 #ifdef MMO_HAVE_POSTGRES
@@ -288,7 +365,7 @@ std::unique_ptr<social::ISocialStore> OpenSocialStore(const std::string& url, co
         }
         std::string bounded;
         if (!pg::PrepareBoundedConninfo(b.target, bounded, error)) return nullptr;
-        return PgSocialStore::Open(bounded, cfg, error);
+        return PgSocialStore::Open(bounded, options.experienceProfile, cfg, error);
     }
 #else
         error = "this build has no PostgreSQL backend (configure with libpq / MMO_WITH_POSTGRES=ON)";
