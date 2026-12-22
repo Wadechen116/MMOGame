@@ -514,48 +514,71 @@ static void TestRefusals()
     // Session-S fail-closed on the caller-supplied connection (OnConn): an uncertain acquire or unlock poisons the
     // connection, S is free afterwards, a known COMMIT stays Committed (CommittedCleanupFailed), refusals unchanged.
     {
-        auto sFree = [] {
-            const bool got = Q1(*g_admin, "SELECT pg_try_advisory_lock(" + std::to_string(pg::kSchemaSerializerKey) + ")") == "t";
-            if (got) g_admin->Run("SELECT pg_advisory_unlock(" + std::to_string(pg::kSchemaSerializerKey) + ")");
-            return got;
+        // R-25: S is ONE key for the whole database, and other test processes take it (shared or exclusive) in
+        // parallel, so a try-lock from here says nothing about THIS upgrade. Check instead that the upgrade's own
+        // backend (pid recorded before the upgrade) no longer holds S in any mode; a poisoned connection's backend
+        // exits asynchronously after the disconnect, so poll for up to 5 s.
+        auto sFree = [](int pid) {
+            const int64_t k = pg::kSchemaSerializerKey;
+            const std::string q = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND database = "
+                                  "(SELECT oid FROM pg_database WHERE datname = current_database()) AND objsubid = 1 AND "
+                                  "((classid::int8 << 32) | objid::int8) = " + std::to_string(k) + " AND pid = " + std::to_string(pid);
+            for (int i = 0; i < 250; ++i) {
+                if (pid > 0 && Q1(*g_admin, q) == "0") {
+                    // Diagnostic only: report when S is nevertheless held by ANOTHER backend (the pre-R-25 check
+                    // failed exactly in that case).
+                    const std::string others = Q1(*g_admin, "SELECT coalesce(string_agg(l.pid::text || ':' || l.mode || ':' || "
+                                                            "coalesce(a.application_name, ''), ','), '') FROM pg_locks l LEFT JOIN "
+                                                            "pg_stat_activity a USING (pid) WHERE l.locktype = 'advisory' AND l.objsubid = 1 AND "
+                                                            "((l.classid::int8 << 32) | l.objid::int8) = " + std::to_string(k) + " AND l.granted");
+                    if (!others.empty()) std::printf("  info: S free of pid %d; held by other backends: %s\n", pid, others.c_str());
+                    return true;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            return false;
         };
         std::string e;
         Fx a = NewFx("unlk");
         AddChar(a, "a", 3, 2);
         auto ca = pg::Conn::Open(BuildConninfo(TargetFor(a.schema, DbIdentity::Exact(a.id))), e);
+        const int pidA = ca ? ca->BackendPid() : 0;
         exp16_testing::SetFault(Fault::SessionSUnlockFails);
         Up ua = ca ? Upgrade(a, true, deploy::LockMode::Exclusive, nullptr, ca.get()) : Up{};
         const int hitA = exp16_testing::FaultHits();
         exp16_testing::SetFault(Fault::None);
         Check(hitA > 0 && ua.ok && ua.rep.outcome == PgExp16Outcome::Committed && ua.rep.why == PgExp16Refusal::CommittedCleanupFailed &&
                   ua.rep.connectionPoisoned && ca && ca->Poisoned() && !ca->Healthy() &&
-                  Q1(*g_admin, "SELECT version FROM " + a.schema + ".mmo_schema_version") == "16" && sFree(),
+                  Q1(*g_admin, "SELECT version FROM " + a.schema + ".mmo_schema_version") == "16" && sFree(pidA),
               "pg/onconn-unlock-fails-after-commit-committed-cleanup-failed-poisoned", ua.err);
         Fx b = NewFx("unlkr");
         AddChar(b, "b", 1, 999);  // bad row -> refused after S was taken
         const std::string stb = State(b.schema);
         auto cb = pg::Conn::Open(BuildConninfo(TargetFor(b.schema, DbIdentity::Exact(b.id))), e);
+        const int pidB = cb ? cb->BackendPid() : 0;
         exp16_testing::SetFault(Fault::SessionSUnlockFails);
         Up ub = cb ? Upgrade(b, true, deploy::LockMode::Exclusive, nullptr, cb.get()) : Up{};
         const int hitB = exp16_testing::FaultHits();
         exp16_testing::SetFault(Fault::None);
-        Check(hitB > 0 && !ub.ok && ub.rep.why == PgExp16Refusal::BadRow && cb && cb->Poisoned() && State(b.schema) == stb && sFree(),
+        Check(hitB > 0 && !ub.ok && ub.rep.why == PgExp16Refusal::BadRow && cb && cb->Poisoned() && State(b.schema) == stb && sFree(pidB),
               "pg/onconn-unlock-fails-on-early-exit-poisoned-unchanged", ub.err);
         Fx c = NewFx("acqu");
         AddChar(c, "c", 1, 0);
         const std::string stc = State(c.schema);
         auto cc = pg::Conn::Open(BuildConninfo(TargetFor(c.schema, DbIdentity::Exact(c.id))), e);
+        const int pidC = cc ? cc->BackendPid() : 0;
         exp16_testing::SetFault(Fault::SessionSAcquireUncertain);
         Up uc = cc ? Upgrade(c, true, deploy::LockMode::Exclusive, nullptr, cc.get()) : Up{};
         const int hitC = exp16_testing::FaultHits();
         exp16_testing::SetFault(Fault::None);
         Check(hitC > 0 && !uc.ok && uc.rep.why == PgExp16Refusal::Io && uc.rep.connectionPoisoned && cc && cc->Poisoned() &&
-                  State(c.schema) == stc && sFree(),
+                  State(c.schema) == stc && sFree(pidC),
               "pg/onconn-acquire-uncertain-poisoned-unchanged", uc.err);
         // positive control: the same fixture on a fresh caller connection, no seam -> committed, clean release
         auto cc2 = pg::Conn::Open(BuildConninfo(TargetFor(c.schema, DbIdentity::Exact(c.id))), e);
+        const int pidC2 = cc2 ? cc2->BackendPid() : 0;
         Up uc2 = cc2 ? Upgrade(c, true, deploy::LockMode::Exclusive, nullptr, cc2.get()) : Up{};
-        Check(uc2.ok && uc2.rep.why == PgExp16Refusal::None && !uc2.rep.connectionPoisoned && cc2 && cc2->Healthy() && sFree(),
+        Check(uc2.ok && uc2.rep.why == PgExp16Refusal::None && !uc2.rep.connectionPoisoned && cc2 && cc2->Healthy() && sFree(pidC2),
               "pg/onconn-seam-control-commits-clean", uc2.err);
     }
     // Blocked commit vs re-probe (concurrency): while the upgrade holds S exclusive with its transaction still open

@@ -250,7 +250,13 @@ static int g_fail = 0, g_pass = 0;
 #define CHECK(cond) do { if (cond) ++g_pass; else { ++g_fail; std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); std::fflush(stdout); } } while (0)
 
 static std::string g_dbPath;
-static const char* kId = "gs_party17_instance";
+// Per-process identity (R-25): the deployment lock key is derived from the identity, so the e2e/retry/refuse/... ctest
+// entries of this binary, which run in parallel against one PG database, must not share it.
+#ifdef MMO_PARTY_AWARD_PG
+static const std::string kId = "gs_party17_instance_" + std::to_string(MMO_GETPID());
+#else
+static const std::string kId = "gs_party17_instance";
+#endif
 
 struct DbRow { bool ok = false; int64_t level = 0, exp = -1, gold = -1, dataVersion = -1; };
 #ifdef MMO_PARTY_AWARD_PG

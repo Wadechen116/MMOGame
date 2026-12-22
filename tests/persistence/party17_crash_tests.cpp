@@ -690,7 +690,9 @@ public:
         s_.reset();  // abandons the store's connection; an open transaction dies with it (server-side rollback)
         c_.reset();
         std::string e;
-        s_ = PgWorldStore::OpenParty17(info_, e);
+        // R-25: the store's backend carries its own application_name (id_ is unique per process and fixture), so
+        // RunAndKill can terminate ONLY that backend, never another parallel test's backend in the same database.
+        s_ = PgWorldStore::OpenParty17(info_ + " application_name=" + id_, e);
         if (!s_) { std::printf("  OpenParty17: %s\n", e.c_str()); return false; }
         c_ = pg::Conn::Open(info_, e);
         return c_ != nullptr;
@@ -752,7 +754,7 @@ private:
         int killed = 0;
         const int64_t adminPid = g_admin->BackendPid(), myPid = c_->BackendPid();
         const std::string q = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid NOT IN (" +
-                              std::to_string(adminPid) + "," + std::to_string(myPid) + ") AND " + where;
+                              std::to_string(adminPid) + "," + std::to_string(myPid) + ") AND application_name = '" + id_ + "' AND " + where;
         const auto t0 = std::chrono::steady_clock::now();
         while (!done && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(90)) {
             auto k = g_admin->Exec(q);
