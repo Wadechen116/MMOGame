@@ -361,18 +361,71 @@ static void TestTwoServers(const std::string& dir)
     }
 
     // Renewal loss is reported unsolicited (Reply::Kind::LeaseLost, ticket 0) on the worker thread.
-    Exec(path, "UPDATE character_leases SET expires_db_ms=0 WHERE character_id=" + std::to_string(id));
+    // The revocation moves the row to a foreign owner in the same statement that expires it. Expiring A's own row
+    // alone left a window (until B's takeover commits) in which A's 100 ms renew legitimately saw its OWN row expired
+    // and reported LeaseExpired instead of NotOwner (load-dependent; seen under ctest -j8 + CPU burners on Windows).
+    // CheckFence tests the owner before the expiry, so A's renew reports NotOwner whether it runs before or after
+    // B's takeover. (Same change as claude/leasefix 2efdec2.)
+    Exec(path, "UPDATE character_leases SET owner_node=99, owner_boot=99, expires_db_ms=0 WHERE character_id=" +
+                   std::to_string(id));
     CHECK(B.PostSelectOrCreate(8, acct, "LeaseHero", 1));
     const Reply selB2 = Next(B, Reply::Kind::SelectOrCreate);
     CHECK(selB2.error == Error::Ok && selB2.leaseEpoch == 4);
     const Reply lostA = Next(A, Reply::Kind::LeaseLost);
     CHECK(lostA.error == Error::NotOwner && lostA.character.id == id && lostA.ticket == 0);
+    if (!(lostA.error == Error::NotOwner && lostA.character.id == id && lostA.ticket == 0))
+        std::printf("DIAG lostA: error=%d character=%lld ticket=%llu\n", int(lostA.error), (long long)lostA.character.id,
+                    (unsigned long long)lostA.ticket);
     CHECK(A.Inflight() == 0);  // unsolicited replies are accounted and drained
     {
         core::SaveCoordinator saves(A);
         saves.OnLeaseLost(id, acct);
         CHECK(saves.IsLeaseLost(id) && saves.TakeLeaseLost().size() == 1);
     }
+}
+
+// Deterministic fence order (no worker, no timing): a row that is BOTH expired and owned by someone else must be
+// reported as NotOwner (taken over), never LeaseExpired. This is the exact state TestTwoServers can only hit by a
+// race (revocation before B's takeover commits); here it is frozen with SQL on a store this thread alone drives.
+// Control: A's OWN expired row is LeaseExpired, so both outcomes are distinguished.
+static void TestFenceOrderDeterministic(const std::string& dir)
+{
+    const std::string path = dir + "/character_lease_fence_order.db";
+    for (const char* sfx : {"", "-wal", "-shm"}) std::remove((path + sfx).c_str());
+    {
+        auto st = SqliteGameStore::Open(path, 1000);
+        CHECK(st.ok());
+        if (!st) return;
+        SqliteGameStore& S = *st.value();
+        auto acct = S.CreateAccount("FenceUser", "secret1");
+        CHECK(acct.ok());
+        if (!acct) return;
+        auto cid = S.CreateCharacter(acct.value(), "FenceHero", 1);
+        CHECK(cid.ok());
+        if (!cid) return;
+        const CharacterId id = cid.value();
+        const store::NodeIdentity a{7, 0xA7};
+        auto l = S.AcquireCharacterLease(id, a, 60000);
+        CHECK(l.ok());
+        if (!l) return;
+        const CharacterFence fa{id, a, l.value().epoch};
+        CHECK(S.RenewCharacterLease(fa, 60000).ok());  // valid own lease
+        // Control: own row expired -> LeaseExpired.
+        Exec(path, "UPDATE character_leases SET expires_db_ms=0 WHERE character_id=" + std::to_string(id));
+        CHECK(S.RenewCharacterLease(fa, 60000).error() == Error::LeaseExpired);
+        // Foreign owner AND expired -> NotOwner (renew and fenced save alike).
+        Exec(path, "UPDATE character_leases SET owner_node=99, owner_boot=99, expires_db_ms=0 WHERE character_id=" +
+                       std::to_string(id));
+        CHECK(S.RenewCharacterLease(fa, 60000).error() == Error::NotOwner);
+        auto rec = S.LoadCharacter(id);
+        CHECK(rec.ok());
+        if (rec) CHECK(S.SaveCharacter(rec.value(), fa).error() == Error::NotOwner);
+        // Same owner node/boot but a newer epoch (re-acquired elsewhere), expired -> NotOwner.
+        Exec(path, "UPDATE character_leases SET owner_node=7, owner_boot=" + std::to_string(0xA7) +
+                       ", epoch=epoch+1, expires_db_ms=0 WHERE character_id=" + std::to_string(id));
+        CHECK(S.RenewCharacterLease(fa, 60000).error() == Error::NotOwner);
+    }
+    for (const char* sfx : {"", "-wal", "-shm"}) std::remove((path + sfx).c_str());
 }
 
 int main(int argc, char** argv)
@@ -383,6 +436,7 @@ int main(int argc, char** argv)
     TestLocalDeadlineHelpers();
     TestTwoServers(dir);
     TestStalledWorker(dir);
+    TestFenceOrderDeterministic(dir);
     std::printf("character_lease_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
