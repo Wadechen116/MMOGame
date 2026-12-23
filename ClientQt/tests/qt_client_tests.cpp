@@ -3,6 +3,8 @@
 #include "AppFonts.h"
 #include "UiLocalization.h"
 #include <QComboBox>
+#include <QMessageBox>
+#include <QThread>
 #include <QTableWidget>
 
 #include <QImage>
@@ -93,10 +95,129 @@ LoginRequest credentials(quint16 port)
     request.password = QStringLiteral("secret123"); request.character = QStringLiteral("TestHero"); request.createAccount = true; return request;
 }
 }
+namespace {
+template<size_t N> QByteArray guildFrame(PacketType type,const std::array<uint8_t,N>& body)
+{ return rawFrame(type,QByteArray(reinterpret_cast<const char*>(body.data()),qsizetype(N))); }
+QByteArray guildReadyFrame(bool available=true)
+{
+    std::array<uint8_t,7> body{};
+    GuildInviteWire::EncodeReady(available ? GuildInviteWire::Ready{1,60000,5} : GuildInviteWire::Ready{},body);
+    return guildFrame(PacketType::S2C_GuildReady,body);
+}
+QByteArray guildOfferFrame(uint32_t id=7,uint32_t ttl=60000)
+{
+    GuildInviteWire::Notify value; value.inviteId=id; value.guildId=9; value.inviterAlias=51; value.ttlMs=ttl;
+    std::memcpy(value.guildName.data(),"TestGuild",9); std::memcpy(value.inviterName.data(),"Inviter",7);
+    std::array<uint8_t,80> body{}; GuildInviteWire::EncodeNotify({1,true,true,true},value,body);
+    return guildFrame(PacketType::S2C_GuildInviteNotify,body);
+}
+QByteArray guildClosedFrame(uint32_t id,uint8_t reason)
+{
+    std::array<uint8_t,5> body{}; GuildInviteWire::EncodeClosed({1,true,true,true},{id,reason},body);
+    return guildFrame(PacketType::S2C_GuildInviteClosed,body);
+}
+}
 class ClientTests : public QObject {
     Q_OBJECT
 private slots:
     void initTestCase() { configureOffscreenFonts(); }
+    void guildInviteFrameBuildAndSizeGate()
+    {
+        for(const auto& bytes : {guildReadyFrame(),guildOfferFrame(),guildClosedFrame(7,0)}) {
+            mmo::client::PacketStream build2(2); QVERIFY(build2.Append(bytes.constData(),size_t(bytes.size())));
+            mmo::client::ServerFrame output; QCOMPARE(build2.Next(output),mmo::client::PacketStream::Result::Ready);
+            mmo::client::PacketStream build1(1); QVERIFY(!build1.Append(bytes.constData(),size_t(bytes.size())));
+        }
+        const auto bad=rawFrame(PacketType::S2C_GuildInviteNotify,QByteArray(79,'\0'));
+        mmo::client::PacketStream stream(2); QVERIFY(!stream.Append(bad.constData(),size_t(bad.size())));
+    }
+    void guildInviteAcceptAndAuthoritativeMembership()
+    {
+        StubServer server; QVERIFY(server.listening); server.scenario();
+        GameWindow window; window.setLoginRequest(credentials(server.port())); window.show(); window.startLogin();
+        auto& session=window.session(); QTRY_VERIFY(session.inGame);
+        QTRY_COMPARE(server.requests.count(PacketType::C2S_GuildCapabilities),1);
+        QVERIFY(!session.guildInviteReady); QVERIFY(!session.respondGuild(7,true));
+        server.socket->write(guildReadyFrame()+guildOfferFrame());
+        QTRY_VERIFY(session.guildInviteReady); QTRY_COMPARE(session.guildInvitation.id,uint32_t(7));
+        auto* box=window.findChild<QMessageBox*>(QStringLiteral("guildInviteDialog")); QVERIFY(box); QVERIFY(!box->isModal());
+        QTest::mouseClick(box->button(QMessageBox::Yes),Qt::LeftButton);
+        QTRY_COMPARE(server.requests.count(PacketType::C2S_GuildInviteReply),1);
+        QVERIFY(session.guildResponding); QVERIFY(!session.respondGuild(7,true)); QCOMPARE(session.guild.id,uint32_t(0));
+        server.socket->write(guildOfferFrame()); QTest::qWait(20);
+        QVERIFY(session.guildResponding); QVERIFY(!session.respondGuild(7,true));
+        server.socket->write(guildClosedFrame(7,0)); QTRY_COMPARE(session.guildInvitation.id,uint32_t(0));
+        QCOMPARE(session.guild.id,uint32_t(0)); // Consumed does not mean durable join success (R31).
+        S2C_GuildInfo info{}; info.guildId=9; info.masterId=51; info.memberCount=2; info.maxMembers=50;
+        std::memcpy(info.guildName,"TestGuild",9); std::memcpy(info.masterName,"Inviter",7);
+        server.socket->write(frame(PacketType::S2C_GuildInfo,info)); QTRY_COMPARE(session.guild.id,uint32_t(9));
+    }
+    void guildInviteDeclineAndUnrelatedClose()
+    {
+        StubServer server; QVERIFY(server.listening); server.scenario(); GameSession session;
+        QByteArray reply; const auto old=server.request;
+        server.request=[&](PacketType type,const QByteArray& body) { if(type==PacketType::C2S_GuildInviteReply)reply=body; old(type,body); };
+        QVERIFY(session.login(credentials(server.port()))); QTRY_VERIFY(session.inGame);
+        server.socket->write(guildReadyFrame()+guildOfferFrame()); QTRY_COMPARE(session.guildInvitation.id,uint32_t(7));
+        server.socket->write(guildClosedFrame(6,1)); QTest::qWait(20); QCOMPARE(session.guildInvitation.id,uint32_t(7));
+        QVERIFY(session.respondGuild(7,false)); QTRY_COMPARE(reply.size(),qsizetype(5));
+        GuildInviteWire::Reply decoded; QVERIFY(GuildInviteWire::DecodeReply(reply.constData(),size_t(reply.size()),decoded));
+        QCOMPARE(decoded.inviteId,uint32_t(7)); QCOMPARE(decoded.accept,uint8_t(0));
+        server.socket->write(guildClosedFrame(7,1)+guildOfferFrame()); QTRY_COMPARE(session.guildInvitation.id,uint32_t(0));
+        QVERIFY(!session.respondGuild(7,true)); QVERIFY(session.inGame);
+    }
+    void guildInviteExpiryAndRefresh()
+    {
+        StubServer server; QVERIFY(server.listening); server.scenario(); GameSession session;
+        QVERIFY(session.login(credentials(server.port()))); QTRY_VERIFY(session.inGame);
+        server.socket->write(guildReadyFrame()+guildOfferFrame(7,300)); QTRY_COMPARE(session.guildInvitation.id,uint32_t(7));
+        const auto deadline=session.guildInvitation.deadline;
+        QTest::qWait(50); server.socket->write(guildOfferFrame(7,500));
+        QTRY_VERIFY(session.guildInvitation.deadline>deadline); // Server refresh reuses id.
+        QThread::msleep(550); // Block timer; receive must enforce absolute expiry before refresh.
+        QVERIFY(!session.respondGuild(7,true));
+        session.wire.packet(PacketType::S2C_GuildInviteNotify,guildOfferFrame(7).mid(sizeof(PacketHeader)));
+        QCOMPARE(session.guildInvitation.id,uint32_t(0)); QVERIFY(!session.respondGuild(7,true));
+    }
+    void guildInviteDisconnectClosesPopup()
+    {
+        StubServer server; QVERIFY(server.listening); server.scenario();
+        GameWindow window; window.setLoginRequest(credentials(server.port())); window.show(); window.startLogin();
+        auto& session=window.session(); QTRY_VERIFY(session.inGame);
+        server.socket->write(guildReadyFrame()+guildOfferFrame()); QTRY_COMPARE(session.guildInvitation.id,uint32_t(7));
+        QPointer<QMessageBox> old=window.findChild<QMessageBox*>(QStringLiteral("guildInviteDialog")); QVERIFY(old);
+        const auto generation=session.guildInviteGeneration(); session.logout();
+        QTRY_VERIFY(!old); QVERIFY(!session.guildInviteReady); QVERIFY(session.guildInviteGeneration()!=generation);
+        QCOMPARE(session.guildInvitation.id,uint32_t(0)); QVERIFY(!session.respondGuild(7,true));
+    }
+    void guildInviteMalformedAndUnnegotiated_data()
+    {
+        QTest::addColumn<int>("scenario");
+        for(int i=0;i<4;++i)QTest::newRow(qPrintable(QString::number(i)))<<i;
+    }
+    void guildInviteMalformedAndUnnegotiated()
+    {
+        QFETCH(int,scenario); StubServer server; QVERIFY(server.listening); server.scenario(); GameSession session;
+        QVERIFY(session.login(credentials(server.port()))); QTRY_VERIFY(session.inGame);
+        if(scenario==0)server.socket->write(guildOfferFrame());
+        if(scenario==1)server.socket->write(guildReadyFrame(false)+guildOfferFrame());
+        if(scenario==2)server.socket->write(rawFrame(PacketType::S2C_GuildReady,QByteArray(6,'\0')));
+        if(scenario==3)server.socket->write(guildReadyFrame()+rawFrame(PacketType::S2C_GuildInviteNotify,QByteArray(80,'\0')));
+        QTRY_VERIFY(!session.inGame); QVERIFY(!session.guildInviteReady); QCOMPARE(session.guildInvitation.id,uint32_t(0));
+    }
+    void guildInviteSendingPermissions()
+    {
+        StubServer server; QVERIFY(server.listening); server.scenario(); GameSession session;
+        QVERIFY(session.login(credentials(server.port()))); QTRY_VERIFY(session.inGame);
+        session.guild.id=9; session.guild.members.insert(42,GuildMember{42,QStringLiteral("Me"),3});
+        Player target; target.id=51; target.name=QStringLiteral("Target"); session.players.insert(51,target);
+        QVERIFY(!session.canInviteGuild(51)); server.socket->write(guildReadyFrame()); QTRY_VERIFY(session.guildInviteReady);
+        QVERIFY(session.canInviteGuild(51)); QVERIFY(!session.canInviteGuild(42)); QVERIFY(!session.canInviteGuild(99));
+        session.guild.members[42].rank=0; QVERIFY(!session.canInviteGuild(51));
+        session.guild.members[42].rank=1; QVERIFY(session.canInviteGuild(51));
+        session.players[51].guildId=10; QVERIFY(!session.canInviteGuild(51)); session.players[51].guildId=0;
+        QVERIFY(session.inviteGuild(51)); QTRY_COMPARE(server.requests.count(PacketType::C2S_GuildInvite),1);
+    }
     void guildKickPermissionsAndClearedState()
     {
         StubServer server; QVERIFY(server.listening); server.scenario();

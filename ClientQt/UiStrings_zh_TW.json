@@ -1,4 +1,8 @@
 {
+  "Invite to guild": "邀請加入公會",
+  "Guild invitation": "公會邀請",
+  "%1 invited you to guild %2. Accept?": "%1 邀請你加入公會「%2」，是否接受？",
+  "%1 invited you to guild %2 · %3 s%4": "%1 邀請你加入公會「%2」 · 剩餘 %3 秒%4",
   "Remove member": "移出公會",
   "Connect": "連線登入",
   "Enter the shared world.": "進入共同冒險的世界。",

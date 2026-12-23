@@ -124,6 +124,9 @@ private:
         const auto ceiling = GameplayV2Wire::Supports(clientBuild_) ? PacketType::S2C_LeaderboardEntry64 : PacketType::S2C_HelloResult;
         if (GameplayV2Wire::Supports(clientBuild_) && type == 1054) return header.size == 40;
         if (GameplayV2Wire::Supports(clientBuild_) && type == 1055) return header.size == 4;
+        if (GameplayV2Wire::Supports(clientBuild_) && type == uint16_t(PacketType::S2C_GuildReady)) return header.size == 7;
+        if (GameplayV2Wire::Supports(clientBuild_) && type == uint16_t(PacketType::S2C_GuildInviteNotify)) return header.size == 80;
+        if (GameplayV2Wire::Supports(clientBuild_) && type == uint16_t(PacketType::S2C_GuildInviteClosed)) return header.size == 5;
         return type >= 1001 && type <= uint16_t(ceiling) && header.size <= MaxBody;
     }
     bool Fail() noexcept { Clear(); failed_ = true; return false; }

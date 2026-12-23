@@ -2,8 +2,10 @@
 
 #include "WorldView.h"
 #include <QMainWindow>
+#include <QPointer>
 #include <array>
 
+class QMessageBox;
 class QStackedWidget;
 class QLineEdit;
 class QSpinBox;
@@ -38,6 +40,13 @@ private:
     void requireDestinationLogin();
     void refreshInventory();
     void refreshGuild();
+    void refreshGuildInvite();
+    QPointer<QMessageBox> guildInviteDialog_;
+    uint32_t shownGuildInvite_ = 0;
+    uint64_t shownGuildGeneration_ = 0;
+    QLabel* guildInviteInfo_ = nullptr;
+    QPushButton *guildAccept_ = nullptr,*guildDecline_ = nullptr,*guildInvite_ = nullptr;
+    QComboBox* guildInviteTarget_ = nullptr;
     void refreshParty();
     void refreshPartyInvite();
     void refreshPartyTargets();

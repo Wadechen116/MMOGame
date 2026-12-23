@@ -14,6 +14,7 @@
 #include <QLabel>
 #include <QKeyEvent>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
@@ -105,7 +106,7 @@ GameWindow::GameWindow(QWidget* parent) : QMainWindow(parent)
     auto* deathTimer = new QTimer(this); deathTimer->setInterval(100);
     connect(deathTimer,&QTimer::timeout,this,[this] { refreshDeath(); refreshCombatHud(); }); deathTimer->start();
     auto* partyTimer = new QTimer(this); partyTimer->setInterval(250);
-    connect(partyTimer,&QTimer::timeout,this,[this] { refreshPartyInvite(); }); partyTimer->start();
+    connect(partyTimer,&QTimer::timeout,this,[this] { refreshPartyInvite(); refreshGuildInvite(); }); partyTimer->start();
     qApp->installEventFilter(this);
     refresh(GameSession::All);
 }
@@ -252,7 +253,23 @@ QWidget* GameWindow::makeGuild()
     auto* joinRow = new QHBoxLayout; guildId_ = new QLineEdit(page); guildId_->setPlaceholderText(tr("Guild ID")); guildId_->setMaximumWidth(110);
     auto* join = button(tr("Join"),page); auto* leave = button(tr("Leave"),page); joinRow->addWidget(guildId_); joinRow->addWidget(join); joinRow->addWidget(leave); layout->addLayout(joinRow);
     connect(join,&QPushButton::clicked,this,[this] { bool ok = false; const auto id = guildId_->text().toUInt(&ok); if (ok && id) session_.joinGuild(id); });
-    connect(leave,&QPushButton::clicked,this,[this] { session_.leaveGuild(); }); return page;
+    connect(leave,&QPushButton::clicked,this,[this] { session_.leaveGuild(); });
+    auto* inviteRow = new QHBoxLayout;
+    guildInviteTarget_ = new QComboBox(page); guildInviteTarget_->setObjectName(QStringLiteral("guildInviteTarget"));
+    guildInvite_ = button(tr("Invite to guild"),page); guildInvite_->setObjectName(QStringLiteral("guildInviteButton"));
+    inviteRow->addWidget(guildInviteTarget_,1); inviteRow->addWidget(guildInvite_); layout->addLayout(inviteRow);
+    connect(guildInviteTarget_,qOverload<int>(&QComboBox::currentIndexChanged),this,[this] {
+        guildInvite_->setEnabled(session_.canInviteGuild(guildInviteTarget_->currentData().toUInt()));
+    });
+    connect(guildInvite_,&QPushButton::clicked,this,[this] { session_.inviteGuild(guildInviteTarget_->currentData().toUInt()); });
+    guildInviteInfo_ = new QLabel(page); guildInviteInfo_->setWordWrap(true); guildInviteInfo_->setObjectName(QStringLiteral("guildInvitation")); layout->addWidget(guildInviteInfo_);
+    auto* replyRow = new QHBoxLayout;
+    guildAccept_ = button(tr("Accept"),page); guildAccept_->setObjectName(QStringLiteral("guildInviteAccept"));
+    guildDecline_ = button(tr("Decline"),page); guildDecline_->setObjectName(QStringLiteral("guildInviteDecline"));
+    replyRow->addWidget(guildAccept_); replyRow->addWidget(guildDecline_); layout->addLayout(replyRow);
+    connect(guildAccept_,&QPushButton::clicked,this,[this] { session_.respondGuild(session_.guildInvitation.id,true); });
+    connect(guildDecline_,&QPushButton::clicked,this,[this] { session_.respondGuild(session_.guildInvitation.id,false); });
+    return page;
 }
 QWidget* GameWindow::makeParty()
 {
@@ -454,7 +471,7 @@ void GameWindow::refresh(unsigned flags)
         xp_->setFormat(tr("EXP %1 / %2").arg(qulonglong(session_.exp)).arg(qulonglong(session_.requiredExp)));
     }
     if (flags & GameSession::Inventory) refreshInventory();
-    if (flags & (GameSession::GuildChanged|GameSession::Stats|GameSession::Connection)) refreshGuild();
+    if (flags & (GameSession::GuildChanged|GameSession::Stats|GameSession::Connection|GameSession::World)) refreshGuild();
     if (flags & (GameSession::PartyChanged|GameSession::Connection)) refreshParty();
     if (flags & (GameSession::FollowChanged|GameSession::World|GameSession::Stats|GameSession::Connection)) refreshFollow();
     if (flags & GameSession::Rankings) refreshRankings();
@@ -537,6 +554,44 @@ void GameWindow::refreshGuild()
     const bool allowed = session_.guild.leader == session_.sessionId && selectedMember() && selectedMember() != session_.sessionId;
     promote_->setEnabled(allowed); demote_->setEnabled(allowed); transfer_->setEnabled(allowed);
     kick_->setEnabled(session_.canKickGuildMember(selectedMember()));
+    const auto selectedTarget = guildInviteTarget_->currentData().toUInt();
+    const QSignalBlocker blocker(guildInviteTarget_);
+    guildInviteTarget_->clear();
+    auto targets = session_.players.values();
+    std::sort(targets.begin(),targets.end(),[](const Player& a,const Player& b) { return a.name < b.name; });
+    for (const auto& player : targets) if (player.id != session_.sessionId && !player.guildId) guildInviteTarget_->addItem(player.name,player.id);
+    const auto index = guildInviteTarget_->findData(selectedTarget); if (index >= 0) guildInviteTarget_->setCurrentIndex(index);
+    guildInvite_->setEnabled(session_.canInviteGuild(guildInviteTarget_->currentData().toUInt()));
+    refreshGuildInvite();
+}
+void GameWindow::refreshGuildInvite()
+{
+    const auto remaining = session_.guildInviteRemainingMs();
+    const bool enabled = session_.inGame && !session_.isDead() && session_.guildInviteReady && remaining &&
+        !session_.guildResponding && !session_.guild.id && !session_.portalTransitionActive();
+    guildAccept_->setEnabled(enabled); guildDecline_->setEnabled(enabled);
+    guildInviteInfo_->setText(remaining ? tr("%1 invited you to guild %2 · %3 s%4").arg(session_.guildInvitation.inviterName)
+        .arg(session_.guildInvitation.guildName).arg((remaining+999)/1000).arg(session_.guildResponding ? tr(" · Waiting for response…") : QString{}) : tr("No pending invitation"));
+    if (guildInviteDialog_ && (!enabled || shownGuildInvite_ != session_.guildInvitation.id || shownGuildGeneration_ != session_.guildInviteGeneration())) {
+        auto* old = guildInviteDialog_.data(); guildInviteDialog_ = nullptr;
+        old->disconnect(this); old->reject(); old->deleteLater();
+    }
+    if (!remaining) { shownGuildInvite_ = 0; return; }
+    if (!enabled || (shownGuildInvite_ == session_.guildInvitation.id && shownGuildGeneration_ == session_.guildInviteGeneration())) return;
+    shownGuildInvite_ = session_.guildInvitation.id; shownGuildGeneration_ = session_.guildInviteGeneration();
+    const auto id = shownGuildInvite_; const auto generation = shownGuildGeneration_;
+    auto* box = new QMessageBox(QMessageBox::Question,tr("Guild invitation"),
+        tr("%1 invited you to guild %2. Accept?").arg(session_.guildInvitation.inviterName).arg(session_.guildInvitation.guildName),
+        QMessageBox::Yes|QMessageBox::No,this);
+    box->setObjectName(QStringLiteral("guildInviteDialog")); box->setTextFormat(Qt::PlainText);
+    box->button(QMessageBox::Yes)->setText(tr("Accept")); box->button(QMessageBox::No)->setText(tr("Decline"));
+    box->setDefaultButton(QMessageBox::No); box->setAttribute(Qt::WA_DeleteOnClose);
+    guildInviteDialog_ = box;
+    connect(box,&QMessageBox::finished,this,[this,id,generation](int result) {
+        if (session_.guildInviteGeneration() == generation && session_.guildInvitation.id == id)
+            session_.respondGuild(id,result == QMessageBox::Yes);
+    });
+    box->setWindowModality(Qt::NonModal); box->show();
 }
 void GameWindow::refreshPartyTargets()
 {

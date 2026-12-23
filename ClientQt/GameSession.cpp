@@ -64,6 +64,13 @@ GameSession::GameSession(QObject* parent) : QObject(parent)
         }
         rewardEnabled_=false; rewardBlocked_=true; rewardReadyDeadline_=0;
     });
+    guildInviteTimeout_.setSingleShot(true);
+    guildInviteTimeout_.setTimerType(Qt::PreciseTimer);
+    connect(&guildInviteTimeout_,&QTimer::timeout,this,[this] {
+        const auto remaining = guildInviteRemainingMs();
+        if (remaining) { guildInviteTimeout_.start(int(remaining)); return; }
+        closeGuildInvitation(); notify(GuildChanged);
+    });
     followTimer_.setInterval(int(mmo::client::PartyFollow::IntervalMs));
     followTimer_.setTimerType(Qt::PreciseTimer);
     connect(&followTimer_,&QTimer::timeout,this,[this] { advanceFollow(); });
@@ -220,6 +227,7 @@ void GameSession::protocolError()
 }
 void GameSession::resetReleaseHandshake()
 {
+    clearGuildInviteState();
     rewardReadyTimeout_.stop(); rewardRequested_=rewardEnabled_=rewardBlocked_=false; rewardReadyDeadline_=0;
     if (rewardGeneration_ != UINT64_MAX) rewardFeedback_.Reset(++rewardGeneration_);
     else rewardBlocked_=true;
@@ -382,6 +390,11 @@ void GameSession::enterCharacter()
             else { rewardReadyDeadline_=at+3000; rewardReadyTimeout_.start(); }
         }
     }
+    if (releaseHello_.AcceptedBuild()==2 && !guildInviteRequested_ && guildInviteGeneration_ != UINT64_MAX) {
+        const auto body = GuildInviteWire::EncodeCapabilities();
+        guildInviteRequested_ = wire.send(PacketType::C2S_GuildCapabilities,
+            QByteArray(reinterpret_cast<const char*>(body.data()),qsizetype(body.size())));
+    }
     wire.send(PacketType::C2S_SocialCapabilities,C2S_SocialCapabilities{1});
     partyNegotiated_ = wire.send(PacketType::C2S_PartyCapabilities,C2S_PartyCapabilities{request_.partyVersion});
     wire.send(PacketType::C2S_MotionCapabilities,C2S_MotionCapabilities{1}); heartbeat(); notify(All);
@@ -480,6 +493,42 @@ void GameSession::skill(unsigned slot,uint32_t target,QPointF point)
 void GameSession::pickup(uint32_t id) { if (inGame && local.hp > 0 && id) wire.send(PacketType::C2S_PickupItem,C2S_PickupItem{id}); }
 void GameSession::useItem(uint32_t id) { if (inGame && local.hp > 0 && id) wire.send(PacketType::C2S_UseItem,C2S_UseItem{id,sessionId}); }
 void GameSession::equipItem(uint32_t id) { if (inGame && local.hp > 0 && id) wire.send(PacketType::C2S_EquipItem,C2S_EquipItem{id}); }
+void GameSession::closeGuildInvitation()
+{
+    guildInviteClosedThrough_ = std::max(guildInviteClosedThrough_,guildInvitation.id);
+    guildInviteTimeout_.stop(); guildInvitation = {}; guildResponding = false;
+}
+void GameSession::clearGuildInviteState()
+{
+    closeGuildInvitation(); guildInviteClosedThrough_ = 0;
+    guildInviteReady = guildInviteRequested_ = false;
+    if (guildInviteGeneration_ != UINT64_MAX) ++guildInviteGeneration_;
+}
+uint32_t GameSession::guildInviteRemainingMs() const
+{
+    const auto at = now();
+    return guildInvitation.id && guildInvitation.deadline > at ? uint32_t(guildInvitation.deadline-at) : 0;
+}
+bool GameSession::canInviteGuild(uint32_t target) const
+{
+    const auto self = guild.members.constFind(sessionId);
+    return inGame && wire.isConnected() && !transfer_.Active() && local.hp > 0 && guildInviteReady &&
+        guild.id && self != guild.members.cend() && (self->rank == 1 || self->rank == 3) &&
+        target && target != sessionId && players.contains(target) && !players[target].guildId;
+}
+bool GameSession::inviteGuild(uint32_t target)
+{
+    return canInviteGuild(target) && wire.send(PacketType::C2S_GuildInvite,C2S_GuildInvite{target});
+}
+bool GameSession::respondGuild(uint32_t inviteId,bool accept)
+{
+    if (!inGame || !wire.isConnected() || transfer_.Active() || local.hp <= 0 || !guildInviteReady ||
+        guild.id || !inviteId || guildInvitation.id != inviteId || !guildInviteRemainingMs() || guildResponding) return false;
+    std::array<uint8_t,5> body{};
+    if (!GuildInviteWire::EncodeReply({inviteId,uint8_t(accept ? 1 : 0)},body) ||
+        !wire.send(PacketType::C2S_GuildInviteReply,QByteArray(reinterpret_cast<const char*>(body.data()),qsizetype(body.size())))) return false;
+    guildResponding = true; notify(GuildChanged); return true;
+}
 void GameSession::joinGuild(uint32_t id) { if (inGame && local.hp > 0 && id) wire.send(PacketType::C2S_GuildJoin,C2S_GuildJoin{id}); }
 void GameSession::leaveGuild() { if (inGame && local.hp > 0) wire.send(PacketType::C2S_GuildLeave); }
 bool GameSession::canKickGuildMember(uint32_t member) const
@@ -735,6 +784,37 @@ void GameSession::receive(PacketType type,const QByteArray& bytes)
         failTransfer(); return;
     }
     switch (type) {
+    case PacketType::S2C_GuildReady: {
+        GuildInviteWire::Ready value;
+        if (!inGame || !guildInviteRequested_ || !wire.isConnected() ||
+            !GuildInviteWire::DecodeReady(bytes.constData(),size_t(bytes.size()),value)) { protocolError(); return; }
+        guildInviteReady = value.version == GuildInviteWire::Version;
+        if (!guildInviteReady) closeGuildInvitation();
+        notify(GuildChanged); return;
+    }
+    case PacketType::S2C_GuildInviteNotify: {
+        GuildInviteWire::Notify value;
+        const GuildInviteWire::Context context{uint16_t(guildInviteReady ? 1 : 0),!transfer_.Active(),wire.isConnected(),inGame};
+        if (!GuildInviteWire::DecodeNotify(context,bytes.constData(),size_t(bytes.size()),value) || guild.id) { protocolError(); return; }
+        if (guildInvitation.id && !guildInviteRemainingMs()) { closeGuildInvitation(); notify(GuildChanged); }
+        if (value.inviteId <= guildInviteClosedThrough_) return;
+        if (guildInvitation.id && guildInvitation.id != value.inviteId && guildInviteRemainingMs()) { protocolError(); return; }
+        GuildInvitation next{value.inviteId,value.guildId,value.inviterAlias,QString::fromUtf8(value.guildName.data()),
+            QString::fromUtf8(value.inviterName.data()),now()+value.ttlMs};
+        if (guildInvitation.id == value.inviteId && (guildInvitation.guild != next.guild || guildInvitation.inviter != next.inviter)) {
+            protocolError(); return;
+        }
+        if (guildInvitation.id != value.inviteId) guildResponding = false;
+        guildInvitation = next; guildInviteTimeout_.start(int(value.ttlMs)); notify(GuildChanged); return;
+    }
+    case PacketType::S2C_GuildInviteClosed: {
+        GuildInviteWire::Closed value;
+        const GuildInviteWire::Context context{uint16_t(guildInviteReady ? 1 : 0),!transfer_.Active(),wire.isConnected(),inGame};
+        if (!GuildInviteWire::DecodeClosed(context,bytes.constData(),size_t(bytes.size()),value)) { protocolError(); return; }
+        // Closed(0) means consumed; only authoritative GuildInfo confirms membership.
+        if (value.inviteId == guildInvitation.id) { closeGuildInvitation(); notify(GuildChanged); }
+        return;
+    }
     case PacketType::S2C_PartyRewardReady: {
         // Optional presentation fails closed, never changes character state.
         if (!request_.partyRewardFeedback || !rewardRequested_ || rewardBlocked_ ||
@@ -1134,7 +1214,9 @@ void GameSession::receive(PacketType type,const QByteArray& bytes)
         if (guild.id != value.guildId) guild.members.clear();
         guild.id = value.guildId; guild.leader = value.masterId; guild.count = value.memberCount; guild.maximum = value.maxMembers;
         if (!text(value.guildName,guild.name) || !text(value.masterName,guild.leaderName)) { protocolError(); return; }
-        local.guildId = guild.id; local.guildName = guild.name; notify(GuildChanged|Stats); break;
+        local.guildId = guild.id; local.guildName = guild.name;
+        if (guild.id) closeGuildInvitation();
+        notify(GuildChanged|Stats); break;
     }
     case PacketType::S2C_GuildMemberUpdate: {
         READ_PACKET(S2C_GuildMemberUpdate)

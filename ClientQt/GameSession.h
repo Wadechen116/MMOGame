@@ -10,6 +10,7 @@
 #include "ReleaseHandshake.h"
 #include "FloatingDamage.h"
 #include "PartyRewardFeedback.h"
+#include <GuildInviteWire.h>
 #include <QElapsedTimer>
 #include <QHash>
 #include <QPointF>
@@ -31,6 +32,9 @@ struct Player {
 struct Monster { uint32_t id = 0; uint8_t type = 0,motionState = 0; uint16_t level = 1; QPointF position; int hp = 0,maxHp = 1; };
 struct GroundItem { uint32_t id = 0,itemId = 0; QString name; uint8_t rarity = 0; QPointF position; };
 struct InventoryItem { uint32_t itemId = 0,quantity = 0; QString name; uint8_t type = 0,rarity = 0; };
+struct GuildInvitation {
+    uint32_t id = 0,guild = 0,inviter = 0; QString guildName,inviterName; uint64_t deadline = 0;
+};
 struct GuildMember { uint32_t id = 0; QString name; uint8_t rank = 0; };
 struct Guild { uint32_t id = 0,leader = 0,count = 0,maximum = 0; QString name,leaderName; QHash<uint32_t,GuildMember> members; };
 struct PartyMemberView {
@@ -90,6 +94,13 @@ public:
     uint32_t partyInviteRemainingMs() const;
     bool createGuild(const QString& name);
     void joinGuild(uint32_t id);
+    bool inviteGuild(uint32_t target);
+    bool canInviteGuild(uint32_t target) const;
+    bool respondGuild(uint32_t inviteId,bool accept);
+    uint32_t guildInviteRemainingMs() const;
+    uint64_t guildInviteGeneration() const { return guildInviteGeneration_; }
+    bool guildInviteReady = false,guildResponding = false;
+    GuildInvitation guildInvitation;
     void leaveGuild();
     bool canKickGuildMember(uint32_t member) const;
     bool kickGuildMember(uint32_t member);
@@ -161,6 +172,12 @@ private:
     void transferResult(const S2C_TransferResult&);
     void enterCharacter();
     void clearPartyState();
+    void clearGuildInviteState();
+    void closeGuildInvitation();
+    QTimer guildInviteTimeout_;
+    bool guildInviteRequested_ = false;
+    uint64_t guildInviteGeneration_ = 1;
+    uint32_t guildInviteClosedThrough_ = 0;
     uint32_t nextPartyRequest(uint8_t operation);
     bool partyTarget(uint32_t alias) const;
     bool sendMove(QPointF position,uint8_t direction,bool allowLegacy);
