@@ -105,6 +105,19 @@ bool UncappedProfileOpenAllowed();
 class Conn;
 class CapFenceInstaller;          // defined ONLY in PgCappedOpen.cpp (store::OpenCappedPg); sole production installer
 namespace testing { struct FenceForge; }  // TEST SEAM ONLY: declared here, defined only by test sources
+// Thread-safe out-of-band cancel request for one connection (libpq PQgetCancel / PQcancel). Created on the owning
+// thread; Cancel() may be called from any thread while the Conn is alive. Used by bounded callers (deadline watchdog).
+class CancelHandle {
+public:
+    ~CancelHandle();
+    CancelHandle(const CancelHandle&) = delete;
+    CancelHandle& operator=(const CancelHandle&) = delete;
+    bool Cancel();  // best effort: asks the server to cancel the statement currently running on the connection
+private:
+    friend class Conn;
+    explicit CancelHandle(void* p) : p_(p) {}
+    void* p_;
+};
 
 class Conn {
 public:
@@ -150,6 +163,7 @@ public:
         persist::ownership::Trip("pg.Conn.MarkOwnershipLost");  // C3c process latch
     }
     int BackendPid() const;
+    std::unique_ptr<CancelHandle> MakeCancel() const;  // nullptr when not connected
 private:
     // R-07 L3: not public (a raw Conn::Open connection must not be able to pose as a capped one).
     friend class CapFenceInstaller;

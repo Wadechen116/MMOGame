@@ -54,6 +54,7 @@
 #include "PgCappedOpen.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -139,6 +140,15 @@ private:
     uint64_t len_ = 0;
 };
 
+// What happened to the session-created scratch database of the most recent RestoreAndVerify call.
+//   None: no scratch database was created. Dropped: dropped after confirming it still had the created OID and owner.
+//   NotDropped: the DROP failed or could not be attempted (the database with the created OID is left behind; the
+//     caller/operator must drop it). IdentityChanged: the name no longer refers to the created OID/owner (replaced);
+//     the session refused to drop the same-named database and reports it as a leftover for the operator.
+// Evidence is minted ONLY after Dropped (drop-before-mint); any other value means Outcome != Proceed.
+enum class ScratchCleanup { None, Dropped, NotDropped, IdentityChanged };
+const char* ToString(ScratchCleanup c);
+
 class OfflineCanonical15IdentitySession {
 public:
     // targetSpec / referenceSpec: strict ParsePgTarget specs (host, port, dbname, user?, schema). The target spec must
@@ -162,8 +172,16 @@ public:
     // artifact (bytes read through the held handle, fed on stdin) into a fresh session-created scratch database and
     // compares it with the exported snapshot. Proceed -> `out` set. Refused: the artifact does not restore to exactly
     // the source (bad bytes, pg_restore failure, catalog/data mismatch, custody change). Io: infrastructure failure.
+    // BOUNDED: one overall deadline (timeoutMs from the call) covers the stdin stream, the stderr drain, the child exit
+    // and every database statement of the scratch comparison. On expiry the pg_restore process tree (job object) is
+    // terminated, blocked pipe I/O is cancelled, running statements are cancelled (PQcancel + statement_timeout /
+    // lock_timeout derived from the remaining budget) and the call returns Io without minting; the session stays
+    // Exported (a later call uses a new scratch name). The scratch DROP runs after that with its own fixed cleanup
+    // budget (kScratchCleanupBudgetMs), BEFORE any evidence is minted; see LastScratchCleanup().
     Outcome RestoreAndVerify(const ExportToken& token, const std::string& pgRestoreExe, std::unique_ptr<VerifiedBackup>& out,
-                             std::string& detail, unsigned long timeoutMs = 30u * 60u * 1000u);
+                             std::string& detail, unsigned long timeoutMs = 30u * 60u * 1000u) noexcept;
+    ScratchCleanup LastScratchCleanup() const { return scratchCleanup_; }
+    const std::string& LastScratchName() const { return scratchName_; }  // leftover to drop when not Dropped
     // DIAGNOSTIC ONLY (was VerifyBackup): compares a caller-restored mmo_identity_restore_* database with the snapshot.
     // Proceed means "matches". It never mints evidence and never changes the session state; it is NOT write
     // authorization.
@@ -184,6 +202,8 @@ private:
     bool Fingerprint(pg::Conn& c, std::vector<std::string>& rows, std::string& why);
     // Restored database `rc` (idle) vs source shape + exported fingerprint. Proceed / Refused / Io.
     Outcome CompareRestored(pg::Conn& rc, std::string& detail);
+    Outcome RestoreAndVerifyImpl(const ExportToken& token, const std::string& pgRestoreExe, std::unique_ptr<VerifiedBackup>& out,
+                                 std::string& detail, unsigned long timeoutMs);
 
     std::unique_ptr<pg::Conn> c_;
     PgTarget target_;
@@ -201,7 +221,13 @@ private:
     std::vector<std::string> fingerprint_;
     std::unique_ptr<BackupArtifact> artifact_;
     bool evidenceUsed_ = false;
+    unsigned attempt_ = 0;
+    ScratchCleanup scratchCleanup_ = ScratchCleanup::None;
+    std::string scratchName_;
 };
+
+// Fixed budget of the scratch DROP (statement_timeout / lock_timeout and connect), after the main deadline.
+constexpr unsigned long kScratchCleanupBudgetMs = 120000;
 
 namespace testing {
 // TEST SEAM: the sorted catalog inventory of `schema` inside the caller's transaction.
@@ -216,6 +242,15 @@ void SetCommitAckLoss(AckLoss mode);
 // TEST-ONLY: the next RestoreAndVerify feeds pg_restore the bytes of `path` instead of the held artifact (models an
 // implementation that restores "by path" after a swap). Empty = off. One-shot.
 void SetRestoreStreamSubstitute(const std::string& path);
+// TEST-ONLY: one-shot callbacks inside RestoreAndVerify with the scratch database name. BeforeCompare: after the
+// "alone" check, right before the comparison statements. BeforeScratchDrop: right before the OID/owner-bound drop.
+enum class RestorePoint { BeforeCompare, BeforeScratchDrop };
+void SetRestoreHook(RestorePoint point, std::function<void(const std::string& scratchDb)> fn);
+// TEST-ONLY: one-shot std::bad_alloc. InStream: inside the artifact stream (writer thread) before the first pipe
+// write. AfterLaunch: on the calling thread right after the child and both I/O threads started.
+enum class ThrowPoint { None, InStream, AfterLaunch };
+// `before` (optional) runs right before the throw (the test uses it to wait until the child tree is running).
+void SetRestoreThrow(ThrowPoint point, std::function<void()> before = nullptr);
 #endif
 }  // namespace testing
 

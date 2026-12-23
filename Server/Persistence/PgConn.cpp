@@ -216,6 +216,19 @@ void Conn::Poison()
 }
 
 int Conn::BackendPid() const { return Healthy() ? PQbackendPID(c_) : 0; }
+std::unique_ptr<CancelHandle> Conn::MakeCancel() const
+{
+    if (!Healthy()) return nullptr;
+    PGcancel* p = PQgetCancel(c_);
+    if (!p) return nullptr;
+    return std::unique_ptr<CancelHandle>(new CancelHandle(p));
+}
+CancelHandle::~CancelHandle() { if (p_) PQfreeCancel(static_cast<PGcancel*>(p_)); }
+bool CancelHandle::Cancel()
+{
+    char err[256];
+    return p_ && PQcancel(static_cast<PGcancel*>(p_), err, int(sizeof err)) == 1;
+}
 
 // ---------------- Tx ----------------
 

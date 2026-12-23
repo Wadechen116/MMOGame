@@ -10,6 +10,13 @@
 #include <algorithm>
 #include <cstring>
 #include <regex>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <exception>
+#include <functional>
+#include <mutex>
+#include <new>
 #include <thread>
 #include <cwchar>
 #include <cwctype>
@@ -28,6 +35,53 @@
 namespace mmo::persist::offline_identity {
 
 using pg::Param;
+
+#ifdef MMO_PGID_TEST_HOOKS
+namespace testing {
+namespace {
+AckLoss g_ackLoss = AckLoss::None;
+std::string g_substitute;
+std::function<void(const std::string&)> g_hooks[2];
+std::atomic<int> g_throw{0};
+std::function<void()> g_beforeThrow;
+void RunRestoreHook(RestorePoint p, const std::string& db)
+{
+    auto fn = std::move(g_hooks[int(p)]);
+    g_hooks[int(p)] = nullptr;
+    if (fn) fn(db);
+}
+void MaybeThrow(ThrowPoint p)
+{
+    int expected = int(p);
+    if (g_throw.compare_exchange_strong(expected, 0)) {
+        auto before = std::move(g_beforeThrow);
+        g_beforeThrow = nullptr;
+        if (before) before();
+        throw std::bad_alloc();
+    }
+}
+}  // namespace
+void SetCommitAckLoss(AckLoss mode) { g_ackLoss = mode; }
+void SetRestoreStreamSubstitute(const std::string& path) { g_substitute = path; }
+void SetRestoreHook(RestorePoint point, std::function<void(const std::string&)> fn) { g_hooks[int(point)] = std::move(fn); }
+void SetRestoreThrow(ThrowPoint point, std::function<void()> before)
+{
+    g_beforeThrow = std::move(before);
+    g_throw = int(point);
+}
+}  // namespace testing
+#endif
+
+const char* ToString(ScratchCleanup c)
+{
+    switch (c) {
+    case ScratchCleanup::None: return "None";
+    case ScratchCleanup::Dropped: return "Dropped";
+    case ScratchCleanup::NotDropped: return "NotDropped";
+    case ScratchCleanup::IdentityChanged: return "IdentityChanged";
+    }
+    return "?";
+}
 
 const char* ToString(Outcome o)
 {
@@ -372,6 +426,9 @@ bool BackupArtifact::Hash(std::string& hex, uint64_t& len, std::string& error, v
         if (got == 0) break;
         total += got;
         ok = BCryptHashData(hh, buf.data(), got, 0) == 0;
+#ifdef MMO_PGID_TEST_HOOKS
+        if (sink) testing::MaybeThrow(testing::ThrowPoint::InStream);
+#endif
         if (ok && sink) {
             DWORD off = 0;
             while (off < got) {
@@ -684,24 +741,16 @@ Outcome OfflineCanonical15IdentitySession::DiagnoseCallerRestore(const ExportTok
     return o;
 }
 
-#ifdef MMO_PGID_TEST_HOOKS
-namespace testing {
 namespace {
-AckLoss g_ackLoss = AckLoss::None;
-std::string g_substitute;
-}  // namespace
-void SetCommitAckLoss(AckLoss mode) { g_ackLoss = mode; }
-void SetRestoreStreamSubstitute(const std::string& path) { g_substitute = path; }
-}  // namespace testing
-#endif
-
-namespace {
-// Conninfo for the session's OWN maintenance / scratch connections: same endpoint and user, no statement/lock timeout
-// (DROP DATABASE and full-table fingerprints of a large restore may exceed the operator 5 s statement_timeout).
-std::string OwnConninfo(const PgTarget& t, const std::string& db, bool withSchema)
+// Conninfo for the session's OWN maintenance / scratch connections: same endpoint and user. No server-side
+// statement/lock timeout here: RestoreAndVerify bounds its statements with its own deadline watchdog (PQcancel), and
+// the scratch cleanup sets its own fixed statement_timeout / lock_timeout. connect_timeout is bounded by the caller.
+std::string OwnConninfo(const PgTarget& t, const std::string& db, bool withSchema, long long connectSecs = 10)
 {
+    if (connectSecs < 2) connectSecs = 2;  // libpq minimum
+    if (connectSecs > 10) connectSecs = 10;
     std::string s = "host='" + t.host + "' port='" + std::to_string(t.port) + "' dbname='" + db + "'" +
-                    (t.user ? " user='" + *t.user + "'" : std::string()) + " connect_timeout='10'";
+                    (t.user ? " user='" + *t.user + "'" : std::string()) + " connect_timeout='" + std::to_string(connectSecs) + "'";
     if (withSchema) s += " options='-csearch_path=" + t.schemas[0] + "'";
     return s;
 }
@@ -722,7 +771,7 @@ std::wstring QuoteArg(const std::wstring& a)
     return o + L"\"";
 }
 // Current environment without libpq routing variables (PGHOST, PGSERVICE, PGOPTIONS, ...); the explicit conninfo
-// then fully determines the endpoint. Password sources are kept.
+// then fully determines the endpoint. Password sources (PGPASSWORD, PGPASSFILE) are deliberately kept.
 std::vector<wchar_t> ScrubbedEnvironment()
 {
     std::vector<wchar_t> out;
@@ -742,12 +791,168 @@ std::vector<wchar_t> ScrubbedEnvironment()
     if (out.size() == 1) out.push_back(L'\0');
     return out;
 }
+
+using Clock = std::chrono::steady_clock;
+
+// Owned Win32 handle (closed on every exit path).
+struct HandleGuard {
+    HANDLE h = nullptr;
+    HandleGuard() = default;
+    HandleGuard(const HandleGuard&) = delete;
+    HandleGuard& operator=(const HandleGuard&) = delete;
+    ~HandleGuard() { Close(); }
+    void Close() noexcept
+    {
+        if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        h = nullptr;
+    }
+};
+
+// Deadline watchdog. At the deadline (and every 250 ms after it, until stopped) it terminates the registered job
+// object (the whole pg_restore process tree) and sends PQcancel to every registered connection, so a blocked pipe
+// write/read, a child that never exits and a statement blocked on a lock all end. Never throws out of its thread.
+class Watchdog {
+public:
+    explicit Watchdog(Clock::time_point deadline) : dl_(deadline) { t_ = std::thread([this]() { Run(); }); }
+    ~Watchdog() { Stop(); }
+    Watchdog(const Watchdog&) = delete;
+    Watchdog& operator=(const Watchdog&) = delete;
+    void SetJob(HANDLE j) noexcept
+    {
+        std::lock_guard<std::mutex> l(m_);
+        job_ = j;
+        if (j && expired_) TerminateJobObject(j, 1);
+    }
+    void Add(pg::CancelHandle* c)
+    {
+        std::lock_guard<std::mutex> l(m_);
+        cs_.push_back(c);
+    }
+    void Remove(pg::CancelHandle* c) noexcept
+    {
+        std::lock_guard<std::mutex> l(m_);
+        cs_.erase(std::remove(cs_.begin(), cs_.end(), c), cs_.end());
+    }
+    bool Expired() const noexcept { return expired_.load(); }
+    // Stops the thread; returns whether the deadline fired.
+    bool Stop() noexcept
+    {
+        try {
+            {
+                std::lock_guard<std::mutex> l(m_);
+                stop_ = true;
+                job_ = nullptr;
+                cs_.clear();
+            }
+            cv_.notify_all();
+            if (t_.joinable()) t_.join();
+        } catch (...) {
+            if (t_.joinable()) t_.detach();
+        }
+        return expired_.load();
+    }
+private:
+    void Run() noexcept
+    {
+        try {
+            std::unique_lock<std::mutex> l(m_);
+            if (cv_.wait_until(l, dl_, [this] { return stop_; })) return;
+            expired_ = true;
+            do Fire(); while (!cv_.wait_for(l, std::chrono::milliseconds(250), [this] { return stop_; }));
+        } catch (...) {
+        }
+    }
+    void Fire() noexcept
+    {
+        if (job_) TerminateJobObject(job_, 1);
+        for (auto* c : cs_) c->Cancel();
+    }
+    Clock::time_point dl_;
+    std::mutex m_;
+    std::condition_variable cv_;
+    bool stop_ = false;
+    std::atomic<bool> expired_{false};
+    HANDLE job_ = nullptr;
+    std::vector<pg::CancelHandle*> cs_;
+    std::thread t_;
+};
+
+// Connection cancel registration with the watchdog (removed before the connection is closed).
+struct CancelReg {
+    Watchdog* wd = nullptr;
+    std::unique_ptr<pg::CancelHandle> h;
+    CancelReg(Watchdog& w, pg::Conn& c) : wd(&w), h(c.MakeCancel())
+    {
+        if (h) wd->Add(h.get());
+    }
+    ~CancelReg() { if (h) wd->Remove(h.get()); }
+    CancelReg(const CancelReg&) = delete;
+    CancelReg& operator=(const CancelReg&) = delete;
+};
+
+// Job object owning the pg_restore process tree: KILL_ON_JOB_CLOSE plus an explicit terminate on every exit path.
+struct JobGuard {
+    HANDLE h = nullptr;
+    Watchdog* wd = nullptr;
+    JobGuard() = default;
+    JobGuard(const JobGuard&) = delete;
+    JobGuard& operator=(const JobGuard&) = delete;
+    void Kill() noexcept { if (h) TerminateJobObject(h, 1); }
+    ~JobGuard()
+    {
+        if (wd) wd->SetJob(nullptr);
+        Kill();
+        if (h) CloseHandle(h);
+    }
+};
+
+// A std::thread that is never destroyed joinable: the destructor (every exit path, including exceptions) kills the
+// job, cancels the thread's synchronous I/O until it ends, then joins.
+struct ThreadGuard {
+    std::thread t;
+    HANDLE job = nullptr;
+    ThreadGuard() = default;
+    ThreadGuard(const ThreadGuard&) = delete;
+    ThreadGuard& operator=(const ThreadGuard&) = delete;
+    template <class F> void Join(F mustUnblock) noexcept
+    {
+        if (!t.joinable()) return;
+        HANDLE th = static_cast<HANDLE>(t.native_handle());
+        while (WaitForSingleObject(th, 50) == WAIT_TIMEOUT) {
+            if (mustUnblock()) {
+                if (job) TerminateJobObject(job, 1);
+                CancelSynchronousIo(th);
+            }
+        }
+        try { t.join(); } catch (...) { t.detach(); }
+    }
+    ~ThreadGuard() { Join([] { return true; }); }
+};
 #endif
 }  // namespace
 
 Outcome OfflineCanonical15IdentitySession::RestoreAndVerify(const ExportToken& token, const std::string& pgRestoreExe,
                                                             std::unique_ptr<VerifiedBackup>& out, std::string& detail,
-                                                            unsigned long timeoutMs)
+                                                            unsigned long timeoutMs) noexcept
+{
+    // Exception boundary: every resource inside is scope-guarded, so an exception (e.g. std::bad_alloc) unwinds with
+    // the process tree killed, threads joined, handles closed and the scratch cleanup attempted; it is translated
+    // into Refused with nothing minted.
+    try {
+        return RestoreAndVerifyImpl(token, pgRestoreExe, out, detail, timeoutMs);
+    } catch (const std::exception& x) {
+        out.reset();
+        try { detail = std::string("exception during restore (nothing minted): ") + x.what(); } catch (...) {}
+    } catch (...) {
+        out.reset();
+        try { detail = "exception during restore (nothing minted)"; } catch (...) {}
+    }
+    return Outcome::Refused;
+}
+
+Outcome OfflineCanonical15IdentitySession::RestoreAndVerifyImpl(const ExportToken& token, const std::string& pgRestoreExe,
+                                                                std::unique_ptr<VerifiedBackup>& out, std::string& detail,
+                                                                unsigned long timeoutMs)
 {
     out.reset();
     detail.clear();
@@ -759,6 +964,13 @@ Outcome OfflineCanonical15IdentitySession::RestoreAndVerify(const ExportToken& t
     detail = "session restore is only implemented on Windows (fail closed)";
     return Outcome::Io;
 #else
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
+    auto remainingMs = [&]() -> long long {
+        const auto r = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        return r > 0 ? r : 0;
+    };
+    scratchCleanup_ = ScratchCleanup::None;
+    scratchName_.clear();
     if (!artifact_->Recheck(detail)) return Outcome::Refused;
     if (!Check(detail)) return Outcome::Io;
     // Tool: absolute drive path to pg_restore.exe, a regular non-reparse file (installed-tool provenance is the
@@ -788,26 +1000,87 @@ Outcome OfflineCanonical15IdentitySession::RestoreAndVerify(const ExportToken& t
         if (!ok) { detail = "artifact is not a pg_dump custom-format archive"; return Outcome::Refused; }
     }
 
-    // Fresh private scratch database, created by the session (never caller-supplied).
+    // Declaration order == reverse destruction order: on any exit the threads end first, then the process tree is
+    // killed and its handles closed, then the scratch cleanup runs, then the connections close, then the watchdog.
+    Watchdog wd(deadline);
+    // Fresh private scratch database, created by the session (never caller-supplied); a new name per attempt.
     PgTarget st = target_;
-    st.dbname = std::string(kRestoreDbPrefix) + tag_.substr(0, 24) + "_" + std::to_string(gen_);
+    st.dbname = std::string(kRestoreDbPrefix) + tag_.substr(0, 24) + "_" + std::to_string(gen_) + "_" + std::to_string(++attempt_);
+    scratchName_ = st.dbname;
     std::string e;
-    auto mc = pg::Conn::Open(OwnConninfo(target_, target_.dbname, false), e);  // maintenance connection (CREATE/DROP DATABASE need no tx)
+    auto mc = pg::Conn::Open(OwnConninfo(target_, target_.dbname, false, (remainingMs() + 999) / 1000), e);  // maintenance (CREATE DATABASE needs no tx)
     if (!mc || !mc->Idle()) { detail = "maintenance connect: " + e; return Outcome::Io; }
+    CancelReg mcReg(wd, *mc);
     {
         PgBinding mb;
         if (!ReadBinding(*mc, mb) || mb.addr != binding_.addr || mb.port != binding_.port) { detail = "maintenance binding rejected"; return Outcome::Io; }
     }
-    if (!mc->Run("CREATE DATABASE " + st.dbname + " TEMPLATE template0")) { detail = "scratch create failed (needs CREATEDB; name must be new)"; return Outcome::Io; }
-    bool dropped = false;
-    auto dropScratch = [&]() {
-        if (!dropped && mc && mc->Healthy()) dropped = mc->Run("DROP DATABASE IF EXISTS " + st.dbname + " WITH (FORCE)");
+    if (!mc->Run("CREATE DATABASE " + st.dbname + " TEMPLATE template0")) {
+        detail = wd.Stop() ? "deadline exceeded before the scratch database was created" : "scratch create failed (needs CREATEDB; name must be new)";
+        return Outcome::Io;
+    }
+    // Scratch cleanup bound to the CREATED database: OID and owner recorded right after CREATE; the drop runs only while
+    // the name still refers to exactly that OID and owner. Fresh connection, fixed budget, never cancelled.
+    std::string oid0, owner0, cleanupWhy;
+    bool cleanupDone = false;
+    auto cleanup = [&]() {
+        cleanupDone = true;
+        scratchCleanup_ = ScratchCleanup::NotDropped;
+        if (oid0.empty()) { cleanupWhy = "created OID unknown; refusing a name-bound drop"; return; }
+        std::string ce;
+        auto cc = pg::Conn::Open(OwnConninfo(target_, target_.dbname, false, kScratchCleanupBudgetMs / 1000), ce);
+        if (!cc || !cc->Idle()) { cleanupWhy = "cleanup connect: " + ce; return; }
+        PgBinding cb;
+        if (!ReadBinding(*cc, cb) || cb.addr != binding_.addr || cb.port != binding_.port) { cleanupWhy = "cleanup binding rejected"; return; }
+        const std::string budget = std::to_string(kScratchCleanupBudgetMs);
+        if (!cc->Run("SET statement_timeout = " + budget) || !cc->Run("SET lock_timeout = " + budget)) { cleanupWhy = "cleanup timeouts"; return; }
+#ifdef MMO_PGID_TEST_HOOKS
+        testing::RunRestoreHook(testing::RestorePoint::BeforeScratchDrop, st.dbname);
+#endif
+        auto r = cc->Exec("SELECT oid::text, datdba::text FROM pg_database WHERE datname=$1", {Param::T(st.dbname)});
+        if (!r.Ok() || r.Rows() > 1) { cleanupWhy = "scratch identity read failed"; return; }
+        if (r.Rows() == 0 || r.Text(0, 0) != oid0 || r.Text(0, 1) != owner0) {
+            scratchCleanup_ = ScratchCleanup::IdentityChanged;
+            cleanupWhy = r.Rows() == 0 ? "no database has this name any more (created oid " + oid0 + ")"
+                                       : "name now refers to oid " + r.Text(0, 0) + " owner " + r.Text(0, 1) + ", created oid " + oid0 +
+                                             " owner " + owner0 + "; refused to drop it, operator must reconcile";
+            return;
+        }
+        if (!cc->Run("DROP DATABASE " + st.dbname + " WITH (FORCE)")) { cleanupWhy = "DROP failed: " + cc->LastError(); return; }
+        scratchCleanup_ = ScratchCleanup::Dropped;
     };
-    auto finish = [&](Outcome o, const std::string& why) {
-        dropScratch();
-        detail = why + (dropped ? "" : " [scratch database " + st.dbname + " NOT dropped]");
+    struct ScratchGuard {
+        std::function<void()> fn;
+        bool* done;
+        ~ScratchGuard() { if (!*done) { try { fn(); } catch (...) {} } }
+    } scratchGuard{cleanup, &cleanupDone};
+    std::unique_ptr<pg::Conn> sc;  // scratch connection (closed before cleanup)
+    std::unique_ptr<CancelReg> scReg;
+    auto closeScratch = [&]() { scReg.reset(); sc.reset(); };
+    JobGuard job;
+    job.wd = &wd;
+    auto finish = [&](Outcome o, std::string why) {
+        const bool expired = wd.Stop() || remainingMs() == 0;
+        if (expired) { o = Outcome::Io; why = "deadline exceeded (" + std::to_string(timeoutMs) + " ms): " + why; }
+        job.Kill();
+        closeScratch();
+        cleanup();
+        if (scratchCleanup_ != ScratchCleanup::Dropped) {
+            // Drop-before-mint: no evidence unless the scratch copy of the source data is gone.
+            if (o == Outcome::Proceed) o = scratchCleanup_ == ScratchCleanup::IdentityChanged ? Outcome::Refused : Outcome::Io;
+            why += " [scratch database " + st.dbname + " NOT dropped (" + ToString(scratchCleanup_) + "): " + cleanupWhy + "; evidence not minted]";
+        }
+        detail = why;
         return o;
     };
+    {
+        auto r = mc->Exec("SELECT oid::text, datdba::text, datdba = (SELECT oid FROM pg_roles WHERE rolname = current_user) "
+                          "FROM pg_database WHERE datname=$1",
+                          {Param::T(st.dbname)});
+        if (!r.Ok() || r.Rows() != 1 || r.Text(0, 2) != "t") return finish(Outcome::Io, "scratch oid/owner");
+        oid0 = r.Text(0, 0);
+        owner0 = r.Text(0, 1);
+    }
     if (!mc->Run("REVOKE ALL ON DATABASE " + st.dbname + " FROM PUBLIC")) return finish(Outcome::Io, "scratch revoke");
     auto oidOf = [&](std::string& oid) {
         auto r = mc->Exec("SELECT oid::text FROM pg_database WHERE datname=$1", {Param::T(st.dbname)});
@@ -815,11 +1088,16 @@ Outcome OfflineCanonical15IdentitySession::RestoreAndVerify(const ExportToken& t
         oid = r.Text(0, 0);
         return true;
     };
-    std::string oid0, oid1;
-    if (!oidOf(oid0)) return finish(Outcome::Io, "scratch oid");
+    auto openScratch = [&]() {
+        closeScratch();
+        if (remainingMs() == 0) { e = "deadline"; return false; }
+        sc = pg::Conn::Open(OwnConninfo(st, st.dbname, true, (remainingMs() + 999) / 1000), e);
+        if (!sc || !sc->Idle()) return false;
+        scReg.reset(new CancelReg(wd, *sc));
+        return true;
+    };
     {
-        auto sc = pg::Conn::Open(OwnConninfo(st, st.dbname, true), e);
-        if (!sc || !sc->Idle()) return finish(Outcome::Io, "scratch connect: " + e);
+        if (!openScratch()) return finish(Outcome::Io, "scratch connect: " + e);
         auto r = sc->Exec("SELECT (SELECT oid::text FROM pg_database WHERE datname=current_database()), "
                           "(SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN "
                           "('pg_catalog','information_schema','pg_toast') AND n.nspname NOT LIKE 'pg\\_temp\\_%' AND n.nspname NOT LIKE 'pg\\_toast\\_temp\\_%'), "
@@ -827,106 +1105,174 @@ Outcome OfflineCanonical15IdentitySession::RestoreAndVerify(const ExportToken& t
                           {Param::T(target_.schemas[0])});
         if (!r.Ok() || r.Rows() != 1 || r.Text(0, 0) != oid0 || r.I(0, 1) != 0 || r.I(0, 2) != 0)
             return finish(Outcome::Io, "scratch database is not fresh and empty");
+        closeScratch();
     }
 
-    // Launch pg_restore and feed it the held artifact on stdin.
-    const std::string ci = OwnConninfo(st, st.dbname, false);
+    // Launch pg_restore inside a kill-on-close job object and feed it the held artifact on stdin from a writer thread.
+    const std::string ci = OwnConninfo(st, st.dbname, false, (remainingMs() + 999) / 1000);
     std::wstring cmd = QuoteArg(exe) + L" --format=custom --exit-on-error --single-transaction --no-password --dbname=" +
                        QuoteArg(Widen(ci));
+    job.h = CreateJobObjectW(nullptr, nullptr);
+    {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!job.h || !SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &li, sizeof li))
+            return finish(Outcome::Io, "job object");
+    }
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
-    HANDLE inR = nullptr, inW = nullptr, errR = nullptr, errW = nullptr;
-    if (!CreatePipe(&inR, &inW, &sa, 1u << 16)) return finish(Outcome::Io, "stdin pipe");
-    if (!CreatePipe(&errR, &errW, &sa, 1u << 16)) { CloseHandle(inR); CloseHandle(inW); return finish(Outcome::Io, "stderr pipe"); }
-    SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0);
-    SetHandleInformation(errR, HANDLE_FLAG_INHERIT, 0);
+    HandleGuard inR, inW, errR, errW;
+    if (!CreatePipe(&inR.h, &inW.h, &sa, 1u << 16)) return finish(Outcome::Io, "stdin pipe");
+    if (!CreatePipe(&errR.h, &errW.h, &sa, 1u << 16)) return finish(Outcome::Io, "stderr pipe");
+    SetHandleInformation(inW.h, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(errR.h, HANDLE_FLAG_INHERIT, 0);
     SIZE_T attrSize = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
     std::vector<unsigned char> attrBuf(attrSize);
     auto* attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
-    HANDLE inherit[2] = {inR, errW};
+    HANDLE inherit[2] = {inR.h, errW.h};
     bool attrsOk = InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize) &&
                    UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof inherit, nullptr, nullptr);
     STARTUPINFOEXW si{};
     si.StartupInfo.cb = sizeof si;
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    si.StartupInfo.hStdInput = inR;
-    si.StartupInfo.hStdOutput = errW;
-    si.StartupInfo.hStdError = errW;
+    si.StartupInfo.hStdInput = inR.h;
+    si.StartupInfo.hStdOutput = errW.h;
+    si.StartupInfo.hStdError = errW.h;
     si.lpAttributeList = attrs;
     std::vector<wchar_t> env = ScrubbedEnvironment();
     std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
     cmdBuf.push_back(L'\0');
     PROCESS_INFORMATION pi{};
     const bool started = attrsOk && CreateProcessW(exe.c_str(), cmdBuf.data(), nullptr, nullptr, TRUE,
-                                                   CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                                                   CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
                                                    env.data(), nullptr, &si.StartupInfo, &pi);
     if (attrsOk) DeleteProcThreadAttributeList(attrs);
-    CloseHandle(inR);
-    CloseHandle(errW);
-    if (!started) { CloseHandle(inW); CloseHandle(errR); return finish(Outcome::Io, "pg_restore launch failed"); }
-    std::string errText;
-    std::thread reader([&]() {
-        char b[4096];
-        DWORD got = 0;
-        while (ReadFile(errR, b, sizeof b, &got, nullptr) && got > 0)
-            if (errText.size() < 8192) errText.append(b, std::min<std::size_t>(got, 8192 - errText.size()));
-    });
-    std::string streamedSha, serr;
+    HandleGuard proc, pthread;
+    proc.h = started ? pi.hProcess : nullptr;
+    pthread.h = started ? pi.hThread : nullptr;
+    inR.Close();
+    errW.Close();
+    if (!started) return finish(Outcome::Io, "pg_restore launch failed");
+    // The whole tree is in the job before the child runs a single instruction.
+    if (!AssignProcessToJobObject(job.h, proc.h)) {
+        TerminateProcess(proc.h, 1);
+        return finish(Outcome::Io, "pg_restore job assignment failed");
+    }
+    wd.SetJob(job.h);
+    if (ResumeThread(pthread.h) == DWORD(-1)) return finish(Outcome::Io, "pg_restore resume failed");
+    std::string errText, streamedSha, serr;
     uint64_t streamedLen = 0;
+    bool streamed = false;
+    std::exception_ptr writerExc;
 #ifdef MMO_PGID_TEST_HOOKS
-    void* const held = artifact_->h_;
-    HANDLE sub = INVALID_HANDLE_VALUE;
+    struct HeldRestore {
+        void** slot;
+        void* held;
+        HANDLE sub = INVALID_HANDLE_VALUE;
+        void Restore() noexcept
+        {
+            if (sub != INVALID_HANDLE_VALUE) { *slot = held; CloseHandle(sub); sub = INVALID_HANDLE_VALUE; }
+        }
+        ~HeldRestore() { Restore(); }
+    } heldRestore{&artifact_->h_, artifact_->h_};
     if (!testing::g_substitute.empty()) {
-        sub = CreateFileW(Widen(testing::g_substitute).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        heldRestore.sub = CreateFileW(Widen(testing::g_substitute).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
         testing::g_substitute.clear();
-        if (sub != INVALID_HANDLE_VALUE) artifact_->h_ = sub;
+        if (heldRestore.sub != INVALID_HANDLE_VALUE) artifact_->h_ = heldRestore.sub;
     }
 #endif
-    const bool streamed = artifact_->Hash(streamedSha, streamedLen, serr, inW);
+    ThreadGuard reader, writer;
+    reader.job = job.h;
+    writer.job = job.h;
+    reader.t = std::thread([&]() {
+        try {
+            char b[4096];
+            DWORD got = 0;
+            while (ReadFile(errR.h, b, sizeof b, &got, nullptr) && got > 0)
+                if (errText.size() < 8192) errText.append(b, std::min<std::size_t>(got, 8192 - errText.size()));
+        } catch (...) {
+        }
+    });
+    writer.t = std::thread([&]() {
+        try {
+            streamed = artifact_->Hash(streamedSha, streamedLen, serr, inW.h);
+        } catch (...) {
+            streamed = false;
+            writerExc = std::current_exception();
+        }
+        inW.Close();  // EOF for pg_restore
+    });
 #ifdef MMO_PGID_TEST_HOOKS
-    if (sub != INVALID_HANDLE_VALUE) { artifact_->h_ = held; CloseHandle(sub); }
+    testing::MaybeThrow(testing::ThrowPoint::AfterLaunch);
 #endif
-    CloseHandle(inW);
-    bool timedOut = WaitForSingleObject(pi.hProcess, timeoutMs) != WAIT_OBJECT_0;
-    if (timedOut) { TerminateProcess(pi.hProcess, 1); WaitForSingleObject(pi.hProcess, INFINITE); }
+    // Wait for the child, bounded by the deadline. If the writer ends first with a failure, the child is killed.
+    bool writerDone = false, exited = false;
+    while (!exited) {
+        const long long rem = remainingMs();
+        if (rem == 0 || wd.Expired()) break;
+        HANDLE hs[2] = {proc.h, static_cast<HANDLE>(writer.t.native_handle())};
+        const DWORD w = WaitForMultipleObjects(writerDone ? 1 : 2, hs, FALSE, DWORD(std::min<long long>(rem, 1000)));
+        if (w == WAIT_OBJECT_0) exited = true;
+        else if (w == WAIT_OBJECT_0 + 1) {
+            writer.Join([] { return false; });
+            writerDone = true;
+            if (writerExc) std::rethrow_exception(writerExc);
+            if (!streamed) break;  // tool stopped reading / stream failure: kill below
+        } else if (w != WAIT_TIMEOUT) break;
+    }
+    job.Kill();  // after a normal exit this only removes stragglers; otherwise it ends the tree
+    auto unblock = [&]() { return true; };
+    writer.Join(unblock);
+    reader.Join(unblock);
+#ifdef MMO_PGID_TEST_HOOKS
+    heldRestore.Restore();  // the stream is over: custody checks below see the held handle again
+#endif
+    if (writerExc) std::rethrow_exception(writerExc);
     DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    reader.join();
-    CloseHandle(errR);
-    if (timedOut) return finish(Outcome::Io, "pg_restore timed out");
-    if (code != 0) return finish(Outcome::Refused, "pg_restore of the held artifact failed (exit " + std::to_string(code) + "): " + errText);
+    if (exited) GetExitCodeProcess(proc.h, &code);
+    if (!exited && streamed) return finish(Outcome::Io, "pg_restore did not finish");
     if (!streamed) return finish(Outcome::Refused, "artifact stream: " + serr);
+    if (code != 0) return finish(Outcome::Refused, "pg_restore of the held artifact failed (exit " + std::to_string(code) + "): " + errText);
     if (streamedSha != artifact_->Sha256Hex() || streamedLen != artifact_->Length())
         return finish(Outcome::Refused, "bytes fed to pg_restore differ from the sealed artifact");
 
-    // Compare the scratch restore with the exported snapshot.
+    // Compare the scratch restore with the exported snapshot (every statement cancellable by the watchdog).
+    std::string oid1;
     if (!oidOf(oid1) || oid1 != oid0) return finish(Outcome::Refused, "scratch database was replaced during the restore");
     {
-        auto sc = pg::Conn::Open(OwnConninfo(st, st.dbname, true), e);
-        if (!sc || !sc->Idle()) return finish(Outcome::Io, "scratch reconnect: " + e);
+        if (!openScratch()) return finish(Outcome::Io, "scratch reconnect: " + e);
         // pg_restore has exited; its backend may still be finishing its exit. Wait (bounded) until this session's
         // connection is the only one; a connection that persists is foreign and refuses.
         bool alone = false;
-        for (int i = 0; i < 300 && !alone; ++i) {
+        for (int i = 0; i < 300 && !alone && remainingMs() > 0; ++i) {
             auto r = sc->Exec("SELECT (SELECT oid::text FROM pg_database WHERE datname=current_database()), "
                               "(SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid())");
             if (!r.Ok() || r.Rows() != 1 || r.Text(0, 0) != oid0) return finish(Outcome::Refused, "scratch database identity changed");
             alone = r.I(0, 1) == 0;
-            if (!alone) Sleep(100);
+            if (!alone) Sleep(DWORD(std::min<long long>(100, remainingMs())));
         }
         if (!alone) return finish(Outcome::Refused, "scratch database has a foreign connection");
+#ifdef MMO_PGID_TEST_HOOKS
+        testing::RunRestoreHook(testing::RestorePoint::BeforeCompare, st.dbname);
+#endif
         std::string why;
         const Outcome o = CompareRestored(*sc, why);
         if (o != Outcome::Proceed) return finish(o, why);
     }
-    if (!artifact_->Recheck(serr)) return finish(Outcome::Refused, "custody after restore: " + serr);
-    if (!Check(serr)) return finish(Outcome::Io, serr);
-    out.reset(new VerifiedBackup(this, tag_, gen_, artifact_->Sha256Hex(), artifact_->Length()));
+    // Drop the scratch copy BEFORE minting; any cleanup failure refuses to mint.
+    const std::string okWhy = "session restore of the held artifact (" + std::to_string(streamedLen) + " bytes, sha256 " + streamedSha +
+                              ") equals the exported snapshot";
+    const Outcome fo = finish(Outcome::Proceed, okWhy);
+    if (fo != Outcome::Proceed) return fo;
+    if (!artifact_->Recheck(serr)) { detail = "custody after restore: " + serr; return Outcome::Refused; }
+    if (!Check(serr)) { detail = serr; return Outcome::Io; }
+    std::unique_ptr<VerifiedBackup> ev(new VerifiedBackup(this, tag_, gen_, artifact_->Sha256Hex(), artifact_->Length()));
+    std::string msg = okWhy + "; scratch database dropped before minting";
+    // Nothing below can throw: the evidence exists only if the whole call succeeds.
+    detail.swap(msg);
+    out = std::move(ev);
     state_ = State::Verified;
-    return finish(Outcome::Proceed, "session restore of the held artifact (" + std::to_string(streamedLen) + " bytes, sha256 " +
-                                        streamedSha + ") equals the exported snapshot");
+    return Outcome::Proceed;
 #endif
 }
 

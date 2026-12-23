@@ -9,7 +9,13 @@
 #include "PgOfflineIdentity.h"
 #include "PgWorldStore.h"
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <cstdlib>
 #include <sstream>
 #include <string>
@@ -453,6 +459,9 @@ static void TestArtifactRestoreMismatch()
         Check(d.find("NOT dropped") == std::string::npos, std::string("artifact-mismatch/") + c.name + "/scratch-dropped", d);
         if (c.kind == 2)  // refused by the pg_restore exit status (not only by the later comparison)
             Check(d.find("pg_restore of the held artifact failed") != std::string::npos, "artifact-mismatch/garbage-with-magic/refused-by-tool-exit", d);
+        if (c.kind == 5)  // refused by the streamed-digest binding (not by a later custody check)
+            Check(d.find("bytes fed to pg_restore differ from the sealed artifact") != std::string::npos,
+                  "artifact-mismatch/restore-by-path-substitute/refused-by-stream-digest", d);
         if (c.kind == 3)  // refused before any tool or scratch database is used
             Check(d.find("not a pg_dump custom-format archive") != std::string::npos, "artifact-mismatch/plain-sql/refused-before-tool", d);
         Check(IdentityRow(s) == "<absent>", std::string("artifact-mismatch/") + c.name + "/no-write");
@@ -649,6 +658,303 @@ static void TestBackendDeath()
     Check(IdentityRow(s) == "<absent>", "backend-death/no-write");
 }
 
+#ifdef _WIN32
+// ---- Bounded RestoreAndVerify (deadline, process tree, cleanup ownership, exception safety) ----
+static long long NowMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+// Copy the test-only fake into <work>\pgid_..._fake_<mode>\pg_restore.exe; returns the directory.
+static std::string FakeDir(const std::string& mode)
+{
+    const std::string dir = g_work + "\\" + Id("fake_" + mode);
+    CreateDirectoryA(dir.c_str(), nullptr);
+    if (!CopyFileA(MMO_PGID_FAKE_RESTORE, (dir + "\\pg_restore.exe").c_str(), TRUE)) std::printf("  fake copy failed\n");
+    return dir;
+}
+static std::vector<unsigned long> Pids(const std::string& dir)
+{
+    std::vector<unsigned long> v;
+    FILE* f = std::fopen((dir + "\\pids.txt").c_str(), "rb");
+    if (!f) return v;
+    unsigned long p;
+    while (std::fscanf(f, "%lu", &p) == 1) v.push_back(p);
+    std::fclose(f);
+    return v;
+}
+// Every PID of the fake tree has exited (and at least `minCount` were recorded).
+static bool TreeDead(const std::string& dir, std::size_t minCount, std::string& info)
+{
+    const auto v = Pids(dir);
+    info = std::to_string(v.size()) + " pid(s)";
+    bool ok = v.size() >= minCount;
+    for (unsigned long p : v) {
+        HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p);
+        if (!h) continue;
+        const DWORD w = WaitForSingleObject(h, 3000);
+        CloseHandle(h);
+        if (w != WAIT_OBJECT_0) { ok = false; info += " ALIVE:" + std::to_string(p); }
+    }
+    return ok;
+}
+// Test-side rescue: if the call under test is still running after `ms`, run `fn` (kill the fake tree / the lock
+// holder) so a broken (mutant) implementation FAILS the elapsed-time check instead of hanging the suite.
+struct Rescue {
+    std::mutex m;
+    std::condition_variable cv;
+    bool done = false;
+    std::thread t;
+    Rescue(long long ms, std::function<void()> fn)
+    {
+        t = std::thread([this, ms, fn]() {
+            std::unique_lock<std::mutex> l(m);
+            if (!cv.wait_for(l, std::chrono::milliseconds(ms), [this] { return done; })) fn();
+        });
+    }
+    ~Rescue()
+    {
+        { std::lock_guard<std::mutex> l(m); done = true; }
+        cv.notify_all();
+        t.join();
+    }
+};
+static void KillPids(const std::string& dir)
+{
+    for (unsigned long p : Pids(dir)) {
+        HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, p);
+        if (h) { TerminateProcess(h, 9); CloseHandle(h); }
+    }
+}
+// 8 MiB "archive" with the custom-format magic: far larger than the 64 KiB pipe buffer, so a non-reading tool blocks
+// the writer.
+static std::string BigJunk()
+{
+    const std::string junk = g_work + "\\" + Id("bigjunk") + ".bin";
+    FILE* f = std::fopen(junk.c_str(), "wb");
+    if (f) {
+        std::fputs("PGDMP", f);
+        std::vector<char> b(1 << 20, 'j');
+        for (int i = 0; i < 8; ++i) std::fwrite(b.data(), 1, b.size(), f);
+        std::fclose(f);
+    }
+    return "type \"" + junk + "\"";
+}
+static long long CountDb(const std::string& name)
+{
+    auto r = Raw(g_admDb)->Exec("SELECT count(*) FROM pg_database WHERE datname=$1", {pg::Param::T(name)});
+    return r.Ok() && r.Rows() == 1 ? r.I(0, 0) : -1;
+}
+
+static const unsigned long kFakeDeadlineMs = 3000;
+static const unsigned long kFakeDeadlineRealDumpMs = 12000;
+static const long long kMarginMs = 20000;  // connect slice + OID-bound cleanup (DROP DATABASE waits for a checkpoint; 16.6 s observed)
+
+static void TestBoundedFakeTools()
+{
+    struct Case { const char* mode; bool realDump; };
+    const Case cases[] = {{"noread", false}, {"readstall", false}, {"closeearly", false}, {"flood", false}, {"noread", true}};
+    for (const auto& c : cases) {
+        const std::string name = std::string("bounded/") + c.mode + (c.realDump ? "-realdump" : "");
+        const std::string s = Fixture("bnd", Shape::NoTable), id = Id("B");
+        Outcome o;
+        std::string d;
+        auto ss = OpenS(s, id, o, d);
+        std::unique_ptr<ExportToken> t;
+        if (!ss || ss->ProbeAndExport(t, d) != Outcome::Proceed) { Check(false, name + "/setup", d); continue; }
+        BackupArtifact* a = DumpAndSeal(*ss, *t, s, Art("bnd"), c.realDump ? "" : BigJunk());
+        if (!a) { Check(false, name + "/seal", d); continue; }
+        const std::string dir = FakeDir(c.mode);
+        // The real-dump case must reach the stream phase: CREATE DATABASE alone was observed to exceed 3 s on a loaded host
+        // (run6: "deadline exceeded before the scratch database was created"), so it gets a larger deadline.
+        const unsigned long dl = c.realDump ? kFakeDeadlineRealDumpMs : kFakeDeadlineMs;
+        std::unique_ptr<VerifiedBackup> ev;
+        Outcome r;
+        long long ms;
+        {
+            Rescue rescue(dl + 60000, [dir]() { KillPids(dir); });
+            const long long t0 = NowMs();
+            r = ss->RestoreAndVerify(*t, dir + "\\pg_restore.exe", ev, d, dl);
+            ms = NowMs() - t0;
+        }
+        const std::string info = std::string(ToString(r)) + " " + std::to_string(ms) + " ms; " + d;
+        Check(r != Outcome::Proceed && !ev, name + "/no-mint", info);
+        if (std::string(c.mode) == "closeearly") {
+            // Refused by the stream failure, not by the deadline (elapsed also includes the scratch DROP, which waits for
+            // a checkpoint, so it is not compared with the deadline here).
+            Check(r == Outcome::Refused && d.find("deadline exceeded") == std::string::npos && d.find("artifact stream") != std::string::npos,
+                  name + "/refused-by-stream-not-deadline", info);
+        } else {
+            Check(r == Outcome::Io && d.find("deadline exceeded") != std::string::npos, name + "/io-deadline", info);
+            Check(ms >= (long long)(dl) - 50, name + "/waited-for-deadline", info);
+        }
+        Check(ms <= (long long)(dl) + kMarginMs, name + "/within-deadline-plus-margin", info);
+        std::string ti;
+        Check(TreeDead(dir, std::string(c.mode) == "noread" ? 2 : 1, ti), name + "/no-orphan-process", ti);
+        Check(ss->LastScratchCleanup() == ScratchCleanup::Dropped && CountDb(ss->LastScratchName()) == 0, name + "/scratch-dropped",
+              ToString(ss->LastScratchCleanup()));
+        Check(IdentityRow(s) == "<absent>", name + "/no-write");
+        if (c.realDump) {
+            // Session state stayed consistent: the same session restores with the real tool and commits.
+            std::unique_ptr<VerifiedBackup> ev2;
+            const Outcome r2 = ss->RestoreAndVerify(*t, g_pgRestore, ev2, d);
+            Check(r2 == Outcome::Proceed && ev2 && ss->LastScratchCleanup() == ScratchCleanup::Dropped, name + "/retry-real-proceed", d);
+            std::string cd;
+            Check(ev2 && ss->CommitIdentity(*ev2, cd) == Outcome::Committed && IdentityRow(s) == id + "/" + kIdentityCreatedBy,
+                  name + "/retry-commit-0", cd);
+        }
+    }
+}
+
+// The scratch comparison is blocked by a lock held by another connection: the deadline cancels it.
+static void TestBoundedCompareLock()
+{
+    const std::string s = Fixture("bndlock", Shape::NoTable), id = Id("BL");
+    Outcome o;
+    std::string d;
+    auto ss = OpenS(s, id, o, d);
+    std::unique_ptr<ExportToken> t;
+    if (!ss || ss->ProbeAndExport(t, d) != Outcome::Proceed || !DumpAndSeal(*ss, *t, s, Art("bndlock"))) {
+        Check(false, "bounded/compare-lock/setup", d);
+        return;
+    }
+    std::unique_ptr<pg::Conn> holder;
+    std::atomic<int> holderPid{0};
+    bool locked = false;
+    testing::SetRestoreHook(testing::RestorePoint::BeforeCompare, [&](const std::string& db) {
+        holder = Raw(db);
+        locked = holder && holder->Run("BEGIN") && holder->Run("LOCK TABLE " + s + ".characters IN ACCESS EXCLUSIVE MODE");
+        holderPid = holder ? holder->BackendPid() : 0;
+    });
+    const unsigned long deadline = 15000;
+    std::unique_ptr<VerifiedBackup> ev;
+    Outcome r;
+    long long ms;
+    {
+        Rescue rescue(deadline + 60000, [&]() {
+            auto a = Raw(g_admDb);
+            if (a) a->Exec("SELECT pg_terminate_backend($1)", {pg::Param::I(holderPid.load())});
+        });
+        const long long t0 = NowMs();
+        r = ss->RestoreAndVerify(*t, g_pgRestore, ev, d, deadline);
+        ms = NowMs() - t0;
+    }
+    const std::string info = std::string(ToString(r)) + " " + std::to_string(ms) + " ms; " + d;
+    Check(locked, "bounded/compare-lock/lock-taken", info);
+    Check(r == Outcome::Io && !ev && d.find("deadline exceeded") != std::string::npos, "bounded/compare-lock/io-deadline-no-mint", info);
+    Check(ms <= (long long)(deadline) + kMarginMs, "bounded/compare-lock/within-deadline-plus-margin", info);
+    Check(ss->LastScratchCleanup() == ScratchCleanup::Dropped && CountDb(ss->LastScratchName()) == 0, "bounded/compare-lock/scratch-dropped",
+          ToString(ss->LastScratchCleanup()));
+    holder.reset();
+    std::unique_ptr<VerifiedBackup> ev2;
+    Check(ss->RestoreAndVerify(*t, g_pgRestore, ev2, d) == Outcome::Proceed && ev2, "bounded/compare-lock/retry-proceed", d);
+    Check(IdentityRow(s) == "<absent>", "bounded/compare-lock/no-write");
+}
+
+// Cleanup ownership: the drop is bound to the created OID and owner; a cleanup failure never mints.
+static void TestScratchCleanupOwnership()
+{
+    const std::string role = "mmo_pgid_other_" + std::to_string(MMO_GETPID());
+    Raw(g_admDb)->Run("CREATE ROLE " + role + " NOLOGIN");
+    long long prepared = 0;
+    {
+        auto r = Raw(g_admDb)->Exec("SELECT current_setting('max_prepared_transactions')::int");
+        prepared = r.Ok() && r.Rows() == 1 ? r.I(0, 0) : 0;
+    }
+    struct Case { const char* name; int kind; };
+    const Case cases[] = {{"replaced-same-name", 0}, {"owner-changed", 1}, {"drop-fails-prepared-xact", 2}};
+    for (const auto& c : cases) {
+        const std::string name = std::string("cleanup/") + c.name;
+        if (c.kind == 2 && prepared <= 0) { std::printf("  NOTE %s needs max_prepared_transactions > 0; not run\n", name.c_str()); continue; }
+        const std::string s = Fixture("cln", Shape::NoTable);
+        Outcome o;
+        std::string d;
+        auto ss = OpenS(s, Id("CL"), o, d);
+        std::unique_ptr<ExportToken> t;
+        if (!ss || ss->ProbeAndExport(t, d) != Outcome::Proceed || !DumpAndSeal(*ss, *t, s, Art("cln"))) { Check(false, name + "/setup", d); continue; }
+        const std::string gid = "pgid_" + std::to_string(MMO_GETPID()) + "_" + std::to_string(++g_seq);
+        std::string newOid;
+        testing::SetRestoreHook(testing::RestorePoint::BeforeScratchDrop, [&](const std::string& db) {
+            auto a = Raw(g_admDb);
+            if (c.kind == 0) {
+                a->Run("DROP DATABASE " + db + " WITH (FORCE)");
+                a->Run("CREATE DATABASE " + db);
+                newOid = Q1(*a, "SELECT oid::text FROM pg_database WHERE datname='" + db + "'");
+            } else if (c.kind == 1) {
+                a->Run("ALTER DATABASE " + db + " OWNER TO " + role);
+            } else {
+                auto x = Raw(db);
+                if (x) { x->Run("BEGIN"); x->Run("CREATE TABLE pgid_px (k int)"); x->Run("PREPARE TRANSACTION '" + gid + "'"); }
+            }
+        });
+        std::unique_ptr<VerifiedBackup> ev;
+        const Outcome r = ss->RestoreAndVerify(*t, g_pgRestore, ev, d);
+        const std::string db = ss->LastScratchName();
+        const std::string info = std::string(ToString(r)) + " " + ToString(ss->LastScratchCleanup()) + "; " + d;
+        Check(r != Outcome::Proceed && !ev && d.find("NOT dropped") != std::string::npos && d.find("evidence not minted") != std::string::npos,
+              name + "/no-mint-reported", info);
+        if (c.kind == 0) {
+            Check(r == Outcome::Refused && ss->LastScratchCleanup() == ScratchCleanup::IdentityChanged, name + "/identity-changed", info);
+            Check(!newOid.empty() && Q1(*Raw(g_admDb), "SELECT coalesce((SELECT oid::text FROM pg_database WHERE datname='" + db + "'),'gone')") == newOid,
+                  name + "/replacement-not-dropped", newOid);
+        } else if (c.kind == 1) {
+            Check(r == Outcome::Refused && ss->LastScratchCleanup() == ScratchCleanup::IdentityChanged, name + "/identity-changed", info);
+            Check(CountDb(db) == 1, name + "/foreign-owned-not-dropped");
+        } else {
+            Check(r == Outcome::Io && ss->LastScratchCleanup() == ScratchCleanup::NotDropped && CountDb(db) == 1, name + "/not-dropped-io", info);
+            auto x = Raw(db);
+            if (x) x->Run("ROLLBACK PREPARED '" + gid + "'");
+        }
+        Check(IdentityRow(s) == "<absent>", name + "/no-write");
+        // Operator reconciliation of the reported leftover; the session then restores and mints normally.
+        Raw(g_admDb)->Run("DROP DATABASE IF EXISTS " + db + " WITH (FORCE)");
+        std::unique_ptr<VerifiedBackup> ev2;
+        Check(ss->RestoreAndVerify(*t, g_pgRestore, ev2, d) == Outcome::Proceed && ev2 && ss->LastScratchCleanup() == ScratchCleanup::Dropped,
+              name + "/retry-proceed", d);
+    }
+    Raw(g_admDb)->Run("DROP ROLE IF EXISTS " + role);
+}
+
+// Exceptions inside the restore (allocation failure in the stream thread / on the calling thread while the I/O threads
+// run) are translated into Refused: process survives, nothing minted, no child left, scratch dropped.
+static void TestRestoreExceptionSafety()
+{
+    struct Case { const char* name; testing::ThrowPoint p; };
+    const Case cases[] = {{"in-stream", testing::ThrowPoint::InStream}, {"after-launch", testing::ThrowPoint::AfterLaunch}};
+    for (const auto& c : cases) {
+        const std::string name = std::string("exception/") + c.name;
+        const std::string s = Fixture("exc", Shape::NoTable);
+        Outcome o;
+        std::string d;
+        auto ss = OpenS(s, Id("EX"), o, d);
+        std::unique_ptr<ExportToken> t;
+        if (!ss || ss->ProbeAndExport(t, d) != Outcome::Proceed || !DumpAndSeal(*ss, *t, s, Art("exc"), BigJunk())) { Check(false, name + "/setup", d); continue; }
+        const std::string dir = FakeDir("noread");
+        // Throw only once the fake tree (tool + grandchild) is running, so the orphan check is meaningful.
+        testing::SetRestoreThrow(c.p, [dir]() {
+            for (int i = 0; i < 200 && Pids(dir).size() < 2; ++i) Sleep(50);
+        });
+        std::unique_ptr<VerifiedBackup> ev;
+        Outcome r;
+        long long ms;
+        {
+            Rescue rescue(90000, [dir]() { KillPids(dir); });
+            const long long t0 = NowMs();
+            r = ss->RestoreAndVerify(*t, dir + "\\pg_restore.exe", ev, d, 120000);
+            ms = NowMs() - t0;
+        }
+        testing::SetRestoreThrow(testing::ThrowPoint::None);
+        const std::string info = std::string(ToString(r)) + " " + std::to_string(ms) + " ms; " + d;
+        Check(r == Outcome::Refused && !ev && d.find("exception") != std::string::npos, name + "/refused-no-mint", info);
+        Check(ms < 45000, name + "/prompt", info);
+        std::string ti;
+        Check(TreeDead(dir, 2, ti), name + "/no-orphan-process", ti);
+        Check(ss->LastScratchCleanup() == ScratchCleanup::Dropped && CountDb(ss->LastScratchName()) == 0, name + "/scratch-dropped",
+              ToString(ss->LastScratchCleanup()));
+        Check(IdentityRow(s) == "<absent>", name + "/no-write");
+    }
+}
+#endif
+
 int main()
 {
     const char* base = std::getenv("MMO_PG_CONNINFO");
@@ -693,6 +999,12 @@ int main()
     TestAckLostAfterCommit();
     TestAckLostBeforeCommit();
     TestBackendDeath();
+#ifdef _WIN32
+    TestBoundedFakeTools();
+    TestBoundedCompareLock();
+    TestScratchCleanupOwnership();
+    TestRestoreExceptionSafety();
+#endif
     {
         // Every session-created scratch database was dropped by its session.
         auto r = adm->Exec("SELECT count(*) FROM pg_database WHERE datname LIKE 'mmo\\_identity\\_restore\\_%' AND datname <> $1",
