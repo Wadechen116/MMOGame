@@ -33,7 +33,7 @@ static void Run(const std::string& dir)
     CHECK(dbA.ok() && dbB.ok());
     if (!dbA.ok() || !dbB.ok()) return;
     CHECK(dbA.value()->SchemaVersion() == 15);
-    WorldStore A(*dbA.value()), B(*dbB.value());
+    WorldStore A(*dbA.value(), mmo::persist::kRawHandleForTest), B(*dbB.value(), mmo::persist::kRawHandleForTest);
     // Fixtures below commit kills/pickups without a character lease; actor_cases turns the flag off for its cases.
     A.AllowUnfencedActorsForTests(true);
     B.AllowUnfencedActorsForTests(true);
@@ -279,7 +279,7 @@ static void RunUpgradeV10(const std::string& dir)
         auto db = persist::Database::OpenAtVersionForTest(up, 15);
         CHECK(db.ok() && db.value()->SchemaVersion() == 15);
         if (db.ok()) {
-            WorldStore S(*db.value());
+            WorldStore S(*db.value(), mmo::persist::kRawHandleForTest);
             hp_cases::CheckAfterV11Upgrade(S);
         }
     }

@@ -301,22 +301,31 @@ int LiveClaimIn(sqlite3* h, CharacterId id, const lease::Row& row, int64_t now)
 
 } // namespace
 
-Result<std::unique_ptr<SqliteGameStore>> SqliteGameStore::Open(const std::string& path, uint32_t kdfIterations)
+Result<std::unique_ptr<SqliteGameStore>> SqliteGameStore::OpenUncappedForTest(const std::string& path, uint32_t kdfIterations)
 {
     auto db = Database::Open(path);
     if (!db) return db.error();
     return std::unique_ptr<SqliteGameStore>(new SqliteGameStore(std::move(db.value()), kdfIterations));
 }
 
-std::unique_ptr<SqliteGameStore> SqliteGameStore::FromCapped(std::unique_ptr<Database> db, uint32_t kdfIterations)
+std::unique_ptr<SqliteGameStore> SqliteGameStore::FromCapped(std::unique_ptr<Database> db, uint32_t kdfIterations,
+                                                             std::unique_ptr<deploy::FileDeployLock> lock)
 {
+    // Close the handle before releasing its deployment lock on refusal AND exception paths.
+    struct CloseBeforeUnlock {
+        std::unique_ptr<Database>& database;
+        std::unique_ptr<deploy::FileDeployLock>& deployment;
+        ~CloseBeforeUnlock() { database.reset(); deployment.reset(); }
+    } cleanup{db, lock};
     if (!db) return nullptr;
     // R-07: fail closed unless the handle carries a live CapToken (never adopt an uncapped / poisoned handle).
     if (!db->IsCapped() || db->OwnershipLost()) return nullptr;
     // Schema16 E3: a Legacy store never runs on schema 16 (only OpenProfile(Exp16) does).
     const int v = db->SchemaVersion();
     if (v < 0 || v > kProductionSchemaVersion) return nullptr;
-    return std::unique_ptr<SqliteGameStore>(new SqliteGameStore(std::move(db), kdfIterations));
+    std::unique_ptr<SqliteGameStore> st(new SqliteGameStore(std::move(db), kdfIterations));
+    st->lock_ = std::move(lock);
+    return st;
 }
 
 std::unique_ptr<SqliteGameStore> SqliteGameStore::OpenProfile(std::unique_ptr<Database> db, store::ExperienceProfile profile,
@@ -333,7 +342,7 @@ std::unique_ptr<SqliteGameStore> SqliteGameStore::OpenProfile(std::unique_ptr<Da
     if (!db || !db->Handle()) { error = "OpenProfile: no database handle"; return nullptr; }
     if (profile == store::ExperienceProfile::Legacy) {
         // R-07 L1 (S4b): the public Legacy adoption takes only a live capped handle (same rule as FromCapped); the
-        // uncapped Legacy store stays reachable only through Open(path) (the default factory path, unchanged).
+        // uncapped Legacy store stays reachable only through OpenUncappedForTest (R-07 L2: tests only).
         if (!db->IsCapped() || db->OwnershipLost()) { error = "OpenProfile(Legacy): handle is not capped"; return nullptr; }
         const int v = db->SchemaVersion();
         if (v < 0 || v > kProductionSchemaVersion) { error = "Legacy profile refused on schema " + std::to_string(v); return nullptr; }

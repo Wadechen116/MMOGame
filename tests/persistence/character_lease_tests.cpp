@@ -2,6 +2,7 @@
 // node/boot) on one SQLite file, SaveCoordinator lease-loss handling and the GameServer decision helpers.
 // Usage: character_lease_tests <scratch dir>
 #include "CharacterLease.h"
+#include "service_factory_opener.h"
 #include "PersistenceService.h"
 #include "SaveCoordinator.h"
 
@@ -43,7 +44,7 @@ static PersistenceService::Config Cfg(const std::string& path, uint64_t node, ui
     c.node = store::NodeIdentity{node, boot};
     c.characterLeaseTtlMs = 1000;
     c.leaseRenewMs = 100;
-    return c;
+    return WithFactoryOpener(c);
 }
 
 // Waits for the next reply of `kind` (other kinds are returned in `others`).
@@ -175,7 +176,7 @@ static void TestStalledWorker(const std::string& dir)
     for (const char* s : {"", "-wal", "-shm"}) std::remove((path + s).c_str());
     auto c = Cfg(path, 3, 0xC3);  // TTL 1000, renew 100, margin 1000/6 = 166
     c.opener = [path](std::string& error) -> std::unique_ptr<IGameStore> {
-        auto st = SqliteGameStore::Open(path, 1000);
+        auto st = SqliteGameStore::OpenUncappedForTest(path, 1000);
         if (!st) { error = ToString(st.error()); return nullptr; }
         return std::unique_ptr<IGameStore>(new StallingStore(std::move(st.value())));
     };
@@ -394,7 +395,7 @@ static void TestFenceOrderDeterministic(const std::string& dir)
     const std::string path = dir + "/character_lease_fence_order.db";
     for (const char* sfx : {"", "-wal", "-shm"}) std::remove((path + sfx).c_str());
     {
-        auto st = SqliteGameStore::Open(path, 1000);
+        auto st = SqliteGameStore::OpenUncappedForTest(path, 1000);
         CHECK(st.ok());
         if (!st) return;
         SqliteGameStore& S = *st.value();

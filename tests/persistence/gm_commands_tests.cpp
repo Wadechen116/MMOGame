@@ -377,14 +377,14 @@ template <typename T> static T As(const NetEvent& e) { T v{}; std::memcpy(&v, e.
 
 static int64_t AccountIdOf(const char* user)
 {
-    auto st = mmo::persist::SqliteGameStore::Open(g_db, 1000);
+    auto st = mmo::persist::SqliteGameStore::OpenUncappedForTest(g_db, 1000);
     if (!st) return 0;
     auto r = st.value()->VerifyLogin(user, "password1");
     return r ? r.value() : 0;
 }
 static void Grant(const char* user, int level)
 {
-    auto st = mmo::persist::SqliteGameStore::Open(g_db, 1000);
+    auto st = mmo::persist::SqliteGameStore::OpenUncappedForTest(g_db, 1000);
     CHECK(st.ok());
     if (!st) return;
     CHECK(st.value()->ProvisionGmExtension().ok());
@@ -472,7 +472,7 @@ static void StoreTests(const std::string& dir)
     using mmo::persist::Error;
     const std::string db = dir + "/gm_store.db";
     for (const char* sfx : { "", "-wal", "-shm" }) std::remove((db + sfx).c_str());
-    auto st = mmo::persist::SqliteGameStore::Open(db, 1000);
+    auto st = mmo::persist::SqliteGameStore::OpenUncappedForTest(db, 1000);
     CHECK(st.ok());
     if (!st) return;
     auto& s = *st.value();
@@ -518,12 +518,12 @@ static void StoreTests(const std::string& dir)
     CHECK(s.LoadGmLevel(a).value() == 2);
     // Reopen (a server restart) keeps the grant and creates nothing.
     st = mmo::persist::Result<std::unique_ptr<mmo::persist::SqliteGameStore>>(mmo::persist::Error::Io);
-    auto again = mmo::persist::SqliteGameStore::Open(db, 1000);
+    auto again = mmo::persist::SqliteGameStore::OpenUncappedForTest(db, 1000);
     CHECK(again.ok() && again.value()->LoadGmLevel(a).value() == 2);
     // A brand-new database never has the extension.
     const std::string db2 = dir + "/gm_store_fresh.db";
     for (const char* sfx : { "", "-wal", "-shm" }) std::remove((db2 + sfx).c_str());
-    auto fresh = mmo::persist::SqliteGameStore::Open(db2, 1000);
+    auto fresh = mmo::persist::SqliteGameStore::OpenUncappedForTest(db2, 1000);
     CHECK(fresh.ok());
     if (fresh) {
         sqlite3_stmt* q = nullptr;
@@ -739,7 +739,7 @@ static void Run()
     // ---- persisted through the normal save path: survives a save + load ----
     {
         P::Settle(6);
-        auto st = mmo::persist::SqliteGameStore::Open(g_db, 1000);
+        auto st = mmo::persist::SqliteGameStore::OpenUncappedForTest(g_db, 1000);
         CHECK(st.ok());
         if (st) {
             auto rec = st.value()->LoadCharacter(b->characterDbId);
@@ -1258,7 +1258,7 @@ static void RunLifecycle()
     PlayerManager::GetInstance().RemovePlayer(9999);
     // Revoke in the DB: effective at the next login.
     {
-        auto st = mmo::persist::SqliteGameStore::Open(g_db, 1000);
+        auto st = mmo::persist::SqliteGameStore::OpenUncappedForTest(g_db, 1000);
         CHECK(st.ok() && st.value()->SetGmLevel(AccountIdOf("gm_bob"), 0).ok());
     }
     P::net().InjectDisconnect(again);

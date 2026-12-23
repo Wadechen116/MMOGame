@@ -125,7 +125,7 @@ static void Sqlite(const std::string& parent)
     persist::OpenRefusal refusal;
     auto db = persist::OpenCappedAcquire(path, {persist::DbMode::V16, persist::DbIdentity::Exact(identity), false}, lock, refusal, error);
     if (!CHECK(db)) return;
-    auto registry = std::make_unique<RegistryStore>(*db);
+    auto registry = std::make_unique<RegistryStore>(*db, mmo::persist::kRawHandleForTest);
     StoreOptions options;
     options.requireRegistration = true;
     options.experienceProfile = ExperienceProfile::Exp16;

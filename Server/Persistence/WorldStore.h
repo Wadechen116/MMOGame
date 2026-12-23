@@ -33,15 +33,17 @@ bool ValidateParty17Handle(persist::Database& db, std::string& error);
 class WorldStore final : public IWorldStore {
 public:
     // Uses db's connection (one store per connection; one thread). db must outlive the store.
-    explicit WorldStore(persist::Database& db) : db_(db) {}  // Legacy profile (unchanged)
-    // Schema16: explicit profile, chosen once. Legacy: the handle's schema must be <= 15 (a v16 file is refused).
+    // TESTS ONLY (R-07 L2): Legacy store on any handle, capped or not. Production: OpenCapped / Open.
+    WorldStore(persist::Database& db, persist::RawHandleForTest) : db_(db) {}
+    // Schema16: explicit profile, chosen once. Legacy: the handle's schema must be <= 15 (a v16 file is refused) and
+    // (R-07 L2) the handle must be capped and not ownership-lost.
     // Exp16: the handle must come from OpenCapped(DbMode::V16) and pass the read-only validation (schema 16, the exact
     // approved mmo_exp_profile row, and the canonical v16 definitions of mmo_exp_profile / mmo_exp16_migration /
     // world_kills / characters incl. their triggers and CHECKs). Any mismatch: nullptr + error, nothing written.
     static std::unique_ptr<WorldStore> Open(persist::Database& db, ExperienceProfile profile, std::string& error);
     // R-07 L1 (S7): the strict opener for capped deployments: refuses (nullptr + error) unless db.IsCapped() &&
-    // !db.OwnershipLost(), then applies exactly Open(db, profile). Open(Legacy) and the explicit constructor still take
-    // a raw handle because the default Legacy factory path opens raw (see build-reports/r07-l1/DESIGN.md).
+    // !db.OwnershipLost(), then applies exactly Open(db, profile). R-07 L2: the default Legacy factory path opens
+    // through OpenCappedAcquire(Legacy15) + OpenCapped; only the RawHandleForTest constructor takes a raw handle.
     static std::unique_ptr<WorldStore> OpenCapped(persist::Database& db, ExperienceProfile profile, std::string& error);
     ExperienceProfile Profile() const { return profile_; }
     // Schema17 (party award): Exp16 profile on a handle from OpenCapped(DbMode::V17) that passes the read-only v17

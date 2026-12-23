@@ -25,7 +25,7 @@ using namespace mmo::store;
 
 // These tests isolate region transaction faults; actor enforcement has separate strict tests.
 WorldStore FixtureWorld(persist::Database& database) {
-    WorldStore store(database);
+    WorldStore store(database, mmo::persist::kRawHandleForTest);
     store.AllowUnfencedActorsForTests(true);
     return store;
 }
@@ -205,7 +205,7 @@ void ConcurrentPickupAndReopen(const std::filesystem::path& root) {
                 // worker thread. Neither thread touches the main DB connection.
                 auto opened = persist::Database::Open(fixture.file.path.string());
                 if (!opened.ok()) throw std::runtime_error("race connection open failed");
-                WorldStore store(*opened.value());
+                WorldStore store(*opened.value(), mmo::persist::kRawHandleForTest);
                 store.AllowUnfencedActorsForTests(true);
                 arrived = true;
                 gate.ArriveAndWait();
@@ -491,7 +491,7 @@ void ActorFenceRequiredByDefault(const std::filesystem::path& root) {
     Fixture fixture(root);
     fixture.Spawn(7001);
     auto kill = fixture.Kill(7001, 9001);
-    WorldStore strict(*fixture.db); // No fixture opt-out on the production-default instance.
+    WorldStore strict(*fixture.db, mmo::persist::kRawHandleForTest); // No fixture opt-out on the production-default instance.
     auto rejected = strict.CommitKill(fixture.fence, fixture.sequence, kill);
     Require(Error(rejected) == WErr::InvalidInput, "default kill must refuse missing actor fence");
     Require(fixture.Snapshot().entities[0].alive, "missing actor fence must not kill the monster");

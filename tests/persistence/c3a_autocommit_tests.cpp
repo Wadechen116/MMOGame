@@ -205,11 +205,11 @@ static std::vector<Site> Sites()
                      return FromP(f.store->LookupTransferReceipt(t));
                  }});
     v.push_back({"S12-WorldStore::ReadEvents", [](Fixture& f) {
-                     store::WorldStore w(f.Db());
+                     store::WorldStore w(f.Db(), mmo::persist::kRawHandleForTest);
                      return FromW(w.ReadEvents({1, 1, 1}, 0, 16));
                  }});
     v.push_back({"S13-WorldStore::ReadRegionHead", [](Fixture& f) {
-                     store::WorldStore w(f.Db());
+                     store::WorldStore w(f.Db(), mmo::persist::kRawHandleForTest);
                      return FromW(w.ReadRegionHead({1, 1, 1}));
                  }});
     return v;

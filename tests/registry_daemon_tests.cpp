@@ -133,7 +133,7 @@ void RealProviderAndStop(const mmo_test::registry_daemon_tls::Fixtures& fixtures
     CHECK(missing.status==WireStatus::NotFound || missing.status==WireStatus::RetryLater);
     auto db=persist::Database::Open(path);
     CHECK(db.ok());
-    store::WorldStore world(*db.value());
+    store::WorldStore world(*db.value(), mmo::persist::kRawHandleForTest);
     world.SetRequireRegistration(true);
     const store::RegionKey region{1,1,1};
     auto lease=world.Acquire(region,{2,200},30000);
@@ -262,7 +262,7 @@ void AclAndLiveReplacement(const mmo_test::registry_daemon_tls::Fixtures& fixtur
         CHECK(Exchange<HeartbeatResult>(*original,Heartbeat{1,1,1,20,0,true,false},2,3).status==WireStatus::Ok);
         auto db=persist::Database::Open(path);
         CHECK(db.ok());
-        store::WorldStore world(*db.value());
+        store::WorldStore world(*db.value(), mmo::persist::kRawHandleForTest);
         world.SetRequireRegistration(true);
         const store::RegionKey region{1,1,2};
         CHECK(std::holds_alternative<store::Lease>(world.Acquire(region,{2,200},30000)));

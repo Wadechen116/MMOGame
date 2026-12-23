@@ -1,5 +1,6 @@
 #include "RegistryBackendFactory.h"
 
+#include "../Persistence/CappedOpen.h"
 #include "../Persistence/RegistryStore.h"
 #ifdef MMO_HAVE_POSTGRES
 #include "../Persistence/PgRegistryStore.h"
@@ -63,13 +64,23 @@ std::unique_ptr<RegistryBackend> OpenRegistryBackend(
                       "Registry backend requires a file path or credential-free keyword conninfo");
     try {
         if (parsed.kind == store::BackendKind::Sqlite) {
-            auto opened = persist::Database::Open(parsed.target);
-            if (!opened)
-                return refuse(RegistryBackendError::OpenFailed, "cannot open Registry SQLite backend");
-            auto database = std::move(opened.value());
-            auto engine = std::make_unique<store::RegistryStore>(*database, options);
+            // R-07 L2 (S8 / S16a): capped Legacy15 open under a shared deployment lock, strict FromCapped adoption.
+            std::unique_ptr<deploy::FileDeployLock> lock;
+            persist::OpenRefusal why = persist::OpenRefusal::None;
+            std::string detail;  // not echoed (fixed safe messages only)
+            auto database = persist::OpenCappedAcquire(
+                parsed.target, persist::CapPolicy{persist::DbMode::Legacy15, persist::DbIdentity::Legacy(), true}, lock,
+                why, detail);
+            if (!database)
+                return refuse(why == persist::OpenRefusal::Io ? RegistryBackendError::OpenFailed : RegistryBackendError::Refused,
+                              why == persist::OpenRefusal::Io ? "cannot open Registry SQLite backend"
+                                                              : "Registry SQLite backend refused by the capped open");
+            std::string adoptError;
+            auto engine = store::RegistryStore::FromCapped(*database, options, adoptError);
+            if (!engine)
+                return refuse(RegistryBackendError::Refused, "Registry SQLite backend refused by the capped open");
             return std::unique_ptr<RegistryBackend>(new RegistryBackend(
-                std::move(database), std::move(engine), store::BackendKind::Sqlite));
+                std::move(database), std::move(engine), store::BackendKind::Sqlite, std::move(lock)));
         }
         if (parsed.kind == store::BackendKind::Postgres) {
 #ifdef MMO_HAVE_POSTGRES

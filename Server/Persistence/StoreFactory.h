@@ -52,7 +52,10 @@ struct StoreOptions {
     // persist::OpenCappedAcquire(DbMode::V16, DbIdentity::Exact(dbInstanceId)) (shared deployment lock held by the
     // store for its lifetime) and validate it (store::ValidateExp16Handle). Empty / malformed id -> refused. Trusted
     // config only (never learned from the DB). PostgreSQL uses its real exact16 capped opener with lifetime
-    // connection deployment locking and reconnect binding/identity/profile revalidation. Ignored by Legacy.
+    // connection deployment locking and reconnect binding/identity/profile revalidation.
+    // R-07 L2, Legacy on SQLite: empty -> OpenCappedAcquire(DbMode::Legacy15) (schema 15, no identity row, a fresh file
+    // created at 15); set -> OpenCappedAcquire(DbMode::V15, Exact(id)) (an identified v15, e.g. after --upgrade-schema);
+    // malformed -> refused. Legacy on PostgreSQL: still ignored (PG lane).
     std::string dbInstanceId;
     // Schema17 party award (lane D2, MMOGameServer --party-awards): Exp16 on SQLite or PostgreSQL.
     //   SQLite: the game, world and ready-proof stores open the file through OpenCappedAcquire(DbMode::V17) (exactly 17;

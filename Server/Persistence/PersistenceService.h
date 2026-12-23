@@ -116,12 +116,13 @@ public:
         size_t maxInflight = 4096;
         size_t saveReserve = 2048;  // part of maxInflight only saves may use
         // Optional backend opener, called on the worker thread (the store is used only there).
-        // Empty: SqliteGameStore(dbPath, kdfIterations). Returning nullptr fails Start with Error::Io.
+        // REQUIRED (R-07 L2: no raw SqliteGameStore fallback): empty fails Start with Error::InvalidInput.
+        // Returning nullptr fails Start with Error::Io (or the C3f schema-gate error named in its message).
         std::function<std::unique_ptr<IGameStore>(std::string& error)> opener;
         // Schema16 E3: experience profile of this process (chosen once). The opened store must report the SAME
         // profile (IGameStore::ExpProfile), else Start fails (Io) and the store is closed before any request. Exp16
-        // needs an opener (StoreFactory with StoreOptions::experienceProfile = Exp16); the empty-opener default path
-        // (SqliteGameStore::Open) is Legacy only, so Exp16 without an opener fails Start with InvalidInput.
+        // needs an opener (StoreFactory with StoreOptions::experienceProfile = Exp16); without an opener every profile
+        // fails Start with InvalidInput (R-07 L2).
         store::ExperienceProfile expProfile = store::ExperienceProfile::Legacy;
         // Character leases: 0 = disabled (single-process / legacy: unfenced saves). Otherwise node.node and
         // node.boot must be nonzero, ttl <= kMaxCharacterLeaseTtlMs, else Start fails with InvalidInput.

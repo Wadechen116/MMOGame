@@ -1,5 +1,6 @@
 // Persistence lane tests. Usage: persistence_tests <scratch dir>
 #include "Crypto.h"
+#include "service_factory_opener.h"
 #include "Persistence.h"
 #include "PersistenceService.h"
 
@@ -321,7 +322,7 @@ static void TestService(const std::string& dir)
     };
     CharacterRecord rec;
     {
-        auto sr = PersistenceService::Start({path, 1000, 64, 32});
+        auto sr = PersistenceService::Start(WithFactoryOpener({path, 1000, 64, 32}));
         CHECK(sr.ok());
         if (!sr) return;
         auto& s = *sr.value();
@@ -364,7 +365,7 @@ static void TestService(const std::string& dir)
     }
     // Guild operations through the service.
     {
-        auto sr = PersistenceService::Start({path, 1000, 64, 32});
+        auto sr = PersistenceService::Start(WithFactoryOpener({path, 1000, 64, 32}));
         CHECK(sr.ok());
         if (!sr) return;
         auto& s = *sr.value();
@@ -432,7 +433,7 @@ static void TestService(const std::string& dir)
     }
     // In-flight budget: clients get maxInflight - saveReserve; saves coalesce per character; destructor drains.
     {
-        auto sr = PersistenceService::Start({path, 200000, 6, 4});  // slow KDF keeps the worker busy; client budget 2
+        auto sr = PersistenceService::Start(WithFactoryOpener({path, 200000, 6, 4}));  // slow KDF keeps the worker busy; client budget 2
         CHECK(sr.ok());
         if (!sr) return;
         auto& s = *sr.value();
@@ -463,7 +464,7 @@ static void TestService(const std::string& dir)
         CHECK(dbr.ok() && CharacterRepo(*dbr.value()).Load(rec.id).value().level == 10);
     }
     // Open failure is reported, not thrown or hung.
-    auto bad = PersistenceService::Start({dir + "/no_such_dir/x.db", 1000, 64, 32});
+    auto bad = PersistenceService::Start(WithFactoryOpener({dir + "/no_such_dir/x.db", 1000, 64, 32}));
     CHECK(!bad.ok() && bad.error() == Error::Io);
 }
 

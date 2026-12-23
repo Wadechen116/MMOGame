@@ -86,7 +86,7 @@ private:
 // Test-owned SQLite world store with AllowUnfencedActorsForTests(true) (same shape as StoreFactory's).
 class FixtureSqliteStore final : public store::IWorldStore {
 public:
-    explicit FixtureSqliteStore(std::unique_ptr<persist::Database> db) : db_(std::move(db)), s_(*db_) { s_.AllowUnfencedActorsForTests(true); }
+    explicit FixtureSqliteStore(std::unique_ptr<persist::Database> db) : db_(std::move(db)), s_(*db_, mmo::persist::kRawHandleForTest) { s_.AllowUnfencedActorsForTests(true); }
     store::WResult<store::Lease> Acquire(const store::RegionKey& r, const store::NodeIdentity& w, uint32_t t) override { return s_.Acquire(r, w, t); }
     store::WResult<store::Lease> Renew(const store::Fence& f, uint32_t t) override { return s_.Renew(f, t); }
     store::WResult<persist::Unit> Release(const store::Fence& f) override { return s_.Release(f); }

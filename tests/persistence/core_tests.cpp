@@ -1,5 +1,6 @@
 // Core module tests (owner: Claude). Usage: core_tests <scratch dir>
 #include "Aoi.h"
+#include "service_factory_opener.h"
 #include "SaveCoordinator.h"
 
 #include <algorithm>
@@ -48,7 +49,7 @@ static void TestSaveCoordinator(const std::string& dir)
 {
     const std::string path = dir + "/core_test.db";
     for (const char* sfx : {"", "-wal", "-shm"}) std::remove((path + sfx).c_str());
-    auto sr = PersistenceService::Start({path, 1000, 64, 32});
+    auto sr = PersistenceService::Start(WithFactoryOpener({path, 1000, 64, 32}));
     CHECK(sr.ok());
     if (!sr) return;
     auto& svc = *sr.value();
@@ -313,7 +314,7 @@ static void TestStaleHold(const std::string& dir)
 {
     const std::string path = dir + "/core_stale_test.db";
     for (const char* sfx : {"", "-wal", "-shm"}) std::remove((path + sfx).c_str());
-    auto sr = PersistenceService::Start({path, 1000, 64, 32});
+    auto sr = PersistenceService::Start(WithFactoryOpener({path, 1000, 64, 32}));
     CHECK(sr.ok());
     if (!sr) return;
     auto& svc = *sr.value();

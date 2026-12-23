@@ -144,12 +144,18 @@ static void TestOpenMatrix()
         Check(s && s->ExpProfile() == ExperienceProfile::Legacy, "open/legacy-x-v15-fromcapped-accepted");
     }
     {
-        auto s = store::OpenGameStore(v15, 1000, store::StoreOptions{}, e);
+        // R-07 L2: an IDENTIFIED v15 opens on the default Legacy route only with its trusted id (capped V15 Exact);
+        // without the id the capped Legacy15 open refuses the identity row.
+        store::StoreOptions o;
+        o.dbInstanceId = kId;
+        auto s = store::OpenGameStore(v15, 1000, o, e);
         Check(s && s->ExpProfile() == ExperienceProfile::Legacy && s->SchemaVersion() == 15, "open/legacy-x-v15-factory-accepted", e);
+        auto n = store::OpenGameStore(v15, 1000, store::StoreOptions{}, e);
+        Check(!n && e.find("IdentityMismatch") != std::string::npos, "open/legacy-x-identified-v15-factory-without-id-refused", e);
     }
     // Legacy x v16: refused everywhere, file unchanged.
     {
-        auto s = SqliteGameStore::Open(v16, 1000);
+        auto s = SqliteGameStore::OpenUncappedForTest(v16, 1000);
         Check(!s && s.error() == Error::SchemaTooNew, "open/legacy-x-v16-default-open-SchemaTooNew", ToString(s.error()));
         auto f = store::OpenGameStore(v16, 1000, store::StoreOptions{}, e);
         Check(!f, "open/legacy-x-v16-factory-refused", e);
@@ -421,7 +427,9 @@ static void TestLegacyUnchanged()
     // Legacy on v15 keeps the old SQL: a REAL exp is still coerced by sqlite3_column_int64 (pre-E3 behaviour, pinned).
     const std::string p = MakeFresh("leg", 15);
     std::string e;
-    auto s = store::OpenGameStore(p, 1000, store::StoreOptions{}, e);
+    store::StoreOptions o;
+    o.dbInstanceId = kId;  // R-07 L2: identified v15 fixture -> capped V15 Exact route
+    auto s = store::OpenGameStore(p, 1000, o, e);
     Check(s != nullptr, "legacy/open", e);
     if (!s) return;
     auto a = s->CreateAccount("acc_leg", "password1");
@@ -467,7 +475,8 @@ static void TestService()
     auto d = start(v16, ExperienceProfile::Exp16, ExperienceProfile::Exp16, false);
     Check(!d && d.error() == Error::InvalidInput, "svc/exp16-without-opener-refused", d ? "" : ToString(d.error()));
     auto f = start(v15, ExperienceProfile::Legacy, ExperienceProfile::Legacy, false);
-    Check(f && f.value()->SchemaVersion() == 15, "svc/legacy-default-path-unchanged", f ? "" : ToString(f.error()));
+    // R-07 L2: no raw SqliteGameStore fallback any more: Legacy without an opener fails closed as well.
+    Check(!f && f.error() == Error::InvalidInput, "svc/legacy-without-opener-refused", f ? "" : ToString(f.error()));
 }
 
 int main(int argc, char** argv)

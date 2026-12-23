@@ -85,6 +85,12 @@ using CharacterId = int64_t;
 using GuildId = int64_t;
 struct Unit {};
 
+// R-07 L2: tag of the raw-handle (uncapped) constructors of WorldStore / PartyAuthorityStore / RegistryStore. Tests
+// only: production opens through OpenCappedAcquire and the strict adopters (WorldStore::OpenCapped,
+// PartyAuthorityStore::FromCapped, RegistryStore::FromCapped), which refuse uncapped / ownership-lost handles.
+struct RawHandleForTest { explicit RawHandleForTest() = default; };
+inline constexpr RawHandleForTest kRawHandleForTest{};
+
 class Database {
 public:
     // Opens (creates if missing) the file, enables WAL + foreign_keys. A fresh/empty file is created at

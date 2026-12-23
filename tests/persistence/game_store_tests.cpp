@@ -1,5 +1,6 @@
 // IGameStore contract on SQLite (owner: Claude). Usage: game_store_tests <scratch dir>
 #include "game_store_contract.h"
+#include "service_factory_opener.h"
 
 #include "SqliteGameStore.h"
 #include "StoreFactory.h"
@@ -77,7 +78,7 @@ static void TestServiceGuildReadErrors(const std::string& dir)
     cfg.maxInflight = 64;
     cfg.saveReserve = 32;
     cfg.opener = [path](std::string& error) -> std::unique_ptr<IGameStore> {
-        auto st = SqliteGameStore::Open(path, 1000);
+        auto st = SqliteGameStore::OpenUncappedForTest(path, 1000);
         if (!st) { error = ToString(st.error()); return nullptr; }
         return std::make_unique<FlakyGuildReads>(std::move(st.value()), &fail);
     };
@@ -121,6 +122,7 @@ static void TestServiceLookups(const std::string& dir)
     cfg.kdfIterations = 1000;
     cfg.maxInflight = 64;
     cfg.saveReserve = 32;
+    cfg = WithFactoryOpener(cfg);
     auto sr = PersistenceService::Start(cfg);
     GS_CHECK(sr.ok());
     if (!sr) return;
@@ -179,7 +181,7 @@ static void TestServiceOpRetry(const std::string& dir)
         cfg.opRetries = retries;
         cfg.opRetryDelayMs = delayMs;
         cfg.opener = [path](std::string& error) -> std::unique_ptr<IGameStore> {
-            auto st = SqliteGameStore::Open(path, 1000);
+            auto st = SqliteGameStore::OpenUncappedForTest(path, 1000);
             if (!st) { error = ToString(st.error()); return nullptr; }
             raw = st.value().get();
             return std::move(st.value());
@@ -354,7 +356,7 @@ static void TestServiceTransfer(const std::string& dir)
         cfg.opRetries = 2;
         cfg.opRetryDelayMs = 5;
         cfg.opener = [path, lostLease](std::string& error) -> std::unique_ptr<IGameStore> {
-            auto st = SqliteGameStore::Open(path, 1000);
+            auto st = SqliteGameStore::OpenUncappedForTest(path, 1000);
             if (!st) { error = ToString(st.error()); return nullptr; }
             raw = st.value().get();
             if (!lostLease) return std::move(st.value());
@@ -363,7 +365,7 @@ static void TestServiceTransfer(const std::string& dir)
         return PersistenceService::Start(cfg);
     };
     auto one = [](PersistenceService& svc) { svc.Flush(); auto r = svc.DrainReplies(); return r.empty() ? Reply{} : r.back(); };
-    auto other = SqliteGameStore::Open(path, 1000);  // test-thread connection (another node)
+    auto other = SqliteGameStore::OpenUncappedForTest(path, 1000);  // test-thread connection (another node)
     GS_CHECK(other.ok());
     if (!other) return;
     IGameStore& o = *other.value();
@@ -586,7 +588,7 @@ static void TestUpgradeV11(const std::string& dir)
         sqlite3_finalize(st);
     }
     { auto explicitUpgrade = Database::OpenAtVersionForTest(path, 15); }  // C3f: default open no longer upgrades
-    auto up = SqliteGameStore::Open(path, 1000);
+    auto up = SqliteGameStore::OpenUncappedForTest(path, 1000);
     GS_CHECK(up.ok());
     if (!up) return;
     SqliteGameStore& s = *up.value();
@@ -627,7 +629,7 @@ static void TestServiceTickets(const std::string& dir)
         cfg.opRetries = 2;
         cfg.opRetryDelayMs = 5;
         cfg.opener = [path, &raw](std::string& error) -> std::unique_ptr<IGameStore> {
-            auto st = SqliteGameStore::Open(path, 1000);
+            auto st = SqliteGameStore::OpenUncappedForTest(path, 1000);
             if (!st) { error = ToString(st.error()); return nullptr; }
             raw = st.value().get();
             return std::move(st.value());
@@ -644,7 +646,7 @@ static void TestServiceTickets(const std::string& dir)
             if (r.transferSecret == sec) n++;
         return n;
     };
-    auto other = SqliteGameStore::Open(path, 1000);
+    auto other = SqliteGameStore::OpenUncappedForTest(path, 1000);
     GS_CHECK(other.ok());
     if (!other) return;
     IGameStore& o = *other.value();
@@ -807,7 +809,7 @@ static void TestServiceTicketPurge(const std::string& dir)
     std::remove(path.c_str());
     std::remove((path + "-wal").c_str());
     std::remove((path + "-shm").c_str());
-    auto direct = SqliteGameStore::Open(path, 1000);
+    auto direct = SqliteGameStore::OpenUncappedForTest(path, 1000);
     GS_CHECK(direct.ok());
     if (!direct) return;
     SqliteGameStore& d = *direct.value();
@@ -846,6 +848,7 @@ static void TestServiceTicketPurge(const std::string& dir)
     {
         PersistenceService::Config bad;
         bad.dbPath = path; bad.kdfIterations = 1000;
+        bad = WithFactoryOpener(bad);
         bad.ticketPurgeLimit = 0;
         GS_CHECK(PersistenceService::Start(bad).error() == Error::InvalidInput);
         bad.ticketPurgeLimit = kMaxTransferPurgeBatch + 1;
@@ -864,7 +867,7 @@ static void TestServiceTicketPurge(const std::string& dir)
     cfg.ticketPurgeIntervalMs = 20;
     cfg.ticketPurgeLimit = 2;
     cfg.opener = [path, &probe, &failPurge](std::string& error) -> std::unique_ptr<IGameStore> {
-        auto st = SqliteGameStore::Open(path, 1000);
+        auto st = SqliteGameStore::OpenUncappedForTest(path, 1000);
         if (!st) { error = ToString(st.error()); return nullptr; }
         IGameStore* raw = st.value().get();
         auto p = std::make_unique<PurgeProbe>(std::move(st.value()), &noGuildFail, &failPurge);
@@ -944,7 +947,7 @@ int main(int argc, char** argv)
     std::remove((path + "-wal").c_str());
     std::remove((path + "-shm").c_str());
     {
-        auto st = SqliteGameStore::Open(path, 1000);
+        auto st = SqliteGameStore::OpenUncappedForTest(path, 1000);
         GS_CHECK(st.ok());
         if (st) {
             SqliteGameStore& s = *st.value();
@@ -963,7 +966,7 @@ int main(int argc, char** argv)
                 GS_CHECK(sqlite3_exec(s.Db().Handle(), sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
             };
             h.dropCommitReplies = [&s](int n) { s.DropCommitRepliesForTest(n); };
-            auto second = SqliteGameStore::Open(path, 1000);  // second connection: lease race
+            auto second = SqliteGameStore::OpenUncappedForTest(path, 1000);  // second connection: lease race
             GS_CHECK(second.ok());
             if (second) h.leaseSecond = second.value().get();
             h.execSql = [&s](const std::string& sql) {
@@ -975,7 +978,7 @@ int main(int argc, char** argv)
             // Best-effort rehash on login with a stronger work factor.
             const std::string before = StoredHash(s.Db(), "Alice_1");
             GS_CHECK(crypto::NeedsRehash(before, 2000));
-            auto strong = SqliteGameStore::Open(path, 2000);
+            auto strong = SqliteGameStore::OpenUncappedForTest(path, 2000);
             GS_CHECK(strong.ok());
             if (strong) {
                 GS_CHECK(strong.value()->VerifyLogin("alice_1", "secret1").ok());

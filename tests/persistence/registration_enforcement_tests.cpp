@@ -28,7 +28,7 @@ int main(int argc, char** argv)
         auto dbR = persist::Database::Open(path);
         auto dbS = persist::Database::Open(path);
         if (!Woff || !dbR.ok() || !dbS.ok()) { std::printf("FAIL: open: %s\n", err.c_str()); return 1; }
-        RegistryStore R(*dbR.value());
+        RegistryStore R(*dbR.value(), mmo::persist::kRawHandleForTest);
         sqlite3* raw = dbS.value()->Handle();
         regtest::Sql sql;
         sql.exec = [raw](const std::string& q) { return sqlite3_exec(raw, q.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK; };

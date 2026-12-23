@@ -51,7 +51,7 @@ endif()
 if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   enable_testing()
   add_executable(persistence_tests ${MMO_ROOT}/tests/persistence/persistence_tests.cpp)
-  target_link_libraries(persistence_tests PRIVATE mmo_persistence mmo_sqlite)
+  target_link_libraries(persistence_tests PRIVATE mmo_store_factory mmo_persistence mmo_sqlite)
   add_test(NAME persistence_tests COMMAND persistence_tests ${CMAKE_CURRENT_BINARY_DIR})
 endif()
 
@@ -395,6 +395,15 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   target_link_libraries(r07_sqlite_entry_tests PRIVATE mmo_store_factory mmo_persistence mmo_sqlite)
   add_test(NAME r07_sqlite_entry_tests COMMAND r07_sqlite_entry_tests ${CMAKE_CURRENT_BINARY_DIR})
   set_tests_properties(r07_sqlite_entry_tests PROPERTIES TIMEOUT 120)
+  # R-07 L2 option A: DbMode::Legacy15 (capped default production mode) and the default factory routes through it.
+  add_executable(r07_legacy15_tests ${MMO_ROOT}/tests/persistence/r07_legacy15_tests.cpp)
+  target_link_libraries(r07_legacy15_tests PRIVATE mmo_persistence mmo_sqlite)
+  add_test(NAME r07_legacy15_tests COMMAND r07_legacy15_tests ${CMAKE_CURRENT_BINARY_DIR})
+  set_tests_properties(r07_legacy15_tests PROPERTIES TIMEOUT 120)
+  add_executable(r07_factory_routing_tests ${MMO_ROOT}/tests/persistence/r07_factory_routing_tests.cpp)
+  target_link_libraries(r07_factory_routing_tests PRIVATE mmo_registry_backend_factory mmo_store_factory mmo_persistence mmo_sqlite)
+  add_test(NAME r07_factory_routing_tests COMMAND r07_factory_routing_tests ${CMAKE_CURRENT_BINARY_DIR})
+  set_tests_properties(r07_factory_routing_tests PROPERTIES TIMEOUT 180)
   # v15 phase 3 C3c: error surfacing (BeginV15 / Registry / Social OwnershipLost + process latch). SQLite always;
   # PostgreSQL cases when built with libpq AND MMO_PG_CONNINFO is set (otherwise reported NOT TESTED).
   add_executable(c3c_error_surface_tests ${MMO_ROOT}/tests/persistence/c3c_error_surface_tests.cpp

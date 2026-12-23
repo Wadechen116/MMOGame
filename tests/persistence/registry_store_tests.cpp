@@ -28,8 +28,8 @@ int main(int argc, char** argv)
         CHECK(dbA.value()->SchemaVersion() == 15);
         registry::RegistryOptions opt;
         opt.heartbeatFreshMs = 400;
-        RegistryStore RA(*dbA.value(), opt), RB(*dbB.value(), opt);
-        WorldStore WA(*dbA.value()), WB(*dbB.value());
+        RegistryStore RA(*dbA.value(), mmo::persist::kRawHandleForTest, opt), RB(*dbB.value(), mmo::persist::kRawHandleForTest, opt);
+        WorldStore WA(*dbA.value(), mmo::persist::kRawHandleForTest), WB(*dbB.value(), mmo::persist::kRawHandleForTest);
         WA.SetRequireRegistration(true);
         WB.SetRequireRegistration(true);
         sqlite3* raw = dbS.value()->Handle();
@@ -46,14 +46,14 @@ int main(int argc, char** argv)
         regtest::RunCases(RA, RB, WA, WB, sql);
 
         // Enforcement OFF keeps the standalone behaviour (existing fixtures).
-        WorldStore plain(*dbA.value());
+        WorldStore plain(*dbA.value(), mmo::persist::kRawHandleForTest);
         CHECK(std::holds_alternative<Lease>(plain.Acquire(RegionKey{9, 9, 9}, NodeIdentity{4242, 1}, 1000)));
     }
     {   // reopen: fresh connection + fresh store instance
         auto db = persist::Database::Open(path);
         CHECK(db.ok());
         if (db.ok()) {
-            RegistryStore R(*db.value());
+            RegistryStore R(*db.value(), mmo::persist::kRawHandleForTest);
             regtest::RunReopenCases(R);
         }
     }

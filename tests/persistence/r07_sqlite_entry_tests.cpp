@@ -89,22 +89,29 @@ int main(int argc, char** argv)
             Check(!w && e == "WorldStore::OpenCapped: handle is not capped", "raw/world-opencapped-refused", e);
             auto pa = store::PartyAuthorityStore::FromCapped(*d, {}, e);
             Check(!pa && e == "PartyAuthorityStore::FromCapped: handle is not capped", "raw/party-fromcapped-refused", e);
-            // Legacy default path unchanged: WorldStore::Open(Legacy) still takes the raw handle.
+            // R-07 L2 (S7 closed): WorldStore::Open(Legacy) no longer takes a raw handle either.
             auto wl = store::WorldStore::Open(*d, ExperienceProfile::Legacy, e);
-            Check(wl != nullptr, "legacy/world-open-legacy-raw-still-accepted", e);
+            Check(!wl && e == "WorldStore::Open(Legacy): handle is not capped", "raw/world-open-legacy-refused", e);
         }
     }
-    // 2. The default Legacy raw paths keep working (behaviour unchanged).
+    // 2. Test-only raw entries still work; the default factory (R-07 L2) is capped: on this IDENTIFIED v15 it needs
+    //    the trusted id (capped V15 Exact) and refuses without it (capped Legacy15: no identity row allowed).
     {
         std::string e;
-        auto g = SqliteGameStore::Open(p, 1000);
-        Check(g.ok() && g.value()->ExpProfile() == ExperienceProfile::Legacy, "legacy/game-open-path-accepted");
-        auto s = store::SqliteSocialStore::Open(p, SocialCfg(), e);
-        Check(s && s->ExpProfile() == ExperienceProfile::Legacy, "legacy/social-open-path-accepted", e);
-        auto fg = store::OpenGameStore(p, 1000, store::StoreOptions{}, e);
-        Check(fg != nullptr, "legacy/factory-game-default-accepted", e);
-        auto fs2 = store::OpenSocialStore(p, SocialCfg(), store::StoreOptions{}, e);
-        Check(fs2 != nullptr, "legacy/factory-social-default-accepted", e);
+        auto g = SqliteGameStore::OpenUncappedForTest(p, 1000);
+        Check(g.ok() && g.value()->ExpProfile() == ExperienceProfile::Legacy, "legacy/game-open-uncapped-for-test");
+        auto s = store::SqliteSocialStore::OpenUncappedForTest(p, SocialCfg(), e);
+        Check(s && s->ExpProfile() == ExperienceProfile::Legacy, "legacy/social-open-uncapped-for-test", e);
+        store::StoreOptions o;
+        o.dbInstanceId = kId;
+        auto fg = store::OpenGameStore(p, 1000, o, e);
+        Check(fg != nullptr, "legacy/factory-game-identified-with-id-accepted", e);
+        auto fs2 = store::OpenSocialStore(p, SocialCfg(), o, e);
+        Check(fs2 != nullptr, "legacy/factory-social-identified-with-id-accepted", e);
+        auto ng = store::OpenGameStore(p, 1000, store::StoreOptions{}, e);
+        Check(!ng && Has(e, "IdentityMismatch"), "legacy/factory-game-identified-without-id-refused", e);
+        auto ns = store::OpenSocialStore(p, SocialCfg(), store::StoreOptions{}, e);
+        Check(!ns && Has(e, "IdentityMismatch"), "legacy/factory-social-identified-without-id-refused", e);
     }
     // 3. Positive control: live capped handles are adopted by every strict entry point.
     {

@@ -38,7 +38,7 @@ static pa_cases::StorePtr OpenOwned(const std::string& path, partyauth::Config c
     if (!db.ok()) { std::printf("FAIL: open %s\n", path.c_str()); std::abort(); }
     auto o = std::make_shared<Owned>();
     o->db = std::move(db.value());
-    o->s = std::make_unique<PartyAuthorityStore>(*o->db, cfg);
+    o->s = std::make_unique<PartyAuthorityStore>(*o->db, mmo::persist::kRawHandleForTest, cfg);
     return pa_cases::StorePtr(o, o->s.get());
 }
 
@@ -94,7 +94,7 @@ static void RunUpgradeV13(const std::string& dir)
         if (db.ok()) {
             sqlite3* h = db.value()->Handle();
             CHECK(Scalar(h, "SELECT COUNT(*) FROM characters WHERE name = 'Old13'") == 1);
-            PartyAuthorityStore S(*db.value());
+            PartyAuthorityStore S(*db.value(), mmo::persist::kRawHandleForTest);
             pa_cases::CheckUpgraded(S);
         }
         auto again = persist::Database::Open(up);  // idempotent reopen

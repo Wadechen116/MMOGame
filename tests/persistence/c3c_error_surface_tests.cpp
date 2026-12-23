@@ -213,8 +213,8 @@ static void SqliteCase(bool flip)
     SqlOpen a = OpenV15(p);   // registry + party
     SqlOpen b = OpenV15(p);   // social (adopted)
     if (!a.db || !b.db) { Check(false, tag + "/setup", a.detail + " / " + b.detail); return; }
-    store::RegistryStore reg(*a.db);
-    store::PartyAuthorityStore party(*a.db);
+    store::RegistryStore reg(*a.db, mmo::persist::kRawHandleForTest);
+    store::PartyAuthorityStore party(*a.db, mmo::persist::kRawHandleForTest);
     std::string e;
     auto soc = store::SqliteSocialStore::FromCapped(std::move(b.db), SocialCfg(), e);
     if (!soc) { Check(false, tag + "/setup-social", e); return; }

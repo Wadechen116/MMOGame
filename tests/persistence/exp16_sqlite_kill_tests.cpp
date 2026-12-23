@@ -198,7 +198,7 @@ static void TestOpen()
         Check(s && s->Profile() == ExperienceProfile::Exp16, "s/exp16-open-on-v16-accepted", e);
         // The plain (Legacy) constructor on a v16 handle fails closed: its world_kills INSERT lacks the marker.
         if (c.db) {
-            WorldStore legacy(*c.db);
+            WorldStore legacy(*c.db, mmo::persist::kRawHandleForTest);
             legacy.AllowUnfencedActorsForTests(true);
             const int64_t ch = NewChar(c.db->Handle(), "lc");
             Arena a;

@@ -30,7 +30,13 @@ constexpr int kV16Schema = kExp64SchemaVersion;  // schema16 step B: V16 (EXP64)
 // world_kill_party, world_kill_awards). Version-gated both ways: V16 refuses a v17 file (NewerThanBuild: 17 is above
 // the migration list), V17 refuses a v16 file (BelowRequired). Never migrates; only offline::MigrateV16ToV17 writes 17.
 constexpr int kV17Schema = kV16Schema + 1;
-enum class DbMode : uint8_t { V1, V15, V16, V17 };
+// Legacy15 (R-07 L2 option A, appended): the default (no --exp-profile) production database: schema EXACTLY 15 and NO
+// mmo_db_identity row (expected must be DbIdentity::Legacy()). allowCreate creates a fresh (absent / 0-byte) file at
+// 15 with the same migration DDL as Database::Open. Before any sqlite3_open it runs the same no-write header/WAL probe
+// as Database::Open (refusal: BelowRequired = schema < 15, AboveCap = schema 16, NewerThanBuild, Io = corrupt / hot
+// journal / unversioned non-fresh file). The per-transaction guard requires user_version == 15 and still no identity
+// row. Never migrates an existing file, never writes a marker.
+enum class DbMode : uint8_t { V1, V15, V16, V17, Legacy15 };
 
 // Expected identity, from TRUSTED CONFIG only (never learned from the DB). legacy == "expect NO identity row"
 // (plan R2 §7, Q-I1): valid only in V1 mode; an identified DB needs the exact id.
@@ -46,7 +52,7 @@ bool ValidDbInstanceId(const std::string& id);
 struct CapPolicy {
     DbMode mode = DbMode::V1;
     DbIdentity expected;       // default: legacy (V1 option omitted == legacy)
-    bool allowCreate = false;  // V1 + legacy only: create a missing file (fresh dev DB) and migrate it to 14
+    bool allowCreate = false;  // V1 / Legacy15 + legacy only: create a missing file (V1: migrate to 14; Legacy15: 15)
 };
 
 enum class OpenRefusal : uint8_t {

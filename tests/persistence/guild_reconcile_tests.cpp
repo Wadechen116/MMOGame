@@ -2,6 +2,7 @@
 // Exercises the code GameServer delegates to: GuildReconcile (reply decisions + refund/fence/hold execution with a
 // real SaveCoordinator) and GuildCache (GuildManager/PlayerManager cache corrections and guild chat recipients).
 #include "GuildCache.h"
+#include "service_factory_opener.h"
 #include "GuildReconcile.h"
 #include "SaveCoordinator.h"
 
@@ -492,7 +493,7 @@ int main(int argc, char** argv)
     const std::string dir = argc > 1 ? argv[1] : ".";
     const std::string path = dir + "/guild_reconcile_test.db";
     for (const char* sfx : {"", "-wal", "-shm"}) std::remove((path + sfx).c_str());
-    auto sr = PersistenceService::Start({path, 1000, 64, 32});
+    auto sr = PersistenceService::Start(WithFactoryOpener({path, 1000, 64, 32}));
     CHECK(sr.ok());
     if (!sr) { std::printf("guild_reconcile_tests: %d passed, %d failed\n", g_pass, g_fail); return 1; }
     auto svc = std::move(sr.value());

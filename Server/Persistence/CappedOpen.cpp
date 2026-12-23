@@ -19,6 +19,7 @@ int LatestSchemaVersion();
 const char* IdentityDdl();
 const char* Exp16CurveSha256();        // Persistence.cpp (pinned in the v16 DDL CHECKs)
 const char* Exp16LegacyCurveSha256();
+int ProductionProbeNoWrite(const std::string& path, int& version);  // Persistence.cpp (R-07 L2)
 }  // namespace detail
 
 namespace {
@@ -144,6 +145,11 @@ OpenRefusal VersionVerdict(DbMode mode, int v)
         return OpenRefusal::None;
     }
     if (v > detail::LatestSchemaVersion()) return OpenRefusal::NewerThanBuild;
+    if (mode == DbMode::Legacy15) {  // R-07 L2: exactly 15 (the default production schema), never migrated
+        if (v > kV15Schema) return OpenRefusal::AboveCap;
+        if (v < kV15Schema) return OpenRefusal::BelowRequired;
+        return OpenRefusal::None;
+    }
     if (mode == DbMode::V1 && v > kV1SchemaCap) return OpenRefusal::AboveCap;
     if (mode == DbMode::V15 && v > kV15Schema) return OpenRefusal::AboveCap;
     if (mode == DbMode::V15 && v < kV15Schema) return OpenRefusal::BelowRequired;
@@ -529,21 +535,43 @@ std::unique_ptr<Database> OpenCapped(const std::string& path, const CapPolicy& p
     detailMsg.clear();
     if (sqlite3_libversion_number() < kStrictMinVersion) { detailMsg = "SQLite < 3.37 (STRICT)"; return nullptr; }
     if (path.empty() || path == ":memory:" || path.rfind("file:", 0) == 0) { detailMsg = "invalid path"; return nullptr; }
-    if (policy.mode != DbMode::V1 && policy.mode != DbMode::V15 && policy.mode != DbMode::V16 && policy.mode != DbMode::V17) {
+    if (policy.mode != DbMode::V1 && policy.mode != DbMode::V15 && policy.mode != DbMode::V16 && policy.mode != DbMode::V17 &&
+        policy.mode != DbMode::Legacy15) {
         detailMsg = "unknown mode";
         return nullptr;
     }
     if (policy.mode == DbMode::V15 && policy.expected.legacy) { detailMsg = "V15 requires an exact db_instance_id"; return nullptr; }
     if (policy.mode == DbMode::V16 && policy.expected.legacy) { detailMsg = "V16 requires an exact db_instance_id"; return nullptr; }
     if (policy.mode == DbMode::V17 && policy.expected.legacy) { detailMsg = "V17 requires an exact db_instance_id"; return nullptr; }
+    if (policy.mode == DbMode::Legacy15 && !policy.expected.legacy) { detailMsg = "Legacy15 requires the legacy identity (no row)"; return nullptr; }
     if (!policy.expected.legacy && !ValidDbInstanceId(policy.expected.id)) { detailMsg = "malformed db_instance_id"; return nullptr; }
-    if (policy.allowCreate && (policy.mode != DbMode::V1 || !policy.expected.legacy)) {
-        detailMsg = "allowCreate only for V1 + legacy";
+    if (policy.allowCreate && ((policy.mode != DbMode::V1 && policy.mode != DbMode::Legacy15) || !policy.expected.legacy)) {
+        detailMsg = "allowCreate only for V1 / Legacy15 + legacy";
         return nullptr;
     }
     if (!LockFor(path, lock, detailMsg)) return nullptr;
 
     const bool exists = FileExists(path);
+    // R-07 L2: Legacy15 refuses exactly like the default Database::Open, BEFORE sqlite3_open (no hot-journal rollback,
+    // no WAL/journal-mode change on a refused file). freshOk: only an absent / 0-byte file may be created at 15.
+    bool legacyFresh = false;
+    if (policy.mode == DbMode::Legacy15) {
+        int pv = -1;
+        const int pk = detail::ProductionProbeNoWrite(path, pv);
+        if (pk < 0) { why = OpenRefusal::Io; detailMsg = "production probe: corrupt or unreadable database"; return nullptr; }
+        if (pk == 1) {
+            if (pv == 0) { why = OpenRefusal::Io; detailMsg = "production probe: unversioned non-fresh database"; return nullptr; }
+            const OpenRefusal pr = VersionVerdict(DbMode::Legacy15, pv);
+            if (pr != OpenRefusal::None) {
+                why = pr;
+                detailMsg = "production probe: schema " + std::to_string(pv) + ": " + ToString(pr);
+                return nullptr;
+            }
+        } else {
+            legacyFresh = true;
+            if (!policy.allowCreate) { why = OpenRefusal::IdentityMissing; detailMsg = "database file missing or empty (not created)"; return nullptr; }
+        }
+    }
     if (!exists && !policy.allowCreate) {
         why = OpenRefusal::IdentityMissing;
         detailMsg = "database file missing (not created)";
@@ -558,6 +586,18 @@ std::unique_ptr<Database> OpenCapped(const std::string& path, const CapPolicy& p
         if (!t.begun()) { why = OpenRefusal::Io; detailMsg = "BEGIN IMMEDIATE failed"; return nullptr; }
         GuardRead g;
         if (!ReadGuard(raw, g)) { why = OpenRefusal::Io; detailMsg = "guard read failed"; return nullptr; }
+        // R-07 L2: a probe-fresh Legacy15 file that is still empty in this IMMEDIATE txn is created at 15 here (same
+        // kMigrations DDL as Database::Open). A concurrent creator that won the race leaves 15: then it is just opened.
+        if (policy.mode == DbMode::Legacy15 && legacyFresh && g.version == 0) {
+            {  // scoped: an unfinalized statement would make the migration's DROP TABLE fail ("table is locked")
+                Stmt objs(raw, "SELECT count(*) FROM sqlite_master");
+                if (objs.Step() != SQLITE_ROW || objs.Int(0) != 0) { why = OpenRefusal::Io; detailMsg = "fresh file is not empty"; return nullptr; }
+            }
+            g = GuardRead{};
+            if (!MigrateInTx(raw, 0, kV15Schema) || !ReadGuard(raw, g)) {
+                why = OpenRefusal::Io; detailMsg = std::string("fresh create at 15 failed: ") + sqlite3_errmsg(raw); return nullptr;
+            }
+        }
         OpenRefusal r = VersionVerdict(policy.mode, g.version);
         if (r == OpenRefusal::None) r = IdentityVerdict(policy.expected, g);
         if (r != OpenRefusal::None) {

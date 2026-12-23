@@ -288,9 +288,17 @@ private:
 
 } // namespace
 
-RegistryStore::RegistryStore(persist::Database& db, registry::RegistryOptions options)
+RegistryStore::RegistryStore(persist::Database& db, persist::RawHandleForTest, registry::RegistryOptions options)
     : RegistryEngine(options), tx_(new SqliteRegistryTx(db.Handle()))
 {
+}
+
+std::unique_ptr<RegistryStore> RegistryStore::FromCapped(persist::Database& db, registry::RegistryOptions options,
+                                                         std::string& error)
+{
+    error.clear();
+    if (!db.IsCapped() || db.OwnershipLost()) { error = "RegistryStore::FromCapped: handle is not capped"; return nullptr; }
+    return std::make_unique<RegistryStore>(db, persist::kRawHandleForTest, options);
 }
 
 RegistryStore::~RegistryStore() = default;

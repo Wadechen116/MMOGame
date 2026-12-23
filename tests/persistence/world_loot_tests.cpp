@@ -36,7 +36,7 @@ static void Run(const std::string& dir)
         CHECK(dbA.ok() && dbB.ok());
         if (!dbA.ok() || !dbB.ok()) return;
         CHECK(dbA.value()->SchemaVersion() == 15);
-        WorldStore A(*dbA.value()), B(*dbB.value());
+        WorldStore A(*dbA.value(), mmo::persist::kRawHandleForTest), B(*dbB.value(), mmo::persist::kRawHandleForTest);
         sqlite3* h = dbA.value()->Handle();
         persist::AccountRepo acc(*dbA.value(), 1000);
         persist::CharacterRepo chars(*dbA.value());
@@ -89,7 +89,7 @@ static void RunUpgradeV12(const std::string& dir)
             if (aid.ok()) {
                 auto cid = chars.Create(aid.value(), "Anyone", 0);
                 CHECK(cid.ok());
-                WorldStore S(*db.value());
+                WorldStore S(*db.value(), mmo::persist::kRawHandleForTest);
                 if (cid.ok()) loot_cases::CheckV12Public(S, cid.value());
             }
         }

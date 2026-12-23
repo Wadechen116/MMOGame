@@ -280,7 +280,7 @@ int main(int argc, char** argv)
         CHECK(db.ok());
         if (db.ok()) {
             using services::ControlRole;
-            store::RegistryStore R(*db.value());
+            store::RegistryStore R(*db.value(), mmo::persist::kRawHandleForTest);
             const uint64_t N = 70, B = 7001;
             CHECK(R.SetPolicy(N, ControlRole::Map, true) == store::WErr::Ok);
             CHECK(R.IssueAdmission(N, B, 700, ControlRole::Map, 0, 60000) == store::WErr::Ok);

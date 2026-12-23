@@ -475,6 +475,8 @@ std::unique_ptr<WorldStore> WorldStore::Open(persist::Database& db, ExperiencePr
     sqlite3* h = db.Handle();
     if (!h || !sqlite3_get_autocommit(h)) { error = "WorldStore::Open needs an idle handle"; return nullptr; }
     if (profile == ExperienceProfile::Legacy) {
+        // R-07 L2 (S7): a Legacy store is adopted only on a live capped handle (OpenCappedAcquire(Legacy15 / V1)).
+        if (!db.IsCapped() || db.OwnershipLost()) { error = "WorldStore::Open(Legacy): handle is not capped"; return nullptr; }
         const int v = db.SchemaVersion();
         if (v < 0 || v > persist::kProductionSchemaVersion) { error = "Legacy profile refused on schema " + std::to_string(v); return nullptr; }
         return std::unique_ptr<WorldStore>(new WorldStore(db, ExperienceProfile::Legacy));

@@ -389,7 +389,7 @@ SqliteSocialStore::~SqliteSocialStore() = default;
 
 SocialTx& SqliteSocialStore::Tx() { return *tx_; }
 
-std::unique_ptr<SqliteSocialStore> SqliteSocialStore::Open(const std::string& path, const SocialConfig& config,
+std::unique_ptr<SqliteSocialStore> SqliteSocialStore::OpenUncappedForTest(const std::string& path, const SocialConfig& config,
                                                            std::string& error)
 {
     if (!Validate(config)) { error = "invalid social store configuration"; return nullptr; }
@@ -399,11 +399,13 @@ std::unique_ptr<SqliteSocialStore> SqliteSocialStore::Open(const std::string& pa
 }
 
 std::unique_ptr<SqliteSocialStore> SqliteSocialStore::FromCapped(std::unique_ptr<persist::Database> db,
-                                                                 const SocialConfig& config, std::string& error)
+                                                                 const SocialConfig& config, std::string& error,
+                                                                 std::unique_ptr<deploy::FileDeployLock> lock)
 {
+    auto ownedLock = std::move(lock);
     // R-07: fail closed unless the handle carries a live CapToken (never adopt an uncapped / poisoned handle).
-    if (db && (!db->IsCapped() || db->OwnershipLost())) { error = "FromCapped: handle is not capped"; return nullptr; }
-    return OpenProfile(std::move(db), ExperienceProfile::Legacy, config, error);
+    if (db && (!db->IsCapped() || db->OwnershipLost())) { error = "FromCapped: handle is not capped"; db.reset(); return nullptr; }
+    return OpenProfile(std::move(db), ExperienceProfile::Legacy, config, error, std::move(ownedLock));
 }
 
 std::unique_ptr<SqliteSocialStore> SqliteSocialStore::OpenProfile(std::unique_ptr<persist::Database> db,

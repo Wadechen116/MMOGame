@@ -482,8 +482,8 @@ static void TestTxRecheck()
         CharacterRepo chars(*o.db);
         GuildRepo guilds(*o.db);
         AccountRepo accts(*o.db, 1000);
-        store::WorldStore world(*o.db);
-        store::PartyAuthorityStore party(*o.db);
+        store::WorldStore world(*o.db, mmo::persist::kRawHandleForTest);
+        store::PartyAuthorityStore party(*o.db, mmo::persist::kRawHandleForTest);
         auto acct = accts.Create("capuser", "password1");
         auto ch = acct ? chars.Create(acct.value(), "Capper", 1) : Result<CharacterId>(Error::Io);
         // controls before the swap: domain refusal stays domain, the flag stays clear, writes commit
@@ -517,7 +517,7 @@ static void TestTxRecheck()
         const std::string p = MakeIdentified("tx_reinsert", 15);
         OpenOut o = Capped(p, V15());
         if (!o.db) { Check(false, "T-id-imm-reinsert/setup", o.detail); return; }
-        store::PartyAuthorityStore party(*o.db);
+        store::PartyAuthorityStore party(*o.db, mmo::persist::kRawHandleForTest);
         Check(party.PartyOf(1).status == store::StoreStatus::Ok, "T-id-imm-reinsert/control-before");
         Raw r(p);
         std::string del = r.Exec("DELETE FROM mmo_db_identity");
@@ -740,8 +740,8 @@ static void TestOffline()
 
 #ifdef MMO_SOURCE_ROOT
 struct Hit { std::string file; std::string pattern; };
-static const char* kOpenerPatterns[] = {"Database::Open(", "OpenAtVersionForTest(", "sqlite3_open", "SqliteGameStore::Open(",
-                                        "SqliteSocialStore::Open("};
+static const char* kOpenerPatterns[] = {"Database::Open(", "OpenAtVersionForTest(", "sqlite3_open", "SqliteGameStore::OpenUncappedForTest(",
+                                        "SqliteSocialStore::OpenUncappedForTest("};
 // Comments are stripped (// to end of line, /* ... */) so prose mentioning an opener is not a call site.
 static std::string StripComments(const std::string& in)
 {
@@ -807,13 +807,13 @@ static void TestInventory()
         {"Server/Persistence/Persistence.cpp sqlite3_open", 1},                // OpenImpl
         {"Server/Persistence/CappedOpen.cpp sqlite3_open", 1},                 // RawOpen (OpenCapped + offline seam)
         {"Server/Persistence/SqliteGameStore.cpp Database::Open(", 1},         // O5 legacy (C3)
-        {"Server/Persistence/SqliteGameStore.cpp SqliteGameStore::Open(", 1},  // definition
+        {"Server/Persistence/SqliteGameStore.cpp SqliteGameStore::OpenUncappedForTest(", 1},  // definition
         {"Server/Persistence/SqliteSocialStore.cpp Database::Open(", 1},       // O7 legacy (C3)
-        {"Server/Persistence/SqliteSocialStore.cpp SqliteSocialStore::Open(", 1},  // definition
+        {"Server/Persistence/SqliteSocialStore.cpp SqliteSocialStore::OpenUncappedForTest(", 1},  // definition
         {"Server/Persistence/StoreFactory.cpp Database::Open(", 2},            // O1, O3 legacy (C3)
-        {"Server/Persistence/StoreFactory.cpp SqliteGameStore::Open(", 1},     // O5 legacy (C3)
-        {"Server/Persistence/StoreFactory.cpp SqliteSocialStore::Open(", 1},   // O7 legacy (C3)
-        {"Server/Persistence/PersistenceService.cpp SqliteGameStore::Open(", 1},  // O9 legacy (C3)
+        {"Server/Persistence/StoreFactory.cpp SqliteGameStore::OpenUncappedForTest(", 1},     // O5 legacy (C3)
+        {"Server/Persistence/StoreFactory.cpp SqliteSocialStore::OpenUncappedForTest(", 1},   // O7 legacy (C3)
+        {"Server/Persistence/PersistenceService.cpp SqliteGameStore::OpenUncappedForTest(", 1},  // O9 legacy (C3)
         {"Server/Services/RegistryBackendFactory.cpp Database::Open(", 1},     // O10 legacy (C3)
         {"tools/gmctl.cpp sqlite3_open", 1},  // gmctl show: SQLITE_OPEN_READONLY + mode=ro&immutable=1, never creates/migrates
     };

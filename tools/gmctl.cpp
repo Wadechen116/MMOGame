@@ -25,7 +25,9 @@
 //   ApplyPgSchema.
 //   gm_extension / gm_accounts absent -> "not provisioned" (exit 1); other extension version -> refused (exit 1).
 // Exit: 0 ok, 1 store refused / failed, 2 usage.
+#include "CappedOpen.h"
 #include "DeployLock.h"
+#include "SqliteGameStore.h"
 #include "GameStore.h"
 #include "StoreFactory.h"
 
@@ -236,7 +238,21 @@ int main(int argc, char** argv)
         }
     }
     std::string error;
-    auto store = mmo::store::OpenGameStore(db, 1000, error);  // kdf unused: gmctl never hashes passwords
+    std::unique_ptr<mmo::persist::IGameStore> store;
+    if (url.kind == mmo::store::BackendKind::Sqlite) {
+        // R-07 L2: the capped Legacy15 open under the EXCLUSIVE lock held above (OpenCapped accepts any held lock of
+        // this database; the factory route would take a second, SHARED lock and be Busy against our own exclusive).
+        // Same contract as the server default: schema exactly 15, no identity row, an empty (0-byte) file created at
+        // 15 (a missing file was refused above). The lock outlives the store (declared before it).
+        mmo::persist::OpenRefusal why = mmo::persist::OpenRefusal::None;
+        std::string detail;
+        auto handle = mmo::persist::OpenCapped(url.target,
+            mmo::persist::CapPolicy{mmo::persist::DbMode::Legacy15, mmo::persist::DbIdentity::Legacy(), true}, *lock, why, detail);
+        if (handle) store = mmo::persist::SqliteGameStore::FromCapped(std::move(handle), 1000);
+        if (!store) error = std::string("capped Legacy15 open: ") + mmo::persist::ToString(why) + (detail.empty() ? "" : ": " + detail);
+    } else {
+        store = mmo::store::OpenGameStore(db, 1000, error);  // kdf unused: gmctl never hashes passwords
+    }
     if (!store) { std::fprintf(stderr, "gmctl: cannot open the game store: %s\n", error.c_str()); return 1; }
 
     using mmo::persist::Error;

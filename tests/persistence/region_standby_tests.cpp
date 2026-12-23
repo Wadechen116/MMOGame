@@ -389,7 +389,7 @@ std::atomic<bool> g_writesForbidden{true};
 std::atomic<int> g_acquires{0};
 class NoWriteStore final : public store::IWorldStore {
 public:
-    explicit NoWriteStore(std::unique_ptr<persist::Database> db) : db_(std::move(db)), s_(*db_) { s_.AllowUnfencedActorsForTests(true); }
+    explicit NoWriteStore(std::unique_ptr<persist::Database> db) : db_(std::move(db)), s_(*db_, mmo::persist::kRawHandleForTest) { s_.AllowUnfencedActorsForTests(true); }
     static void Guard(const char* what)
     {
         if (g_writesForbidden.load()) {
@@ -421,7 +421,7 @@ void EndToEnd(const std::string& dir)
     auto ownerDb = persist::Database::Open(path);
     CHECK(ownerDb.ok());
     if (!ownerDb.ok()) return;
-    store::WorldStore owner(*ownerDb.value());
+    store::WorldStore owner(*ownerDb.value(), mmo::persist::kRawHandleForTest);
     const uint32_t ownerTtl = 600;
     auto la = owner.Acquire(kR, kOwner, ownerTtl);
     CHECK(std::holds_alternative<store::Lease>(la));

@@ -394,7 +394,7 @@ RegistryConnectionResult RunPersistent(Fixtures& fixtures, const std::string& pa
         auto opened = mmo::persist::Database::Open(path);
         CHECK(opened.ok());
         auto database = std::move(opened.value());
-        mmo::store::RegistryStore provider(*database);
+        mmo::store::RegistryStore provider(*database, mmo::persist::kRawHandleForTest);
         auto channel = listener.Accept();
         CHECK(channel);
         const auto result = RunRegistryConnection(*channel, config, &provider);
@@ -417,8 +417,8 @@ void PersistentSqliteRevocationAndRecovery(Fixtures& fixtures)
     auto opened = mmo::persist::Database::Open(path);
     CHECK(opened.ok());
     auto database = std::move(opened.value());
-    RegistryStore admin(*database);
-    WorldStore world(*database);
+    RegistryStore admin(*database, mmo::persist::kRawHandleForTest);
+    WorldStore world(*database, mmo::persist::kRawHandleForTest);
     world.SetRequireRegistration(true);
     CHECK(admin.SetPolicy(2, ControlRole::Map, true) == WErr::Ok);
     CHECK(admin.IssueAdmission(2, 200, 1, ControlRole::Map, 0, 60000) == WErr::Ok);

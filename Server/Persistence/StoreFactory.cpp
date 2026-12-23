@@ -53,14 +53,16 @@ private:
 
 class SqliteProofPublisher final : public IReadyProofPublisher {
 public:
-    explicit SqliteProofPublisher(std::unique_ptr<persist::Database> db,
-                                  std::unique_ptr<deploy::FileDeployLock> lock = {})
-        : lock_(std::move(lock)), db_(std::move(db)), r_(*db_) {}
-    WErr PublishReadyProof(const Fence& f, uint64_t e, uint64_t through, uint32_t ttl) override { return r_.PublishReadyProof(f, e, through, ttl); }
+    // R-07 L2 (S6): only built from a capped handle (`r` = RegistryStore::FromCapped(*db)); declaration order releases
+    // the registry engine, then the handle, then the deployment lock.
+    SqliteProofPublisher(std::unique_ptr<persist::Database> db, std::unique_ptr<RegistryStore> r,
+                         std::unique_ptr<deploy::FileDeployLock> lock)
+        : lock_(std::move(lock)), db_(std::move(db)), r_(std::move(r)) {}
+    WErr PublishReadyProof(const Fence& f, uint64_t e, uint64_t through, uint32_t ttl) override { return r_->PublishReadyProof(f, e, through, ttl); }
 private:
     std::unique_ptr<deploy::FileDeployLock> lock_;  // destroyed after registry engine and actual DB handle
     std::unique_ptr<persist::Database> db_;
-    RegistryStore r_;
+    std::unique_ptr<RegistryStore> r_;
 };
 
 #ifdef MMO_HAVE_POSTGRES
@@ -118,6 +120,41 @@ std::unique_ptr<persist::Database> OpenExp16Sqlite(const std::string& path, cons
     return db;
 }
 
+// R-07 L2 (option A): the default (Legacy) SQLite open of every store, under a SHARED deployment lock held by the
+// store for its lifetime:
+//  - no StoreOptions::dbInstanceId (default): OpenCappedAcquire(DbMode::Legacy15, legacy identity, allowCreate):
+//    schema exactly 15 and NO identity row (an absent / 0-byte file is created at 15); the no-write production probe
+//    runs before sqlite3_open.
+//  - a configured (trusted, valid) dbInstanceId: OpenCappedAcquire(DbMode::V15, Exact(id)): an IDENTIFIED v15 file
+//    (e.g. after `MMOGameServer --upgrade-schema`, which writes the identity row and prints db_instance_id). Never
+//    created, never migrated. A malformed id is refused (never silently ignored).
+// The error keeps the C3f gate names (SchemaUpgradeRequired / SchemaTooNew) for the startup diagnostics.
+std::unique_ptr<persist::Database> OpenLegacySqlite(const std::string& path, const StoreOptions& options,
+                                                    std::unique_ptr<deploy::FileDeployLock>& lock, std::string& error)
+{
+    persist::OpenRefusal why = persist::OpenRefusal::None;
+    std::string detail;
+    const bool identified = !options.dbInstanceId.empty();
+    if (identified && !persist::ValidDbInstanceId(options.dbInstanceId)) {
+        error = "cannot open SQLite database: Io (malformed db_instance_id)";
+        return nullptr;
+    }
+    const persist::CapPolicy policy = identified
+        ? persist::CapPolicy{persist::DbMode::V15, persist::DbIdentity::Exact(options.dbInstanceId), false}
+        : persist::CapPolicy{persist::DbMode::Legacy15, persist::DbIdentity::Legacy(), true};
+    auto db = persist::OpenCappedAcquire(path, policy, lock, why, detail);
+    if (!db) {
+        const persist::Error gate = why == persist::OpenRefusal::BelowRequired ? persist::Error::SchemaUpgradeRequired
+                                  : why == persist::OpenRefusal::AboveCap      ? persist::Error::SchemaTooNew
+                                                                               : persist::Error::Io;
+        error = std::string("cannot open SQLite database: ") + persist::ToString(gate) +
+                (identified ? " (capped V15 open: " : " (capped Legacy15 open: ") +
+                persist::ToString(why) + (detail.empty() ? "" : ": " + detail) + ")";
+        return nullptr;
+    }
+    return db;
+}
+
 // Schema17 (lane D2 + party-PG lane): party17 is an explicit Exp16 open path on SQLite (OpenCappedAcquire V17) or
 // PostgreSQL (OpenCappedPg V17 + the AdoptCappedParty17 adopters). nullptr = allowed.
 const char* Party17Refusal(const StoreOptions& options, BackendKind kind)
@@ -150,14 +187,16 @@ std::unique_ptr<IReadyProofPublisher> OpenReadyProofPublisher(const std::string&
             std::unique_ptr<deploy::FileDeployLock> lock;
             auto db = OpenExp16Sqlite(b.target, options, lock, error);
             if (!db || !(options.party17 ? ValidateParty17Handle(*db, error) : ValidateExp16Handle(*db, error))) return nullptr;
-            return std::make_unique<SqliteProofPublisher>(std::move(db), std::move(lock));
+            auto r = RegistryStore::FromCapped(*db, {}, error);
+            if (!r) return nullptr;
+            return std::make_unique<SqliteProofPublisher>(std::move(db), std::move(r), std::move(lock));
         }
-        auto db = persist::Database::Open(b.target);
-        if (!db) {
-            error = std::string("cannot open SQLite database: ") + persist::ToString(db.error());
-            return nullptr;
-        }
-        return std::make_unique<SqliteProofPublisher>(std::move(db.value()));
+        std::unique_ptr<deploy::FileDeployLock> lock;
+        auto db = OpenLegacySqlite(b.target, options, lock, error);
+        if (!db) return nullptr;
+        auto r = RegistryStore::FromCapped(*db, {}, error);
+        if (!r) return nullptr;
+        return std::make_unique<SqliteProofPublisher>(std::move(db), std::move(r), std::move(lock));
     }
     case BackendKind::Postgres:
 #ifdef MMO_HAVE_POSTGRES
@@ -290,16 +329,14 @@ std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, const StoreO
             st->SetRequireRegistration(options.requireRegistration);
             return st;
         }
-        auto db = persist::Database::Open(b.target);
-        if (!db) {
-            error = std::string("cannot open SQLite database: ") + persist::ToString(db.error());
-            return nullptr;
-        }
-        // Schema16 E1: the store is created only through WorldStore::Open(db, profile): a schema/profile mismatch
-        // (Legacy on schema 16, Exp16 on anything but a capped, validated v16 handle) is refused before any write.
-        std::unique_ptr<WorldStore> ws = WorldStore::Open(*db.value(), options.experienceProfile, error);
+        if (options.experienceProfile != ExperienceProfile::Legacy) { error = "unknown experience profile"; return nullptr; }
+        // R-07 L2 (S5): capped Legacy15 open, then the strict WorldStore::OpenCapped (refuses an uncapped / lost handle).
+        std::unique_ptr<deploy::FileDeployLock> lock;
+        auto db = OpenLegacySqlite(b.target, options, lock, error);
+        if (!db) return nullptr;
+        std::unique_ptr<WorldStore> ws = WorldStore::OpenCapped(*db, ExperienceProfile::Legacy, error);
         if (!ws) return nullptr;
-        auto st = std::make_unique<OwnedSqliteStore>(std::move(db.value()), std::move(ws));
+        auto st = std::make_unique<OwnedSqliteStore>(std::move(db), std::move(ws), std::move(lock));
         st->SetRequireRegistration(options.requireRegistration);
         return st;
     }
@@ -358,13 +395,14 @@ std::unique_ptr<persist::IGameStore> OpenGameStore(const std::string& url, uint3
             return st;
         }
         if (options.experienceProfile != ExperienceProfile::Legacy) { error = "unknown experience profile"; return nullptr; }
-        auto st = persist::SqliteGameStore::Open(b.target, kdfIterations);
-        if (!st) {
-            error = std::string("cannot open SQLite database: ") + persist::ToString(st.error());
-            return nullptr;
-        }
-        st.value()->SetRequireRegistration(options.requireRegistration);
-        return std::move(st.value());
+        // R-07 L2 (S1): capped Legacy15 open adopted by the strict FromCapped (the store owns the lock).
+        std::unique_ptr<deploy::FileDeployLock> lock;
+        auto db = OpenLegacySqlite(b.target, options, lock, error);
+        if (!db) return nullptr;
+        auto st = persist::SqliteGameStore::FromCapped(std::move(db), kdfIterations, std::move(lock));
+        if (!st) { error = "cannot open SQLite database: Io (FromCapped refused the Legacy15 handle)"; return nullptr; }
+        st->SetRequireRegistration(options.requireRegistration);
+        return st;
     }
     case BackendKind::Postgres:
 #ifdef MMO_HAVE_POSTGRES
@@ -417,7 +455,13 @@ std::unique_ptr<social::ISocialStore> OpenSocialStore(const std::string& url, co
             if (!db) return nullptr;
             return SqliteSocialStore::OpenProfile(std::move(db), options.experienceProfile, cfg, error, std::move(lock));
         }
-        return SqliteSocialStore::Open(b.target, cfg, error);
+        {
+            // R-07 L2 (S3): capped Legacy15 open adopted by the strict FromCapped (the store owns the lock).
+            std::unique_ptr<deploy::FileDeployLock> lock;
+            auto db = OpenLegacySqlite(b.target, options, lock, error);
+            if (!db) return nullptr;
+            return SqliteSocialStore::FromCapped(std::move(db), cfg, error, std::move(lock));
+        }
     case BackendKind::Postgres:
 #ifdef MMO_HAVE_POSTGRES
     {

@@ -3,6 +3,7 @@
 // save at data_version 0, a DB-side grant bumps data_version, the next save is refused as StaleSnapshot, the
 // character is reloaded, and the following save succeeds with the new version while the grant is preserved.
 #include "SaveCoordinator.h"
+#include "service_factory_opener.h"
 
 #include "sqlite3.h"
 
@@ -55,7 +56,7 @@ int main(int argc, char** argv)
     const std::string dir = argc > 1 ? argv[1] : ".";
     const std::string path = dir + "/stale_reload_test.db";
     for (const char* sfx : {"", "-wal", "-shm"}) std::remove((path + sfx).c_str());
-    auto sr = PersistenceService::Start({path, 1000, 64, 32});
+    auto sr = PersistenceService::Start(WithFactoryOpener({path, 1000, 64, 32}));
     CHECK(sr.ok());
     if (!sr) { std::printf("stale_reload_tests: %d passed, %d failed\n", g_pass, g_fail); return 1; }
     auto& svc = *sr.value();

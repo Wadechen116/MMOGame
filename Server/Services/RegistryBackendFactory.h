@@ -2,6 +2,7 @@
 // Lifetime-owning local Registry provider. One handle = one connection = one thread.
 // The SQLite Database outlives RegistryStore; PostgreSQL owns its own connection.
 #include "../Persistence/RegistryStoreCommon.h"
+#include "../Persistence/DeployLock.h"
 #include "../Persistence/StoreFactory.h"
 
 #include <memory>
@@ -9,7 +10,9 @@
 
 namespace mmo::services {
 
-enum class RegistryBackendError { None, InvalidConfiguration, BackendUnavailable, OpenFailed };
+// Refused (R-07 L2, appended): the SQLite capped open (DbMode::Legacy15) refused the database (schema not exactly 15,
+// an identity row present, deployment lock busy / unsupported, corrupt file). Nothing was written.
+enum class RegistryBackendError { None, InvalidConfiguration, BackendUnavailable, OpenFailed, Refused };
 
 // Parse with libpq, preserve explicit connection options (including an isolated
 // fixture search_path), and impose connection/query/lock deadlines BEFORE Open
@@ -50,10 +53,12 @@ private:
     friend std::unique_ptr<RegistryBackend> OpenRegistryBackend(
         const std::string&, std::string&, store::registry::RegistryOptions, RegistryBackendError*);
     RegistryBackend(std::unique_ptr<persist::Database> database,
-                    std::unique_ptr<store::registry::RegistryEngine> engine, store::BackendKind kind)
-        : database_(std::move(database)), engine_(std::move(engine)), kind_(kind) {}
+                    std::unique_ptr<store::registry::RegistryEngine> engine, store::BackendKind kind,
+                    std::unique_ptr<deploy::FileDeployLock> lock = {})
+        : lock_(std::move(lock)), database_(std::move(database)), engine_(std::move(engine)), kind_(kind) {}
 
-    // Declaration order is intentional: engine_ is destroyed before database_.
+    // Declaration order is intentional: engine_ is destroyed before database_, database_ before lock_.
+    std::unique_ptr<deploy::FileDeployLock> lock_;  // R-07 L2: shared deployment lock of the capped SQLite handle
     std::unique_ptr<persist::Database> database_;
     std::unique_ptr<store::registry::RegistryEngine> engine_;
     store::BackendKind kind_;

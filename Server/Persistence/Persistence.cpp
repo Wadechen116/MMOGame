@@ -848,6 +848,14 @@ const char* MigrationSql(int fromVersion)
     return (fromVersion >= 0 && fromVersion < kLatestVersion) ? kMigrations[fromVersion] : nullptr;
 }
 int LatestSchemaVersion() { return kLatestVersion; }
+// R-07 L2 (DbMode::Legacy15): the same no-write header/WAL probe as the default open, for OpenCapped(Legacy15).
+// 0 = fresh (absent / 0 bytes, no committed page 1 in a WAL), 1 = version in `version`, -1 = corrupt / unreadable.
+int ProductionProbeNoWrite(const std::string& path, int& version)
+{
+    const Probe pr = ProbeSchemaNoWrite(path);
+    version = pr.version;
+    return pr.kind == Probe::Corrupt ? -1 : pr.kind == Probe::Version ? 1 : 0;
+}
 const char* IdentityDdl() { return MMO_DB_IDENTITY_DDL; }
 const char* Exp16CurveSha256() { return MMO_EXP16_CURVE_SHA256; }
 const char* Exp16LegacyCurveSha256() { return MMO_EXP16_LEGACY_CURVE_SHA256; }

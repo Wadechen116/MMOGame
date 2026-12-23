@@ -79,7 +79,7 @@ static void RunCases(const std::string& dir)
                                       [](sqlite3_context* cx, int, sqlite3_value**) { ++g_faultHits; sqlite3_result_null(cx); },
                                       nullptr, nullptr) == SQLITE_OK);
         CHECK(Exec(h, "INSERT INTO accounts(id, username, password_hash) VALUES(1, 'v15', 'x')"));
-        w->s = std::make_unique<PartyAuthorityStore>(*w->db, partyauth::Config{});
+        w->s = std::make_unique<PartyAuthorityStore>(*w->db, mmo::persist::kRawHandleForTest, partyauth::Config{});
         worlds.push_back(std::move(w));
         cur = worlds.back().get();
         return worlds.back()->s.get();
@@ -90,7 +90,7 @@ static void RunCases(const std::string& dir)
     hk.game = [&]() -> persist::IGameStore* {
         if (!cur) return nullptr;
         if (!cur->game) {
-            auto g = persist::SqliteGameStore::Open(cur->path, 1000);
+            auto g = persist::SqliteGameStore::OpenUncappedForTest(cur->path, 1000);
             if (!g.ok()) { std::printf("FAIL: game store open\n"); return nullptr; }
             cur->game = std::move(g.value());
         }
@@ -102,7 +102,7 @@ static void RunCases(const std::string& dir)
             auto d = persist::Database::Open(cur->path);
             if (!d.ok()) return nullptr;
             cur->regDb = std::move(d.value());
-            cur->reg = std::make_unique<RegistryStore>(*cur->regDb);
+            cur->reg = std::make_unique<RegistryStore>(*cur->regDb, mmo::persist::kRawHandleForTest);
         }
         return cur->reg.get();
     };
@@ -135,7 +135,7 @@ static void RunCases(const std::string& dir)
         CHECK(sqlite3_create_function(h, "v15_hit", 0, SQLITE_UTF8, nullptr,
                                       [](sqlite3_context* cx, int, sqlite3_value**) { ++g_faultHits; sqlite3_result_null(cx); },
                                       nullptr, nullptr) == SQLITE_OK);
-        cur->s = std::make_unique<PartyAuthorityStore>(*cur->db, partyauth::Config{});
+        cur->s = std::make_unique<PartyAuthorityStore>(*cur->db, mmo::persist::kRawHandleForTest, partyauth::Config{});
         return cur->s.get();
     };
     hk.schemaVersion = [&]() -> int64_t { return Scalar(h, "PRAGMA user_version"); };
@@ -181,7 +181,7 @@ static void RunLeaseBounds(const std::string& dir)
     for (uint64_t ep : { persist::lease::kMaxEpoch - 1, persist::lease::kMaxEpoch }) {
         const std::string path = dir + "/v15_lease_bounds.db";
         Clean(path);
-        auto st = persist::SqliteGameStore::Open(path, 1000);
+        auto st = persist::SqliteGameStore::OpenUncappedForTest(path, 1000);
         CHECK(st.ok());
         if (!st.ok()) continue;
         auto& g = *st.value();
@@ -341,7 +341,7 @@ static void RunRegistryRevokeSilentZero(const std::string& dir)
         std::vector<std::string> before;
         for (const char* t : tables) before.push_back(Dump(h, t));
         {
-            store::RegistryStore R(*db.value());
+            store::RegistryStore R(*db.value(), mmo::persist::kRawHandleForTest);
             const auto r = R.SetPolicy(1, services::ControlRole::Map, false);
             if (mode == 0) {
                 CHECK(r == WErr::Io);

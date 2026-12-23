@@ -22,14 +22,14 @@ int main(int argc, char** argv)
     exptest::RunHelperCases();
     std::printf("%s: helper arithmetic\n", regtest::g_fail ? "FAIL" : "PASS");
     {
-        auto game = persist::SqliteGameStore::Open(path, 1000);  // creates / migrates the schema
+        auto game = persist::SqliteGameStore::OpenUncappedForTest(path, 1000);  // creates / migrates the schema
         auto dbR = persist::Database::Open(path);
         auto dbW = persist::Database::Open(path);
         auto dbS = persist::Database::Open(path);
         CHECK(game.ok() && dbR.ok() && dbW.ok() && dbS.ok());
         if (!game.ok() || !dbR.ok() || !dbW.ok() || !dbS.ok()) return 1;
-        RegistryStore R(*dbR.value());
-        WorldStore W(*dbW.value());
+        RegistryStore R(*dbR.value(), mmo::persist::kRawHandleForTest);
+        WorldStore W(*dbW.value(), mmo::persist::kRawHandleForTest);
         sqlite3* raw = dbS.value()->Handle();
         regtest::Sql sql;
         sql.exec = [raw](const std::string& q) { return sqlite3_exec(raw, q.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK; };

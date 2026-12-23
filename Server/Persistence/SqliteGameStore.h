@@ -11,15 +11,19 @@ namespace mmo::persist {
 
 class SqliteGameStore final : public IGameStore {
 public:
-    // Opens (creates/migrates) the database file. kdfIterations: PBKDF2 work factor for new/rehashed passwords.
-    static Result<std::unique_ptr<SqliteGameStore>> Open(const std::string& path, uint32_t kdfIterations = 600000);
+    // TESTS ONLY (R-07 L2): raw Database::Open of the file (uncapped: no deployment lock, no per-transaction guard).
+    // Production opens through store::OpenGameStore (OpenCappedAcquire(Legacy15 / V16 / V17) + FromCapped/OpenProfile).
+    static Result<std::unique_ptr<SqliteGameStore>> OpenUncappedForTest(const std::string& path, uint32_t kdfIterations = 600000);
     // v15 phase 3 C3a: wraps a handle from OpenCapped/OpenCappedAcquire (every transaction runs the cap guard).
     // nullptr in -> nullptr out.
     // Schema16 E3: refuses (nullptr) a handle above kProductionSchemaVersion (a v16 capped handle needs OpenProfile).
-    static std::unique_ptr<SqliteGameStore> FromCapped(std::unique_ptr<Database> db, uint32_t kdfIterations = 600000);
+    // R-07 L2: `lock` (optional) is the handle's deployment lock; the store releases it after closing the handle (on
+    // refusal too).
+    static std::unique_ptr<SqliteGameStore> FromCapped(std::unique_ptr<Database> db, uint32_t kdfIterations = 600000,
+                                                       std::unique_ptr<deploy::FileDeployLock> lock = nullptr);
     // Schema16 E3: explicit experience profile, chosen once (mirrors store::WorldStore::Open).
     //   Legacy: the handle's schema must be 0..kProductionSchemaVersion (a v16 file is refused); same store as before.
-    //           R-07 L1: and the handle must be capped and not ownership-lost (uncapped only via Open(path)).
+    //           R-07 L1: and the handle must be capped and not ownership-lost (uncapped only via OpenUncappedForTest).
     //   Exp16 : the handle must come from OpenCapped(DbMode::V16) and pass store::ValidateExp16Handle (the SAME
     //           read-only validation as WorldStore::Open(Exp16)); characters are then read with exp_curve_version.
     // `lock` (optional) is the deployment lock of the handle; the store keeps it until after the handle is closed.

@@ -14,15 +14,15 @@ namespace mmo::store {
 class PartyAuthorityStore final : public detail::PartyAuthorityStoreBase {
 public:
     // Uses db's connection (one store per connection; one thread). db must outlive the store.
-    explicit PartyAuthorityStore(persist::Database& db, partyauth::Config cfg = {})
+    // TESTS ONLY (R-07 L2): any handle, capped or not. Production: FromCapped.
+    PartyAuthorityStore(persist::Database& db, persist::RawHandleForTest, partyauth::Config cfg = {})
         : PartyAuthorityStoreBase(cfg), db_(db) {}
-    // R-07 L1 (S9): the strict adopter: nullptr + error unless db.IsCapped() && !db.OwnershipLost(). The explicit
-    // constructor stays public for the raw-handle tests (no production caller; see build-reports/r07-l1/DESIGN.md).
+    // R-07 L1 (S9): the strict adopter: nullptr + error unless db.IsCapped() && !db.OwnershipLost().
     static std::unique_ptr<PartyAuthorityStore> FromCapped(persist::Database& db, partyauth::Config cfg, std::string& error)
     {
         error.clear();
         if (!db.IsCapped() || db.OwnershipLost()) { error = "PartyAuthorityStore::FromCapped: handle is not capped"; return nullptr; }
-        return std::make_unique<PartyAuthorityStore>(db, cfg);
+        return std::make_unique<PartyAuthorityStore>(db, persist::kRawHandleForTest, cfg);
     }
 
 protected:

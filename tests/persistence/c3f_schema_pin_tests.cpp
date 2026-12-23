@@ -27,6 +27,7 @@
 #endif
 
 #include <chrono>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -156,7 +157,7 @@ static void ExpectRefused(const std::string& p, Error want, const std::string& l
     {
         auto db = Database::Open(p);
         Check(!db.ok() && db.error() == want, label + ": Database::Open -> " + ToString(want), db.ok() ? "opened" : ToString(db.error()));
-        auto g = SqliteGameStore::Open(p, 1000);
+        auto g = SqliteGameStore::OpenUncappedForTest(p, 1000);
         Check(!g.ok() && g.error() == want, label + ": SqliteGameStore::Open -> " + ToString(want));
         std::string err;
         auto st = store::OpenGameStore("sqlite:" + p, 1000, err);
@@ -610,8 +611,21 @@ static void ProcessCases()
               "server: message names the upgrade command", out);
         Check(Snapshot::Of(db) == before, "server: v14 file + sidecars byte-identical");
         Check(RunUpgrade(exe, db, dir, "", P("srv_up.log")) == 0, "server: upgrade (default backup name) exit 0", ReadAll(P("srv_up.log")));
+        // R-07 L2: the upgrade writes the identity row and prints db_instance_id; the default Legacy route is capped
+        // (Legacy15 refuses an identity row), so the upgraded file is started with its trusted id (capped V15 Exact).
+        const std::string upOut = ReadAll(P("srv_up.log"));
+        const size_t at = upOut.find("db_instance_id=");
+        std::string upId;
+        if (at != std::string::npos)
+            for (size_t i = at + 15; i < upOut.size() && (std::isalnum((unsigned char)upOut[i]) || upOut[i] == '-' || upOut[i] == '_'); ++i)
+                upId += upOut[i];
+        Check(!upId.empty(), "server: upgrade printed db_instance_id", upOut);
+        const std::string logNoId = P("srv_v15_noid.log");
+        RunServer(exe, db, "--fixture-drop-item 4000000000", logNoId);
+        Check(ReadAll(logNoId).find("[PERSIST] ready") == std::string::npos,
+              "server: upgraded (identified) db without --db-instance-id refused", ReadAll(logNoId));
         const std::string log2 = P("srv_v15.log");
-        RunServer(exe, db, "--fixture-drop-item 4000000000", log2);
+        RunServer(exe, db, "--db-instance-id " + upId + " --fixture-drop-item 4000000000", log2);
         const std::string out2 = ReadAll(log2);
         Check(out2.find("[PERSIST] ready") != std::string::npos && out2.find("schema=15") != std::string::npos,
               "server: starts on the upgraded db at schema 15", out2);

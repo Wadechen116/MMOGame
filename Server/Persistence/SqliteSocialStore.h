@@ -14,15 +14,18 @@ namespace mmo::store {
 
 class SqliteSocialStore final : public social::SocialEngine {
 public:
-    // Opens (creates / migrates to v7) the database file. config must pass social::Validate (else nullptr + error).
-    static std::unique_ptr<SqliteSocialStore> Open(const std::string& path, const social::SocialConfig& config,
+    // TESTS ONLY (R-07 L2): raw Database::Open of the file (uncapped). Production: store::OpenSocialStore
+    // (OpenCappedAcquire(Legacy15 / V16) + FromCapped / OpenProfile). config must pass social::Validate.
+    static std::unique_ptr<SqliteSocialStore> OpenUncappedForTest(const std::string& path, const social::SocialConfig& config,
                                                    std::string& error);
     // v15 phase 3 C3c: adopts an already capped handle (persist::OpenCapped*; the caller keeps the deployment lock
     // alive longer than the store). No open, no migration. nullptr + error on a null handle or a bad config.
+    // R-07 L2: optional owned deployment lock (released after the handle, also on refusal).
     static std::unique_ptr<SqliteSocialStore> FromCapped(std::unique_ptr<persist::Database> db,
-                                                         const social::SocialConfig& config, std::string& error);
+                                                         const social::SocialConfig& config, std::string& error,
+                                                         std::unique_ptr<deploy::FileDeployLock> lock = {});
     // Explicit schema/profile adoption. Exp16 requires a validated V16 capped handle; no schema work.
-    // R-07 L1: every profile requires IsCapped() && !OwnershipLost() (Legacy included; uncapped only via Open(path)).
+    // R-07 L1: every profile requires IsCapped() && !OwnershipLost() (Legacy included; uncapped only via OpenUncappedForTest).
     // The optional owned deployment lock is destroyed only after the database/transaction objects.
     static std::unique_ptr<SqliteSocialStore> OpenProfile(std::unique_ptr<persist::Database> db, ExperienceProfile profile,
         const social::SocialConfig& config, std::string& error, std::unique_ptr<deploy::FileDeployLock> lock = {});

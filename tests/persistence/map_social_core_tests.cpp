@@ -252,7 +252,7 @@ struct TestRegistrar : mmo::core::IMapRegistrar {
         mmo::core::RegResult r;
         auto conn = mmo::persist::Database::Open(db);
         if (!conn.ok()) { r.status = mmo::core::RegStatus::Refused; r.detail = "db"; return r; }
-        mmo::store::RegistryStore R(*conn.value());
+        mmo::store::RegistryStore R(*conn.value(), mmo::persist::kRawHandleForTest);
         using mmo::services::ControlRole;
         if (R.SetPolicy(node, ControlRole::Map, true) != mmo::store::WErr::Ok ||
             R.IssueAdmission(node, boot, 600 + node, ControlRole::Map, 0, 60000) != mmo::store::WErr::Ok) {
