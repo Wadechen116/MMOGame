@@ -43,6 +43,26 @@ endif()
 include(CTest)
 add_subdirectory(Server/Persistence)
 add_subdirectory(Server/Core)
+# R-30 F2: every PostgreSQL test process gets its OWN database (tests/pg_private_db_launcher.cpp). The schema serializer
+# and deployment keys are database-scoped advisory locks, so suites sharing one database queue each other's capped
+# opens/transactions into lock_timeout (SQLSTATE 55P03 -> LockBusy/Io). The launcher is a no-op when MMO_PG_CONNINFO is
+# unset. Executable-target tests get it through the TEST_LAUNCHER target property (end of this file); script-driven
+# PG process tests put ${MMO_PG_TEST_LAUNCHER} in front of their COMMAND.
+set(MMO_PG_TEST_LAUNCHER "")
+if(BUILD_TESTING AND TARGET mmo_pg)
+    add_executable(pg_private_db_launcher ${CMAKE_CURRENT_SOURCE_DIR}/tests/pg_private_db_launcher.cpp)
+    target_include_directories(pg_private_db_launcher PRIVATE ${MMO_PQ_INCLUDE})
+    target_link_libraries(pg_private_db_launcher PRIVATE ${MMO_PQ_LIBRARY})
+    target_compile_features(pg_private_db_launcher PRIVATE cxx_std_17)
+    if(MSVC)
+        target_compile_options(pg_private_db_launcher PRIVATE /W4 /WX /utf-8)
+        target_link_options(pg_private_db_launcher PRIVATE /DELAYLOAD:libpq.dll)  # starts without libpq when unused
+        target_link_libraries(pg_private_db_launcher PRIVATE delayimp)
+    else()
+        target_compile_options(pg_private_db_launcher PRIVATE -Wall -Wextra -Werror)
+    endif()
+    set(MMO_PG_TEST_LAUNCHER "$<TARGET_FILE:pg_private_db_launcher>")
+endif()
 
 # Portable foundations only; these do not enable distributed server deployment.
 add_library(mmo_world_replica INTERFACE)
@@ -920,7 +940,7 @@ if(BUILD_TESTING)
                 set(pg_script ${suite}_smoke.py)
             endif()
             add_test(NAME pg_tcp_${suite}
-                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/${pg_script}
+                COMMAND ${MMO_PG_TEST_LAUNCHER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/${pg_script}
                     --spawn $<TARGET_FILE:MMOGameServer> --port 19001 --timeout 15 --db-url postgres:)
             set_tests_properties(pg_tcp_${suite} PROPERTIES
                 RESOURCE_LOCK mmogame_tcp TIMEOUT 180 SKIP_RETURN_CODE 77)
@@ -937,7 +957,7 @@ if(BUILD_TESTING)
             message(FATAL_ERROR "Two-entry acceptance requires the Asio server, Registry, Gateway, TLS fixtures and PostgreSQL.")
         endif()
         add_test(NAME pg_two_entry_acceptance
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/persistence/acceptance_two_entry.py
+            COMMAND ${MMO_PG_TEST_LAUNCHER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/persistence/acceptance_two_entry.py
                 --spawn $<TARGET_FILE:MMOGameServer> --registry $<TARGET_FILE:MMORegistry>
                 --gateway $<TARGET_FILE:MMOGateway> --mmoctl $<TARGET_FILE:mmoctl>
                 --fixture $<TARGET_FILE:gateway_fixture_export> --db-url postgres: --timeout 25
@@ -946,7 +966,7 @@ if(BUILD_TESTING)
         # R-30 far-drop control: the same scenario, but both peers first retreat 3 tiles from the actual drop so the
         # walk-to-drop branch must run from outside pickup reach (reach and drop unchanged).
         add_test(NAME pg_two_entry_acceptance_far_drop
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/persistence/acceptance_two_entry.py
+            COMMAND ${MMO_PG_TEST_LAUNCHER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/persistence/acceptance_two_entry.py
                 --spawn $<TARGET_FILE:MMOGameServer> --registry $<TARGET_FILE:MMORegistry>
                 --gateway $<TARGET_FILE:MMOGateway> --mmoctl $<TARGET_FILE:mmoctl>
                 --fixture $<TARGET_FILE:gateway_fixture_export> --db-url postgres: --timeout 25 --pickup-retreat 3
@@ -967,7 +987,7 @@ if(BUILD_TESTING)
             message(FATAL_ERROR "Standby process tests require the Asio server, NodeChannel and PostgreSQL.")
         endif()
         add_test(NAME pg_standby_process
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/standby_process_smoke.py
+            COMMAND ${MMO_PG_TEST_LAUNCHER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/standby_process_smoke.py
                 --spawn $<TARGET_FILE:MMOGameServer> --registry $<TARGET_FILE:MMORegistry>
                 --gateway $<TARGET_FILE:MMOGateway> --mmoctl $<TARGET_FILE:mmoctl>
                 --fixture $<TARGET_FILE:gateway_fixture_export> --case all --db-url postgres: --timeout 25 --recovery-timeout 35)
@@ -982,14 +1002,14 @@ if(BUILD_TESTING)
             message(FATAL_ERROR "Social process tests require NodeChannel and PostgreSQL.")
         endif()
         add_test(NAME pg_social_process
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/social_process_smoke.py
+            COMMAND ${MMO_PG_TEST_LAUNCHER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/social_process_smoke.py
                 --registry $<TARGET_FILE:MMORegistry> --social $<TARGET_FILE:MMOSocial>
                 --client $<TARGET_FILE:social_process_client> --mmoctl $<TARGET_FILE:mmoctl>
                 --fixture $<TARGET_FILE:gateway_fixture_export> --db-url postgres: --timeout 25)
         set_tests_properties(pg_social_process PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
         if(MMO_BUILD_SERVER AND MMO_BUILD_ASIO AND MMO_NETWORK_BACKEND STREQUAL "asio")
             add_test(NAME pg_social_map_process
-                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/social_map_process_smoke.py
+                COMMAND ${MMO_PG_TEST_LAUNCHER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/social_map_process_smoke.py
                     --spawn $<TARGET_FILE:MMOGameServer> --registry $<TARGET_FILE:MMORegistry>
                     --social $<TARGET_FILE:MMOSocial> --mmoctl $<TARGET_FILE:mmoctl>
                     --fixture $<TARGET_FILE:gateway_fixture_export> --db-url postgres: --timeout 25)
@@ -1003,7 +1023,7 @@ if(BUILD_TESTING)
                     message(FATAL_ERROR "MMO_QT_CLIENT_TEST_EXE must name an existing independently built Qt executable.")
                 endif()
                 add_test(NAME pg_social_qt_process
-                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/social_map_process_smoke.py
+                    COMMAND ${MMO_PG_TEST_LAUNCHER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/social_map_process_smoke.py
                         --spawn $<TARGET_FILE:MMOGameServer> --registry $<TARGET_FILE:MMORegistry>
                         --social $<TARGET_FILE:MMOSocial> --mmoctl $<TARGET_FILE:mmoctl>
                         --fixture $<TARGET_FILE:gateway_fixture_export> --db-url postgres: --timeout 25
@@ -1025,14 +1045,14 @@ if(BUILD_TESTING)
             message(FATAL_ERROR "Gateway process tests require server, NodeChannel and PostgreSQL.")
         endif()
         add_test(NAME pg_gateway_process
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/gateway_process_smoke.py
+            COMMAND ${MMO_PG_TEST_LAUNCHER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/gateway_process_smoke.py
                 --spawn $<TARGET_FILE:MMOGameServer> --registry $<TARGET_FILE:MMORegistry>
                 --gateway $<TARGET_FILE:MMOGateway> --mmoctl $<TARGET_FILE:mmoctl>
                 --fixture $<TARGET_FILE:gateway_fixture_export> --phase all --db-url postgres: --timeout 25)
         set_tests_properties(pg_gateway_process PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)
         if(MMO_NETWORK_BACKEND STREQUAL "asio" AND MMO_BUILD_ASIO)
             add_test(NAME pg_gateway_tls_process
-                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/gateway_process_smoke.py
+                COMMAND ${MMO_PG_TEST_LAUNCHER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/gateway_process_smoke.py
                     --spawn $<TARGET_FILE:MMOGameServer> --registry $<TARGET_FILE:MMORegistry>
                     --gateway $<TARGET_FILE:MMOGateway> --mmoctl $<TARGET_FILE:mmoctl>
                     --fixture $<TARGET_FILE:gateway_fixture_export> --phase all --authenticated-upstream --db-url postgres: --timeout 25)
@@ -1053,7 +1073,7 @@ if(BUILD_TESTING)
             message(FATAL_ERROR "Portal process test requires Asio server, NodeChannel, PostgreSQL and an independent Qt client executable.")
         endif()
         add_test(NAME pg_portal_qt_process
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/portal_process_smoke.py
+            COMMAND ${MMO_PG_TEST_LAUNCHER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/portal_process_smoke.py
                 --spawn $<TARGET_FILE:MMOGameServer> --registry $<TARGET_FILE:MMORegistry>
                 --gateway $<TARGET_FILE:MMOGateway> --mmoctl $<TARGET_FILE:mmoctl>
                 --fixture $<TARGET_FILE:gateway_fixture_export> --qt-client ${MMO_QT_CLIENT_TEST_EXE}
@@ -1070,7 +1090,7 @@ if(BUILD_TESTING)
             message(FATAL_ERROR "Registry process tests require server, NodeChannel and PostgreSQL.")
         endif()
         add_test(NAME pg_registry_bootstrap
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/registry_bootstrap_smoke.py
+            COMMAND ${MMO_PG_TEST_LAUNCHER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/registry_bootstrap_smoke.py
                 --spawn $<TARGET_FILE:MMOGameServer> --registry $<TARGET_FILE:MMORegistry>
                 --mmoctl $<TARGET_FILE:mmoctl> --fixture $<TARGET_FILE:registry_fixture_export>
                 --db-url postgres: --timeout 25)
@@ -1086,7 +1106,7 @@ if(BUILD_TESTING)
         endif()
         find_package(Python3 REQUIRED COMPONENTS Interpreter)
         add_test(NAME pg_multi_process
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/pg_multi_process_smoke.py
+            COMMAND ${MMO_PG_TEST_LAUNCHER} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/pg_multi_process_smoke.py
                 --spawn $<TARGET_FILE:MMOGameServer> --db-url postgres:
                 --fixture-drop-item 1 --max-kills 1 --require-item-snapshot)
         set_tests_properties(pg_multi_process PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
@@ -1118,4 +1138,25 @@ if(MMO_BUILD_SERVER AND TARGET MMOGameServer AND TARGET gmctl AND TARGET mmoctl)
         endif()
         set_tests_properties(r32_identified_v15_tools PROPERTIES ENVIRONMENT_MODIFICATION "${_r32_path}")
     endif()
+endif()
+
+# R-30 F2 (see pg_private_db_launcher above): TEST_LAUNCHER is a TARGET property; it prefixes every add_test() whose
+# COMMAND names that executable target, in every directory.
+if(MMO_PG_TEST_LAUNCHER AND NOT CMAKE_VERSION VERSION_LESS 3.29)
+    function(mmo_pg_private_db_launch dir)
+        get_property(_targets DIRECTORY "${dir}" PROPERTY BUILDSYSTEM_TARGETS)
+        foreach(_t IN LISTS _targets)
+            get_target_property(_type ${_t} TYPE)
+            if(_type STREQUAL "EXECUTABLE" AND NOT _t STREQUAL "pg_private_db_launcher")
+                set_target_properties(${_t} PROPERTIES TEST_LAUNCHER "${MMO_PG_TEST_LAUNCHER}")
+            endif()
+        endforeach()
+        get_property(_subs DIRECTORY "${dir}" PROPERTY SUBDIRECTORIES)
+        foreach(_s IN LISTS _subs)
+            mmo_pg_private_db_launch("${_s}")
+        endforeach()
+    endfunction()
+    mmo_pg_private_db_launch("${CMAKE_CURRENT_SOURCE_DIR}")
+elseif(MMO_PG_TEST_LAUNCHER)
+    message(WARNING "CMake < 3.29 has no TEST_LAUNCHER: executable PostgreSQL suites share the MMO_PG_CONNINFO database (R-30 F2)")
 endif()

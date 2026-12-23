@@ -64,6 +64,18 @@ int main()
     Check(conn != nullptr, "PG-fixture-connection", e);
     if (!conn) { std::printf("SUMMARY: %d failed\n", g_fail); return 1; }
     const std::string S = t.schemas[0];
+    // R-30 F2: the fixture is SINGLE-USE (this run upgrades it to 16). A rerun (ctest --repeat, a second ctest pass)
+    // on the consumed fixture used to report 8 misleading case failures; refuse up front with the real reason instead.
+    {
+        auto v = conn->Exec("SELECT version FROM " + S + ".mmo_schema_version");
+        const bool v15 = v.Ok() && v.Rows() == 1 && !v.IsNull(0, 0) && v.I(0, 0) == 15;
+        if (!v15) {
+            std::printf("FAIL: fixture precondition: %s.mmo_schema_version is %s, expected 15 (the fixture is single-use: "
+                        "recreate a disposable v15 fixture before every run)\n",
+                        S.c_str(), v.Ok() && v.Rows() == 1 && !v.IsNull(0, 0) ? v.Text(0, 0).c_str() : conn->LastFailure().c_str());
+            return 1;
+        }
+    }
     // Catalog + data fingerprint of S: relations, constraints (+validated), triggers (+enabled), column defaults,
     // schema version, profile row, audit and character aggregates. A refused run must leave it byte-identical.
     auto fingerprint = [&]() -> std::optional<std::string> {
