@@ -6,6 +6,7 @@
 #include "../Persistence/StoreFactory.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace mmo::services {
@@ -51,7 +52,8 @@ public:
 
 private:
     friend std::unique_ptr<RegistryBackend> OpenRegistryBackend(
-        const std::string&, std::string&, store::registry::RegistryOptions, RegistryBackendError*);
+        const std::string&, std::string&, store::registry::RegistryOptions, RegistryBackendError*,
+        const std::optional<std::string>&);
     RegistryBackend(std::unique_ptr<persist::Database> database,
                     std::unique_ptr<store::registry::RegistryEngine> engine, store::BackendKind kind,
                     std::unique_ptr<deploy::FileDeployLock> lock = {})
@@ -70,8 +72,14 @@ private:
 // Errors are fixed safe messages; neither URL nor raw DB diagnostics are echoed.
 // This factory is for trusted Registry administration/providers. It does not
 // create a Map identity or expose a requireRegistration=false deployment mode.
+// dbInstanceId (R-32, TRUSTED operator config, never learned from the DB; same rule as MMOGameServer
+// --db-instance-id): nullopt -> SQLite capped Legacy15 (schema exactly 15, NO identity row, as before);
+// a value that passes persist::ValidDbInstanceId -> capped V15 + DbIdentity::Exact(id) (an identified v15, e.g. after
+// --upgrade-schema; never created, schema exactly 15, row must match); any other value (incl. empty) ->
+// InvalidConfiguration before any file is touched. PostgreSQL + an id -> InvalidConfiguration (no PG identity route
+// here; fail closed, never ignored).
 std::unique_ptr<RegistryBackend> OpenRegistryBackend(
     const std::string& url, std::string& error, store::registry::RegistryOptions options = {},
-    RegistryBackendError* failure = nullptr);
+    RegistryBackendError* failure = nullptr, const std::optional<std::string>& dbInstanceId = std::nullopt);
 
 } // namespace mmo::services

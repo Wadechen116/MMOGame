@@ -46,7 +46,7 @@ bool PrepareRegistryPostgresConninfo(const std::string& target, std::string& bou
 
 std::unique_ptr<RegistryBackend> OpenRegistryBackend(
     const std::string& url, std::string& error, store::registry::RegistryOptions options,
-    RegistryBackendError* failure)
+    RegistryBackendError* failure, const std::optional<std::string>& dbInstanceId)
 {
     error.clear();
     if (failure) *failure = RegistryBackendError::None;
@@ -62,15 +62,20 @@ std::unique_ptr<RegistryBackend> OpenRegistryBackend(
         (parsed.kind == store::BackendKind::Postgres && store::ConninfoHasPassword(parsed.target)))
         return refuse(RegistryBackendError::InvalidConfiguration,
                       "Registry backend requires a file path or credential-free keyword conninfo");
+    if (dbInstanceId && (!persist::ValidDbInstanceId(*dbInstanceId) || parsed.kind != store::BackendKind::Sqlite))
+        return refuse(RegistryBackendError::InvalidConfiguration, "invalid Registry db_instance_id configuration");
     try {
         if (parsed.kind == store::BackendKind::Sqlite) {
             // R-07 L2 (S8 / S16a): capped Legacy15 open under a shared deployment lock, strict FromCapped adoption.
+            // R-32: a trusted exact id (validated above) selects the existing protected V15 Exact mode instead
+            // (no create; identity row and schema 15 checked by OpenCapped and re-checked per transaction).
             std::unique_ptr<deploy::FileDeployLock> lock;
             persist::OpenRefusal why = persist::OpenRefusal::None;
             std::string detail;  // not echoed (fixed safe messages only)
-            auto database = persist::OpenCappedAcquire(
-                parsed.target, persist::CapPolicy{persist::DbMode::Legacy15, persist::DbIdentity::Legacy(), true}, lock,
-                why, detail);
+            const persist::CapPolicy policy = dbInstanceId
+                ? persist::CapPolicy{persist::DbMode::V15, persist::DbIdentity::Exact(*dbInstanceId), false}
+                : persist::CapPolicy{persist::DbMode::Legacy15, persist::DbIdentity::Legacy(), true};
+            auto database = persist::OpenCappedAcquire(parsed.target, policy, lock, why, detail);
             if (!database)
                 return refuse(why == persist::OpenRefusal::Io ? RegistryBackendError::OpenFailed : RegistryBackendError::Refused,
                               why == persist::OpenRefusal::Io ? "cannot open Registry SQLite backend"

@@ -1,8 +1,8 @@
 // gmctl: GM extension provisioning and GM grants (owner: Claude lane). Trusted local operator CLI, not a network API.
 //
-//   gmctl provision --db URL --offline
-//   gmctl grant <account_id> <1|2> --db URL --offline
-//   gmctl revoke <account_id> --db URL --offline
+//   gmctl provision --db URL [--db-instance-id ID] --offline
+//   gmctl grant <account_id> <1|2> --db URL [--db-instance-id ID] --offline
+//   gmctl revoke <account_id> --db URL [--db-instance-id ID] --offline
 //   gmctl show <account_id> --db URL
 //
 // URL: the game server's --db value (a SQLite path / sqlite:<path>, or postgres:<conninfo without password>;
@@ -12,6 +12,10 @@
 // this database is stopped. For SQLite this is PROVEN: writes take the exclusive deployment lock (DeployLock.h),
 // which every --gm-commands server holds shared; Busy -> refused. PostgreSQL: --offline is the operator's statement
 // (no server holds the PG deployment lock on main yet; see .claude/proposals/gm-commands-impl.md).
+// --db-instance-id ID (R-32, SQLite writes only; trusted operator config, same rule as MMOGameServer --db-instance-id):
+// omitted -> capped Legacy15 (schema exactly 15, no identity row); valid -> capped V15 + exact identity (an identified
+// v15 after --upgrade-schema; never created); malformed, with postgres:, or with show -> usage error (exit 2).
+// Either way the EXCLUSIVE deployment lock is taken first and kept until exit.
 // A grant takes effect at the account's next login (gm_level is read once per login).
 // `show` is GENUINELY read-only and never goes through OpenGameStore (which initializes / migrates the core schema):
 //   SQLite: requires the server to be stopped: takes the EXCLUSIVE deployment lock (non-blocking; any holder, e.g. a
@@ -163,10 +167,12 @@ int ShowPg(const std::string& target, int64_t account)
 int Usage()
 {
     std::fprintf(stderr,
-        "usage: gmctl provision --db URL --offline\n"
-        "       gmctl grant <account_id> <1|2> --db URL --offline\n"
-        "       gmctl revoke <account_id> --db URL --offline\n"
-        "       gmctl show <account_id> --db URL   (SQLite: the server must be stopped)\n");
+        "usage: gmctl provision --db URL [--db-instance-id ID] --offline\n"
+        "       gmctl grant <account_id> <1|2> --db URL [--db-instance-id ID] --offline\n"
+        "       gmctl revoke <account_id> --db URL [--db-instance-id ID] --offline\n"
+        "       gmctl show <account_id> --db URL   (SQLite: the server must be stopped)\n"
+        "  --db-instance-id ID: exact db_instance_id of an identified schema-15 SQLite database (8..64 of\n"
+        "  [A-Za-z0-9_-], as printed by MMOGameServer --upgrade-schema). Omitted: the database must have no identity row.\n");
     return 2;
 }
 
@@ -191,9 +197,12 @@ int main(int argc, char** argv)
         else return Usage();
     }
     std::string db;
-    bool offline = false;
+    bool offline = false, haveId = false;
+    std::string dbInstanceId;
     for (int i = 2 + positional; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--db") && i + 1 < argc && db.empty() && argv[i + 1][0]) db = argv[++i];
+        else if (!std::strcmp(argv[i], "--db-instance-id") && i + 1 < argc && !haveId &&
+                 mmo::persist::ValidDbInstanceId(argv[i + 1])) { dbInstanceId = argv[++i]; haveId = true; }
         else if (!std::strcmp(argv[i], "--offline") && !offline) offline = true;
         else return Usage();
     }
@@ -206,6 +215,10 @@ int main(int argc, char** argv)
     }
     const auto url = mmo::store::ParseBackendUrl(db);
     if (url.kind == mmo::store::BackendKind::Invalid) { std::fprintf(stderr, "gmctl: unsupported --db\n"); return 2; }
+    if (haveId && (!write || url.kind != mmo::store::BackendKind::Sqlite)) {
+        std::fprintf(stderr, "gmctl: --db-instance-id is only for SQLite write commands\n");
+        return 2;
+    }
     if (op == "show") {
         if (url.kind == mmo::store::BackendKind::Sqlite) return ShowSqlite(url.target, account);
 #ifdef MMO_HAVE_POSTGRES
@@ -246,10 +259,14 @@ int main(int argc, char** argv)
         // 15 (a missing file was refused above). The lock outlives the store (declared before it).
         mmo::persist::OpenRefusal why = mmo::persist::OpenRefusal::None;
         std::string detail;
-        auto handle = mmo::persist::OpenCapped(url.target,
-            mmo::persist::CapPolicy{mmo::persist::DbMode::Legacy15, mmo::persist::DbIdentity::Legacy(), true}, *lock, why, detail);
+        // R-32: a trusted exact id (validated at parse) selects capped V15 + Exact under the SAME exclusive lock
+        // (no create; schema exactly 15 and the identity row checked, re-checked per transaction).
+        const mmo::persist::CapPolicy policy = haveId
+            ? mmo::persist::CapPolicy{mmo::persist::DbMode::V15, mmo::persist::DbIdentity::Exact(dbInstanceId), false}
+            : mmo::persist::CapPolicy{mmo::persist::DbMode::Legacy15, mmo::persist::DbIdentity::Legacy(), true};
+        auto handle = mmo::persist::OpenCapped(url.target, policy, *lock, why, detail);
         if (handle) store = mmo::persist::SqliteGameStore::FromCapped(std::move(handle), 1000);
-        if (!store) error = std::string("capped Legacy15 open: ") + mmo::persist::ToString(why) + (detail.empty() ? "" : ": " + detail);
+        if (!store) error = std::string(haveId ? "capped V15 exact-id open: " : "capped Legacy15 open: ") + mmo::persist::ToString(why) + (detail.empty() ? "" : ": " + detail);
     } else {
         store = mmo::store::OpenGameStore(db, 1000, error);  // kdf unused: gmctl never hashes passwords
     }

@@ -1,12 +1,14 @@
 // Trusted local deployment CLI. This is not an authenticated network admin API.
 // Database credentials come from inherited libpq environment/pgpass, never argv.
 #include "../Server/Services/RegistryBackendFactory.h"
+#include "../Server/Persistence/CappedOpen.h"
 
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -19,6 +21,7 @@ using mmo::store::WErr;
 struct Command {
     bool policy = false;
     std::string database;
+    std::optional<std::string> dbInstanceId;  // R-32: --db-instance-id (trusted exact id of an identified v15 SQLite db)
     uint64_t node = 0, boot = 0, grant = 0, expectedEpoch = 0;
     uint32_t ttl = 0;
     ControlRole role = ControlRole::Registry;
@@ -54,12 +57,17 @@ bool Parse(int argc, char** argv, Command& out)
     for (int i = 2; i < argc; i += 2) {
         if (i + 1 >= argc) return false;
         const std::string flag = argv[i];
-        const bool common = flag == "--db" || flag == "--node" || flag == "--role";
+        const bool common = flag == "--db" || flag == "--node" || flag == "--role" || flag == "--db-instance-id";
         const bool specific = out.policy ? flag == "--enabled" :
             flag == "--boot" || flag == "--grant-id" || flag == "--ttl-ms" || flag == "--expected-epoch";
         if ((!common && !specific) || !options.emplace(flag, argv[i+1]).second) return false;
     }
-    const size_t expectedCount = out.policy ? 4u : 7u;
+    const auto id = options.find("--db-instance-id");
+    if (id != options.end()) {
+        if (!mmo::persist::ValidDbInstanceId(id->second)) return false;  // malformed: refused (exit 2), never ignored
+        out.dbInstanceId = id->second;
+    }
+    const size_t expectedCount = (out.policy ? 4u : 7u) + (out.dbInstanceId ? 1u : 0u);
     if (options.size() != expectedCount) return false;
     out.database = options.at("--db");
     if (out.database.empty() || !Role(options.at("--role"), out) ||
@@ -81,9 +89,12 @@ bool Parse(int argc, char** argv, Command& out)
 
 void Usage()
 {
-    std::puts("mmoctl policy --db URL --node N --role map|gateway|social|registry --enabled true|false\n"
-              "mmoctl admit --db URL --node N --boot B --grant-id G --role map|gateway|social|registry "
+    std::puts("mmoctl policy --db URL [--db-instance-id ID] --node N --role map|gateway|social|registry --enabled true|false\n"
+              "mmoctl admit --db URL [--db-instance-id ID] --node N --boot B --grant-id G --role map|gateway|social|registry "
               "--ttl-ms T --expected-epoch E\n"
+              "--db-instance-id ID: exact db_instance_id of an identified schema-15 SQLite database (as printed by "
+              "MMOGameServer --upgrade-schema; 8..64 of [A-Za-z0-9_-]). Omitted: the database must have no identity row. "
+              "Malformed, or with postgres:, is invalid configuration (exit 2).\n"
               "IDs and durations are decimal. node is nonzero uint64; boot/grant are 1..INT64_MAX; "
               "expected epoch is 0..INT64_MAX. TTL is 1..86400000 ms.\n"
               "URL: file path, sqlite:<path>, or postgres:<keyword conninfo>. "
@@ -112,7 +123,7 @@ int main(int argc, char** argv)
     try {
         std::string error;
         RegistryBackendError failure = RegistryBackendError::None;
-        auto backend = mmo::services::OpenRegistryBackend(command.database, error, {}, &failure);
+        auto backend = mmo::services::OpenRegistryBackend(command.database, error, {}, &failure, command.dbInstanceId);
         if (!backend) {
             const bool invalid = failure == RegistryBackendError::InvalidConfiguration ||
                 failure == RegistryBackendError::BackendUnavailable;

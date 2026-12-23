@@ -15,6 +15,7 @@
 #include <csignal>
 #endif
 
+#include "CappedOpen.h"
 #include "RegistryBackendFactory.h"
 #include "RegistryDaemon.h"
 
@@ -23,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 #include <string>
 #include <set>
 #include <thread>
@@ -100,7 +102,10 @@ void Usage()
 {
     std::puts("Usage: MMORegistry --db URL | --db-env ENV_NAME --listen NUMERIC_IP --port 1..65535"
               " --node-id N --boot-id B --ca FILE --cert FILE --key FILE --peer N:Role [--peer N:Role ...]"
-              " [--timeout-ms 1..60000] [--max-workers 1..16] [--max-queued 1..256] [--max-requests 1..4096]");
+              " [--db-instance-id ID] [--timeout-ms 1..60000] [--max-workers 1..16] [--max-queued 1..256] [--max-requests 1..4096]");
+    std::puts("--db-instance-id: exact db_instance_id of an identified schema-15 SQLite database (8..64 of [A-Za-z0-9_-],"
+              " as printed by MMOGameServer --upgrade-schema). Omitted: the database must have no identity row."
+              " Malformed, or with postgres:, is rejected (exit 2).");
     std::puts("Roles are Registry, Gateway, Map, Social. Each trusted --peer grants only Register/Heartbeat/Resolve;"
               " role is never taken from Hello. Private policy/admit commands are not exposed.");
 }
@@ -112,6 +117,7 @@ int main(int argc, char** argv)
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     RegistryDaemonConfig config;
     std::string database, dbEnvironment;
+    std::optional<std::string> dbInstanceId;  // R-32: trusted exact id of an identified v15 SQLite database
     bool haveListen = false, havePort = false, haveNode = false, haveBoot = false;
     bool haveDb = false, haveEnv = false, haveCa = false, haveCert = false, haveKey = false;
     std::set<std::string> seen;
@@ -124,6 +130,7 @@ int main(int argc, char** argv)
         uint64_t number = 0;
         if (flag == "--db" && !haveDb && !haveEnv) { database = value; haveDb = true; }
         else if (flag == "--db-env" && !haveDb && !haveEnv) { dbEnvironment = value; haveEnv = true; }
+        else if (flag == "--db-instance-id" && mmo::persist::ValidDbInstanceId(value)) dbInstanceId = value;
         else if (flag == "--listen" && !haveListen && Address(value)) { config.numericAddress = value; haveListen = true; }
         else if (flag == "--port" && !havePort && Number(value, 1, 65535, number)) {
             config.port = static_cast<uint16_t>(number); havePort = true;
@@ -155,11 +162,12 @@ int main(int argc, char** argv)
     }
     const auto backend = mmo::store::ParseBackendUrl(database);
     if (backend.kind == mmo::store::BackendKind::Invalid ||
-        (backend.kind == mmo::store::BackendKind::Postgres && mmo::store::ConninfoHasPassword(backend.target))) {
+        (backend.kind == mmo::store::BackendKind::Postgres && mmo::store::ConninfoHasPassword(backend.target)) ||
+        (dbInstanceId && backend.kind != mmo::store::BackendKind::Sqlite)) {
         std::fputs("Registry database configuration was rejected\n", stderr); return 2;
     }
-    config.backendOpener = [database](std::string& error) -> std::unique_ptr<IRegistryBackend> {
-        return OpenRegistryBackend(database, error); // factory imposes query/connect/lock limits; owned worker only
+    config.backendOpener = [database, dbInstanceId](std::string& error) -> std::unique_ptr<IRegistryBackend> {
+        return OpenRegistryBackend(database, error, {}, nullptr, dbInstanceId); // factory imposes query/connect/lock limits; owned worker only
     };
     InstallSignals();
     std::string error;
