@@ -80,7 +80,13 @@ std::unique_ptr<pg::Conn> OpenExp16Pg(const std::string& conninfo, const StoreOp
     expected = persist::ExpectFenceOf(target);
     deploy::LockStatus status;
     auto session = persist::DeploymentSession::Acquire(target, deploy::LockMode::Shared, status, error);
-    if (!session) return nullptr;
+    if (!session) {
+        // R-34: a deployment key held exclusively elsewhere is LockBusy (retry later), not a generic failure.
+        if (status == deploy::LockStatus::Busy)
+            error = std::string(options.party17 ? "Party17 PostgreSQL open refused: " : "Exp16 PostgreSQL open refused: ") +
+                    "LockBusy (deployment session: " + error + ")";
+        return nullptr;
+    }
     persist::OpenRefusal why = persist::OpenRefusal::None;
     auto connection = persist::OpenCappedPg(*session, target,
         persist::CapPolicy{options.party17 ? persist::DbMode::V17 : persist::DbMode::V16,
@@ -150,6 +156,7 @@ std::unique_ptr<persist::Database> OpenLegacySqlite(const std::string& path, con
     if (!db) {
         const persist::Error gate = why == persist::OpenRefusal::BelowRequired ? persist::Error::SchemaUpgradeRequired
                                   : why == persist::OpenRefusal::AboveCap      ? persist::Error::SchemaTooNew
+                                  : why == persist::OpenRefusal::LockBusy      ? persist::Error::LockBusy  // R-34
                                                                                : persist::Error::Io;
         error = std::string("cannot open SQLite database: ") + persist::ToString(gate) +
                 (identified ? " (capped V15 open: " : " (capped Legacy15 open: ") +

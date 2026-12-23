@@ -47,6 +47,7 @@ const char* ToString(Error e)
     case Error::OwnershipLost: return "OwnershipLost";
     case Error::SchemaTooNew: return "SchemaTooNew";
     case Error::SchemaUpgradeRequired: return "SchemaUpgradeRequired";
+    case Error::LockBusy: return "LockBusy";
     }
     return "Unknown";
 }

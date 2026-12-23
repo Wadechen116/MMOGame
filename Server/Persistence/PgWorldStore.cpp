@@ -612,8 +612,13 @@ bool ApplyPgSchemaImpl(pg::Conn& c, int target, bool pinned, std::string& error)
     pg::Tx t(c);
     if (!t.begun()) { error = c.LastError(); return false; }
     // Serialize concurrent first starts of several nodes against the same database.
-    if (!c.Run("SELECT pg_advisory_xact_lock(7469382910)") ||
-        !c.Run("CREATE TABLE IF NOT EXISTS mmo_schema_version (version INTEGER NOT NULL)")) {
+    if (!c.Run("SELECT pg_advisory_xact_lock(7469382910)")) {
+        // R-34: lock_timeout on the schema serializer (SQLSTATE 55P03 lock_not_available) is LockBusy, not Io.
+        error = c.LastFailure().rfind("55P03", 0) == 0 ? "LockBusy: schema serializer busy (" + c.LastError() + ")"
+                                                         : c.LastError();
+        return false;
+    }
+    if (!c.Run("CREATE TABLE IF NOT EXISTS mmo_schema_version (version INTEGER NOT NULL)")) {
         error = c.LastError();
         return false;
     }

@@ -478,6 +478,8 @@ void PersistenceService::Run(std::mutex& openMu, std::condition_variable& openCv
             err = store                                                           ? Error::Ok
                   : message.find("SchemaUpgradeRequired") != std::string::npos ? Error::SchemaUpgradeRequired
                   : message.find("SchemaTooNew") != std::string::npos          ? Error::SchemaTooNew
+                  // R-34: a busy lock (capped-open refusal LockBusy, PG 55P03 on S) stays LockBusy, not Io.
+                  : message.find("LockBusy") != std::string::npos              ? Error::LockBusy
                                                                                  : Error::Io;
         } else {
             // R-07 L2: no raw fallback. Every store comes from an opener (production: StoreFactory capped opens).

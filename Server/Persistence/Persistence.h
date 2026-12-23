@@ -52,6 +52,11 @@ enum class Error {
     SchemaTooNew,           // kProductionSchemaVersion < schema <= build latest (a db above the build latest stays Io)
     SchemaUpgradeRequired,  // 0 < schema < kProductionSchemaVersion: never auto-migrated; run
                             // `MMOGameServer --upgrade-schema <db> --backup-dir <dir>` (backup + explicit migration)
+    // R-34. Appended: existing values keep their numbering. Returned by an open (PersistenceService::Start) whose capped
+    // open was refused because a lock was busy: the deployment lock / key is held in a conflicting mode, or the PG
+    // schema serializer S was not granted within lock_timeout (SQLSTATE 55P03). Nothing was opened or written; retry
+    // later. Distinct from Io (a real I/O / connection failure).
+    LockBusy,
 };
 
 // Production schema (C3f, R-09): a default open creates a FRESH database at this version and opens a database at

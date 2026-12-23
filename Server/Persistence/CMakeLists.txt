@@ -423,6 +423,19 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   target_link_libraries(r07_factory_routing_tests PRIVATE mmo_registry_backend_factory mmo_store_factory mmo_persistence mmo_sqlite)
   add_test(NAME r07_factory_routing_tests COMMAND r07_factory_routing_tests ${CMAKE_CURRENT_BINARY_DIR})
   set_tests_properties(r07_factory_routing_tests PROPERTIES TIMEOUT 180)
+  # R-34: a busy lock on the persist open path stays LockBusy (SQLite always; PG when MMO_PG_CONNINFO is set).
+  add_executable(r34_lock_busy_tests ${MMO_ROOT}/tests/persistence/r34_lock_busy_tests.cpp)
+  target_link_libraries(r34_lock_busy_tests PRIVATE mmo_store_factory mmo_persistence mmo_sqlite)
+  if(MMO_HAVE_POSTGRES)
+    target_compile_definitions(r34_lock_busy_tests PRIVATE MMO_R34_PG=1)
+    target_link_libraries(r34_lock_busy_tests PRIVATE mmo_pg)
+    target_include_directories(r34_lock_busy_tests PRIVATE ${MMO_PQ_INCLUDE})
+  endif()
+  add_test(NAME r34_lock_busy_tests COMMAND r34_lock_busy_tests ${CMAKE_CURRENT_BINARY_DIR})
+  set_tests_properties(r34_lock_busy_tests PROPERTIES TIMEOUT 180)
+  if(WIN32 AND MMO_HAVE_POSTGRES)
+    set_tests_properties(r34_lock_busy_tests PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_mmo_pq_root}/bin")
+  endif()
   # v15 phase 3 C3c: error surfacing (BeginV15 / Registry / Social OwnershipLost + process latch). SQLite always;
   # PostgreSQL cases when built with libpq AND MMO_PG_CONNINFO is set (otherwise reported NOT TESTED).
   add_executable(c3c_error_surface_tests ${MMO_ROOT}/tests/persistence/c3c_error_surface_tests.cpp
