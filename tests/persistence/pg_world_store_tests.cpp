@@ -287,6 +287,7 @@ static void C3fExplicitUpgrade(const std::string& info)
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    mmo::pg::testing::SetUncappedProfileOpenAllowed(true);  // R-07 L4: uncapped Exp16/Party17/party-authority fixture opens
     const char* base = std::getenv("MMO_PG_CONNINFO");
     if (!base || !*base) {
         std::printf("SKIP: MMO_PG_CONNINFO not set (PostgreSQL contract tests not run)\n");

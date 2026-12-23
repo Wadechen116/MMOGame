@@ -70,10 +70,14 @@ private:
 // reconnect binding/identity/profile checks. The temporary dedicated lock session can close after open.
 // Schema17 (party-PG lane): options.party17 opens exactly 17 (DbMode::V17: version 17 + the Exp16 contract at 17 + the
 // party17 contract, a v16 schema is refused BelowRequired); OFF: the unchanged exact-16 open.
-std::unique_ptr<pg::Conn> OpenExp16Pg(const std::string& conninfo, const StoreOptions& options, std::string& error)
+// R-07 L3 (DESIGN.md D1): `expected` receives the fence expectation of the CONFIGURED target; every caller passes it
+// to the AdoptCapped* adopter, which then refuses a fence for any other deployment/schema.
+std::unique_ptr<pg::Conn> OpenExp16Pg(const std::string& conninfo, const StoreOptions& options, pg::CapExpect& expected,
+                                      std::string& error)
 {
     persist::PgTarget target;
     if (!persist::ParsePgRuntimeTarget(conninfo, options.dbInstanceId, target, error)) return nullptr;
+    expected = persist::ExpectFenceOf(target);
     deploy::LockStatus status;
     auto session = persist::DeploymentSession::Acquire(target, deploy::LockMode::Shared, status, error);
     if (!session) return nullptr;
@@ -209,10 +213,11 @@ std::unique_ptr<IReadyProofPublisher> OpenReadyProofPublisher(const std::string&
         if (!pg::PrepareBoundedConninfo(b.target, bounded, error)) return nullptr;
         std::unique_ptr<PgRegistryStore> r;
         if (options.experienceProfile == ExperienceProfile::Exp16) {
-            auto connection = OpenExp16Pg(bounded, options, error);
+            pg::CapExpect expected;
+            auto connection = OpenExp16Pg(bounded, options, expected, error);
             if (!connection) return nullptr;  // retain the actual opener refusal, not a null-adoption diagnosis
-            r = options.party17 ? PgRegistryStore::AdoptCappedParty17(std::move(connection), error)
-                                : PgRegistryStore::AdoptCapped(std::move(connection), options.experienceProfile, error);
+            r = options.party17 ? PgRegistryStore::AdoptCappedParty17(std::move(connection), error, {}, &expected)
+                                : PgRegistryStore::AdoptCapped(std::move(connection), options.experienceProfile, error, {}, &expected);
         } else r = PgRegistryStore::Open(bounded, options.experienceProfile, error);
         if (!r) return nullptr;
         return std::make_unique<PgProofPublisher>(std::move(r));
@@ -351,10 +356,11 @@ std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, const StoreO
         if (!pg::PrepareBoundedConninfo(b.target, bounded, error)) return nullptr;
         std::unique_ptr<PgWorldStore> st;
         if (options.experienceProfile == ExperienceProfile::Exp16) {
-            auto connection = OpenExp16Pg(bounded, options, error);
+            pg::CapExpect expected;
+            auto connection = OpenExp16Pg(bounded, options, expected, error);
             if (!connection) return nullptr;
-            st = options.party17 ? PgWorldStore::AdoptCappedParty17(std::move(connection), error)
-                                 : PgWorldStore::AdoptCapped(std::move(connection), options.experienceProfile, error);
+            st = options.party17 ? PgWorldStore::AdoptCappedParty17(std::move(connection), error, &expected)
+                                 : PgWorldStore::AdoptCapped(std::move(connection), options.experienceProfile, error, &expected);
         } else st = PgWorldStore::Open(bounded, options.experienceProfile, error);  // schema16 E1: profile-validated
         if (st) st->SetRequireRegistration(options.requireRegistration);
         return st;
@@ -415,10 +421,11 @@ std::unique_ptr<persist::IGameStore> OpenGameStore(const std::string& url, uint3
         if (!pg::PrepareBoundedConninfo(b.target, bounded, error)) return nullptr;
         std::unique_ptr<PgGameStore> st;
         if (options.experienceProfile == ExperienceProfile::Exp16) {
-            auto connection = OpenExp16Pg(bounded, options, error);
+            pg::CapExpect expected;
+            auto connection = OpenExp16Pg(bounded, options, expected, error);
             if (!connection) return nullptr;
-            st = options.party17 ? PgGameStore::AdoptCappedParty17(std::move(connection), kdfIterations, error)
-                                 : PgGameStore::AdoptCapped(std::move(connection), kdfIterations, 16, options.experienceProfile, error);
+            st = options.party17 ? PgGameStore::AdoptCappedParty17(std::move(connection), kdfIterations, error, &expected)
+                                 : PgGameStore::AdoptCapped(std::move(connection), kdfIterations, 16, options.experienceProfile, error, &expected);
         } else st = PgGameStore::Open(bounded, kdfIterations, options.experienceProfile, error);  // schema16 E3: profile-validated
         if (st) st->SetRequireRegistration(options.requireRegistration);
         return st;
@@ -472,9 +479,10 @@ std::unique_ptr<social::ISocialStore> OpenSocialStore(const std::string& url, co
         std::string bounded;
         if (!pg::PrepareBoundedConninfo(b.target, bounded, error)) return nullptr;
         if (options.experienceProfile == ExperienceProfile::Exp16) {
-            auto connection = OpenExp16Pg(bounded, options, error);
+            pg::CapExpect expected;
+            auto connection = OpenExp16Pg(bounded, options, expected, error);
             if (!connection) return nullptr;
-            return PgSocialStore::AdoptCapped(std::move(connection), options.experienceProfile, cfg, error);
+            return PgSocialStore::AdoptCapped(std::move(connection), options.experienceProfile, cfg, error, &expected);
         }
         return PgSocialStore::Open(bounded, options.experienceProfile, cfg, error);
     }

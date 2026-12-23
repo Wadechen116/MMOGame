@@ -72,7 +72,8 @@ static void UnitTests()
     mut([](Exp16ProfileRow& r) { r.migratedDbMs = 0; });
     Check(rejected == total && total == 12, "unit/profile-row-every-field-mutation-refused", std::to_string(rejected) + "/" + std::to_string(total));
     std::string e;
-    auto none = PgWorldStore::AdoptCapped(nullptr, ExperienceProfile::Exp16, e);
+    const pg::CapExpect anyEx;
+    auto none = PgWorldStore::AdoptCapped(nullptr, ExperienceProfile::Exp16, e, &anyEx);
     Check(!none && !e.empty(), "unit/AdoptCapped-Exp16-null-conn-refused", e);
 }
 
@@ -212,7 +213,8 @@ static void TestMismatch()
     Check(tampered && !s6 && e.find("not the approved profile") != std::string::npos, "pg/exp16-open-tampered-profile-refused", e);
     std::string e2;
     auto plain = pg::Conn::Open(v16.info, e2);
-    auto s7 = PgWorldStore::AdoptCapped(std::move(plain), ExperienceProfile::Exp16, e2);
+    const pg::CapExpect anyEx;  // unfenced connection: refused before any expectation matters
+    auto s7 = PgWorldStore::AdoptCapped(std::move(plain), ExperienceProfile::Exp16, e2, &anyEx);
     Check(!s7, "pg/exp16-adopt-unfenced-refused", e2);
 }
 
@@ -364,6 +366,7 @@ static const char* const kPgCases[] = {
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    mmo::pg::testing::SetUncappedProfileOpenAllowed(true);  // R-07 L4: uncapped Exp16/Party17/party-authority fixture opens
     UnitTests();
 #ifdef _WIN32
     char* env = nullptr;

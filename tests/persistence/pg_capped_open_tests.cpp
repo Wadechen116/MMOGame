@@ -800,7 +800,8 @@ static void TestFences()
         if (!o.conn) { Check(false, "T-pg-lost-fence/setup", o.detail); return; }
         const int64_t key = o.session->Key();
         pg::Conn* c = o.conn.get();
-        auto store = store::PgGameStore::AdoptCapped(std::move(o.conn), 1000, 14);
+        const pg::CapExpect ex = ExpectFenceOf(o.session->Target());
+        auto store = store::PgGameStore::AdoptCapped(std::move(o.conn), 1000, 14, &ex);
         Terminate(o.session->LockBackendPid());  // the dedicated session dies; health is NOT polled (paused)
         Check(InsertRow(*c, f.schema), "T-pg-lost-fence/store-continues-after-session-loss");
         auto m = Raw(f.schema);

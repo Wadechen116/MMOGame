@@ -252,6 +252,7 @@ int main(int argc, char** argv)
         if (!failures) std::filesystem::remove_all(base);
     } else {
 #ifdef MMO_SOCIAL_PROFILE_HAVE_PG
+    mmo::pg::testing::SetUncappedProfileOpenAllowed(true);  // R-07 L4: uncapped Exp16/Party17/party-authority fixture opens
         const char* env = std::getenv("MMO_PG_CONNINFO");
         const std::string info = argc > 2 ? argv[2] : env ? env : "";
         if (info.empty()) { std::puts("SKIP: disposable PG conninfo not supplied; not tested"); return 77; }

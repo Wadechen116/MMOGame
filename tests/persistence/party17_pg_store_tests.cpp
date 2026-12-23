@@ -482,6 +482,7 @@ static const char* const kPgCases[] = {"pg/migration+gating", "pg/quiescence-gat
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    mmo::pg::testing::SetUncappedProfileOpenAllowed(true);  // R-07 L4: uncapped Exp16/Party17/party-authority fixture opens
 #ifdef _WIN32
     char* env = nullptr;
     size_t envLen = 0;

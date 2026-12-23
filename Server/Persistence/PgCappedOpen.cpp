@@ -23,6 +23,14 @@
 #include <arpa/inet.h>
 #endif
 
+namespace mmo::pg {
+// R-07 L3: the only production caller of Conn::InstallFence (private); used by OpenCappedPg below.
+class CapFenceInstaller {
+public:
+    static void Install(Conn& c, const CapFence& f) { c.InstallFence(f); }
+};
+}  // namespace mmo::pg
+
 namespace mmo::persist {
 
 bool IsUnixSocketHost(const std::string& in)
@@ -658,7 +666,7 @@ std::unique_ptr<pg::Conn> OpenCappedPg(DeploymentSession& session, const PgTarge
         return nullptr;  // closing the connection releases every session lock
     }
     // Install the fence + reconnect hook: Reset() re-verifies binding, re-acquires shared K, re-reads identity.
-    c->InstallFence(fence);
+    pg::CapFenceInstaller::Install(*c, fence);
     const PgTarget tgt = target;
     const PgBinding b0 = session.Binding();
     c->SetOnConnect([tgt, b0, fence](pg::Conn& conn, std::string& e) {

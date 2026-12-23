@@ -649,9 +649,10 @@ bool ApplyPgMigrationStepInTx(pg::Conn& c, int from, std::string& error)
 
 int PgLatestSchemaVersion() { return kPgLatest; }
 
-std::unique_ptr<PgWorldStore> PgWorldStore::AdoptCapped(std::unique_ptr<pg::Conn> c)
+std::unique_ptr<PgWorldStore> PgWorldStore::AdoptCapped(std::unique_ptr<pg::Conn> c, const pg::CapExpect* expected)
 {
-    if (!c || !c->Fence() || c->Fence()->maxVersion > kPgProductionSchemaVersion) return nullptr;
+    std::string why;
+    if (!c || !pg::FenceAdmits(c->Fence(), expected, 1, kPgParty17SchemaVersion, why) || c->Fence()->maxVersion > kPgProductionSchemaVersion) return nullptr;
     return std::unique_ptr<PgWorldStore>(new PgWorldStore(std::move(c)));
 }
 
@@ -822,6 +823,7 @@ bool RunPgParty17DdlInTx(pg::Conn& c, const std::string& schema, std::string& er
 
 std::unique_ptr<PgWorldStore> PgWorldStore::OpenParty17(const std::string& conninfo, std::string& error)
 {
+    if (!pg::testing::UncappedProfileOpenAllowed()) { error = pg::kUncappedProfileOpenRefused; return nullptr; }
     auto c = pg::Conn::Open(conninfo, error);
     if (!c) return nullptr;
     if (!ValidatePgParty17Schema(*c, error)) return nullptr;  // read-only; never any schema work
@@ -831,9 +833,11 @@ std::unique_ptr<PgWorldStore> PgWorldStore::OpenParty17(const std::string& conni
     return s;
 }
 
-std::unique_ptr<PgWorldStore> PgWorldStore::AdoptCappedParty17(std::unique_ptr<pg::Conn> c, std::string& error)
+std::unique_ptr<PgWorldStore> PgWorldStore::AdoptCappedParty17(std::unique_ptr<pg::Conn> c, std::string& error,
+                                                              const pg::CapExpect* expected)
 {
-    if (!c || !c->Fence()) { error = "AdoptCappedParty17: connection without a cap fence"; return nullptr; }
+    std::string why;
+    if (!c || !pg::FenceAdmits(c->Fence(), expected, 1, kPgParty17SchemaVersion, why)) { error = "AdoptCappedParty17: " + (c ? why : std::string("no connection")); return nullptr; }
     if (c->Fence()->minVersion != kPgParty17SchemaVersion || c->Fence()->maxVersion != kPgParty17SchemaVersion) {
         error = "Party17 refused: the capped connection's fence does not admit exactly schema 17";
         return nullptr;
@@ -860,6 +864,7 @@ std::unique_ptr<PgWorldStore> PgWorldStore::Open(const std::string& conninfo, Ex
 {
     if (profile == ExperienceProfile::Legacy) return Open(conninfo, error);
     if (profile != ExperienceProfile::Exp16) { error = "unknown profile"; return nullptr; }
+    if (!pg::testing::UncappedProfileOpenAllowed()) { error = pg::kUncappedProfileOpenRefused; return nullptr; }
     auto c = pg::Conn::Open(conninfo, error);
     if (!c) return nullptr;
     if (!ValidatePgExp16Schema(*c, error)) return nullptr;  // read-only; no schema work in Exp16 mode
@@ -867,15 +872,17 @@ std::unique_ptr<PgWorldStore> PgWorldStore::Open(const std::string& conninfo, Ex
     return std::unique_ptr<PgWorldStore>(new PgWorldStore(std::move(c), ExperienceProfile::Exp16));
 }
 
-std::unique_ptr<PgWorldStore> PgWorldStore::AdoptCapped(std::unique_ptr<pg::Conn> c, ExperienceProfile profile, std::string& error)
+std::unique_ptr<PgWorldStore> PgWorldStore::AdoptCapped(std::unique_ptr<pg::Conn> c, ExperienceProfile profile, std::string& error,
+                                                       const pg::CapExpect* expected)
 {
     if (profile == ExperienceProfile::Legacy) {
-        auto s = AdoptCapped(std::move(c));
-        if (!s) error = "AdoptCapped: connection without a cap fence";
+        auto s = AdoptCapped(std::move(c), expected);
+        if (!s) error = "AdoptCapped: connection without a matching cap fence";
         return s;
     }
     if (profile != ExperienceProfile::Exp16) { error = "unknown profile"; return nullptr; }
-    if (!c || !c->Fence()) { error = "AdoptCapped: connection without a cap fence"; return nullptr; }
+    std::string why;
+    if (!c || !pg::FenceAdmits(c->Fence(), expected, 1, kPgParty17SchemaVersion, why)) { error = "AdoptCapped: " + (c ? why : std::string("no connection")); return nullptr; }
     if (c->Fence()->minVersion != kPgExp16SchemaVersion || c->Fence()->maxVersion != kPgExp16SchemaVersion) {
         error = "Exp16 profile refused: the capped connection's fence does not admit schema 16";
         return nullptr;

@@ -289,6 +289,10 @@ std::unique_ptr<PgRegistryStore> PgRegistryStore::Open(const std::string& connin
         error = "unknown registry experience profile";
         return nullptr;
     }
+    if (profile == ExperienceProfile::Exp16 && !pg::testing::UncappedProfileOpenAllowed()) {
+        error = pg::kUncappedProfileOpenRefused;
+        return nullptr;
+    }
     auto c = pg::Conn::Open(conninfo, error);
     if (!c) return nullptr;
     if (profile == ExperienceProfile::Exp16) {
@@ -298,17 +302,20 @@ std::unique_ptr<PgRegistryStore> PgRegistryStore::Open(const std::string& connin
     return std::unique_ptr<PgRegistryStore>(new PgRegistryStore(std::move(c), options, profile));
 }
 
-std::unique_ptr<PgRegistryStore> PgRegistryStore::AdoptCapped(std::unique_ptr<pg::Conn> c, RegistryOptions options)
+std::unique_ptr<PgRegistryStore> PgRegistryStore::AdoptCapped(std::unique_ptr<pg::Conn> c, RegistryOptions options,
+                                                            const pg::CapExpect* expected)
 {
     std::string error;
-    return AdoptCapped(std::move(c), ExperienceProfile::Legacy, error, options);
+    return AdoptCapped(std::move(c), ExperienceProfile::Legacy, error, options, expected);
 }
 
 std::unique_ptr<PgRegistryStore> PgRegistryStore::AdoptCapped(std::unique_ptr<pg::Conn> c, ExperienceProfile profile,
-                                                            std::string& error, RegistryOptions options)
+                                                            std::string& error, RegistryOptions options,
+                                                            const pg::CapExpect* expected)
 {
-    if (!c || !c->Fence() || !c->Healthy() || !c->Idle()) {
-        error = "registry adoption requires a healthy idle deployment-capped connection";
+    std::string why;
+    if (!c || !pg::FenceAdmits(c->Fence(), expected, 1, kPgParty17SchemaVersion, why) || !c->Healthy() || !c->Idle()) {
+        error = "registry adoption requires a healthy idle deployment-capped connection" + (why.empty() ? std::string() : ": " + why);
         return nullptr;
     }
     if (profile == ExperienceProfile::Legacy) {
@@ -328,10 +335,12 @@ std::unique_ptr<PgRegistryStore> PgRegistryStore::AdoptCapped(std::unique_ptr<pg
 }
 
 std::unique_ptr<PgRegistryStore> PgRegistryStore::AdoptCappedParty17(std::unique_ptr<pg::Conn> c, std::string& error,
-                                                                   RegistryOptions options)
+                                                                   RegistryOptions options,
+                                                                   const pg::CapExpect* expected)
 {
-    if (!c || !c->Fence() || !c->Healthy() || !c->Idle()) {
-        error = "registry adoption requires a healthy idle deployment-capped connection";
+    std::string why;
+    if (!c || !pg::FenceAdmits(c->Fence(), expected, 1, kPgParty17SchemaVersion, why) || !c->Healthy() || !c->Idle()) {
+        error = "registry adoption requires a healthy idle deployment-capped connection" + (why.empty() ? std::string() : ": " + why);
         return nullptr;
     }
     if (c->Fence()->minVersion != kPgParty17SchemaVersion || c->Fence()->maxVersion != kPgParty17SchemaVersion) {

@@ -1140,6 +1140,7 @@ int main(int argc, char** argv)
     if (mode == "sqlite") return MainSqlite(argc > 2 ? argv[2] : ".");
     if (mode == "pg") {
 #ifdef MMO_R28_HAVE_PG
+    mmo::pg::testing::SetUncappedProfileOpenAllowed(true);  // R-07 L4: uncapped Exp16/Party17/party-authority fixture opens
         return MainPg();
 #else
         std::printf("NOT TESTED: built without PostgreSQL\n");

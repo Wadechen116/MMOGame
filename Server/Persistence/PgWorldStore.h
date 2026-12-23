@@ -31,12 +31,12 @@ public:
     static std::unique_ptr<PgWorldStore> Open(const std::string& conninfo, std::string& error);
     // v15 phase 3 C2: wraps a connection returned by store::OpenCappedPg (must carry the cap fence; else nullptr).
     // No schema work. Not wired into any server yet.
-    static std::unique_ptr<PgWorldStore> AdoptCapped(std::unique_ptr<pg::Conn> c);
+    static std::unique_ptr<PgWorldStore> AdoptCapped(std::unique_ptr<pg::Conn> c, const pg::CapExpect* expected);
     // Schema16: explicit profile. Legacy == the overloads above. Exp16: Open validates (read-only, no schema work) and
     // refuses on any mismatch (error set, nullptr). AdoptCapped(Exp16) refuses while no capped mode admits schema 16
     // (the fence's maxVersion must cover 16 and the same validation must pass).
     static std::unique_ptr<PgWorldStore> Open(const std::string& conninfo, ExperienceProfile profile, std::string& error);
-    static std::unique_ptr<PgWorldStore> AdoptCapped(std::unique_ptr<pg::Conn> c, ExperienceProfile profile, std::string& error);
+    static std::unique_ptr<PgWorldStore> AdoptCapped(std::unique_ptr<pg::Conn> c, ExperienceProfile profile, std::string& error, const pg::CapExpect* expected);
     ExperienceProfile Profile() const { return profile_; }
     // Schema17 (party award): Exp16 profile on a schema at EXACTLY 17 that passes ValidatePgParty17Schema (read-only;
     // the v16 checks except the version, plus the mmo_party17 marker and the party17 tables/constraints/triggers).
@@ -44,7 +44,7 @@ public:
     static std::unique_ptr<PgWorldStore> OpenParty17(const std::string& conninfo, std::string& error);
     // Schema17 runtime (party-PG lane): wraps a store::OpenCappedPg(DbMode::V17) connection. The fence must be exactly
     // 17..17, and ValidatePgParty17Schema must pass now and on every reconnect (chained OnConnect). Else nullptr + error.
-    static std::unique_ptr<PgWorldStore> AdoptCappedParty17(std::unique_ptr<pg::Conn> c, std::string& error);
+    static std::unique_ptr<PgWorldStore> AdoptCappedParty17(std::unique_ptr<pg::Conn> c, std::string& error, const pg::CapExpect* expected);
     bool Party17() const { return party17_; }
     // FIXTURES ONLY: observes CommitKillParty16's participant lock order ('c' characters row, 'l' lease row).
     void SetLockTraceForTests(std::function<void(char, int64_t)> f) { lockTrace_ = std::move(f); }

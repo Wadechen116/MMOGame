@@ -159,6 +159,7 @@ static void Sqlite(const std::string& parent)
 #ifdef MMO_HAVE_POSTGRES
 static void Postgres(const std::string& mode, const std::string& info)
 {
+    mmo::pg::testing::SetUncappedProfileOpenAllowed(true);  // R-07 L4: uncapped Exp16/Party17/party-authority fixture opens
     std::string error;
     StoreOptions options;
     options.requireRegistration = true;

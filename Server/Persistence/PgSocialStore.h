@@ -20,11 +20,11 @@ public:
     static std::unique_ptr<PgSocialStore> Open(const std::string& conninfo, const social::SocialConfig& config,
                                                std::string& error);
     // v15 phase 3 C2: wraps a store::OpenCappedPg connection (must carry the cap fence and a valid config; else nullptr).
-    static std::unique_ptr<PgSocialStore> AdoptCapped(std::unique_ptr<pg::Conn> c, const social::SocialConfig& config);
+    static std::unique_ptr<PgSocialStore> AdoptCapped(std::unique_ptr<pg::Conn> c, const social::SocialConfig& config, const pg::CapExpect* expected);
     static std::unique_ptr<PgSocialStore> Open(const std::string& conninfo, ExperienceProfile profile,
         const social::SocialConfig& config, std::string& error);
     static std::unique_ptr<PgSocialStore> AdoptCapped(std::unique_ptr<pg::Conn> c, ExperienceProfile profile,
-        const social::SocialConfig& config, std::string& error);
+        const social::SocialConfig& config, std::string& error, const pg::CapExpect* expected);
     ExperienceProfile ExpProfile() const { return profile_; }
     ~PgSocialStore() override;
 

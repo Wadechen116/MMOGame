@@ -26,7 +26,7 @@ public:
     static std::unique_ptr<PgPartyAuthorityStore> Open(const std::string& conninfo, std::string& error,
                                                        partyauth::Config cfg = {});
     // v15 phase 3 C2: wraps a store::OpenCappedPg connection (must carry the cap fence; else nullptr).
-    static std::unique_ptr<PgPartyAuthorityStore> AdoptCapped(std::unique_ptr<pg::Conn> c, partyauth::Config cfg = {});
+    static std::unique_ptr<PgPartyAuthorityStore> AdoptCapped(std::unique_ptr<pg::Conn> c, partyauth::Config cfg, const pg::CapExpect* expected);
     pg::Conn& Connection() { return *conn_; }  // tests only
 
 protected:

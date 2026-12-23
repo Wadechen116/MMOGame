@@ -65,10 +65,28 @@ struct CapFence {
     std::string id;
 };
 
+// R-07 L3: what an adopter expects of the fence: the configured deployment (schema + legacy/id). Built by the caller
+// from its own configuration (persist::ExpectFenceOf(PgTarget) in PgCappedOpen.h), never read back from the fence.
+struct CapExpect {
+    bool legacy = true;
+    std::string id;
+    std::string schema;
+};
+// R-07 L3: fence check of every Pg*Store::AdoptCapped*. Refuses (false + why) unless
+//  - the fence is well formed: legacy <=> id empty, schema non-empty, deployKey == PgDeployLockKey(legacy ? "legacy" : id),
+//    1 <= minVersion <= maxVersion;
+//  - its version range lies inside [minVersion, maxVersion] (the adopter's admissible range);
+//  - and, when `expected` is given, its legacy flag, id and schema equal the expectation.
+// `expected == nullptr` checks only the first two (callers that have not been given their PgTarget yet).
+bool FenceAdmits(const CapFence* f, const CapExpect* expected, int minVersion, int maxVersion, std::string& why);
+
 enum class Iso : uint8_t {
     Default,                 // unfenced: plain BEGIN (server default); fenced: explicit READ COMMITTED (RC protocol)
     RepeatableReadReadOnly,  // RR protocol on a fenced conn: session S + session K recheck BEFORE BEGIN, S released after
 };
+
+inline constexpr const char* kUncappedProfileOpenRefused =
+    "uncapped PostgreSQL open refused: this profile opens only through OpenCappedPg + AdoptCapped (R-07)";
 
 namespace testing {
 // TEST SEAM ONLY (negative control of T-pg-lost-fence): when true, fenced connections skip every K acquisition/check
@@ -77,7 +95,16 @@ void SetDeployKeyFenceDisabled(bool off);
 bool DeployKeyFenceDisabled();
 // Number of PQconnectdb calls made by Conn::Open / Conn::Reset in this process (T-oc2-01j, T-pg-migrate-refused).
 int64_t ConnectAttempts();
+// R-07 L4 TEST SEAM ONLY: the uncapped Exp16/Party17 store opens (Pg{Game,World,Registry,Social}Store::Open(..., Exp16),
+// PgWorldStore::OpenParty17) and PgPartyAuthorityStore::Open (no production caller) refuse unless a test enabled them.
+// Production reaches those profiles only through OpenCappedPg + AdoptCapped*. Legacy Open is unchanged (DESIGN.md).
+void SetUncappedProfileOpenAllowed(bool on);
+bool UncappedProfileOpenAllowed();
 }  // namespace testing
+
+class Conn;
+class CapFenceInstaller;          // defined ONLY in PgCappedOpen.cpp (store::OpenCappedPg); sole production installer
+namespace testing { struct FenceForge; }  // TEST SEAM ONLY: declared here, defined only by test sources
 
 class Conn {
 public:
@@ -111,7 +138,6 @@ public:
             return !hook || hook(c, error);
         };
     }
-    void InstallFence(const CapFence& f) { fence_ = std::make_unique<CapFence>(f); }
     const CapFence* Fence() const { return fence_.get(); }
     // Poisoned: closed for good. Healthy()/Idle() are false forever, Reset() does nothing; implies OwnershipLost().
     void Poison();
@@ -125,6 +151,10 @@ public:
     }
     int BackendPid() const;
 private:
+    // R-07 L3: not public (a raw Conn::Open connection must not be able to pose as a capped one).
+    friend class CapFenceInstaller;
+    friend struct testing::FenceForge;
+    void InstallFence(const CapFence& f) { fence_ = std::make_unique<CapFence>(f); }
     Conn(pg_conn* c, std::string conninfo) : c_(c), conninfo_(std::move(conninfo)) {}
     void NoteFailure(const Result& r);
     pg_conn* c_;

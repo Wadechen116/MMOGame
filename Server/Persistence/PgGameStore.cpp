@@ -341,9 +341,11 @@ Error CreateGuildIn(pg::Conn& c, CharacterId leader, const std::string& name, Gu
 
 } // namespace
 
-std::unique_ptr<PgGameStore> PgGameStore::AdoptCapped(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, int version)
+std::unique_ptr<PgGameStore> PgGameStore::AdoptCapped(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, int version,
+                                                     const pg::CapExpect* expected)
 {
-    if (!c || !c->Fence() || version < 0 || version > kPgProductionSchemaVersion ||
+    std::string why;
+    if (!c || !pg::FenceAdmits(c->Fence(), expected, 1, kPgParty17SchemaVersion, why) || version < 0 || version > kPgProductionSchemaVersion ||
         version < c->Fence()->minVersion || version > c->Fence()->maxVersion) return nullptr;
     return std::unique_ptr<PgGameStore>(new PgGameStore(std::move(c), kdfIterations, version));
 }
@@ -364,6 +366,7 @@ std::unique_ptr<PgGameStore> PgGameStore::Open(const std::string& conninfo, uint
 {
     if (profile == ExperienceProfile::Legacy) return Open(conninfo, kdfIterations, error);
     if (profile != ExperienceProfile::Exp16) { error = "unknown profile"; return nullptr; }
+    if (!pg::testing::UncappedProfileOpenAllowed()) { error = pg::kUncappedProfileOpenRefused; return nullptr; }
     auto c = pg::Conn::Open(conninfo, error);
     if (!c) return nullptr;
     if (!ValidatePgExp16Schema(*c, error)) return nullptr;  // read-only; no schema work in Exp16 mode
@@ -374,15 +377,17 @@ std::unique_ptr<PgGameStore> PgGameStore::Open(const std::string& conninfo, uint
 }
 
 std::unique_ptr<PgGameStore> PgGameStore::AdoptCapped(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, int version,
-                                                     ExperienceProfile profile, std::string& error)
+                                                     ExperienceProfile profile, std::string& error,
+                                                     const pg::CapExpect* expected)
 {
     if (profile == ExperienceProfile::Legacy) {
-        auto s = AdoptCapped(std::move(c), kdfIterations, version);
-        if (!s) error = "AdoptCapped: connection without a cap fence or version outside it";
+        auto s = AdoptCapped(std::move(c), kdfIterations, version, expected);
+        if (!s) error = "AdoptCapped: connection without a matching cap fence or version outside it";
         return s;
     }
     if (profile != ExperienceProfile::Exp16) { error = "unknown profile"; return nullptr; }
-    if (!c || !c->Fence()) { error = "AdoptCapped: connection without a cap fence"; return nullptr; }
+    std::string why;
+    if (!c || !pg::FenceAdmits(c->Fence(), expected, 1, kPgParty17SchemaVersion, why)) { error = "AdoptCapped: " + (c ? why : std::string("no connection")); return nullptr; }
     if (version != kPgExp16SchemaVersion || c->Fence()->minVersion != kPgExp16SchemaVersion || c->Fence()->maxVersion != kPgExp16SchemaVersion) {
         error = "Exp16 profile refused: the capped connection's fence does not admit schema 16";
         return nullptr;
@@ -394,9 +399,11 @@ std::unique_ptr<PgGameStore> PgGameStore::AdoptCapped(std::unique_ptr<pg::Conn> 
     return st;
 }
 
-std::unique_ptr<PgGameStore> PgGameStore::AdoptCappedParty17(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, std::string& error)
+std::unique_ptr<PgGameStore> PgGameStore::AdoptCappedParty17(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, std::string& error,
+                                                            const pg::CapExpect* expected)
 {
-    if (!c || !c->Fence()) { error = "AdoptCappedParty17: connection without a cap fence"; return nullptr; }
+    std::string why;
+    if (!c || !pg::FenceAdmits(c->Fence(), expected, 1, kPgParty17SchemaVersion, why)) { error = "AdoptCappedParty17: " + (c ? why : std::string("no connection")); return nullptr; }
     if (c->Fence()->minVersion != kPgParty17SchemaVersion || c->Fence()->maxVersion != kPgParty17SchemaVersion) {
         error = "Party17 refused: the capped connection's fence does not admit exactly schema 17";
         return nullptr;

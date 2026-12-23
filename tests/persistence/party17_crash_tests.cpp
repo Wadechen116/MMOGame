@@ -785,6 +785,7 @@ private:
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    mmo::pg::testing::SetUncappedProfileOpenAllowed(true);  // R-07 L4: uncapped Party17 fixture opens
 #ifdef _WIN32
     char* env = nullptr;
     size_t envLen = 0;

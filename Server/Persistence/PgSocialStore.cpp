@@ -341,22 +341,24 @@ PgSocialStore::PgSocialStore(std::unique_ptr<pg::Conn> c, const SocialConfig& co
 
 PgSocialStore::~PgSocialStore() { tx_.reset(); }
 
-std::unique_ptr<PgSocialStore> PgSocialStore::AdoptCapped(std::unique_ptr<pg::Conn> c, const SocialConfig& config)
+std::unique_ptr<PgSocialStore> PgSocialStore::AdoptCapped(std::unique_ptr<pg::Conn> c, const SocialConfig& config,
+                                                         const pg::CapExpect* expected)
 {
     std::string error;
-    return AdoptCapped(std::move(c), ExperienceProfile::Legacy, config, error);
+    return AdoptCapped(std::move(c), ExperienceProfile::Legacy, config, error, expected);
 }
 
 std::unique_ptr<PgSocialStore> PgSocialStore::AdoptCapped(std::unique_ptr<pg::Conn> c, ExperienceProfile profile,
-    const SocialConfig& config, std::string& error)
+    const SocialConfig& config, std::string& error, const pg::CapExpect* expected)
 {
     error.clear();
     if (!Validate(config)) { error = "invalid social store configuration"; return nullptr; }
     if (profile != ExperienceProfile::Legacy && profile != ExperienceProfile::Exp16) {
         error = "unknown social store experience profile"; return nullptr;
     }
-    if (!c || !c->Fence() || !c->Healthy() || !c->Idle()) {
-        error = "social store adoption requires an idle capped connection"; return nullptr;
+    std::string why;
+    if (!c || !pg::FenceAdmits(c->Fence(), expected, 1, kPgParty17SchemaVersion, why) || !c->Healthy() || !c->Idle()) {
+        error = "social store adoption requires an idle capped connection" + (why.empty() ? std::string() : ": " + why); return nullptr;
     }
     if (profile == ExperienceProfile::Exp16) {
         if (c->Fence()->minVersion != kPgExp16SchemaVersion || c->Fence()->maxVersion != kPgExp16SchemaVersion) {
@@ -387,6 +389,9 @@ std::unique_ptr<PgSocialStore> PgSocialStore::Open(const std::string& conninfo, 
     if (!Validate(config)) { error = "invalid social store configuration"; return nullptr; }
     if (profile != ExperienceProfile::Legacy && profile != ExperienceProfile::Exp16) {
         error = "unknown social store experience profile"; return nullptr;
+    }
+    if (profile == ExperienceProfile::Exp16 && !pg::testing::UncappedProfileOpenAllowed()) {
+        error = pg::kUncappedProfileOpenRefused; return nullptr;
     }
     auto c = pg::Conn::Open(conninfo, error);
     if (!c) return nullptr;

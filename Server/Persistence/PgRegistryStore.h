@@ -21,12 +21,12 @@ public:
     static std::unique_ptr<PgRegistryStore> Open(const std::string& conninfo, ExperienceProfile profile,
                                                  std::string& error, registry::RegistryOptions options = {});
     // v15 phase 3 C2: wraps a store::OpenCappedPg connection (must carry the cap fence; else nullptr).
-    static std::unique_ptr<PgRegistryStore> AdoptCapped(std::unique_ptr<pg::Conn> c, registry::RegistryOptions options = {});
+    static std::unique_ptr<PgRegistryStore> AdoptCapped(std::unique_ptr<pg::Conn> c, registry::RegistryOptions options, const pg::CapExpect* expected);
     static std::unique_ptr<PgRegistryStore> AdoptCapped(std::unique_ptr<pg::Conn> c, ExperienceProfile profile,
-                                                        std::string& error, registry::RegistryOptions options = {});
+                                                        std::string& error, registry::RegistryOptions options, const pg::CapExpect* expected);
     // Schema17 runtime (party-PG lane): exact 17..17 cap fence + ValidatePgParty17Schema (now and on reconnect).
     static std::unique_ptr<PgRegistryStore> AdoptCappedParty17(std::unique_ptr<pg::Conn> c, std::string& error,
-                                                               registry::RegistryOptions options = {});
+                                                               registry::RegistryOptions options, const pg::CapExpect* expected);
     ~PgRegistryStore() override;
 
     pg::Conn& Connection() { return *conn_; }  // tests only

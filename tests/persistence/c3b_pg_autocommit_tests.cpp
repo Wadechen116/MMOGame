@@ -139,8 +139,9 @@ static bool MakeFx(Fx& f, const std::string& tag, uint32_t iters = 1000)
     if (!gconn || !wconn) return false;
     f.gc = gconn.get();
     f.wc = wconn.get();
-    f.game = store::PgGameStore::AdoptCapped(std::move(gconn), iters, 14);
-    f.world = store::PgWorldStore::AdoptCapped(std::move(wconn));
+    const pg::CapExpect ex = ExpectFenceOf(t);
+    f.game = store::PgGameStore::AdoptCapped(std::move(gconn), iters, 14, &ex);
+    f.world = store::PgWorldStore::AdoptCapped(std::move(wconn), &ex);
     return f.game && f.world;
 }
 // Seed rows through the admin connection (not through any P site).
@@ -274,7 +275,8 @@ static void TestRehash()
         auto conn = OpenOne(f, t, p);
         if (!conn) { Check(false, "T-c3b/P3-rehash/open2"); return; }
         pg::Conn* c2 = conn.get();
-        auto slow = store::PgGameStore::AdoptCapped(std::move(conn), persist::crypto::kMaxIterations, 14);
+        const pg::CapExpect ex2 = ExpectFenceOf(t);
+        auto slow = store::PgGameStore::AdoptCapped(std::move(conn), persist::crypto::kMaxIterations, 14, &ex2);
         const auto t0 = std::chrono::steady_clock::now();
         std::atomic<bool> flipped{false};
         std::thread th;

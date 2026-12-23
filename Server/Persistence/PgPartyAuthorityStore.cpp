@@ -599,15 +599,21 @@ private:
 std::unique_ptr<PgPartyAuthorityStore> PgPartyAuthorityStore::Open(const std::string& conninfo, std::string& error,
                                                                    Config cfg)
 {
+    // R-07 L4 (S15a): no production caller; tests only (production adopts an OpenCappedPg connection).
+    if (!pg::testing::UncappedProfileOpenAllowed()) { error = pg::kUncappedProfileOpenRefused; return nullptr; }
     auto c = pg::Conn::Open(conninfo, error);
     if (!c) return nullptr;
     if (!ApplyPgSchema(*c, error)) return nullptr;
     return std::unique_ptr<PgPartyAuthorityStore>(new PgPartyAuthorityStore(std::move(c), cfg));
 }
 
-std::unique_ptr<PgPartyAuthorityStore> PgPartyAuthorityStore::AdoptCapped(std::unique_ptr<pg::Conn> c, Config cfg)
+std::unique_ptr<PgPartyAuthorityStore> PgPartyAuthorityStore::AdoptCapped(std::unique_ptr<pg::Conn> c, Config cfg,
+                                                                          const pg::CapExpect* expected)
 {
-    if (!c || !c->Fence()) return nullptr;
+    // R-07 L3 (S15b): the party authority tables exist from schema 14; this store is Legacy-only (<= 15).
+    constexpr int kPartyAuthorityFirstSchema = 14;
+    std::string why;
+    if (!c || !pg::FenceAdmits(c->Fence(), expected, kPartyAuthorityFirstSchema, kPgProductionSchemaVersion, why)) return nullptr;
     return std::unique_ptr<PgPartyAuthorityStore>(new PgPartyAuthorityStore(std::move(c), cfg));
 }
 

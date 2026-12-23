@@ -25,7 +25,7 @@ public:
     static std::unique_ptr<PgGameStore> Open(const std::string& conninfo, uint32_t kdfIterations, std::string& error);
     // v15 phase 3 C2: wraps a store::OpenCappedPg connection (must carry the cap fence and `version` must be inside
     // its range; else nullptr). No schema work. Not wired into any server yet.
-    static std::unique_ptr<PgGameStore> AdoptCapped(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, int version);
+    static std::unique_ptr<PgGameStore> AdoptCapped(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, int version, const pg::CapExpect* expected);
     // Schema16 E3: explicit experience profile, chosen once (mirrors PgWorldStore::Open/AdoptCapped(profile)).
     //   Legacy: exactly the overloads above (ApplyPgSchema refuses a schema-16 database).
     //   Exp16 : NO schema work; ValidatePgExp16Schema (the SAME read-only validation as PgWorldStore) must pass;
@@ -34,10 +34,10 @@ public:
     static std::unique_ptr<PgGameStore> Open(const std::string& conninfo, uint32_t kdfIterations, ExperienceProfile profile,
                                              std::string& error);
     static std::unique_ptr<PgGameStore> AdoptCapped(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, int version,
-                                                    ExperienceProfile profile, std::string& error);
+                                                    ExperienceProfile profile, std::string& error, const pg::CapExpect* expected);
     // Schema17 runtime (party-PG lane): Exp16 character mode on an OpenCappedPg(DbMode::V17) connection: the fence
     // must be exactly 17..17 and ValidatePgParty17Schema must pass now and on every reconnect. SchemaVersion() == 17.
-    static std::unique_ptr<PgGameStore> AdoptCappedParty17(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, std::string& error);
+    static std::unique_ptr<PgGameStore> AdoptCappedParty17(std::unique_ptr<pg::Conn> c, uint32_t kdfIterations, std::string& error, const pg::CapExpect* expected);
     ExperienceProfile ExpProfile() const override { return profile_; }
 
     int SchemaVersion() const override { return schemaVersion_; }

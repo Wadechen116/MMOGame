@@ -47,6 +47,16 @@ struct PgTarget {
 bool operator==(const PgTarget& a, const PgTarget& b);  // field-wise on the canonical form, schemas order-sensitive
 inline bool operator!=(const PgTarget& a, const PgTarget& b) { return !(a == b); }
 
+// R-07 L3: the fence expectation an adopter must check (pg::FenceAdmits), from the CONFIGURED target.
+inline pg::CapExpect ExpectFenceOf(const PgTarget& t)
+{
+    pg::CapExpect e;
+    e.legacy = t.identity.legacy;
+    e.id = t.identity.legacy ? std::string() : t.identity.id;
+    e.schema = t.schemas.size() == 1 ? t.schemas[0] : std::string();
+    return e;
+}
+
 // ^[a-z_][a-z0-9_]{0,62}$ and not pg_*, information_schema. `public` is allowed.
 bool ValidPgSchemaName(const std::string& s);
 

@@ -25,6 +25,13 @@
 #define MMO_GETPID getpid
 #endif
 
+// R-07 L3: Conn::InstallFence is private; this test-only friend is the seam (pg::testing::FenceForge).
+namespace mmo::pg::testing {
+struct FenceForge {
+    static void Install(Conn& c, const CapFence& f) { c.InstallFence(f); }
+};
+}  // namespace mmo::pg::testing
+
 using namespace mmo;
 using namespace mmo::store;
 using namespace mmo::persist;
@@ -52,9 +59,10 @@ static void UnitTests()
         Check(!ParsePgRuntimeTarget(bad, "trusted_123", target, e), "unit/runtime-target-refuses-ambiguous-config");
     Check(!ParsePgRuntimeTarget(valid, "", target, e) && !ParsePgRuntimeTarget(valid, "bad id", target, e),
           "unit/runtime-target-requires-valid-trusted-id");
-    auto a = PgGameStore::AdoptCapped(nullptr, 1000, 16, ExperienceProfile::Exp16, e);
+    const pg::CapExpect tex = ExpectFenceOf(target);
+    auto a = PgGameStore::AdoptCapped(nullptr, 1000, 16, ExperienceProfile::Exp16, e, &tex);
     Check(!a && !e.empty(), "unit/exp16-adopt-null-refused", e);
-    auto b = PgGameStore::AdoptCapped(nullptr, 1000, 15, ExperienceProfile::Legacy, e);
+    auto b = PgGameStore::AdoptCapped(nullptr, 1000, 15, ExperienceProfile::Legacy, e, &tex);
     Check(!b, "unit/legacy-adopt-null-refused", e);
 }
 
@@ -141,7 +149,8 @@ static void TestOpenMatrix()
     x16.reset();
     std::string e2;
     auto plain = pg::Conn::Open(v16.info, e2);
-    auto ad = PgGameStore::AdoptCapped(std::move(plain), 1000, 16, ExperienceProfile::Exp16, e2);
+    const pg::CapExpect anyEx;  // the connection carries no fence at all: refused before any expectation matters
+    auto ad = PgGameStore::AdoptCapped(std::move(plain), 1000, 16, ExperienceProfile::Exp16, e2, &anyEx);
     Check(!ad, "pg/exp16-adopt-unfenced-refused", e2);
     // Tampered profile (same steps as exp16_pg_kill_tests): trigger disabled -> refused; digest changed -> refused.
     const std::string prof = v16.schema + ".mmo_exp_profile";
@@ -285,23 +294,27 @@ static void TestReconnectAndAdoption()
     // Rejection controls for adapters: test-only fences must not silently allow a Legacy object on v16,
     // or an Exp16 object with a broad fence. No genuine capped-v16 positive open is claimed by this seam.
     auto conn = pg::Conn::Open(f.info, e);
-    pg::CapFence fake;
+    pg::CapFence fake;  // well formed (legacy key + schema) so only the version range can refuse it
     fake.minVersion = 15; fake.maxVersion = 16;
+    fake.legacy = true; fake.schema = "forged";
+    fake.deployKey = deploy::PgDeployLockKey("legacy");
+    pg::CapExpect fakeEx;  // matches the forged identity so only the version range can refuse
+    fakeEx.legacy = true; fakeEx.schema = "forged";
     Check(conn != nullptr, "pg/adopt-rejection-has-real-connection", e);
-    if (conn) conn->InstallFence(fake);
-    Check(!PgGameStore::AdoptCapped(std::move(conn), 1000, 16), "pg/adopt-legacy-v16-refused");
+    if (conn) pg::testing::FenceForge::Install(*conn, fake);
+    Check(!PgGameStore::AdoptCapped(std::move(conn), 1000, 16, &fakeEx), "pg/adopt-legacy-v16-refused");
     conn = pg::Conn::Open(f.info, e);
     Check(conn != nullptr, "pg/adopt-rejection-has-real-connection", e);
-    if (conn) conn->InstallFence(fake);
-    Check(!PgGameStore::AdoptCapped(std::move(conn), 1000, 16, ExperienceProfile::Exp16, e), "pg/adopt-exp16-broad-fence-refused");
+    if (conn) pg::testing::FenceForge::Install(*conn, fake);
+    Check(!PgGameStore::AdoptCapped(std::move(conn), 1000, 16, ExperienceProfile::Exp16, e, &fakeEx), "pg/adopt-exp16-broad-fence-refused");
     conn = pg::Conn::Open(f.info, e);
     Check(conn != nullptr, "pg/adopt-rejection-has-real-connection", e);
-    if (conn) conn->InstallFence(fake);
-    Check(!PgWorldStore::AdoptCapped(std::move(conn)), "pg/world-adopt-legacy-v16-refused");
+    if (conn) pg::testing::FenceForge::Install(*conn, fake);
+    Check(!PgWorldStore::AdoptCapped(std::move(conn), &fakeEx), "pg/world-adopt-legacy-v16-refused");
     conn = pg::Conn::Open(f.info, e);
     Check(conn != nullptr, "pg/adopt-rejection-has-real-connection", e);
-    if (conn) conn->InstallFence(fake);
-    Check(!PgWorldStore::AdoptCapped(std::move(conn), ExperienceProfile::Exp16, e), "pg/world-adopt-exp16-broad-fence-refused");
+    if (conn) pg::testing::FenceForge::Install(*conn, fake);
+    Check(!PgWorldStore::AdoptCapped(std::move(conn), ExperienceProfile::Exp16, e, &fakeEx), "pg/world-adopt-exp16-broad-fence-refused");
     // Chain order preserves the existing deployment/binding hook and short-circuits profile access after refusal.
     conn = pg::Conn::Open(f.info, e);
     if (conn) {
@@ -466,6 +479,7 @@ static void TestProtectedFactory()
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    mmo::pg::testing::SetUncappedProfileOpenAllowed(true);  // R-07 L4: uncapped Exp16/Party17/party-authority fixture opens
     UnitTests();
 #ifdef _WIN32
     char* env = nullptr;

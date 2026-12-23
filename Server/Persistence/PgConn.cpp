@@ -1,5 +1,6 @@
 #include "PgConn.h"
 #include "OwnershipLatch.h"
+#include "DeployLock.h"
 
 #include <libpq-fe.h>
 
@@ -14,10 +15,32 @@ std::atomic<bool> g_fenceDisabled{false};
 std::atomic<int64_t> g_connects{0};
 }  // namespace
 
+bool FenceAdmits(const CapFence* f, const CapExpect* expected, int minVersion, int maxVersion, std::string& why)
+{
+    if (!f) { why = "connection without a cap fence"; return false; }
+    if (f->legacy != f->id.empty() || f->schema.empty() || f->minVersion < 1 || f->minVersion > f->maxVersion ||
+        f->deployKey != deploy::PgDeployLockKey(f->legacy ? std::string("legacy") : f->id)) {
+        why = "malformed cap fence";
+        return false;
+    }
+    if (f->minVersion < minVersion || f->maxVersion > maxVersion) {
+        why = "cap fence version range not admitted";
+        return false;
+    }
+    if (expected && (f->legacy != expected->legacy || f->id != expected->id || f->schema != expected->schema)) {
+        why = "cap fence does not match the expected deployment (identity/schema)";
+        return false;
+    }
+    return true;
+}
+
 namespace testing {
 void SetDeployKeyFenceDisabled(bool off) { g_fenceDisabled = off; }
 bool DeployKeyFenceDisabled() { return g_fenceDisabled; }
 int64_t ConnectAttempts() { return g_connects; }
+namespace { std::atomic<bool> g_uncappedProfileOpen{false}; }
+void SetUncappedProfileOpenAllowed(bool on) { g_uncappedProfileOpen = on; }
+bool UncappedProfileOpenAllowed() { return g_uncappedProfileOpen; }
 }  // namespace testing
 
 bool PrepareBoundedConninfo(const std::string& target, std::string& bounded, std::string& error)

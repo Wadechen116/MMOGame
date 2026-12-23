@@ -301,9 +301,10 @@ static void PgCase(bool flip)
     if (!ok) { Check(false, tag + "/setup-schema", e); return; }
     PgOpen a = OpenPg(schema, id), b = OpenPg(schema, id), c = OpenPg(schema, id);
     if (!a.conn || !b.conn || !c.conn) { Check(false, tag + "/setup-open", a.detail + " / " + b.detail + " / " + c.detail); return; }
-    auto reg = store::PgRegistryStore::AdoptCapped(std::move(a.conn));
-    auto soc = store::PgSocialStore::AdoptCapped(std::move(b.conn), SocialCfg());
-    auto party = store::PgPartyAuthorityStore::AdoptCapped(std::move(c.conn));
+    const pg::CapExpect ex = ExpectFenceOf(a.session->Target());
+    auto reg = store::PgRegistryStore::AdoptCapped(std::move(a.conn), {}, &ex);
+    auto soc = store::PgSocialStore::AdoptCapped(std::move(b.conn), SocialCfg(), &ex);
+    auto party = store::PgPartyAuthorityStore::AdoptCapped(std::move(c.conn), {}, &ex);
     if (!reg || !soc || !party) { Check(false, tag + "/setup-adopt"); return; }
     reg->SetPolicy(41, ControlRole::Map, true);
     latch::ResetForTests();
