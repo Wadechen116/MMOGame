@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -111,19 +112,24 @@ namespace detail {
 // wrapping it (e.g. `make` throws std::bad_alloc). Conn::MakeCancel uses it; exposed for the leak regression test.
 std::unique_ptr<CancelHandle> AdoptCancel(void* raw, void (*release)(void*), CancelHandle* (*make)(void*));
 }  // namespace detail
-// Thread-safe out-of-band cancel request for one connection (libpq PQgetCancel / PQcancel). Created on the owning
-// thread; Cancel() may be called from any thread while the Conn is alive. Used by bounded callers (deadline watchdog).
+// Thread-safe out-of-band cancel request for one connection. Created on the owning thread; Cancel() may be called from
+// any thread, also after the Conn was closed (the cancel object holds its own copy of the address and cancel key; a
+// late request to a closed backend is a no-op). With libpq >= 17 it uses the non-blocking cancel API
+// (PQcancelCreate/Start/Poll + PQsocketPoll), so one Cancel() call takes at most about `budgetMs` of wall-clock time;
+// with older libpq it falls back to the blocking PQcancel (no budget). Calls on one handle are serialized.
 class CancelHandle {
 public:
     ~CancelHandle();
     CancelHandle(const CancelHandle&) = delete;
     CancelHandle& operator=(const CancelHandle&) = delete;
-    bool Cancel();  // best effort: asks the server to cancel the statement currently running on the connection
+    bool Cancel(unsigned long budgetMs = 2000);  // best effort: asks the server to cancel the running statement
 private:
     friend class Conn;
     friend std::unique_ptr<CancelHandle> detail::AdoptCancel(void*, void (*)(void*), CancelHandle* (*)(void*));
     explicit CancelHandle(void* p) : p_(p) {}
     void* p_;
+    std::mutex m_;
+    bool used_ = false;
 };
 
 class Conn {

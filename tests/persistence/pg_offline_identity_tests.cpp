@@ -6,7 +6,12 @@
 #ifdef _MSC_VER
 #define _CRT_SECURE_NO_WARNINGS
 #endif
+#ifdef _WIN32
+#include <winsock2.h>  // before any <windows.h> (stalling TCP proxy of the bounded-cancel test)
+#include <ws2tcpip.h>
+#endif
 #include "PgOfflineIdentity.h"
+#include "PgDeadlineWatchdog.h"
 #include "PgWorldStore.h"
 
 #include <atomic>
@@ -20,6 +25,7 @@
 #include <cstdlib>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -1066,6 +1072,233 @@ static void TestAdoptCancelNoLeak()
 }
 #endif
 
+// ---- Residual 1: watchdog cancels run outside its mutex; handles stay alive during an in-flight cancel ----
+static std::atomic<int> g_fakeEntered{0}, g_fakeFreed{0};
+static std::atomic<bool> g_fakeRelease{false};
+struct FakeCancel {
+    ~FakeCancel() { ++g_fakeFreed; }
+    bool Cancel(unsigned long)
+    {
+        ++g_fakeEntered;
+        while (!g_fakeRelease.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return true;
+    }
+};
+static void TestWatchdogUnlockedCancel()
+{
+    g_fakeEntered = 0; g_fakeFreed = 0; g_fakeRelease = false;
+    using WD = offline_identity::detail::BasicWatchdog<FakeCancel>;
+    WD wd(WD::Clock::now(), nullptr, 1000, 50);
+    auto h = std::make_shared<FakeCancel>();
+    FakeCancel* raw = h.get();
+    wd.Add(h);
+    for (int i = 0; i < 500 && g_fakeEntered.load() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    Check(g_fakeEntered.load() == 1, "watchdog/cancel-in-flight", std::to_string(g_fakeEntered.load()));
+    // While the cancel blocks: registry operations must not wait for it.
+    const auto t0 = std::chrono::steady_clock::now();
+    std::atomic<bool> done{false};
+    std::thread op([&] {
+        wd.Remove(raw);
+        wd.Add(std::make_shared<FakeCancel>());
+        wd.AttachJob(nullptr);
+        done = true;
+    });
+    for (int i = 0; i < 200 && !done.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    Check(done.load(), "watchdog/registry-not-blocked-by-cancel", std::to_string(ms) + " ms");
+    // The owner drops its reference after Remove: the in-flight cancel still owns the handle.
+    h.reset();
+    Check(g_fakeFreed.load() == 0, "watchdog/handle-alive-during-cancel", std::to_string(g_fakeFreed.load()));
+    g_fakeRelease = true;
+    op.join();
+    for (int i = 0; i < 200 && g_fakeFreed.load() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    Check(g_fakeFreed.load() >= 1, "watchdog/handle-freed-after-cancel", std::to_string(g_fakeFreed.load()));
+    Check(wd.Stop(), "watchdog/stop-reports-expired");
+}
+
+#ifdef _WIN32
+// Bounded pg::CancelHandle::Cancel: the session connects through a local TCP relay; the relay forwards the first
+// connection to PostgreSQL and accepts every later one (the cancel request) without ever reading or closing it, i.e. a
+// blackholed cancel peer. Cancel(budget) must return false within about the budget.
+static void Relay(SOCKET a, SOCKET b)
+{
+    char buf[8192];
+    for (;;) {
+        const int n = recv(a, buf, int(sizeof buf), 0);
+        if (n <= 0) break;
+        if (send(b, buf, n, 0) != n) break;
+    }
+    shutdown(b, SD_SEND);
+}
+static void TestBoundedCancelBlackhole()
+{
+    WSADATA w;
+    if (WSAStartup(MAKEWORD(2, 2), &w) != 0) { Check(false, "cancel-bound/wsa"); return; }
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = 0;
+    int alen = int(sizeof a);
+    if (ls == INVALID_SOCKET || bind(ls, reinterpret_cast<sockaddr*>(&a), alen) != 0 || listen(ls, 8) != 0 ||
+        getsockname(ls, reinterpret_cast<sockaddr*>(&a), &alen) != 0) {
+        Check(false, "cancel-bound/listen");
+        return;
+    }
+    const int relayPort = ntohs(a.sin_port);
+    std::vector<SOCKET> held;
+    std::vector<std::thread> pumps;
+    std::mutex hm;
+    std::thread acceptor([&] {
+        bool first = true;
+        for (;;) {
+            SOCKET c = accept(ls, nullptr, nullptr);
+            if (c == INVALID_SOCKET) break;
+            std::lock_guard<std::mutex> l(hm);
+            if (!first) { held.push_back(c); continue; }  // blackhole: never read, never close
+            first = false;
+            SOCKET up = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            sockaddr_in pa{};
+            pa.sin_family = AF_INET;
+            pa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            pa.sin_port = htons(u_short(std::atoi(g_port.c_str())));
+            if (connect(up, reinterpret_cast<sockaddr*>(&pa), int(sizeof pa)) != 0) { closesocket(c); closesocket(up); continue; }
+            held.push_back(c);
+            held.push_back(up);
+            pumps.emplace_back(Relay, c, up);
+            pumps.emplace_back(Relay, up, c);
+        }
+    });
+    std::string e;
+    auto conn = pg::Conn::Open("host='127.0.0.1' port='" + std::to_string(relayPort) + "' dbname='" + g_admDb + "' user='" + g_user +
+                                   "' connect_timeout='5'",
+                               e);
+    Check(conn && conn->Idle(), "cancel-bound/connect-via-relay", e);
+    if (conn) {
+        auto h = conn->MakeCancel();
+        Check(h != nullptr, "cancel-bound/handle");
+        if (h) {
+            std::atomic<int> res{-1};
+            const auto t0 = std::chrono::steady_clock::now();
+            std::thread t([&] { res = h->Cancel(500) ? 1 : 0; });
+            for (int i = 0; i < 400 && res.load() < 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            Check(res.load() == 0 && ms < 2500, "cancel-bound/blackholed-peer-returns-within-budget", std::to_string(ms) + " ms res " + std::to_string(res.load()));
+            if (res.load() < 0) {
+                t.detach();  // mutant/legacy path: still blocked; the process exits later
+                (void)h.release();  // leak on purpose: the detached thread still uses it
+            } else {
+                t.join();
+            }
+        }
+        conn.reset();
+    }
+    closesocket(ls);
+    acceptor.join();
+    {
+        std::lock_guard<std::mutex> l(hm);
+        for (SOCKET s : held) closesocket(s);
+    }
+    for (auto& p : pumps) p.join();
+    WSACleanup();
+}
+
+// ---- Residual 2: the cleanup pin narrows the identity-read -> DROP window; post-drop detection ----
+static void TestCleanupPin()
+{
+    struct Case { const char* name; int kind; };
+    const Case cases[] = {{"rename-and-plain-drop-blocked", 0}, {"terminated-renamed-replaced-detected", 1}};
+    for (const auto& c : cases) {
+        const std::string name = std::string("pin/") + c.name;
+        const std::string s = Fixture("pin", Shape::NoTable);
+        Outcome o;
+        std::string d;
+        auto ss = OpenS(s, Id("PN"), o, d);
+        std::unique_ptr<ExportToken> t;
+        if (!ss || ss->ProbeAndExport(t, d) != Outcome::Proceed || !DumpAndSeal(*ss, *t, s, Art("pin"))) { Check(false, name + "/setup", d); continue; }
+        bool renameOk = false, plainDropOk = false, hookRan = false;
+        std::string moved;
+        testing::SetRestoreHook(testing::RestorePoint::ScratchDropWindow, [&](const std::string& db) {
+            hookRan = true;
+            auto a = Raw(g_admDb);
+            moved = db + "_mv";
+            if (c.kind == 0) {
+                renameOk = a->Run("ALTER DATABASE " + db + " RENAME TO " + moved);
+                if (renameOk) a->Run("CREATE DATABASE " + db);  // what an unpinned window would allow
+                plainDropOk = !renameOk && a->Run("DROP DATABASE " + db);
+            } else {
+                for (int i = 0; i < 100; ++i) {
+                    a->Exec("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND pid <> pg_backend_pid()", {pg::Param::T(db)});
+                    if (Q1(*a, "SELECT count(*) FROM pg_stat_activity WHERE datname='" + db + "'") == "0") break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+                renameOk = a->Run("ALTER DATABASE " + db + " RENAME TO " + moved);
+                a->Run("CREATE DATABASE " + db);
+            }
+        });
+        std::unique_ptr<VerifiedBackup> ev;
+        const Outcome r = ss->RestoreAndVerify(*t, g_pgRestore, ev, d);
+        const std::string db = ss->LastScratchName();
+        const std::string info = std::string(ToString(r)) + " " + ToString(ss->LastScratchCleanup()) + "; " + d;
+        Check(hookRan, name + "/window-reached", info);
+        if (c.kind == 0) {
+            Check(!renameOk && !plainDropOk, name + "/rename-and-plain-drop-refused-while-pinned", info);
+            Check(r == Outcome::Proceed && ev && ss->LastScratchCleanup() == ScratchCleanup::Dropped && CountDb(db) == 0 && CountDb(moved) == 0,
+                  name + "/created-db-dropped-proceed", info);
+        } else {
+            Check(renameOk, name + "/setup-rename-after-terminate", info);
+            Check(r == Outcome::Refused && !ev && ss->LastScratchCleanup() == ScratchCleanup::IdentityChanged &&
+                      d.find("NOT the created one") != std::string::npos,
+                  name + "/post-drop-detects-replacement", info);
+            Check(CountDb(moved) == 1, name + "/created-db-not-dropped", info);
+        }
+        Check(IdentityRow(s) == "<absent>", name + "/no-write");
+        auto a = Raw(g_admDb);
+        a->Run("DROP DATABASE IF EXISTS " + moved + " WITH (FORCE)");
+        a->Run("DROP DATABASE IF EXISTS " + db + " WITH (FORCE)");
+    }
+}
+#endif
+
+// ---- Residual 3: CommitIdentity exception -> result code by COMMIT phase; nothing escapes (C ABI) ----
+static_assert(noexcept(std::declval<OfflineCanonical15IdentitySession&>().CommitIdentity(std::declval<const VerifiedBackup&>(),
+                                                                                       std::declval<std::string&>())),
+              "CommitIdentity must be noexcept (C ABI boundary)");
+static void TestCommitExceptionMapping()
+{
+    struct Case { const char* name; testing::CommitThrowPoint p; Outcome want; bool rowWritten; };
+    const Case cases[] = {{"in-tx-io-52", testing::CommitThrowPoint::InTx, Outcome::Io, false},
+                          {"after-dispatch-unknown-51", testing::CommitThrowPoint::AfterDispatch, Outcome::Unknown, true},
+                          {"after-ack-committed-0", testing::CommitThrowPoint::AfterAck, Outcome::Committed, true}};
+    for (const auto& c : cases) {
+        const std::string name = std::string("commit-exc/") + c.name;
+        const std::string s = Fixture("cex", Shape::NoTable), id = Id("CX");
+        Flow f = ToVerified(s, id, "cex");
+        if (!f.ev) { Check(false, name + "/setup", f.detail); continue; }
+        testing::SetCommitThrow(c.p);
+        std::string d;
+        bool escaped = false;
+        Outcome got = Outcome::Proceed;
+        try { got = f.ss->CommitIdentity(*f.ev, d); } catch (...) { escaped = true; }
+        Check(!escaped && got == c.want, name + "/result", std::string(ToString(got)) + " " + d);
+        if (c.want == Outcome::Committed) Check(!f.ss->Poisoned(), name + "/not-poisoned", d);
+        else Check(f.ss->Poisoned(), name + "/poisoned", d);
+        Check(f.ss->CommitIdentity(*f.ev, d) == Outcome::Refused, name + "/evidence-once", d);
+        f.ev.reset(); f.tok.reset(); f.ss.reset();
+        Check((IdentityRow(s) == id + "/" + kIdentityCreatedBy) == c.rowWritten, name + "/row", IdentityRow(s));
+        if (!c.rowWritten) {
+            Flow g = ToVerified(s, id, "cex_retry");
+            const Outcome c2 = g.ev ? g.ss->CommitIdentity(*g.ev, d) : Outcome::Io;
+            Check(c2 == Outcome::Committed && IdentityRow(s) == id + "/" + kIdentityCreatedBy, name + "/same-id-rerun-commits-0", d);
+        } else {
+            Outcome o;
+            auto r = OpenS(s, id, o, d);
+            std::unique_ptr<ExportToken> t;
+            Check(r && r->ProbeAndExport(t, d) == Outcome::Already, name + "/reconcile-already-10", d);
+        }
+    }
+}
+
 int main()
 {
     const char* base = std::getenv("MMO_PG_CONNINFO");
@@ -1110,6 +1343,8 @@ int main()
     TestAckLostAfterCommit();
     TestAckLostBeforeCommit();
     TestBackendDeath();
+    TestWatchdogUnlockedCancel();
+    TestCommitExceptionMapping();
 #ifdef _WIN32
     TestBoundedFakeTools();
     TestBoundedCompareLock();
@@ -1118,6 +1353,8 @@ int main()
     TestCancelHandleFailClosed();
     TestCreateAckLoss();
     TestAdoptCancelNoLeak();
+    TestBoundedCancelBlackhole();
+    TestCleanupPin();
 #endif
     {
         // Every session-created scratch database was dropped by its session.

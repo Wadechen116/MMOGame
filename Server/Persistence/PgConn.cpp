@@ -5,6 +5,7 @@
 #include <libpq-fe.h>
 
 #include <atomic>
+#include <mutex>
 #include <cstdlib>
 #include <cctype>
 
@@ -219,10 +220,19 @@ int Conn::BackendPid() const { return Healthy() ? PQbackendPID(c_) : 0; }
 std::unique_ptr<CancelHandle> Conn::MakeCancel() const
 {
     if (!Healthy()) return nullptr;
+#if defined(LIBPQ_HAS_ASYNC_CANCEL) && defined(LIBPQ_HAS_SOCKET_POLL)
+    // Non-blocking cancel connection (libpq >= 17): Cancel() can bound its own wall-clock time.
+    PGcancelConn* p = PQcancelCreate(c_);
+    if (!p) return nullptr;
+    if (PQcancelStatus(p) == CONNECTION_BAD) { PQcancelFinish(p); return nullptr; }
+    return detail::AdoptCancel(
+        p, [](void* q) { PQcancelFinish(static_cast<PGcancelConn*>(q)); }, [](void* q) { return new CancelHandle(q); });
+#else
     PGcancel* p = PQgetCancel(c_);
     if (!p) return nullptr;
     return detail::AdoptCancel(
         p, [](void* q) { PQfreeCancel(static_cast<PGcancel*>(q)); }, [](void* q) { return new CancelHandle(q); });
+#endif
 }
 std::unique_ptr<CancelHandle> detail::AdoptCancel(void* raw, void (*release)(void*), CancelHandle* (*make)(void*))
 {
@@ -233,12 +243,36 @@ std::unique_ptr<CancelHandle> detail::AdoptCancel(void* raw, void (*release)(voi
     if (h) guard.release();
     return h;
 }
-CancelHandle::~CancelHandle() { if (p_) PQfreeCancel(static_cast<PGcancel*>(p_)); }
-bool CancelHandle::Cancel()
+#if defined(LIBPQ_HAS_ASYNC_CANCEL) && defined(LIBPQ_HAS_SOCKET_POLL)
+CancelHandle::~CancelHandle() { if (p_) PQcancelFinish(static_cast<PGcancelConn*>(p_)); }
+bool CancelHandle::Cancel(unsigned long budgetMs)
 {
+    std::lock_guard<std::mutex> l(m_);  // one cancel round trip at a time on this object
+    if (!p_) return false;
+    auto* cc = static_cast<PGcancelConn*>(p_);
+    if (used_) PQcancelReset(cc);
+    used_ = true;
+    const pg_usec_time_t end = PQgetCurrentTimeUSec() + pg_usec_time_t(budgetMs) * 1000;
+    if (!PQcancelStart(cc)) return false;
+    PostgresPollingStatusType st = PGRES_POLLING_WRITING;
+    for (;;) {
+        if (st == PGRES_POLLING_OK) return true;
+        if (st == PGRES_POLLING_FAILED) return false;
+        const int r = PQsocketPoll(PQcancelSocket(cc), st == PGRES_POLLING_READING, st == PGRES_POLLING_WRITING, end);
+        if (r <= 0) { PQcancelReset(cc); return false; }  // budget exhausted (0) or poll error (-1): close the socket
+        st = PQcancelPoll(cc);
+    }
+}
+#else
+CancelHandle::~CancelHandle() { if (p_) PQfreeCancel(static_cast<PGcancel*>(p_)); }
+bool CancelHandle::Cancel(unsigned long)
+{
+    // Legacy libpq: PQcancel blocks on its own connect (no budget).
+    std::lock_guard<std::mutex> l(m_);
     char err[256];
     return p_ && PQcancel(static_cast<PGcancel*>(p_), err, int(sizeof err)) == 1;
 }
+#endif
 
 // ---------------- Tx ----------------
 

@@ -6,6 +6,7 @@
 #include "Crypto.h"
 #include "Exp16Migration.h"
 #include "PgWorldStore.h"
+#include "PgDeadlineWatchdog.h"
 
 #include <algorithm>
 #include <cstring>
@@ -41,7 +42,7 @@ namespace testing {
 namespace {
 AckLoss g_ackLoss = AckLoss::None;
 std::string g_substitute;
-std::function<void(const std::string&)> g_hooks[3];
+std::function<void(const std::string&)> g_hooks[4];
 bool g_createAckLoss = false;
 CancelPoint g_cancelFail = CancelPoint::None;
 std::atomic<int> g_throw{0};
@@ -51,6 +52,12 @@ void RunRestoreHook(RestorePoint p, const std::string& db)
     auto fn = std::move(g_hooks[int(p)]);
     g_hooks[int(p)] = nullptr;
     if (fn) fn(db);
+}
+std::atomic<int> g_commitThrow{0};
+void MaybeCommitThrow(CommitThrowPoint p)
+{
+    int expected = int(p);
+    if (g_commitThrow.compare_exchange_strong(expected, 0)) throw std::bad_alloc();
 }
 void MaybeThrow(ThrowPoint p)
 {
@@ -68,6 +75,7 @@ void SetRestoreStreamSubstitute(const std::string& path) { g_substitute = path; 
 void SetRestoreHook(RestorePoint point, std::function<void(const std::string&)> fn) { g_hooks[int(point)] = std::move(fn); }
 void SetCreateAckLoss(bool on) { g_createAckLoss = on; }
 void SetCancelFail(CancelPoint point) { g_cancelFail = point; }
+void SetCommitThrow(CommitThrowPoint point) { g_commitThrow = int(point); }
 void SetRestoreThrow(ThrowPoint point, std::function<void()> before)
 {
     g_beforeThrow = std::move(before);
@@ -813,73 +821,12 @@ struct HandleGuard {
     }
 };
 
-// Deadline watchdog. At the deadline (and every 250 ms after it, until stopped) it terminates the registered job
-// object (the whole pg_restore process tree) and sends PQcancel to every registered connection, so a blocked pipe
-// write/read, a child that never exits and a statement blocked on a lock all end. Never throws out of its thread.
-class Watchdog {
-public:
-    explicit Watchdog(Clock::time_point deadline) : dl_(deadline) { t_ = std::thread([this]() { Run(); }); }
-    ~Watchdog() { Stop(); }
-    Watchdog(const Watchdog&) = delete;
-    Watchdog& operator=(const Watchdog&) = delete;
-    void SetJob(HANDLE j) noexcept
-    {
-        std::lock_guard<std::mutex> l(m_);
-        job_ = j;
-        if (j && expired_) TerminateJobObject(j, 1);
-    }
-    void Add(pg::CancelHandle* c)
-    {
-        std::lock_guard<std::mutex> l(m_);
-        cs_.push_back(c);
-    }
-    void Remove(pg::CancelHandle* c) noexcept
-    {
-        std::lock_guard<std::mutex> l(m_);
-        cs_.erase(std::remove(cs_.begin(), cs_.end(), c), cs_.end());
-    }
-    bool Expired() const noexcept { return expired_.load(); }
-    // Stops the thread; returns whether the deadline fired.
-    bool Stop() noexcept
-    {
-        try {
-            {
-                std::lock_guard<std::mutex> l(m_);
-                stop_ = true;
-                job_ = nullptr;
-                cs_.clear();
-            }
-            cv_.notify_all();
-            if (t_.joinable()) t_.join();
-        } catch (...) {
-            if (t_.joinable()) t_.detach();
-        }
-        return expired_.load();
-    }
-private:
-    void Run() noexcept
-    {
-        try {
-            std::unique_lock<std::mutex> l(m_);
-            if (cv_.wait_until(l, dl_, [this] { return stop_; })) return;
-            expired_ = true;
-            do Fire(); while (!cv_.wait_for(l, std::chrono::milliseconds(250), [this] { return stop_; }));
-        } catch (...) {
-        }
-    }
-    void Fire() noexcept
-    {
-        if (job_) TerminateJobObject(job_, 1);
-        for (auto* c : cs_) c->Cancel();
-    }
-    Clock::time_point dl_;
-    std::mutex m_;
-    std::condition_variable cv_;
-    bool stop_ = false;
-    std::atomic<bool> expired_{false};
-    HANDLE job_ = nullptr;
-    std::vector<pg::CancelHandle*> cs_;
-    std::thread t_;
+// Deadline watchdog (PgDeadlineWatchdog.h): job kill + connection cancels at the deadline; cancels run with its mutex
+// released, handles shared-owned so none is freed during an in-flight cancel. Never throws out of its thread.
+void TerminateJobCb(void* j) { TerminateJobObject(static_cast<HANDLE>(j), 1); }
+struct Watchdog : detail::BasicWatchdog<pg::CancelHandle> {
+    explicit Watchdog(Clock::time_point deadline) : BasicWatchdog(deadline, &TerminateJobCb) {}
+    void AttachJob(HANDLE j) noexcept { BasicWatchdog::AttachJob(static_cast<void*>(j)); }
 };
 
 // Connection cancel registration with the watchdog (removed before the connection is closed). These connections have
@@ -887,7 +834,7 @@ private:
 // check Ok() and fail closed (issue no SQL on the connection) when the handle could not be obtained.
 struct CancelReg {
     Watchdog* wd = nullptr;
-    std::unique_ptr<pg::CancelHandle> h;
+    std::shared_ptr<pg::CancelHandle> h;  // shared with an in-flight watchdog cancel
     CancelReg(Watchdog& w, pg::Conn& c, int which) : wd(&w), h(c.MakeCancel())
     {
 #ifdef MMO_PGID_TEST_HOOKS
@@ -898,7 +845,7 @@ struct CancelReg {
 #else
         (void)which;
 #endif
-        if (h) wd->Add(h.get());
+        if (h) wd->Add(h);
     }
     bool Ok() const { return h != nullptr; }
     ~CancelReg() { if (h) wd->Remove(h.get()); }
@@ -916,7 +863,7 @@ struct JobGuard {
     void Kill() noexcept { if (h) TerminateJobObject(h, 1); }
     ~JobGuard()
     {
-        if (wd) wd->SetJob(nullptr);
+        if (wd) wd->AttachJob(nullptr);
         Kill();
         if (h) CloseHandle(h);
     }
@@ -1093,7 +1040,61 @@ Outcome OfflineCanonical15IdentitySession::RestoreAndVerifyImpl(const ExportToke
                                              " owner " + owner0 + "; refused to drop it, operator must reconcile";
             return;
         }
+        // Pin (narrows the residual window; PostgreSQL has no DROP DATABASE by OID and DROP DATABASE cannot run in a
+        // transaction block, pipeline or multi-statement string, so check+drop cannot be made atomic). A connection TO
+        // the scratch database: while it is connected, ALTER DATABASE ... RENAME and a plain DROP DATABASE by anyone
+        // fail ("being accessed by other users"); only DROP ... WITH (FORCE) / backend termination can remove the
+        // database, and both end the pin. The pin reads the OID of the database it is ACTUALLY connected to
+        // (pg_stat_activity.datid of its own backend), which no rename can change.
+        auto pin = pg::Conn::Open(OwnConninfo(st, st.dbname, false, kScratchCleanupBudgetMs / 1000), ce);
+        if (!pin || !pin->Idle()) { cleanupWhy = "cleanup pin connect: " + ce; return; }
+        {
+            PgBinding pb;
+            if (!ReadBinding(*pin, pb) || pb.addr != binding_.addr || pb.port != binding_.port) { cleanupWhy = "cleanup pin binding rejected"; return; }
+        }
+        if (!pin->Run("SET statement_timeout = " + budget)) { cleanupWhy = "cleanup pin timeouts"; return; }
+        auto pinIdentity = [&](std::string& oid, std::string& owner) {
+            auto p = pin->Exec("SELECT a.datid::text, d.datdba::text FROM pg_stat_activity a JOIN pg_database d ON d.oid = a.datid "
+                               "WHERE a.pid = pg_backend_pid()");
+            if (!p.Ok() || p.Rows() != 1) return false;
+            oid = p.Text(0, 0);
+            owner = p.Text(0, 1);
+            return true;
+        };
+        std::string pOid, pOwner;
+        if (!pinIdentity(pOid, pOwner)) { cleanupWhy = "cleanup pin identity read failed"; return; }
+        if (pOid != oid0 || pOwner != owner0) {
+            scratchCleanup_ = ScratchCleanup::IdentityChanged;
+            cleanupWhy = "pinned database is oid " + pOid + " owner " + pOwner + ", created oid " + oid0 + " owner " + owner0 +
+                         "; refused to drop it, operator must reconcile";
+            return;
+        }
+        // Name -> OID again while the pin holds the database (no rename/plain drop possible from here on), then the
+        // pin is checked alive right before DROP (a FORCE drop / termination by a privileged principal ends it).
+        auto r2 = cc->Exec("SELECT oid::text, datdba::text FROM pg_database WHERE datname=$1", {Param::T(st.dbname)});
+        if (!r2.Ok() || r2.Rows() > 1) { cleanupWhy = "scratch identity reread failed"; return; }
+        if (r2.Rows() == 0 || r2.Text(0, 0) != oid0 || r2.Text(0, 1) != owner0) {
+            scratchCleanup_ = ScratchCleanup::IdentityChanged;
+            cleanupWhy = "name no longer refers to the pinned created oid " + oid0 + "; refused to drop it, operator must reconcile";
+            return;
+        }
+        if (!pinIdentity(pOid, pOwner) || pOid != oid0) { cleanupWhy = "cleanup pin lost before DROP; not dropped by name"; return; }
+#ifdef MMO_PGID_TEST_HOOKS
+        testing::RunRestoreHook(testing::RestorePoint::ScratchDropWindow, st.dbname);
+#endif
+        // RESIDUAL (DESIGN.md section 8): one client round trip between the pin check above and the server's name
+        // lookup inside DROP. Only a principal that may FORCE-drop / terminate backends of a database owned by the
+        // session role can act inside it.
         if (!cc->Run("DROP DATABASE " + st.dbname + " WITH (FORCE)")) { cleanupWhy = "DROP failed: " + cc->LastError(); return; }
+        // Post-drop detection: if the created OID still exists, the database just dropped was a replacement.
+        auto post = cc->Exec("SELECT datname FROM pg_database WHERE oid = $1::oid", {Param::T(oid0)});
+        if (!post.Ok()) { cleanupWhy = "post-drop identity check failed"; return; }
+        if (post.Rows() != 0) {
+            scratchCleanup_ = ScratchCleanup::IdentityChanged;
+            cleanupWhy = "SECURITY: DROP removed a database that was NOT the created one; created oid " + oid0 + " still exists as " +
+                         post.Text(0, 0) + ", operator must reconcile";
+            return;
+        }
         scratchCleanup_ = ScratchCleanup::Dropped;
     };
     struct ScratchGuard {
@@ -1206,7 +1207,7 @@ Outcome OfflineCanonical15IdentitySession::RestoreAndVerifyImpl(const ExportToke
         TerminateProcess(proc.h, 1);
         return finish(Outcome::Io, "pg_restore job assignment failed");
     }
-    wd.SetJob(job.h);
+    wd.AttachJob(job.h);
     if (ResumeThread(pthread.h) == DWORD(-1)) return finish(Outcome::Io, "pg_restore resume failed");
     std::string errText, streamedSha, serr;
     uint64_t streamedLen = 0;
@@ -1324,7 +1325,39 @@ Outcome OfflineCanonical15IdentitySession::RestoreAndVerifyImpl(const ExportToke
 #endif
 }
 
-Outcome OfflineCanonical15IdentitySession::CommitIdentity(const VerifiedBackup& ev, std::string& detail)
+Outcome OfflineCanonical15IdentitySession::CommitIdentity(const VerifiedBackup& ev, std::string& detail) noexcept
+{
+    // Exception boundary (C ABI safe: nothing escapes). The result code follows the COMMIT phase reached:
+    //   Before      -> Io(52): COMMIT never dispatched; the backend is closed, so the open transaction is aborted.
+    //   Dispatched  -> Unknown(51): COMMIT may have executed; reconcile with the SAME id (never a generic 52).
+    //   AckCommit   -> Committed(0): the server acknowledged COMMIT; only diagnostics were lost.
+    //   AckRollback -> Io(52): the server answered ROLLBACK; nothing committed.
+    commitPhase_ = CommitPhase::Before;
+    try {
+        return CommitIdentityImpl(ev, detail);
+    } catch (...) {
+    }
+    const CommitPhase ph = commitPhase_;
+    Outcome o = Outcome::Io;
+    const char* why = "exception before COMMIT dispatch (nothing committed; backend closed)";
+    if (ph == CommitPhase::AckCommit) {
+        state_ = State::Done;
+        o = Outcome::Committed;
+        why = "identity committed (COMMIT acknowledged; exception while building the diagnostic)";
+    } else {
+        if (ph == CommitPhase::Dispatched) {
+            o = Outcome::Unknown;
+            why = "exception after COMMIT dispatch: outcome unknown; reconcile with the SAME id (reopen + probe)";
+        } else if (ph == CommitPhase::AckRollback) {
+            why = "exception after COMMIT was answered with ROLLBACK (nothing committed; backend closed)";
+        }
+        Lose();
+    }
+    try { detail = why; } catch (...) {}
+    return o;
+}
+
+Outcome OfflineCanonical15IdentitySession::CommitIdentityImpl(const VerifiedBackup& ev, std::string& detail)
 {
     detail.clear();
     if (!Owns(ev.tag_, ev.gen_, ev.owner_) || evidenceUsed_) { detail = "evidence not minted by this session (or already used)"; return Outcome::Refused; }
@@ -1356,6 +1389,9 @@ Outcome OfflineCanonical15IdentitySession::CommitIdentity(const VerifiedBackup& 
     }
     if (!tableAbsent_) lock += ", " + S + ".mmo_db_identity";
     if (!c_->Run(lock + " IN EXCLUSIVE MODE")) return fail(Outcome::Io, "table locks");
+#ifdef MMO_PGID_TEST_HOOKS
+    testing::MaybeCommitThrow(testing::CommitThrowPoint::InTx);
+#endif
     if (!Check(why)) return fail(Outcome::Io, why);
     std::vector<std::string> cat, fp;
     if (!CatalogInTx(*c_, S, cat, why)) return fail(Outcome::Io, why);
@@ -1393,17 +1429,26 @@ Outcome OfflineCanonical15IdentitySession::CommitIdentity(const VerifiedBackup& 
         return Outcome::Unknown;
     }
 #endif
+    commitPhase_ = CommitPhase::Dispatched;  // before dispatch: any exception from here on is Unknown(51)
     auto cr = c_->Exec("COMMIT");
     bool ackLost = false;
 #ifdef MMO_PGID_TEST_HOOKS
     ackLost = loss == testing::AckLoss::AfterCommit;
+    testing::MaybeCommitThrow(testing::CommitThrowPoint::AfterDispatch);
 #endif
     if (!ackLost && cr.Ok() && cr.CmdStatus() == "COMMIT") {
+        commitPhase_ = CommitPhase::AckCommit;
         state_ = State::Done;
+#ifdef MMO_PGID_TEST_HOOKS
+        testing::MaybeCommitThrow(testing::CommitThrowPoint::AfterAck);
+#endif
         detail = tableAbsent_ ? "identity table created and row committed" : "identity row committed";
         return Outcome::Committed;
     }
-    if (!ackLost && cr.Ok() && cr.CmdStatus() == "ROLLBACK") return fail(Outcome::Io, "COMMIT rolled back");
+    if (!ackLost && cr.Ok() && cr.CmdStatus() == "ROLLBACK") {
+        commitPhase_ = CommitPhase::AckRollback;
+        return fail(Outcome::Io, "COMMIT rolled back");
+    }
     state_ = State::Failed;
     detail = "COMMIT acknowledgement lost: outcome unknown; reconcile with the SAME id (reopen + probe)";
     Lose();

@@ -190,7 +190,10 @@ public:
     // authorization.
     Outcome DiagnoseCallerRestore(const ExportToken& token, const std::string& restoreSpec, std::string& detail);
     // Accepts only evidence minted by RestoreAndVerify of this session, once. 0 / 50 / 51 / 52.
-    Outcome CommitIdentity(const VerifiedBackup& evidence, std::string& detail);
+    // noexcept (safe behind a C ABI): an exception is translated by the COMMIT phase reached, never by a generic
+    // catch-to-52: before COMMIT dispatch -> Io(52) with the backend closed (transaction aborted); after dispatch
+    // without an answer -> Unknown(51); after an acknowledged COMMIT -> Committed(0); after a ROLLBACK answer -> Io(52).
+    Outcome CommitIdentity(const VerifiedBackup& evidence, std::string& detail) noexcept;
 
     int BackendPid() const { return pid_; }
     bool Poisoned() const { return poisoned_; }
@@ -205,6 +208,9 @@ private:
     bool Fingerprint(pg::Conn& c, std::vector<std::string>& rows, std::string& why);
     // Restored database `rc` (idle) vs source shape + exported fingerprint. Proceed / Refused / Io.
     Outcome CompareRestored(pg::Conn& rc, std::string& detail);
+    Outcome CommitIdentityImpl(const VerifiedBackup& evidence, std::string& detail);
+    enum class CommitPhase { Before, Dispatched, AckCommit, AckRollback };
+    CommitPhase commitPhase_ = CommitPhase::Before;
     Outcome RestoreAndVerifyImpl(const ExportToken& token, const std::string& pgRestoreExe, std::unique_ptr<VerifiedBackup>& out,
                                  std::string& detail, unsigned long timeoutMs);
 
@@ -247,8 +253,9 @@ void SetCommitAckLoss(AckLoss mode);
 void SetRestoreStreamSubstitute(const std::string& path);
 // TEST-ONLY: one-shot callbacks inside RestoreAndVerify with the scratch database name. BeforeCompare: after the
 // "alone" check, right before the comparison statements. BeforeScratchDrop: right before the OID/owner-bound drop.
-// BeforeCreate: right before CREATE DATABASE is dispatched.
-enum class RestorePoint { BeforeCompare, BeforeScratchDrop, BeforeCreate };
+// BeforeCreate: right before CREATE DATABASE is dispatched. ScratchDropWindow: inside the cleanup, after the pinned
+// OID/owner checks and the pin liveness check, right before DROP DATABASE is dispatched (the residual window).
+enum class RestorePoint { BeforeCompare, BeforeScratchDrop, BeforeCreate, ScratchDropWindow };
 void SetRestoreHook(RestorePoint point, std::function<void(const std::string& scratchDb)> fn);
 // TEST-ONLY: one-shot std::bad_alloc. InStream: inside the artifact stream (writer thread) before the first pipe
 // write. AfterLaunch: on the calling thread right after the child and both I/O threads started.
@@ -262,6 +269,11 @@ void SetCreateAckLoss(bool on);
 // Maintenance: the CREATE/REVOKE connection. Scratch: the first scratch-database connection.
 enum class CancelPoint { None, Maintenance, Scratch };
 void SetCancelFail(CancelPoint point);
+// TEST-ONLY: one-shot std::bad_alloc inside CommitIdentity. InTx: after BEGIN + table locks (before COMMIT dispatch).
+// AfterDispatch: right after COMMIT was sent and executed (before its answer is inspected). AfterAck: after the COMMIT
+// acknowledgement was accepted, before the diagnostic is built.
+enum class CommitThrowPoint { None, InTx, AfterDispatch, AfterAck };
+void SetCommitThrow(CommitThrowPoint point);
 #endif
 }  // namespace testing
 
