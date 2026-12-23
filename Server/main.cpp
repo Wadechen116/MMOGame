@@ -94,6 +94,7 @@ static bool IsDottedIPv4(const std::string& t)
 //   --auto-respawn-ms N  server-side respawn of a dead player after N ms (0..600000, default 0 = off: C2S_Respawn only)
 //   --respawn-min-dead-ms N  minimum time dead before any respawn (0..600000, default 3000). Malformed / out of
 //                     range: exit 2 (the value is not echoed).
+//   --fixture-monster-respawn-ms N  test fixture: monster respawn delay (1000..600000 ms; default RESPAWN_TIME_MS 5000)
 //   --fixture-drop-item  test fixture: every kill drops exactly this item id (validated at startup, exit 2 if unknown)
 //   --node-id         character lease owner node id (default 1, nonzero; must be unique per game server process
 //                     sharing one database)
@@ -287,6 +288,7 @@ int main(int argc, char** argv)
     unsigned long long nodeId = 1;
     unsigned long long bootId = 0;  // 0 = random (standalone)
     unsigned long fixtureDropItem = 0;
+    unsigned long fixtureMonsterRespawnMs = 0;
     unsigned long motionSnapshotInterval = 1;
     unsigned long requiredClientBuild = ClientReleaseRules::kClientBuildId;
     mmo::store::ExperienceProfile expProfile = mmo::store::ExperienceProfile::Legacy;  // --exp-profile (schema16 E1)
@@ -358,6 +360,7 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--social-cert") && hasValue && argv[i + 1][0]) { social.cert = argv[++i]; social.given |= 32; }
         else if (!strcmp(argv[i], "--social-key") && hasValue && argv[i + 1][0]) { social.key = argv[++i]; social.given |= 64; }
         else if (!strcmp(argv[i], "--social-world-id") && hasValue && ParseNodeId(argv[i + 1], social.world)) { social.given |= 128; i++; }
+        else if (!strcmp(argv[i], "--fixture-monster-respawn-ms") && hasValue && isdigit((unsigned char)argv[i + 1][0]) && ParseUint(argv[i + 1], 1000, 600000, fixtureMonsterRespawnMs)) i++;
         else if (!strcmp(argv[i], "--fixture-drop-item") && hasValue && ParseUint(argv[i + 1], 1, 4294967295ul, fixtureDropItem)) i++;
         else if (!strcmp(argv[i], "--auto-respawn-ms") && hasValue && isdigit((unsigned char)argv[i + 1][0]) && ParseUint(argv[i + 1], 0, 600000, autoRespawnMs)) i++;
         else if (!strcmp(argv[i], "--respawn-min-dead-ms") && hasValue && isdigit((unsigned char)argv[i + 1][0]) && ParseUint(argv[i + 1], 0, 600000, respawnMinDeadMs)) i++;
@@ -381,7 +384,7 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "aoi")) { chatScope = GameServer::Options::ChatScope::Aoi; i++; }
         else
         {
-            printf("Usage: %s [--db PATH] [--bind IPv4-only a.b.c.d, default 0.0.0.0] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--exp-profile legacy|exp16] [--db-instance-id ID] [--party-awards] [--party-reward-feedback] [--guild-invite-only] [--gm-commands] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
+            printf("Usage: %s [--db PATH] [--bind IPv4-only a.b.c.d, default 0.0.0.0] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--fixture-monster-respawn-ms 1000-600000] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--exp-profile legacy|exp16] [--db-instance-id ID] [--party-awards] [--party-reward-feedback] [--guild-invite-only] [--gm-commands] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
             return 2;
         }
     }
@@ -495,6 +498,7 @@ int main(int argc, char** argv)
         opt.standby = true;
     }
     opt.fixtureDropItem = (uint32_t)fixtureDropItem;
+    opt.fixtureMonsterRespawnMs = fixtureMonsterRespawnMs;
     opt.motionSnapshotInterval = (uint32_t)motionSnapshotInterval;
     opt.requiredClientBuild = (uint32_t)requiredClientBuild;
     opt.expProfile = expProfile;  // Exp16: Initialize applies the candidate network gate (exit 2 on refusal)

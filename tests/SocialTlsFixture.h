@@ -55,6 +55,11 @@ inline Cert Certificate(EVP_PKEY* key, long serial, const std::string& name, X50
         issuer ? "critical,CA:FALSE" : "critical,CA:TRUE");
     Extension(certificate.get(), issuer ? issuer : certificate.get(), NID_key_usage,
         issuer ? "critical,digitalSignature" : "critical,keyCertSign,cRLSign");
+    // R-30: RFC 5280 key identifiers. X509_V_FLAG_X509_STRICT (Python >= 3.13 create_default_context) rejects a CA
+    // without Subject Key Identifier and a certificate without Authority Key Identifier. SKI first: the self-signed
+    // root's AKI is taken from its own SKI.
+    Extension(certificate.get(), issuer ? issuer : certificate.get(), NID_subject_key_identifier, "hash");
+    Extension(certificate.get(), issuer ? issuer : certificate.get(), NID_authority_key_identifier, "keyid:always");
     if (issuer)
     {
         Extension(certificate.get(), issuer, NID_ext_key_usage, "serverAuth,clientAuth");

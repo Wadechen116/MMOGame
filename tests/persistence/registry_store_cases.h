@@ -50,9 +50,13 @@ inline ResolveRegion Rr(const RegionKey& k) { return ResolveRegion{ControlRegion
 struct Sql {
     std::function<bool(const std::string&)> exec;
     std::function<int64_t(const std::string&)> scalar;
+    std::function<int64_t()> nowMs;  // R-30: the store's own DB clock, for gate diagnostics
 };
 
-// heartbeatFreshMs of both stores must be 400.
+// heartbeatFreshMs of both stores must be kHeartbeatFreshMs (R-30: 1500, so that a few store calls between a
+// heartbeat and the Resolve that needs it stay fresh under ctest -j4 load; every sleep that waits out a TTL is
+// >= TTL + 500 ms).
+constexpr uint32_t kHeartbeatFreshMs = 1500;
 inline void RunCases(registry::RegistryEngine& RA, registry::RegistryEngine& RB, IWorldStore& WA, IWorldStore& WB, const Sql& sql)
 {
     constexpr auto Map = ControlRole::Map;
@@ -173,15 +177,44 @@ inline void RunCases(registry::RegistryEngine& RA, registry::RegistryEngine& RB,
     CHECK(RA.Heartbeat(pW, {3, 11}, Hb(1, 4)).status == WireStatus::Ok);
     CHECK(RB.Resolve(pG, {5, 6}, 1, Rr(R)).status == WireStatus::Ok);
 
-    // ---- heartbeat replay does NOT extend health (heartbeatFreshMs = 400)
-    Sleep(550);
-    CHECK(RB.Resolve(pG, {5, 7}, 1, Rr(R)).status == WireStatus::RetryLater);  // stale health
+    // ---- heartbeat replay does NOT extend health (heartbeatFreshMs = kHeartbeatFreshMs)
+    // R-30: Resolve has three independent RetryLater gates (lease, heartbeat freshness, proof). Isolate the
+    // heartbeat gate: lease and proof are pushed far into the future first (Renew alone does not extend the proof,
+    // asserted above), so the outcomes below depend only on health. Proof expiry has its own phase further down.
+    CHECK(Ok(WA.Renew(fW, 60000)));
+    CHECK(RA.PublishReadyProof(fW, 1, 1, 60000) == WErr::Ok);
+    auto gates = [&](const char* at) {  // diagnostic: DB clock vs. every gate of region 1 / node W
+        const int64_t now = sql.nowMs();
+        std::printf("  [%s] dbNow=%lld proofExp=%lld leaseExp=%lld lastHeartbeat=%lld freshMs=%u\n", at, (long long)now,
+                    (long long)sql.scalar("SELECT expires_db_ms FROM region_ready_proof WHERE region_id=1"),
+                    (long long)sql.scalar("SELECT lease_expires_ms FROM world_regions WHERE region_id=1"),
+                    (long long)sql.scalar("SELECT last_heartbeat_db_ms FROM registry_nodes WHERE node_id=" + std::to_string(N)),
+                    kHeartbeatFreshMs);
+    };
+    Sleep(static_cast<int>(kHeartbeatFreshMs) + 500);
+    {
+        const auto st = RB.Resolve(pG, {5, 7}, 1, Rr(R)).status;
+        CHECK(st == WireStatus::RetryLater);  // stale health
+        // Negative control: at the refusal the lease and proof are still live by the DB clock, so the refusal can only
+        // come from the stale heartbeat; and the heartbeat really is older than heartbeatFreshMs.
+        const int64_t now = sql.nowMs();
+        const bool liveLeaseProof = sql.scalar("SELECT expires_db_ms FROM region_ready_proof WHERE region_id=1") > now &&
+                                    sql.scalar("SELECT lease_expires_ms FROM world_regions WHERE region_id=1") > now;
+        const bool staleHb = now - sql.scalar("SELECT last_heartbeat_db_ms FROM registry_nodes WHERE node_id=" + std::to_string(N)) >
+                             int64_t(kHeartbeatFreshMs);
+        CHECK(liveLeaseProof && staleHb);
+        if (st != WireStatus::RetryLater || !liveLeaseProof || !staleHb) gates("stale-health");
+    }
     CHECK(RA.Heartbeat(pW, {3, 11}, Hb(1, 4)).status == WireStatus::Ok);        // replayed request id
     CHECK(RA.Heartbeat(pW, {3, 12}, Hb(1, 4)).status == WireStatus::Ok);        // equal counter + payload
     CHECK(RB.Resolve(pG, {5, 7}, 1, Rr(R)).status == WireStatus::RetryLater);  // still stale
     CHECK(RA.Heartbeat(pW, {3, 13}, Hb(1, 3)).status == WireStatus::Conflict);  // older counter
     CHECK(RA.Heartbeat(pW, {3, 14}, Hb(1, 5)).status == WireStatus::Ok);
-    CHECK(RB.Resolve(pG, {5, 7}, 1, Rr(R)).status == WireStatus::Ok);
+    {
+        const auto st = RB.Resolve(pG, {5, 7}, 1, Rr(R)).status;
+        CHECK(st == WireStatus::Ok);
+        if (st != WireStatus::Ok) gates("fresh-counter-restores");
+    }
 
     // ---- recovery barrier: events of an older epoch after replayed_through -> no proof
     CHECK(Ok(WA.Acquire(R2, {N, W}, 3000)));
@@ -247,13 +280,13 @@ inline void RunCases(registry::RegistryEngine& RA, registry::RegistryEngine& RB,
     const Fence fN{R, {N, 1003}, 2};
     CHECK(RB.Resolve(pG, {5, 7}, 1, Rr(R)).status == WireStatus::RetryLater);  // no proof for the new owner yet
     CHECK(RB.Heartbeat(pN, {7, 1}, Hb(2, 1)).status == WireStatus::Ok);
-    CHECK(RB.PublishReadyProof(fN, 2, 1, 300) == WErr::Conflict);  // barrier: seq 2 written by epoch 1
-    CHECK(RB.PublishReadyProof(fN, 2, 2, 300) == WErr::Ok);
+    CHECK(RB.PublishReadyProof(fN, 2, 1, 1500) == WErr::Conflict);  // barrier: seq 2 written by epoch 1
+    CHECK(RB.PublishReadyProof(fN, 2, 2, 1500) == WErr::Ok);
     auto rn = RA.Resolve(pG, {5, 1}, 1, Rr(R));  // the very first RequestId again
     CHECK(rn.status == WireStatus::Ok && rn.ownerBoot == 1003u && rn.ownerEpoch == 2u && rn.endpoint &&
-          rn.endpoint->port == 7003 && rn.proofRemainingMs && *rn.proofRemainingMs <= 300);
+          rn.endpoint->port == 7003 && rn.proofRemainingMs && *rn.proofRemainingMs <= 1500);
     // Expiry after a successful Resolve: the same RequestId returns fresh (refused) state.
-    Sleep(350);
+    Sleep(2000);  // > proof TTL 1500
     CHECK(RB.Heartbeat(pN, {7, 2}, Hb(2, 2)).status == WireStatus::Ok);  // health fresh; only the proof expired
     CHECK(RA.Resolve(pG, {5, 1}, 1, Rr(R)).status == WireStatus::RetryLater);
 

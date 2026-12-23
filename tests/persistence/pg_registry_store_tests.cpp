@@ -85,7 +85,7 @@ int main()
     const std::string conninfo = std::string(base) + " options='-csearch_path=" + schema + "'";
     {
         registry::RegistryOptions opt;
-        opt.heartbeatFreshMs = 400;
+        opt.heartbeatFreshMs = regtest::kHeartbeatFreshMs;
         auto RA = PgRegistryStore::Open(conninfo, err, opt);
         auto RB = RA ? PgRegistryStore::Open(conninfo, err, opt) : nullptr;
         auto WA = RB ? PgWorldStore::Open(conninfo, err) : nullptr;
@@ -102,6 +102,8 @@ int main()
                 auto r = c.Exec(q);
                 return (r.Ok() && r.Rows() > 0 && !r.IsNull(0, 0)) ? r.I(0, 0) : -1;
             };
+            // Same expression as PgRegistryStore.cpp kNow (the PG store's authority clock).
+            sql.nowMs = [&sql] { return sql.scalar("SELECT (extract(epoch from clock_timestamp()) * 1000)::bigint"); };
             CHECK(sql.scalar("SELECT version FROM mmo_schema_version") == 15);
             regtest::RunCases(*RA, *RB, *WA, *WB, sql);
             LockInterleavings(*RA, *WA, c);

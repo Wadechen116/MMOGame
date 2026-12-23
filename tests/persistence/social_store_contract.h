@@ -408,10 +408,11 @@ inline void Run(Env& e)
     }
 
     // ---- purge bound: at most `limit` tombstones per call; Acked entries do not keep a message alive
+    // R-30: horizon 1500 ms (not 400) so that 3 publishes + poll + 3 accept/ack finish inside it under ctest -j4 load.
     {
         SocialLimits l;
-        l.retentionMs = 400;
-        l.dedupHorizonMs = 400;
+        l.retentionMs = 1500;
+        l.dedupHorizonMs = 1500;
         auto X = e.open(Config(l), false);
         SS_CHECK(X != nullptr);
         if (!X) return;
@@ -432,7 +433,7 @@ inline void Run(Env& e)
             SS_CHECK(X->Ack(kMap, kReq, AckOf(d)).status == SocialStatus::Ok);
         }
         SS_CHECK(X->CancelExpired(10).purged == 0);  // horizon not reached yet
-        Sleep(1000);
+        Sleep(3750);  // 2.5x the 1500 ms horizon
         const std::string mine = "SELECT COUNT(*) FROM social_messages WHERE sender_id=" + std::to_string(y1.id);
         CancelResult cr = X->CancelExpired(2);
         SS_CHECK(cr.status == SocialStatus::Ok && cr.cancelled == 0 && cr.purged == 2);

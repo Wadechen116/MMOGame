@@ -27,7 +27,7 @@ int main(int argc, char** argv)
         if (!dbA.ok() || !dbB.ok() || !dbS.ok()) return 1;
         CHECK(dbA.value()->SchemaVersion() == 15);
         registry::RegistryOptions opt;
-        opt.heartbeatFreshMs = 400;
+        opt.heartbeatFreshMs = regtest::kHeartbeatFreshMs;
         RegistryStore RA(*dbA.value(), mmo::persist::kRawHandleForTest, opt), RB(*dbB.value(), mmo::persist::kRawHandleForTest, opt);
         WorldStore WA(*dbA.value(), mmo::persist::kRawHandleForTest), WB(*dbB.value(), mmo::persist::kRawHandleForTest);
         WA.SetRequireRegistration(true);
@@ -43,6 +43,8 @@ int main(int argc, char** argv)
             sqlite3_finalize(s);
             return v;
         };
+        // Same expression as RegistryStore.cpp kDbNowMs (the SQLite store's authority clock).
+        sql.nowMs = [&sql] { return sql.scalar("SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)"); };
         regtest::RunCases(RA, RB, WA, WB, sql);
 
         // Enforcement OFF keeps the standalone behaviour (existing fixtures).

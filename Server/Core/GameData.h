@@ -455,6 +455,9 @@ public:
         static MonsterManager instance;
         return instance;
     }
+    // Monster respawn delay. Product: RESPAWN_TIME_MS (5 s). Only the test-fixture flag --fixture-monster-respawn-ms
+    // changes it (R-30: lets an acceptance harness hold a dead life deterministically on a slow host).
+    uint64_t respawnMs = RESPAWN_TIME_MS;
 
     // maxMonsters < 0: full spawn table; otherwise at most that many (test fixtures, e.g. 0 = no monsters).
     void Initialize(int maxMonsters = -1)
@@ -607,7 +610,7 @@ public:
                 if (monster.hp <= 0)
                 {
                     monster.isAlive = false;
-                    monster.respawnTime = mmo::platform::NowMs() + RESPAWN_TIME_MS;
+                    monster.respawnTime = mmo::platform::NowMs() + respawnMs;
                 }
                 break;
             }

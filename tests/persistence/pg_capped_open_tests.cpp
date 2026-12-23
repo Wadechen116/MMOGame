@@ -406,7 +406,8 @@ static void TestOc201()
         Check(!o.conn && (o.why == OpenRefusal::IdentityMissing || o.why == OpenRefusal::IdentityMismatch),
               "T-oc2-01a/wrong-id-v13-refused", ToString(o.why) + std::string(" ") + o.detail);
         Check(Digest(s) == d0 && Version(s) == 13 && !HasRel(s, "mmo_db_identity"), "T-oc2-01a/byte-identical-catalog-and-content");
-        const auto holders = AdvisoryHolders(key);
+        // K is shared by every deployment on this database (other suites under ctest -j4): count only our backends (R-30).
+        const auto holders = OurAdvisoryHolders(key);
         Check(holders.size() == 1 && holders[0] == o.session->LockBackendPid() && OurAdvisoryHolders(pg::kSchemaSerializerKey).empty(),
               "T-oc2-01a/opener-released-K-and-S");
         o.session.reset();
@@ -668,7 +669,8 @@ static void TestBinding()
         std::string d;
         auto c = OpenCappedPg(*sess, t, Policy(DbMode::V1, DbIdentity::Legacy()), why, d);
         SetTaggedOverride(nullptr);
-        const auto holders = AdvisoryHolders(sess->Key());
+        // K is shared by every deployment on this database (other suites under ctest -j4): count only our backends (R-30).
+        const auto holders = OurAdvisoryHolders(sess->Key());
         Check(!c && why == OpenRefusal::Config && holders.size() == 1 && holders[0] == sess->LockBackendPid(),
               "T-oc2-02b/wrong-schema-refused-before-K", d);
         auto ok = OpenCappedPg(*sess, t, Policy(DbMode::V1, DbIdentity::Legacy()), why, d);

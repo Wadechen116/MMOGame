@@ -943,12 +943,21 @@ if(BUILD_TESTING)
                 --fixture $<TARGET_FILE:gateway_fixture_export> --db-url postgres: --timeout 25
                 --work ${CMAKE_CURRENT_BINARY_DIR})
         set_tests_properties(pg_two_entry_acceptance PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)
+        # R-30 far-drop control: the same scenario, but both peers first retreat 3 tiles from the actual drop so the
+        # walk-to-drop branch must run from outside pickup reach (reach and drop unchanged).
+        add_test(NAME pg_two_entry_acceptance_far_drop
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/persistence/acceptance_two_entry.py
+                --spawn $<TARGET_FILE:MMOGameServer> --registry $<TARGET_FILE:MMORegistry>
+                --gateway $<TARGET_FILE:MMOGateway> --mmoctl $<TARGET_FILE:mmoctl>
+                --fixture $<TARGET_FILE:gateway_fixture_export> --db-url postgres: --timeout 25 --pickup-retreat 3
+                --work ${CMAKE_CURRENT_BINARY_DIR})
+        set_tests_properties(pg_two_entry_acceptance_far_drop PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77)
         add_test(NAME two_entry_harness_cli_privacy
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/two_entry_harness_cli_tests.py
                 --script ${CMAKE_CURRENT_SOURCE_DIR}/tests/persistence/acceptance_two_entry.py)
         set_tests_properties(two_entry_harness_cli_privacy PROPERTIES TIMEOUT 40)
         if(WIN32)
-            set_tests_properties(pg_two_entry_acceptance PROPERTIES ENVIRONMENT_MODIFICATION
+            set_tests_properties(pg_two_entry_acceptance pg_two_entry_acceptance_far_drop PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:${CMAKE_CURRENT_SOURCE_DIR}/third_party/pgsql/bin")
         endif()
     endif()

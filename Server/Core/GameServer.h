@@ -158,6 +158,7 @@ public:
         // proof, and only then bind the player listener (RegionStandby.h). LeaseHeld at startup = keep tailing.
         bool standby = false;
         uint32_t standbyPollMs = 500;
+        uint64_t fixtureMonsterRespawnMs = 0; // test fixture (--fixture-monster-respawn-ms): monster respawn delay; 0 = RESPAWN_TIME_MS
         uint32_t fixtureDropItem = 0; // test fixture (--fixture-drop-item): every kill drops exactly this item; 0 = normal drop policy
         // Map Gateway ingress (mTLS, registered mode only; main.cpp validates). Requires MMO_HAS_GATEWAY_INGRESS.
         bool gatewayIngress = false;
@@ -375,6 +376,7 @@ public:
         respawnCfg = mmo::core::vitals::RespawnConfig{};
         respawnCfg.autoRespawnMs = opt.autoRespawnMs;
         respawnCfg.minDeadMs = opt.minDeadMs;
+        MonsterManager::GetInstance().respawnMs = opt.fixtureMonsterRespawnMs ? opt.fixtureMonsterRespawnMs : uint64_t(RESPAWN_TIME_MS);
         hpTracker = mmo::core::vitals::HpChangeTracker{};
         MonsterManager::GetInstance().onPlayerDamaged = [this](uint32_t id, PlayerEntity& p, int32_t damage, uint64_t now, uint32_t monsterId) {
             OnMonsterHitPlayer(id, p, damage, now, monsterId);
@@ -3561,7 +3563,7 @@ private:
                 // stored, so the respawn timer restarts at boot.
                 m.isAlive = false;
                 m.hp = 0;
-                m.respawnTime = now + RESPAWN_TIME_MS;
+                m.respawnTime = now + MonsterManager::GetInstance().respawnMs;
                 restoredDead++;
             }
         }
@@ -5023,7 +5025,7 @@ private:
         default:
             // Refused (e.g. the DB already has that generation after an unknown outcome) or unknown: re-read the
             // region and retry the timer.
-            m->respawnTime = mmo::platform::NowMs() + RESPAWN_TIME_MS;
+            m->respawnTime = mmo::platform::NowMs() + MonsterManager::GetInstance().respawnMs;
             RequestWorldResync();
             break;
         }
@@ -5062,7 +5064,7 @@ private:
                 life->version = e.version;
                 m->isAlive = false;
                 m->hp = 0;
-                m->respawnTime = mmo::platform::NowMs() + RESPAWN_TIME_MS;
+                m->respawnTime = mmo::platform::NowMs() + MonsterManager::GetInstance().respawnMs;
                 BroadcastMonsterDie(wire, 0, 0, 0);
             }
         }

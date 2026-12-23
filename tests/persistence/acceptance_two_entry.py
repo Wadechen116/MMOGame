@@ -38,6 +38,8 @@ import uuid
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
+from pace_motion_pickup import approach as approach_pickup
+from same_tick_pose import carried_monster_ticks  # noqa: E402
 from pg_smoke_support import PostgresFixture, PostgresNotConfigured, add_postgres_arguments  # noqa: E402
 from pg_multi_process_smoke import free_port, wait_for, character, entities, drops, kills  # noqa: E402
 from registry_bootstrap_smoke import Child, run_checked  # noqa: E402
@@ -46,6 +48,7 @@ from persistence_smoke import credentials, login, create  # noqa: E402
 from server_smoke import REGISTER  # noqa: E402
 
 MAP_ID = 701
+FIXTURE_RESPAWN_MS = 15000  # R-30 fixture-only monster respawn window (Server --fixture-monster-respawn-ms)
 MONSTER_WIRE = 1
 DB_NOW = "(extract(epoch FROM clock_timestamp())*1000)::bigint"
 
@@ -68,7 +71,7 @@ STAGE = "init"
 def stage(name):
     global STAGE
     STAGE = name
-    print("STAGE " + name, flush=True)
+    print("STAGE %s t=%.2f" % (name, time.monotonic()), flush=True)
 
 
 def verify(label, condition, detail=""):
@@ -131,6 +134,7 @@ class Player:
         self.timeout = timeout
         self.log = []          # every (opcode, body) observed since the last mark
         self.session = None
+        self.position = None
 
     def drain(self):
         """Heartbeat barrier: everything the server queued before it is in self.log."""
@@ -154,6 +158,7 @@ class Player:
             opcode, body = self.client.receive(deadline)
             self.log.append((opcode, body))
             if opcode == MOVED and len(body) == PLAYER_MOVE.size and PLAYER_MOVE.unpack(body)[0] == self.session:
+                self.position = PLAYER_MOVE.unpack(body)[1:3]
                 break
         self.client.send(packet(MOTION_CAPS, struct.pack("<H", 1)))
         while True:
@@ -221,6 +226,9 @@ def exercise(args, db, work):
     def map_cmd(boot):
         return [str(args.spawn), "--db", db.db_url, "--port", str(map_port), "--node-id", "2", "--boot-id", str(boot),
                 "--map-id", str(MAP_ID), "--monsters", "1", "--seed", "43", "--fixture-drop-item", "1",
+                # R-30 fixture-only: hold the killed life for 15 s (product default RESPAWN_TIME_MS 5 s) so that the
+                # dead-life checks c1..c3 never race the respawn on a slow host. a-respawn still waits within --timeout.
+                "--fixture-monster-respawn-ms", str(FIXTURE_RESPAWN_MS),
                 "--kdf-iterations", "1000", "--advertise-ip", "127.0.0.1", "--registry-wait-ms", "5000",
                 "--registry", "127.0.0.1:%d" % registry_port, "--registry-node-id", "1",
                 "--gateway-peer", "3@300", "--gateway-peer", "4@400"] + node_tls(2, "--registry-") + node_tls(2, "--gateway-") + \
@@ -338,8 +346,26 @@ def exercise(args, db, work):
               " entities=" + str([(r[1], r[3], r[4]) for r in entities(db, MAP_ID)]), flush=True)
         spawns = [of(l, MONSTER_SPAWN, SPAWN) for l in entry_logs]
         spawns = [[s for s in sp if s[0] == MONSTER_WIRE] for sp in spawns]
-        verify("a1 both entries see monster 1 with identical id/type/pos/level/hp/maxHp at entry",
-               spawns[0] and spawns[1] and spawns[0][-1] == spawns[1][-1], "spawn=%s" % (spawns[0][-1:] ,))
+        # R-30: the two entries enter one after the other while the monster AI moves, so the entry-time Spawn poses
+        # are taken at different server ticks. Identity fields stay exact; the pose is compared only at common
+        # server ticks of both entries' WorldSnapshot (1032) streams, and at least one common tick is required.
+        verify("a1 both entries see monster 1 with identical id/type/level/hp/maxHp at entry, finite position",
+               spawns[0] and spawns[1] and all(math.isfinite(sp[-1][2]) and math.isfinite(sp[-1][3]) for sp in spawns)
+               and len({(s[0], s[1], s[4], s[5], s[6]) for s in (spawns[0][-1], spawns[1][-1])}) == 1,
+               "spawn=%s" % ([sp[-1:] for sp in spawns],))
+        motion = [list(l) for l in entry_logs]
+        pose_deadline = time.monotonic() + args.timeout
+        common = []
+        while time.monotonic() < pose_deadline:
+            for k, p in enumerate((p0, p1)):
+                p.drain()
+                motion[k] += p.take()
+            common = carried_monster_ticks(motion[0], motion[1], MONSTER_WIRE)  # raises on a pose mismatch
+            if common:
+                break
+            time.sleep(0.05)
+        verify("a1p monster pose (qx, qy, dir, state) is identical on both entries at every compared server tick (carried delta state)",
+               bool(common), "common_ticks=%d first=%s" % (len(common), common[:1]))
         start_hp, max_hp = spawns[0][-1][5], spawns[0][-1][6]
         verify("a1b the shared world has exactly one monster entity and one character lease each on Map node2/boot201",
                len(entities(db, MAP_ID)) == 1 and db.scalar(
@@ -408,7 +434,9 @@ def exercise(args, db, work):
                  "durable kill reward")
         verify("a7 DB: killer got exactly one reward (exp+%d gold+%d), contender none" % (exp_reward, gold_reward),
                econ(0) == (base_econ[0][0] + exp_reward, base_econ[0][1] + gold_reward) and econ(1) == base_econ[1])
-        death_time = time.monotonic()
+        # R-30: the respawn timer starts at the server's kill (first DB sight of it), not after the reward checks.
+        death_time = committed_at if committed_at is not None else time.monotonic()
+        print("DIAG death_time=%.2f" % death_time, flush=True)
 
         # ------------------------------------------------------------- (b)
         stage("b-drop")
@@ -423,13 +451,67 @@ def exercise(args, db, work):
         verify("b1 both entries see the same ground item (entity id, item 1, position)",
                dropped[0][0] == dropped[1][0] and dropped[0][0][1] == 1 and len(drops(db, MAP_ID)) == 1)
         drop_wire = dropped[0][0][0]
+        stage("b-approach-actual-drop")
+        drop_position = dropped[0][0][-2:]
+        if args.pickup_retreat > 0:
+            # R-30 far-drop control (opt-in): each peer first walks AWAY from the actual drop with acknowledged
+            # Motion27 steps, so the approach below must start outside product pickup reach (ATTACK_RANGE 2.0) and
+            # really run. The drop, the reach and every oracle are unchanged.
+            for player in (p0,p1):
+                px,py = player.position
+                dx,dy = px-drop_position[0],py-drop_position[1]
+                norm = math.hypot(dx,dy) or 1.0
+                if norm < 1e-3:
+                    dx,dy = 1.0,0.0
+                far = (drop_position[0]+dx/norm*(args.pickup_retreat+1.0),drop_position[1]+dy/norm*(args.pickup_retreat+1.0))
+                seq0 = getattr(player,'fixtureMoveSeq',0)
+                player.position = approach_pickup(player,player.position,far,args.timeout)
+                print("DIAG retreat player=%s steps=%d" % (player.label,getattr(player,'fixtureMoveSeq',0)-seq0),flush=True)
+        approach_stats = []
+        for player in (p0,p1):
+            px,py = player.position
+            d2 = (px-drop_position[0])**2+(py-drop_position[1])**2
+            seq0 = getattr(player,'fixtureMoveSeq',0)
+            player.position = approach_pickup(player,player.position,drop_position,args.timeout)
+            steps = getattr(player,'fixtureMoveSeq',0)-seq0
+            qx,qy = player.position
+            approach_stats.append((d2,steps))
+            print("DIAG pickup player=%s squared=%.6f approach_steps=%d final_squared=%.6f" %
+                  (player.label,d2,steps,(qx-drop_position[0])**2+(qy-drop_position[1])**2),flush=True)
+        if args.pickup_retreat > 0:
+            verify("b0 far-drop control: both peers started outside pickup reach (2.0) and walked in with acked Motion27",
+                   all(d2 > 4.0 and steps > 0 for d2,steps in approach_stats), "stats=%s" % approach_stats)
+        prior_pickup_logs = []
+        for player in (p0,p1):
+            player.drain()
+            prior_pickup_logs.append(player.take())
         stage("b-race")
         # Both pickups are written before either reply is read.
         p0.client.send(packet(PICKUP, struct.pack("<I", drop_wire)))
         p1.client.send(packet(PICKUP, struct.pack("<I", drop_wire)))
-        wait_for(lambda: db.scalar("SELECT count(*) FROM world_ground_items WHERE world_id=1 AND map_id=%d AND taken_by>0"
-                                   % MAP_ID) == "1", args.timeout, "one committed pickup")
-        race = [[], []]
+        race = [list(prior_pickup_logs[0]), list(prior_pickup_logs[1])]
+        def pickup_committed():
+            return db.scalar("SELECT count(*) FROM world_ground_items WHERE world_id=1 AND map_id=%d AND taken_by>0"
+                             % MAP_ID) == "1"
+        def committed_or_safe_retry():
+            if pickup_committed():
+                return True
+            for k,player in enumerate((p0,p1)):
+                player.drain()
+                fresh = player.take()
+                race[k] += fresh
+                safe = any(o == ERROR and len(b)>=5 and struct.unpack_from("<I",b)[0]==409 and
+                           b[4:].split(b"\0",1)[0] in (b"Busy: try again",b"Busy: a reward is being committed, try again")
+                           for o,b in fresh)
+                if safe:
+                    busy_seen[k] += 1
+                if safe and not pickup_committed():
+                    retries[k] += 1
+                    player.client.send(packet(PICKUP,struct.pack("<I",drop_wire)))
+            return pickup_committed()
+        busy_seen, retries = [0,0], [0,0]
+        wait_for(committed_or_safe_retry,args.timeout,"one committed pickup")
+        print("DIAG b-race busy_refusals=%s retries=%s" % (busy_seen,retries),flush=True)
 
         def replies():
             for k, p in enumerate((p0, p1)):
@@ -455,8 +537,18 @@ def exercise(args, db, work):
 
         # ------------------------------------------------------------- (c)
         stage("c-replay-live")
-        econ_after, inv_after = [econ(0), econ(1)], [inv(c) for c in ids]
-        kills_after, drops_after = kills(db, MAP_ID), drops(db, MAP_ID)
+        # One psql round trip for the replay baseline (R-30; the respawn window itself is FIXTURE_RESPAWN_MS).
+        def ledger():
+            return db.query(
+                "SELECT 'c', id||':'||exp||':'||gold FROM characters WHERE id IN (%d,%d) "
+                "UNION ALL SELECT 'i', character_id||':'||sum(count) FROM inventory WHERE character_id IN (%d,%d) "
+                "AND item_id=1 GROUP BY character_id "
+                "UNION ALL SELECT 'k', generation||':'||killer_character_id||':'||request_hi||':'||request_lo||':'||seq "
+                "FROM world_kills WHERE world_id=1 AND entity_id=%d "
+                "UNION ALL SELECT 'd', entity_id||':'||generation||':'||item_id||':'||count||':'||taken_by FROM world_ground_items "
+                "WHERE world_id=1 AND map_id=%d AND region_id=1 ORDER BY 1,2"
+                % (ids[0], ids[1], ids[0], ids[1], (MAP_ID << 32) | 1, MAP_ID))
+        ledger_after = ledger()
         replay_seen = [[], []]
         attackers = {s0, s1}
         respawn = [[], []]
@@ -510,12 +602,12 @@ def exercise(args, db, work):
         p1.drain()
         note(1, p1.take())
         ent = entities(db, MAP_ID)
-        verify("c3 post-reconnect replay sent before respawn yields no kill/reward/pickup packets",
+        verify("c3 post-reconnect replay sent before respawn yields no kill/reward/pickup packets (%.2fs after death)"
+               % (time.monotonic() - death_time),
                ent[0][1] == "1" and ent[0][3] == "f" and replay_clean(replay2) and
                not any(o in (ITEM_DROP, ITEM_PICKUP, MONSTER_DIE) for o, _ in reconnect_log))
         verify("c4 DB after replays: exp/gold, inventory, world_kills and ground-item tombstone unchanged",
-               [econ(0), econ(1)] == econ_after and [inv(c) for c in ids] == inv_after
-               and kills(db, MAP_ID) == kills_after and drops(db, MAP_ID) == drops_after,
+               ledger() == ledger_after,
                "econ=%s inv=%s kills=%d" % ([econ(0), econ(1)], [inv(c) for c in ids], len(kills(db, MAP_ID))))
 
         # ------------------------------------------------------------- (a) respawn
@@ -531,7 +623,7 @@ def exercise(args, db, work):
                respawn[0][0] == respawn[1][0] and respawn[0][0][5] == respawn[0][0][6] == max_hp
                and ent[0][1] == "2" and ent[0][3] == "t", "respawn=%s" % (respawn[0][0],))
         verify("c5 after respawn: still one world_kills row, no extra reward or item",
-               kills(db, MAP_ID) == kills_after and [econ(0), econ(1)] == econ_after and [inv(c) for c in ids] == inv_after)
+               [r for r in ledger() if r[0] != "d"] == [r for r in ledger_after if r[0] != "d"])
 
         stage("teardown")
         p0.logout(); p1.logout()
@@ -552,6 +644,8 @@ def main():
     for name in ("spawn", "registry", "gateway", "mmoctl", "fixture"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--timeout", type=float, default=25)
+    parser.add_argument("--pickup-retreat", type=float, default=0.0,
+                        help="R-30 far-drop control: tiles each peer walks away from the drop before the approach (0 = off)")
     parser.add_argument("--work", type=Path, help="scratch parent directory (default: system temp)")
     add_postgres_arguments(parser)
     args = parser.parse_args()
