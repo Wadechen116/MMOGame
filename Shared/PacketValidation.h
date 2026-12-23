@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Protocol.h"
+#include "GuildInviteWire.h"
 #include "SocialPlayerRules.h"
 #include "MotionRules.h"
 #include "PortalRules.h"
@@ -36,6 +37,8 @@ namespace PacketValidation
         CLIENT_PACKET(C2S_GuildCreate);
         CLIENT_PACKET(C2S_GuildJoin);
         CLIENT_PACKET(C2S_GuildInvite);
+        CLIENT_PACKET(C2S_GuildCapabilities);
+        CLIENT_PACKET(C2S_GuildInviteReply);
         CLIENT_PACKET(C2S_GuildKick);
         CLIENT_PACKET(C2S_GuildChat);
         CLIENT_PACKET(C2S_GuildSetRank);
@@ -134,6 +137,8 @@ namespace PacketValidation
         case PacketType::C2S_PartyCapabilities: return true;
         // Magic/zero/unsupported release values receive a typed pre-login refusal.
         case PacketType::C2S_ClientHello: return true;
+        case PacketType::C2S_GuildCapabilities: return true; // Handler refuses unsupported version without changing state.
+        case PacketType::C2S_GuildInviteReply: { GuildInviteWire::Reply r; return GuildInviteWire::DecodeReply(payload,5,r); }
         case PacketType::C2S_PartyRewardCapabilities: return reinterpret_cast<const unsigned char*>(payload)[0] == 1 && reinterpret_cast<const unsigned char*>(payload)[1] == 0;
         case PacketType::C2S_PartyInvite: return PartyRules::Valid(Read<C2S_PartyInvite>(payload));
         case PacketType::C2S_PartyRespond: return PartyRules::Valid(Read<C2S_PartyRespond>(payload));

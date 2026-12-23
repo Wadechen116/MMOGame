@@ -50,6 +50,8 @@ enum class PacketType : uint16_t
     C2S_PartyDelegate = 42,
     C2S_PartyLootMode = 43,
     C2S_ClientHello = 44,
+    C2S_GuildCapabilities = 53,
+    C2S_GuildInviteReply = 54,
     C2S_PartyRewardCapabilities = 52, // isolated draft, opt-in only
 
     S2C_LoginResult = 1001,
@@ -107,7 +109,10 @@ enum class PacketType : uint16_t
     S2C_LeaderboardEntry64 = 1052,
     S2C_MonsterSpawnV2 = 1053, // reserved, still disabled
     S2C_PartyRewardHint = 1054,
-    S2C_PartyRewardReady = 1055
+    S2C_PartyRewardReady = 1055,
+    S2C_GuildReady = 1056,
+    S2C_GuildInviteNotify = 1057,
+    S2C_GuildInviteClosed = 1058
 };
 
 enum class ClientHelloResultCode : uint8_t { Ok = 0, UpdateRequired = 1, Malformed = 2 };
@@ -670,4 +675,12 @@ struct SkillData
     float range;
 };
 
+// Guild invitation v1. Explicit codecs in GuildInviteWire.h are authoritative.
+struct C2S_GuildCapabilities { uint16_t version; };
+struct C2S_GuildInviteReply { uint32_t inviteId; uint8_t accept; };
+struct S2C_GuildReady { uint16_t version; uint32_t ttlMs; uint8_t maxOutstanding; };
+struct S2C_GuildInviteNotify { uint32_t inviteId,guildId,inviterAlias,ttlMs; char guildName[32],inviterName[32]; };
+struct S2C_GuildInviteClosed { uint32_t inviteId; uint8_t reason; };
+static_assert(sizeof(C2S_GuildCapabilities)==2 && sizeof(C2S_GuildInviteReply)==5,"guild request sizes");
+static_assert(sizeof(S2C_GuildReady)==7 && sizeof(S2C_GuildInviteNotify)==80 && sizeof(S2C_GuildInviteClosed)==5,"guild response sizes");
 #pragma pack(pop)
