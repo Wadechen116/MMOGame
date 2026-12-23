@@ -482,6 +482,18 @@ void GameSession::useItem(uint32_t id) { if (inGame && local.hp > 0 && id) wire.
 void GameSession::equipItem(uint32_t id) { if (inGame && local.hp > 0 && id) wire.send(PacketType::C2S_EquipItem,C2S_EquipItem{id}); }
 void GameSession::joinGuild(uint32_t id) { if (inGame && local.hp > 0 && id) wire.send(PacketType::C2S_GuildJoin,C2S_GuildJoin{id}); }
 void GameSession::leaveGuild() { if (inGame && local.hp > 0) wire.send(PacketType::C2S_GuildLeave); }
+bool GameSession::canKickGuildMember(uint32_t member) const
+{
+    if (!inGame || local.hp <= 0 || !guild.id || !member || member == sessionId) return false;
+    const auto actor = guild.members.constFind(sessionId),target = guild.members.constFind(member);
+    if (actor == guild.members.cend() || target == guild.members.cend() || target->rank == 3) return false;
+    // Match GuildCache::PersistRankOf: only wire rank 1 is Officer, rank 3 is Master.
+    return actor->rank == 3 || (actor->rank == 1 && target->rank != 1);
+}
+bool GameSession::kickGuildMember(uint32_t member)
+{
+    return canKickGuildMember(member) && wire.send(PacketType::C2S_GuildKick,C2S_GuildKick{member});
+}
 void GameSession::setGuildRank(uint32_t member,uint8_t rank)
 { if (inGame && local.hp > 0 && member && rank <= 1) wire.send(PacketType::C2S_GuildSetRank,C2S_GuildSetRank{member,rank}); }
 void GameSession::transferGuild(uint32_t member)

@@ -70,7 +70,7 @@ private:
     QLineEdit *chatText_ = nullptr,*recipient_ = nullptr,*guildName_ = nullptr,*guildId_ = nullptr;
     QPlainTextEdit* chat_ = nullptr;
     QTableWidget *inventory_ = nullptr,*members_ = nullptr,*rankings_ = nullptr;
-    QPushButton *promote_ = nullptr,*demote_ = nullptr,*transfer_ = nullptr;
+    QPushButton *promote_ = nullptr,*demote_ = nullptr,*transfer_ = nullptr,*kick_ = nullptr;
     QWidget* partyPage_ = nullptr;
     QLabel *partyInfo_ = nullptr,*partyInviteInfo_ = nullptr;
     QTableWidget* partyMembers_ = nullptr;

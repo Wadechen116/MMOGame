@@ -97,6 +97,44 @@ class ClientTests : public QObject {
     Q_OBJECT
 private slots:
     void initTestCase() { configureOffscreenFonts(); }
+    void guildKickPermissionsAndClearedState()
+    {
+        StubServer server; QVERIFY(server.listening); server.scenario();
+        GameWindow window; window.setLoginRequest(credentials(server.port())); window.show(); window.startLogin();
+        auto& session = window.session(); QTRY_VERIFY(session.inGame);
+        session.guild.id=9; session.guild.leader=42; session.guild.count=3;
+        session.guild.members.insert(42,GuildMember{42,QStringLiteral("Me"),3});
+        session.guild.members.insert(51,GuildMember{51,QStringLiteral("Officer"),1});
+        session.guild.members.insert(52,GuildMember{52,QStringLiteral("Member"),0});
+        QVERIFY(!session.canKickGuildMember(0)); QVERIFY(!session.canKickGuildMember(42));
+        QVERIFY(!session.canKickGuildMember(99)); QVERIFY(session.canKickGuildMember(51));
+        QVERIFY(session.canKickGuildMember(52));
+        session.guild.members[42].rank=1;
+        QVERIFY(!session.canKickGuildMember(51)); QVERIFY(session.canKickGuildMember(52));
+        session.guild.members[51].rank=3; QVERIFY(!session.canKickGuildMember(51));
+        session.guild.members[42].rank=0; QVERIFY(!session.kickGuildMember(52));
+        session.guild.members[42].rank=3; session.local.hp=0; QVERIFY(!session.kickGuildMember(52));
+        session.local.hp=100; session.inGame=false; QVERIFY(!session.kickGuildMember(52)); session.inGame=true;
+        session.guild.members[42].rank=1; session.guild.members[52].rank=2; QVERIFY(session.canKickGuildMember(52));
+        session.guild.members[42].rank=2; QVERIFY(!session.canKickGuildMember(52)); session.guild.members[42].rank=3;
+        QByteArray sentKick; const auto priorRequest=server.request;
+        server.request=[&](PacketType type,const QByteArray& body) { if(type==PacketType::C2S_GuildKick) sentKick=body; priorRequest(type,body); };
+        // Notify through a real server packet to exercise GameWindow refresh and selection.
+        S2C_GuildMemberUpdate update{}; update.guildId=9; update.memberId=52; update.rank=0;
+        std::memcpy(update.memberName,"Member",6); server.socket->write(frame(PacketType::S2C_GuildMemberUpdate,update));
+        auto* table=window.findChild<QTableWidget*>(QStringLiteral("guildMembers"));
+        auto* kick=window.findChild<QPushButton*>(QStringLiteral("guildKickButton")); QVERIFY(table && kick);
+        QTRY_COMPARE(table->rowCount(),3);
+        for(int row=0;row<table->rowCount();++row) if(table->item(row,0)->data(Qt::UserRole).toUInt()==52) table->setCurrentCell(row,0);
+        QVERIFY(kick->isEnabled()); QTest::mouseClick(kick,Qt::LeftButton);
+        QTRY_COMPARE(server.requests.count(PacketType::C2S_GuildKick),1);
+        QCOMPARE(sentKick.size(),qsizetype(sizeof(C2S_GuildKick))); C2S_GuildKick kickBody{};
+        std::memcpy(&kickBody,sentKick.constData(),sizeof kickBody); QCOMPARE(kickBody.targetId,uint32_t(52));
+        QCOMPARE(session.guild.members.size(),3); // Wait for authoritative acknowledgement.
+        server.socket->write(frame(PacketType::S2C_GuildInfo,S2C_GuildInfo{}));
+        QTRY_COMPARE(session.guild.id,uint32_t(0)); QTRY_COMPARE(table->rowCount(),0);
+        QVERIFY(!kick->isEnabled()); QVERIFY(!session.kickGuildMember(52));
+    }
     void gameplayHudAndInputFocus()
     {
         StubServer server; QVERIFY(server.listening); server.scenario();

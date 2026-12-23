@@ -233,15 +233,18 @@ QWidget* GameWindow::makeGuild()
 {
     auto* page = new QWidget(this); auto* layout = new QVBoxLayout(page);
     guildInfo_ = new QLabel(page); guildInfo_->setWordWrap(true); layout->addWidget(guildInfo_);
-    members_ = table({tr("Member"),tr("Rank")},page); layout->addWidget(members_,1);
+    members_ = table({tr("Member"),tr("Rank")},page); members_->setObjectName(QStringLiteral("guildMembers")); layout->addWidget(members_,1);
     auto* admin = new QHBoxLayout; promote_ = button(tr("Promote"),page); demote_ = button(tr("Demote"),page); transfer_ = button(tr("Transfer leader"),page);
-    admin->addWidget(promote_); admin->addWidget(demote_); admin->addWidget(transfer_); layout->addLayout(admin);
+    kick_ = button(tr("Remove member"),page); kick_->setObjectName(QStringLiteral("guildKickButton"));
+    connect(kick_,&QPushButton::clicked,this,[this] { session_.kickGuildMember(selectedMember()); });
+    admin->addWidget(kick_); admin->addWidget(promote_); admin->addWidget(demote_); admin->addWidget(transfer_); layout->addLayout(admin);
     connect(promote_,&QPushButton::clicked,this,[this] { session_.setGuildRank(selectedMember(),1); });
     connect(demote_,&QPushButton::clicked,this,[this] { session_.setGuildRank(selectedMember(),0); });
     connect(transfer_,&QPushButton::clicked,this,[this] { session_.transferGuild(selectedMember()); });
     connect(members_,&QTableWidget::itemSelectionChanged,this,[this] {
         const bool allowed = session_.guild.leader == session_.sessionId && selectedMember() && selectedMember() != session_.sessionId;
         promote_->setEnabled(allowed); demote_->setEnabled(allowed); transfer_->setEnabled(allowed);
+    kick_->setEnabled(session_.canKickGuildMember(selectedMember()));
     });
     auto* createRow = new QHBoxLayout; guildName_ = new QLineEdit(page); guildName_->setPlaceholderText(tr("New guild name")); guildName_->setMaxLength(31);
     auto* create = button(tr("Create"),page); createRow->addWidget(guildName_,1); createRow->addWidget(create); layout->addLayout(createRow);
@@ -451,7 +454,7 @@ void GameWindow::refresh(unsigned flags)
         xp_->setFormat(tr("EXP %1 / %2").arg(qulonglong(session_.exp)).arg(qulonglong(session_.requiredExp)));
     }
     if (flags & GameSession::Inventory) refreshInventory();
-    if (flags & GameSession::GuildChanged) refreshGuild();
+    if (flags & (GameSession::GuildChanged|GameSession::Stats|GameSession::Connection)) refreshGuild();
     if (flags & (GameSession::PartyChanged|GameSession::Connection)) refreshParty();
     if (flags & (GameSession::FollowChanged|GameSession::World|GameSession::Stats|GameSession::Connection)) refreshFollow();
     if (flags & GameSession::Rankings) refreshRankings();
@@ -533,6 +536,7 @@ void GameWindow::refreshGuild()
     }
     const bool allowed = session_.guild.leader == session_.sessionId && selectedMember() && selectedMember() != session_.sessionId;
     promote_->setEnabled(allowed); demote_->setEnabled(allowed); transfer_->setEnabled(allowed);
+    kick_->setEnabled(session_.canKickGuildMember(selectedMember()));
 }
 void GameWindow::refreshPartyTargets()
 {

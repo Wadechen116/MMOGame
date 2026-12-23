@@ -91,6 +91,8 @@ public:
     bool createGuild(const QString& name);
     void joinGuild(uint32_t id);
     void leaveGuild();
+    bool canKickGuildMember(uint32_t member) const;
+    bool kickGuildMember(uint32_t member);
     void setGuildRank(uint32_t member,uint8_t rank);
     void transferGuild(uint32_t member);
     void requestRankings();
