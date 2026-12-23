@@ -8,6 +8,7 @@ import argparse
 from contextlib import ExitStack, contextmanager
 import ctypes
 import os
+import math
 from pathlib import Path
 import re
 import signal
@@ -77,6 +78,63 @@ def reconnect_after_takeover(database, identity, identifier, winner, boot, gatew
                                       (identifier, winner, boot) + DB_NOW) == "1", "reconnected character lease did not move")
             with stage("gateway_reconnect_logout"):
                 logout(restored)
+
+
+def approach_actual_drop(client, identifier, position, drop, timeout):
+    """Paced normal movement to the actual wire drop, using server self corrections."""
+    x, y = float(position[0]), float(position[1])
+    dx, dy = float(drop[0]), float(drop[1])
+    check(all(math.isfinite(v) for v in (x,y,dx,dy)), "nonfinite pickup navigation position")
+    print("PICKUP_DISTANCE player=(%.6f,%.6f) drop=(%.6f,%.6f) squared=%.6f" %
+          (x,y,dx,dy,(x-dx)**2+(y-dy)**2), flush=True)
+    deadline = time.monotonic()+timeout
+    while math.hypot(x-dx,y-dy)>1.0:
+        check(time.monotonic()<deadline, "paced pickup navigation exceeded deadline")
+        time.sleep(0.1)
+        length = math.hypot(dx-x,dy-y)
+        step = min(0.2,length-0.8)
+        destination = (x+(dx-x)/length*step,y+(dy-y)/length*step)
+        client.send(packet(4,struct.pack("<ffB",*destination,3)))
+        corrected = player_packet(client,MOVED,identifier,PLAYER_MOVE)
+        nx, ny = float(corrected[1]), float(corrected[2])
+        check(all(math.isfinite(v) for v in (nx,ny)), "nonfinite pickup self correction")
+        check(math.hypot(nx-x,ny-y)>0.001, "paced pickup movement was not accepted")
+        check(math.hypot(nx-dx,ny-dy)<length, "pickup self correction made no approach progress")
+        x,y = nx,ny
+    return x,y
+
+
+def pickup_after_grant(client, committed, item_wire, timeout):
+    """Retry only an explicit, non-mutating precondition refusal, never an unknown write.
+
+    A durable save row is visible before its game-thread reply releases GateGrant.
+    The heartbeat is a wire barrier, not a save-worker completion acknowledgement.
+    """
+    request = packet(10, struct.pack("<I", item_wire))
+    client.send(request)
+    def probe():
+        if committed():
+            return True
+        retry = False
+        for opcode, body in barrier(client):
+            if opcode != 1026:
+                continue
+            check(len(body) >= 5, "malformed pickup error")
+            code = struct.unpack_from("<I", body)[0]
+            message = body[4:].split(b"\0", 1)[0]
+            # These exact refusals happen before BeginPickup/PostPickup. They
+            # confirm that this request did not publish a world write.
+            if code == 409 and message in (b"Busy: try again", b"Busy: a reward is being committed, try again"):
+                retry = True
+            else:
+                raise AssertionError("pickup refused without safe retry classification (code %d)" % code)
+        if committed():
+            return True
+        if retry:
+            client.send(request)
+        return False
+    with stage("durable_pickup_after_grant"):
+        wait_for(probe, timeout, "durable pickup")
 
 
 def suspend_owned(child, resume=False):
@@ -210,7 +268,7 @@ def exercise(args, database, work, mode):
               "standby was resolvable before takeover")
         baseline = character(database,identity["character"])
         args.combat_timeout = args.timeout; args.max_kills = 1; args.fixture_drop_item = 1
-        context, client, _, _ = earn_drop(endpoint,database,identity,baseline,args)
+        context, client, pickup_session, earned = earn_drop(endpoint,database,identity,baseline,args)
         stack.callback(context.__exit__,None,None,None)
         # Death acknowledgement precedes ItemDrop in the outbound queue; the
         # durable-row poll may finish without another wire read. Drain through
@@ -218,8 +276,11 @@ def exercise(args, database, work, mode):
         endpoint.combat_drop_packets.extend(barrier(client))
         item_packets = [struct.unpack("<II32sBff",body) for opcode,body in endpoint.combat_drop_packets if opcode == 1015]
         check(len(item_packets) == 1,"expected exactly one deterministic real-wire drop")
-        client.send(packet(10,struct.pack("<I",item_packets[0][0])))
-        wait_for(lambda: drops(database,701)[0][4] == str(identifier),args.timeout,"durable pickup",pulse=lambda:barrier(client))
+        with stage("approach_actual_drop"):
+            approach_actual_drop(client, pickup_session, earned["character"][6:8],
+                                 item_packets[0][-2:], args.timeout)
+        pickup_after_grant(client, lambda: drops(database,701)[0][4] == str(identifier),
+                           item_packets[0][0], args.timeout)
         before_events, before_kills, before_drops = events(database,701),kills(database,701),drops(database,701,True)
         before_character = character(database,identity["character"])
         inventory = database.query("SELECT slot,item_id,count FROM inventory WHERE character_id=%d ORDER BY slot" % identifier)
