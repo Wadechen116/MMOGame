@@ -691,6 +691,7 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
 | R-31 | 公會邀請接受時，邀請人權限只在遊戲執行緒快取中重核，未在加入交易內重核；降級尚未從資料庫回寫前接受，仍可能加入成功；另 Closed 0 在耐久加入前送出，資料庫拒絕時客戶端會先收到 Closed 0 再收到錯誤（`build-reports/guild-invite-server/RESULT.md`） | 被降級者短暫仍可讓人入會；客戶端狀態短暫不一致 | 🟡 需新增在交易內檢查邀請人階級的 fenced DAL 呼叫（Persistence.cpp／PgGameStore.cpp），待 R-07 PG lane 落地後處理 | Claude |
 | R-32 | R-07 L2 後，資料庫有身分記錄（第 15 版升級後）時，gmctl 寫入指令、registry_main、mmoctl 固定走 Legacy15 而被拒；`gameserver_interleave_tests` 情境 12 在 -j2 下失敗一次，原因未明（Codex review `build-reports/resume-20261224/legacy15-review.md`） | 營運工具無法操作已升級資料庫；潛在不穩定測試 | 🟡 需加入受信任的 exact `--db-instance-id` 入口或明列不支援；追查 interleave 12 | Claude |
 | R-33 | SQLite `Txn` 頂層用 deferred SAVEPOINT，`CapGuardCheck` 先讀取取得快照，之後升級為寫入時若另一程序已 commit 或持有寫鎖，立即回 SQLITE_BUSY / BUSY_SNAPSHOT（busy_timeout 不重試），被當成 Io。interleave scenario 12 重現 7/25、8/20（`build-reports/r32/s12-evidence/`） | 多程序寫同一 SQLite（hot standby 等）時，註冊等寫入隨機失敗 | 🟠 修正方向：頂層寫入改 `BEGIN IMMEDIATE` 再開 SAVEPOINT；目標迴圈 0/50；另修 Scenario12Owner Join 失敗後 null Player 崩潰 | Claude |
+| R-34 | PG PERSIST／store 開啟路徑把 capped open 的 LockBusy（SQLSTATE 55P03，S 序列器忙）壓平成 Io；WORLD 路徑則正確顯示 LockBusy（`build-reports/r30-f2/RESULT.md`） | 行為仍 fail-closed，但營運誤判為 I/O 故障、可能誤觸還原流程 | 🟡 在 PersistenceService／StoreFactory 錯誤映射保留 LockBusy 類別並附測試 | Claude |
 
 ---
 
