@@ -3,6 +3,7 @@
 // Unset -> exit 77 (CTest SKIP_RETURN_CODE): a skip is never counted as a pass. Set but unreachable -> FAIL.
 // Each run uses its own schema mmo_gs_<pid>_<ms> and drops only that schema.
 #include "game_store_contract.h"
+#include "guild_invite_join_contract.h"
 
 #include "Crypto.h"
 #include "PgGameStore.h"
@@ -98,6 +99,7 @@ int main()
                 return out;
             };
             gs_contract::Run(*A, h);
+            gs_contract::RunGuildInviteJoin(*A);  // R-31
 
             // Best-effort rehash on login with a stronger work factor.
             const std::string before = StoredHash(raw, "Alice_1");

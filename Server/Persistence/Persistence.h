@@ -230,6 +230,9 @@ public:
     // Name: 2..15 chars [A-Za-z0-9_], unique case-insensitive. Leader joins as GuildRank::Leader.
     Result<GuildId> Create(CharacterId leader, const std::string& name);  // AlreadyInGuild, NameTaken, ForeignKey
     Result<Unit> AddMember(GuildId guild, CharacterId member, size_t maxMembers = SIZE_MAX);  // AlreadyInGuild, GuildFull, NotFound, ForeignKey
+    // R-31: AddMember that also requires `inviter` to be a current Leader/Officer of `guild`, in the same write
+    // transaction (inviter not a member -> NotInGuild, rank Member -> NotAuthorized).
+    Result<Unit> AddMemberByInvite(GuildId guild, CharacterId member, CharacterId inviter, size_t maxMembers);
     // Removing the leader disbands the guild (all members removed). Character not in that guild -> NotInGuild.
     Result<Unit> RemoveMember(GuildId guild, CharacterId member);
     // Rank change for non-leader to Member/Officer. Leadership transfer: TransferLeader.

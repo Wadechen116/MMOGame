@@ -1305,10 +1305,23 @@ Result<GuildId> GuildRepo::Create(CharacterId leader, const std::string& name)
     return g;
 }
 
+static Result<Unit> AddMemberIn(sqlite3* h, GuildId g, CharacterId member, size_t maxMembers, CharacterId inviter);
+
 Result<Unit> GuildRepo::AddMember(GuildId g, CharacterId member, size_t maxMembers)
 {
-    sqlite3* h = db_.Handle();
-    Txn t(h);
+    return AddMemberIn(db_.Handle(), g, member, maxMembers, 0);
+}
+
+Result<Unit> GuildRepo::AddMemberByInvite(GuildId g, CharacterId member, CharacterId inviter, size_t maxMembers)
+{
+    if (inviter <= 0 || member <= 0 || inviter == member) return Error::InvalidInput;
+    return AddMemberIn(db_.Handle(), g, member, maxMembers, inviter);
+}
+
+// inviter == 0: plain join. Otherwise the inviter's durable rank is checked inside the same write transaction.
+static Result<Unit> AddMemberIn(sqlite3* h, GuildId g, CharacterId member, size_t maxMembers, CharacterId inviter)
+{
+    Txn t(h, Txn::Mode::Write);  // BEGIN IMMEDIATE at top level (R-33): the checks below hold the write lock
     if (!t.begun()) return t.failure();
     bool exists = false;
     {
@@ -1319,17 +1332,31 @@ Result<Unit> GuildRepo::AddMember(GuildId g, CharacterId member, size_t maxMembe
         if (rc == SQLITE_DONE) return Error::NotFound;
         if (rc != SQLITE_ROW) return Error::Io;
     }
+    if (inviter != 0) {
+        const int ir = RankIn(h, g, inviter);
+        if (ir == -2) return Error::Io;
+#ifndef MMO_R31_MUTANT_NO_INVITER_MEMBER
+        if (ir == -1) return Error::NotInGuild;  // the inviter left / was kicked
+#endif
+#ifndef MMO_R31_MUTANT_NO_INVITER_RANK
+        if (ir != int(GuildRank::Leader) && ir != int(GuildRank::Officer)) return Error::NotAuthorized;  // demoted
+#endif
+    }
     if (!CharacterExists(h, member, exists)) return Error::Io;
     if (!exists) return Error::ForeignKey;
     int64_t cur = GuildOf(h, member);
     if (cur < 0) return Error::Io;
+#ifndef MMO_R31_MUTANT_NO_TARGET_GUILDLESS
     if (cur > 0) return Error::AlreadyInGuild;
+#endif
     {
         Stmt n(h, "SELECT COUNT(*) FROM guild_members WHERE guild_id = ?1");
         if (!n.valid()) return Error::Io;
         n.Bind(1, g);
         if (n.Step() != SQLITE_ROW) return Error::Io;
+#ifndef MMO_R31_MUTANT_NO_GUILD_FULL
         if (size_t(n.Int(0)) >= maxMembers) return Error::GuildFull;
+#endif
     }
     if (!ExecBound(h, "INSERT INTO guild_members(guild_id, character_id, rank) VALUES(?1, ?2, ?3)", g, member, int64_t(GuildRank::Member)))
         return MapConstraint(h, Error::AlreadyInGuild);

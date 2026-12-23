@@ -707,6 +707,29 @@ Result<Unit> SqliteGameStore::AddGuildMember(GuildId g, CharacterId m, size_t ma
     return Unit{};
 }
 
+Result<Unit> SqliteGameStore::JoinGuildViaInvite(GuildId g, CharacterId m, CharacterId inviter, size_t max,
+                                                 const CharacterFence& f)
+{
+    TakeOp();
+    if (!lease::ValidFence(f) || m != f.characterId) return Error::InvalidInput;
+    sqlite3* h = db_->Handle();
+    ImmediateTx t(h);  // BEGIN IMMEDIATE: inviter rank, capacity and membership checks hold the write lock
+    if (!t.begun()) return t.failure();
+    if (Error e = CheckFenceIn(h, f); e != Error::Ok) return e == Error::NotFound ? Error::ForeignKey : e;
+    OpApplied op;
+    bool replay = false;
+    if (Error e = OpLookupIn(h, f, curOp_, op, replay); e != Error::Ok) return e;
+    if (replay) { lastOp_ = op; return Unit{}; }  // already applied: nothing written (dtor rolls back)
+    auto r = guilds_.AddMemberByInvite(g, m, inviter, max);  // nested SAVEPOINT, same transaction
+    if (!r) return r.error();
+    if (Error e = OpRecordIn(h, f, curOp_, 0, op); e != Error::Ok) return e;
+    if (Error e = RecheckFenceIn(h, f); e != Error::Ok) return e;
+    if (!t.Commit()) return Error::Io;
+    lastOp_ = op;
+    if (DropReplyForTest()) return Error::Io;
+    return Unit{};
+}
+
 Result<Unit> SqliteGameStore::RemoveGuildMember(GuildId g, CharacterId m, const CharacterFence& f)
 {
     TakeOp();

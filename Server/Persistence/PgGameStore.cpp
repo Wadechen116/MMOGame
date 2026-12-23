@@ -908,7 +908,25 @@ PResult<Unit> PgGameStore::RemoveGuildMember(GuildId g, CharacterId member, cons
     return RemoveMember(g, member, &f);
 }
 
-PResult<Unit> PgGameStore::AddMember(GuildId g, CharacterId member, size_t maxMembers, const persist::CharacterFence* fence)
+PResult<Unit> PgGameStore::JoinGuildViaInvite(GuildId g, CharacterId member, CharacterId inviter, size_t maxMembers)
+{
+    if (inviter <= 0 || member <= 0 || inviter == member) return Error::InvalidInput;
+    return AddMember(g, member, maxMembers, nullptr, inviter);
+}
+
+PResult<Unit> PgGameStore::JoinGuildViaInvite(GuildId g, CharacterId member, CharacterId inviter, size_t maxMembers,
+                                              const persist::CharacterFence& f)
+{
+    TakeOp();
+    if (!persist::lease::ValidFence(f) || member != f.characterId) return Error::InvalidInput;
+    if (inviter <= 0 || inviter == member) return Error::InvalidInput;
+    return AddMember(g, member, maxMembers, &f, inviter);
+}
+
+// inviter != 0 (R-31): after the guild row lock (which every rank change / kick / leave of this guild also takes),
+// the inviter must still be a Leader/Officer member of g, in the same transaction.
+PResult<Unit> PgGameStore::AddMember(GuildId g, CharacterId member, size_t maxMembers, const persist::CharacterFence* fence,
+                                     CharacterId inviter)
 {
     pg::Tx t(*conn_);
     if (!t.begun()) return TxFail(*conn_);
@@ -922,15 +940,29 @@ PResult<Unit> PgGameStore::AddMember(GuildId g, CharacterId member, size_t maxMe
     int locked = LockGuild(*conn_, g);
     if (locked < 0) return Error::Io;
     if (locked == 0) return Error::NotFound;
+    if (inviter != 0) {
+        const int ir = RankIn(*conn_, g, inviter);
+        if (ir == -2) return Error::Io;
+#ifndef MMO_R31_MUTANT_NO_INVITER_MEMBER
+        if (ir == -1) return Error::NotInGuild;  // the inviter left / was kicked
+#endif
+#ifndef MMO_R31_MUTANT_NO_INVITER_RANK
+        if (ir != int(GuildRank::Leader) && ir != int(GuildRank::Officer)) return Error::NotAuthorized;  // demoted
+#endif
+    }
     int exists = CharacterExists(*conn_, member);
     if (exists < 0) return Error::Io;
     if (exists == 0) return Error::ForeignKey;
     int64_t cur = GuildOf(*conn_, member);
     if (cur < 0) return Error::Io;
+#ifndef MMO_R31_MUTANT_NO_TARGET_GUILDLESS
     if (cur > 0) return Error::AlreadyInGuild;
+#endif
     auto n = conn_->Exec("SELECT COUNT(*) FROM guild_members WHERE guild_id=$1", {Param::I(g)});
     if (!n.Ok() || n.Rows() != 1) return Error::Io;
+#ifndef MMO_R31_MUTANT_NO_GUILD_FULL
     if (uint64_t(n.I(0, 0)) >= uint64_t(maxMembers)) return Error::GuildFull;
+#endif
     auto ins = conn_->Exec("INSERT INTO guild_members(guild_id, character_id, rank) VALUES($1,$2,$3)",
                            {Param::I(g), Param::I(member), Param::I(int64_t(GuildRank::Member))});
     if (!ins.Ok()) return MapFail(ins);

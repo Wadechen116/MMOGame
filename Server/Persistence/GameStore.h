@@ -240,6 +240,24 @@ public:
     // characters -> character_leases -> guild rows; NotOwner / LeaseExpired -> no membership change.
     virtual Result<Unit> AddGuildMember(GuildId guild, CharacterId member, size_t maxMembers, const CharacterFence& f) = 0;
     virtual Result<Unit> RemoveGuildMember(GuildId guild, CharacterId member, const CharacterFence& f) = 0;
+    // R-31 guild invite accept: join `member` to `guild` on an invite issued by `inviter`. ONE write transaction
+    // (SQLite BEGIN IMMEDIATE / PG guild row lock) checks, in this order, and refuses with nothing written:
+    //   guild missing -> NotFound; inviter no longer a member of that guild -> NotInGuild; inviter's durable rank
+    //   below Officer (demoted) -> NotAuthorized; unknown member -> ForeignKey; member already in a guild ->
+    //   AlreadyInGuild; guild at maxMembers -> GuildFull; then inserts the membership (rank Member).
+    // Fenced variant: member must equal f.characterId (the joiner is the actor), same fence/op-id rules as the fenced
+    // AddGuildMember. The defaults fail closed (Io) for stores that do not implement it.
+    virtual Result<Unit> JoinGuildViaInvite(GuildId guild, CharacterId member, CharacterId inviter, size_t maxMembers)
+    {
+        (void)guild; (void)member; (void)inviter; (void)maxMembers;
+        return Error::Io;
+    }
+    virtual Result<Unit> JoinGuildViaInvite(GuildId guild, CharacterId member, CharacterId inviter, size_t maxMembers,
+                                            const CharacterFence& f)
+    {
+        (void)guild; (void)member; (void)inviter; (void)maxMembers; (void)f;
+        return Error::Io;
+    }
     // Fenced rank change / leadership transfer by an online actor (f.characterId, e.g. the guild leader); the target
     // member is not fenced (it may be offline). Authorization is enforced in the SAME transaction, after locking the
     // guild row (so a delayed command from a former leader cannot mutate the guild): the actor must currently be the

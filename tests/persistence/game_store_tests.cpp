@@ -1,5 +1,6 @@
 // IGameStore contract on SQLite (owner: Claude). Usage: game_store_tests <scratch dir>
 #include "game_store_contract.h"
+#include "guild_invite_join_contract.h"
 #include "service_factory_opener.h"
 
 #include "SqliteGameStore.h"
@@ -974,6 +975,7 @@ int main(int argc, char** argv)
             };
             h.ticketRows = [&s] { return TicketRows(s.Db().Handle()); };
             gs_contract::Run(s, h);
+            gs_contract::RunGuildInviteJoin(s);  // R-31
 
             // Best-effort rehash on login with a stronger work factor.
             const std::string before = StoredHash(s.Db(), "Alice_1");

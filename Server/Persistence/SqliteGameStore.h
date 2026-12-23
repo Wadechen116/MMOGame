@@ -68,6 +68,11 @@ public:
     Result<GuildId> SaveCharacterAndCreateGuild(const CharacterRecord& rec, const std::string& guildName,
                                                 const CharacterFence& f) override;
     Result<Unit> AddGuildMember(GuildId g, CharacterId m, size_t max, const CharacterFence& f) override;
+    Result<Unit> JoinGuildViaInvite(GuildId g, CharacterId m, CharacterId inviter, size_t max) override
+    {
+        return guilds_.AddMemberByInvite(g, m, inviter, max);
+    }
+    Result<Unit> JoinGuildViaInvite(GuildId g, CharacterId m, CharacterId inviter, size_t max, const CharacterFence& f) override;
     Result<Unit> RemoveGuildMember(GuildId g, CharacterId m, const CharacterFence& f) override;
     Result<Unit> SetGuildRank(GuildId g, CharacterId m, GuildRank r, const CharacterFence& f) override;
     Result<Unit> TransferGuildLeader(GuildId g, CharacterId m, const CharacterFence& f) override;

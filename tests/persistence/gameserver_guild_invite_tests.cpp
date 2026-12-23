@@ -198,6 +198,7 @@ private:
 
 #include "GameServer.h"
 
+#include "sqlite3.h"
 #include <deque>
 #include <filesystem>
 #include <set>
@@ -730,11 +731,89 @@ static void RunPolicy()
     for (uint32_t x : { a, b, c, d, gm }) Disconnect(x);
 }
 
+// (8) R-31: the accept's Closed is sent only after the durable join answered. The DB is changed behind the
+// game-thread cache through a second SQLite connection (the cache still shows the old state).
+static std::string g_dbPath;
+static bool RawExec(const std::string& sql)
+{
+    sqlite3* h = nullptr;
+    if (sqlite3_open(g_dbPath.c_str(), &h) != SQLITE_OK) { sqlite3_close(h); return false; }
+    sqlite3_busy_timeout(h, 5000);
+    const bool ok = sqlite3_exec(h, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK;
+    sqlite3_close(h);
+    return ok;
+}
+// Index of the first packet of `type` to sid in ev (SIZE_MAX if none).
+static size_t FirstIdx(const std::vector<NetEvent>& ev, uint32_t sid, PacketType type)
+{
+    for (size_t i = 0; i < ev.size(); ++i)
+        if (ev[i].kind == NetEvent::Kind::Packet && ev[i].session == sid && ev[i].type == type) return i;
+    return SIZE_MAX;
+}
+static void RunDurableAccept()
+{
+    const uint32_t l = Join("DuL"), o = Join("DuO"), t = Join("DuT");
+    const uint32_t gid = CreateGuild(l, "DuGuild");
+    for (uint32_t x : { l, o, t }) Cap(x);
+    CHECK(gid != 0 && Recruit(l, o));
+    SetRank(l, o, 1);  // officer
+    const std::string oc = std::to_string(CharOf(o)), gs = std::to_string(gid);
+    // (a) success: while the DB write lock is held by another connection, the posted join cannot commit -> no Closed
+    // at all yet (in particular no Closed 0); once released, Closed 0 to both ends arrives with the join.
+    {
+        const uint32_t id = NotifyOf(Inv(o, t), t).inviteId;
+        sqlite3* h = nullptr;
+        CHECK(sqlite3_open(g_dbPath.c_str(), &h) == SQLITE_OK);
+        CHECK(sqlite3_exec(h, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+        std::array<uint8_t, 5> b{};
+        GuildInviteWire::EncodeReply({ id, 1 }, b);
+        C2S_GuildInviteReply r{};
+        std::memcpy(&r, b.data(), 5);
+        const auto ev1 = Send(t, PacketType::C2S_GuildInviteReply, r, false);  // one pump: posted, not answered
+        CHECK(Of(ev1, t, PacketType::S2C_GuildInviteClosed).empty() && Of(ev1, o, PacketType::S2C_GuildInviteClosed).empty());
+        CHECK(GuildOf(t) == 0 && P::Book().Size() == 0);  // consumed, join in flight
+        sqlite3_exec(h, "ROLLBACK", nullptr, nullptr, nullptr);
+        sqlite3_close(h);
+        const size_t m = g_net.Mark();
+        P::Settle();
+        const auto ev2 = g_net.Since(m);
+        CheckWire(ev2);
+        CHECK(ClosedIs(ev2, t, id, 0) && ClosedIs(ev2, o, id, 0) && GuildOf(t) == gid && Errors(ev2, t).empty());
+        Leave(t);
+        CHECK(GuildOf(t) == 0);
+    }
+    // (b) demotion race: the officer was demoted in the DB, the cache still says Officer (the reply of the demotion
+    // has not been applied). The cache recheck passes; the durable join refuses -> Closed 3 then the error, never 0.
+    {
+        const uint32_t id = NotifyOf(Inv(o, t), t).inviteId;
+        CHECK(RawExec("UPDATE guild_members SET rank=0 WHERE character_id=" + oc + " AND guild_id=" + gs));
+        const auto ev = Reply(t, id, true);
+        CHECK(ClosedIs(ev, t, id, 3) && ClosedIs(ev, o, id, 3));
+        CHECK(ErrorText(ev, t) == "The inviter can no longer invite to that guild" && Errors(ev, t).size() == 1);
+        CHECK(FirstIdx(ev, t, PacketType::S2C_GuildInviteClosed) < FirstIdx(ev, t, PacketType::S2C_Error));
+        CHECK(GuildOf(t) == 0);
+        CHECK(RawExec("UPDATE guild_members SET rank=1 WHERE character_id=" + oc + " AND guild_id=" + gs));
+        for (auto& mm : GuildManager::GetInstance().GetGuild(gid)->members) if (mm.characterDbId == CharOf(o)) mm.rank = GuildRank::Officer;
+    }
+    // (c) the inviter left in the DB (cache still has it): Closed 3 + the same error, no membership.
+    {
+        const uint32_t id = NotifyOf(Inv(o, t), t).inviteId;
+        CHECK(RawExec("DELETE FROM guild_members WHERE character_id=" + oc + " AND guild_id=" + gs));
+        const auto ev = Reply(t, id, true);
+        CHECK(ClosedIs(ev, t, id, 3) && ClosedIs(ev, o, id, 3));
+        CHECK(ErrorText(ev, t) == "The inviter can no longer invite to that guild");
+        CHECK(GuildOf(t) == 0);
+    }
+    Leave(l);  // disband
+    Disconnect(l); Disconnect(o); Disconnect(t);
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 2) { std::printf("usage: gameserver_guild_invite_tests <scratch dir>\n"); return 2; }
     const std::string db = std::string(argv[1]) + "/gameserver_guild_invite.db";
     for (const char* sfx : { "", "-wal", "-shm" }) std::remove((db + sfx).c_str());
+    g_dbPath = db;
     if (!P::Start(db)) { std::printf("FAIL: Initialize failed\n"); return 1; }
     RunCapGating();
     RunAcceptDecline();
@@ -743,6 +822,7 @@ int main(int argc, char** argv)
     RunRechecksAndInvalidation();
     RunDisconnect();
     RunPolicy();
+    RunDurableAccept();
     P::Shutdown();
     std::printf("gameserver_guild_invite_tests: %d checks passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

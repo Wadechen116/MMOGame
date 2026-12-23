@@ -81,7 +81,8 @@ struct Reply {
     GuildRecord guild;
     int64_t goldDelta = 0;        // GuildCreate: gold already deducted in the posted record (refund on failure)
     uint64_t leaseEpoch = 0;      // SelectOrCreate with leases: epoch of the acquired character lease
-    CharacterId target = 0;       // GuildSetRank / GuildTransferLeader / GuildKick: durable target character (actor = character.id)
+    CharacterId target = 0;       // GuildSetRank / GuildTransferLeader / GuildKick: durable target character (actor = character.id);
+                                  // GuildJoin: the inviter of an invite accept (0 = public join)
     // LookupCharacterByName: the queried name (as posted) and the result (valid only if error == Ok).
     std::string lookupName;
     CharacterIdLookup lookup;
@@ -167,7 +168,9 @@ public:
     // Guild operations (client-originated budget). GuildCreate saves `withCostPaid` (gold already deducted by
     // `cost`) and creates the guild in ONE transaction: both happen or neither.
     bool PostGuildCreate(Ticket t, CharacterRecord withCostPaid, int64_t cost, std::string guildName);
-    bool PostGuildJoin(Ticket t, GuildId guild, CharacterId member, size_t maxMembers);
+    // inviter != 0 (R-31 invite accept): JoinGuildViaInvite, which also checks the inviter's durable rank in the join
+    // transaction; the reply carries the inviter in Reply::target.
+    bool PostGuildJoin(Ticket t, GuildId guild, CharacterId member, size_t maxMembers, CharacterId inviter = 0);
     bool PostGuildLeave(Ticket t, GuildId guild, CharacterId member);
     // Guild administration by `actor` (client-originated budget). With leases the fenced DAL authorizes the actor
     // in the same transaction (NotAuthorized / NotInGuild / NotFound / InvalidInput / NotOwner / LeaseExpired).

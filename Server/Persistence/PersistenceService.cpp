@@ -241,12 +241,13 @@ bool PersistenceService::PostGuildCreate(Ticket t, CharacterRecord withCostPaid,
     return Enqueue(std::move(r), true);
 }
 
-bool PersistenceService::PostGuildJoin(Ticket t, GuildId guild, CharacterId member, size_t maxMembers)
+bool PersistenceService::PostGuildJoin(Ticket t, GuildId guild, CharacterId member, size_t maxMembers, CharacterId inviter)
 {
     Request r = MakeRequest(Reply::Kind::GuildJoin, t, {}, {});
     r.guild = guild;
     r.rec.id = member;
     r.maxMembers = maxMembers;
+    r.target = inviter;
     return Enqueue(std::move(r), true);
 }
 
@@ -715,10 +716,17 @@ Reply PersistenceService::Process(IGameStore& db, Request& r)
         rep.character.id = r.rec.id;
         rep.guildId = r.guild;
         CharacterFence f;
-        if (!LeasesOn()) rep.error = db.AddGuildMember(r.guild, r.rec.id, r.maxMembers).error();
+        rep.target = r.target;  // inviter (0 = public join)
+        const CharacterId inviter = r.target;
+        if (!LeasesOn())
+            rep.error = (inviter ? db.JoinGuildViaInvite(r.guild, r.rec.id, inviter, r.maxMembers)
+                                 : db.AddGuildMember(r.guild, r.rec.id, r.maxMembers)).error();
         else if (Error fe = FenceOf(r.rec.id, f); fe != Error::Ok) rep.error = fe;
-        else rep.error = FencedWithRetry<Unit>(db, f, Canonical(r.kind, IdOnly(r.rec.id), r.guild, {}, int64_t(r.maxMembers), 0),
-                 [&](const CharacterFence& ff) { return db.AddGuildMember(r.guild, r.rec.id, r.maxMembers, ff); }).error();  // the joiner is the actor
+        else rep.error = FencedWithRetry<Unit>(db, f, Canonical(r.kind, IdOnly(r.rec.id), r.guild, {}, int64_t(r.maxMembers), inviter),
+                 [&](const CharacterFence& ff) {
+                     return inviter ? db.JoinGuildViaInvite(r.guild, r.rec.id, inviter, r.maxMembers, ff)
+                                    : db.AddGuildMember(r.guild, r.rec.id, r.maxMembers, ff);
+                 }).error();  // the joiner is the actor
         if (LeasesOn() && (rep.error == Error::NotOwner || rep.error == Error::LeaseExpired)) DropLease(r.rec.id);
         LoadGuild(db, rep, r.guild);
         break;

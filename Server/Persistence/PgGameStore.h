@@ -53,6 +53,11 @@ public:
     persist::Result<persist::GuildId> CreateGuild(persist::CharacterId leader, const std::string& name) override;
     persist::Result<persist::GuildId> SaveCharacterAndCreateGuild(const persist::CharacterRecord& rec, const std::string& guildName) override;
     persist::Result<persist::Unit> AddGuildMember(persist::GuildId guild, persist::CharacterId member, size_t maxMembers) override;
+    persist::Result<persist::Unit> JoinGuildViaInvite(persist::GuildId guild, persist::CharacterId member,
+                                                      persist::CharacterId inviter, size_t maxMembers) override;
+    persist::Result<persist::Unit> JoinGuildViaInvite(persist::GuildId guild, persist::CharacterId member,
+                                                      persist::CharacterId inviter, size_t maxMembers,
+                                                      const persist::CharacterFence& f) override;
     persist::Result<persist::Unit> RemoveGuildMember(persist::GuildId guild, persist::CharacterId member) override;
     persist::Result<persist::Unit> SetGuildRank(persist::GuildId guild, persist::CharacterId member, persist::GuildRank rank) override;
     persist::Result<persist::Unit> TransferGuildLeader(persist::GuildId guild, persist::CharacterId newLeader) override;
@@ -112,7 +117,7 @@ private:
     persist::Result<persist::GuildId> SaveAndCreateGuild(const persist::CharacterRecord& rec, const std::string& guildName,
                                                          const persist::CharacterFence* fence);
     persist::Result<persist::Unit> AddMember(persist::GuildId g, persist::CharacterId member, size_t maxMembers,
-                                             const persist::CharacterFence* fence);
+                                             const persist::CharacterFence* fence, persist::CharacterId inviter = 0);
     persist::Result<persist::Unit> RemoveMember(persist::GuildId g, persist::CharacterId member, const persist::CharacterFence* fence);
     persist::Result<persist::Unit> SetRank(persist::GuildId g, persist::CharacterId member, persist::GuildRank rank,
                                            const persist::CharacterFence* fence);

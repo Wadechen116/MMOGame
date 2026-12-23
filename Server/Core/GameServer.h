@@ -1803,6 +1803,9 @@ private:
     std::unique_ptr<mmo::persist::PersistenceService> persistence;
     mmo::persist::Ticket nextTicket = 1;
     std::unordered_map<mmo::persist::Ticket, PendingRequest> pending;      // ticket -> requesting session
+    // R-31: invite accepts whose durable join is in flight (ticket -> the consumed invite). Closed 0 / Closed 3 is
+    // sent from OnGuildReply, after the DB answered, never when the join is posted.
+    std::unordered_map<mmo::persist::Ticket, mmo::core::guildinv::Invite> inviteJoinsInflight;
     std::unordered_set<uint32_t> busySessions;                              // one auth/select request per session
     std::unordered_map<int64_t, uint32_t> onlineAccounts;                   // accountDbId -> sessionId
     mmo::core::LocalLeaseTracker characterLeases;                           // online characters' local lease deadlines
@@ -7045,8 +7048,8 @@ private:
     }
 
     // Accept path shared by C2S54 accept and the invite-only C2S_GuildJoin: the invite is already taken (consumed).
-    // Rechecks on the cache, then the durable fenced join (PostGuildJoin: in-tx capacity + membership).
-    // Returns true when the join was posted.
+    // Rechecks on the cache, then the durable fenced join (PostGuildJoin with the inviter -> JoinGuildViaInvite: in-tx
+    // inviter rank + capacity + membership). Returns true when the join was posted; Closed is sent on the reply.
     bool AcceptInviteAndJoin(const std::shared_ptr<NetworkSession>& session, PlayerEntity& player, const mmo::core::guildinv::Invite& v)
     {
         const bool binding = v.targetSid == session->sessionId && v.targetGen == CurrentGenerationOf(session->sessionId) &&
@@ -7059,14 +7062,19 @@ private:
             return false;
         }
         mmo::persist::Ticket t = TrackRequest(session);
-        if (!persistence->PostGuildJoin(t, v.guild, player.characterDbId, MAX_GUILD_MEMBERS))
+        // R-31: JoinGuildViaInvite rechecks the inviter's rank, the capacity and the target inside the join transaction.
+        if (!persistence->PostGuildJoin(t, v.guild, player.characterDbId, MAX_GUILD_MEMBERS, v.inviter))
         {
             UntrackRequest(t);
             SendGuildInviteClosed(v, 3);
             SendError(session, 503, "Server busy, try again");
             return false;
         }
+#ifndef MMO_R31_MUTANT_EARLY_CLOSED0
+        inviteJoinsInflight[t] = v;  // Closed 0 / 3 after the durable answer (OnGuildReply)
+#else
         SendGuildInviteClosed(v, 0);
+#endif
         return true;
     }
 
@@ -7156,6 +7164,19 @@ private:
         struct InviteRevalidate { GameServer* g; ~InviteRevalidate() { g->RevalidateGuildInvites(); } } inviteRevalidate{ this };
         using K = mmo::persist::Reply::Kind;
         const uint32_t guildId = (uint32_t)rep.guildId;
+        // R-31: an invite accept's durable answer. Committed -> Closed 0; refused or unknown outcome -> Closed 3, then
+        // the error below. Closed goes out before any other reply message for this join.
+        bool inviteJoin = false;
+        if (rep.kind == K::GuildJoin)
+        {
+            auto iit = inviteJoinsInflight.find(rep.ticket);
+            if (iit != inviteJoinsInflight.end())
+            {
+                inviteJoin = true;
+                SendGuildInviteClosed(iit->second, rep.error == mmo::persist::Error::Ok ? 0 : 3);
+                inviteJoinsInflight.erase(iit);
+            }
+        }
         const mmo::core::GuildReplyPlan plan = mmo::core::PlanGuildReply(rep, saves->IsFenced(rep.character.id));
         if (plan.unknownOutcome)
         {
@@ -7204,6 +7225,8 @@ private:
             if (plan.applyGuild) SyncGuild(guildId, rep.guildExists, rep.guild);  // resync cache with the DB
             if (session)
                 SendError(session, 409,
+                    (inviteJoin && (rep.error == mmo::persist::Error::NotAuthorized ||
+                                    rep.error == mmo::persist::Error::NotInGuild)) ? "The inviter can no longer invite to that guild" :
                     rep.error == mmo::persist::Error::NotFound ? "Guild not found" :
                     rep.error == mmo::persist::Error::GuildFull ? "Guild is full" :
                     rep.error == mmo::persist::Error::AlreadyInGuild ? "Already in a guild" :
