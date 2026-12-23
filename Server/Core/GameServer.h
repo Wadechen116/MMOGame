@@ -38,6 +38,8 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include "WorldService.h"
 #include "RegionStandby.h"  // StandbyBindRefusal
 #include "GuildCache.h"
+#include "GuildInviteBook.h"
+#include <GuildInviteWire.h>  // guild invitation v1 codecs (Codex)
 #include "MapSocialCore.h"
 #include "PartyCore.h"
 #include "PartyLootCore.h"
@@ -228,6 +230,9 @@ public:
         // server runs --party-awards on its validated schema-17 store, else the explicit Unavailable (0,0). Ready
         // sessions then get one private 1054 hint per freshly Committed party award line (never on Replayed).
         bool partyRewardFeedback = false;
+        // Guild invitation v1 invite-only policy (main.cpp --guild-invite-only; default OFF). OFF: C2S_GuildJoin is the
+        // existing public join. ON: a non-GM C2S_GuildJoin must consume a matching live invite or is refused.
+        bool guildInviteOnly = false;
         // Pre-Hello limits. helloDeadlineMs: a connection without a Hello by then gets S2C_Error 408 + drained close
         // (5000 = the frozen contract's default). Heartbeats before the Hello are not acknowledged but are counted in
         // the pre-Hello budget (preHelloMaxFrames / preHelloMaxBytes, header included); over budget: Error 429 + close.
@@ -350,6 +355,7 @@ public:
             printf("[PARTY17] party awards ON (Mode A LocalRoster, schema 17)\n");
         }
         partyRewardFeedback = opt.partyRewardFeedback;
+        guildInviteOnly = opt.guildInviteOnly;
         rewardFeedback.clear();
         rewardFeedbackStats = RewardFeedbackStats{};
         if (partyRewardFeedback)
@@ -807,6 +813,7 @@ private:
         PumpPendingRespawns(now);
         AutoRespawnDue(now);
         PartyExpireTick((int64_t)now);  // Party v1: expired invites -> InviteClosed Expired
+        GuildInviteExpireTick(GuildInviteNow());  // Guild invite v1: expired invites -> 1058 Closed reason 2
         { MMO_BENCH_SCOPE(MarkMoved); MarkMovedMonsters(); }
         { MMO_BENCH_SCOPE(GroundItems); ExpireGroundItems(now); }
         motionTick.Advance();
@@ -2015,6 +2022,15 @@ private:
         case PacketType::C2S_GuildChat:
             HandleGuildChat(session, payload, size);
             break;
+        case PacketType::C2S_GuildCapabilities:
+            HandleGuildCapabilities(session, payload, size);
+            break;
+        case PacketType::C2S_GuildInvite:
+            HandleGuildInvite(session, payload, size);
+            break;
+        case PacketType::C2S_GuildInviteReply:
+            HandleGuildInviteReply(session, payload, size);
+            break;
         case PacketType::C2S_Leaderboard:
             HandleLeaderboard(session, payload, size);
             break;
@@ -2722,6 +2738,7 @@ private:
         }
         else if (c.oldGuildId != 0)
             SendGuildCleared(session->sessionId);
+        RevalidateGuildInvites();  // guild invite v1: the authoritative membership may invalidate pending invites
     }
 
     // Consumes SaveCoordinator::TakeStale() and (re)posts reloads that are due. Called every loop iteration.
@@ -6758,6 +6775,22 @@ private:
             SendError(session, 2, "Already in a guild");
             return;
         }
+        // Invite-only policy (default OFF: the public join below is unchanged). ON: a normal player's join consumes
+        // the matching live invite of this connection, rechecked like an accept, or is refused; no public bypass.
+        if (guildInviteOnly && player->gmLevel == 0)
+        {
+            mmo::core::guildinv::Invite v;
+            const auto took = guildInvites.TakeForGuild(player->characterDbId, CurrentGenerationOf(session->sessionId),
+                join->guildId, GuildInviteNow(), v);
+            if (took == mmo::core::guildinv::TakeResult::Expired) SendGuildInviteClosed(v, 2);
+            if (took != mmo::core::guildinv::TakeResult::Ok)
+            {
+                SendError(session, 403, "This guild is invite-only: no live invite from it");
+                return;
+            }
+            AcceptInviteAndJoin(session, *player, v);
+            return;
+        }
         mmo::persist::Ticket t = TrackRequest(session);
         if (!persistence->PostGuildJoin(t, join->guildId, player->characterDbId, MAX_GUILD_MEMBERS))
         {
@@ -6841,6 +6874,264 @@ private:
         }
     }
 
+    // ---------------- Guild invitation v1 (contract: build-reports/guild-invite-wire-20261223/DESIGN.md) ----------------
+    // Tick-owned state. guildCaps: connections that sent an accepted C2S53 version 1 in their current generation;
+    // Notify / Closed reach only those. guildInvites: the pending-invite book (GuildInviteBook.h).
+    struct GuildCap { std::weak_ptr<NetworkSession> session; uint64_t generation = 0; int64_t character = 0; };
+    std::unordered_map<uint32_t, GuildCap> guildCaps;
+    mmo::core::guildinv::GuildInviteBook guildInvites;
+    bool guildInviteOnly = false;        // Options::guildInviteOnly, set once by Initialize
+    int64_t guildInviteClockSkewMs = 0;  // tests only move the monotonic clock forward; always 0 in production
+    struct GuildInviteStats { uint64_t ready = 0, unavailable = 0, offered = 0, refreshed = 0, refused = 0, accepted = 0,
+        declined = 0, expired = 0, invalidated = 0, offline = 0; } guildInviteStats;
+
+    int64_t GuildInviteNow() const { return (int64_t)mmo::platform::NowMs() + guildInviteClockSkewMs; }
+    uint64_t CurrentGenerationOf(uint32_t sid) const
+    {
+        auto it = sessionGenerations.find(sid);
+        return it == sessionGenerations.end() ? 0 : it->second;
+    }
+
+    // Ready = accepted cap v1 on THIS connection instance, same generation, live, current and entered as `character`.
+    bool GuildInviteReady(uint32_t sid, int64_t character) const
+    {
+        auto it = guildCaps.find(sid);
+        if (it == guildCaps.end() || character <= 0) return false;
+        auto s = it->second.session.lock();
+        auto cur = NetworkManager::GetInstance().GetSession(sid);
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid);
+        return s && cur && cur.get() == s.get() && s->IsLive() && it->second.generation != 0 &&
+               it->second.generation == CurrentGenerationOf(sid) && it->second.character == character &&
+               p && p->characterCreated && p->characterDbId == character;
+    }
+
+    GuildInviteWire::Context GuildInviteContext(uint32_t sid, int64_t character) const
+    {
+        GuildInviteWire::Context c;
+        const bool ready = GuildInviteReady(sid, character);
+        c.negotiatedVersion = ready ? GuildInviteWire::Version : 0;
+        c.current = c.live = c.entered = ready;
+        return c;
+    }
+
+    // C2S53 {version:u16}. Version 1 on an entered connection: Ready (1, 60000, 5) and the capability is recorded
+    // (repeated: Ready again, nothing reset, the pending incoming invite re-sent). Anything else: the explicit
+    // Unavailable Ready (all zero) and no state of this connection changes.
+    void HandleGuildCapabilities(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        uint16_t version = 0;
+        const bool decoded = GuildInviteWire::DecodeCapabilities(data, size, version);
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(session->sessionId);
+        const auto cur = NetworkManager::GetInstance().GetSession(session->sessionId);
+        const bool current = cur && cur.get() == session.get() && session->IsLive();
+        const bool entered = p && p->characterCreated && p->characterDbId > 0;
+        const uint64_t gen = CurrentGenerationOf(session->sessionId);
+        GuildInviteWire::Ready ready{};
+        if (decoded && version == GuildInviteWire::Version && current && entered && gen != 0)
+        {
+            auto& cap = guildCaps[session->sessionId];
+            if (cap.session.lock().get() != session.get() || cap.generation != gen || cap.character != p->characterDbId)
+            {
+                cap.session = session;
+                cap.generation = gen;
+                cap.character = p->characterDbId;
+            }
+            ready = { GuildInviteWire::Version, GuildInviteWire::MaxTtlMs, (uint8_t)mmo::core::guildinv::kMaxOutgoing };
+            guildInviteStats.ready++;
+        }
+        else
+            guildInviteStats.unavailable++;
+        std::array<uint8_t, 7> body{};
+        if (!GuildInviteWire::EncodeReady(ready, body)) return;
+        SendPacket(session, PacketType::S2C_GuildReady, body.data(), body.size());
+        if (ready.version)
+            if (const auto* v = guildInvites.IncomingFor(p->characterDbId))
+                if (v->targetSid == session->sessionId) SendGuildInviteNotify(*v);
+    }
+
+    // S2C1057 to the bound target. False when it could not be encoded (e.g. a name that is not valid UTF-8).
+    bool SendGuildInviteNotify(const mmo::core::guildinv::Invite& v)
+    {
+        const int64_t now = GuildInviteNow();
+        if (now >= v.expiresAtMs) return false;
+        Guild* g = GuildManager::GetInstance().GetGuild(v.guild);
+        const PlayerEntity* inviter = PlayerManager::GetInstance().GetPlayer(v.inviterSid);
+        auto sess = NetworkManager::GetInstance().GetSession(v.targetSid);
+        if (!g || !inviter || !sess) return false;
+        GuildInviteWire::Notify n;
+        n.inviteId = v.id;
+        n.guildId = v.guild;
+        n.inviterAlias = v.inviterSid;
+        n.ttlMs = (uint32_t)(std::min)(v.expiresAtMs - now, (int64_t)GuildInviteWire::MaxTtlMs);
+        auto copy = [](std::array<char, 32>& dst, const char* src) {  // NUL-terminated + zero padding; never truncates
+            dst.fill(0);
+            const size_t n = src ? strnlen(src, dst.size()) : 0;
+            if (n < dst.size()) std::memcpy(dst.data(), src, n);  // n == 32: left empty, the codec refuses it
+        };
+        copy(n.guildName, g->name);
+        copy(n.inviterName, inviter->name);
+        std::array<uint8_t, 80> body{};
+        if (!GuildInviteWire::EncodeNotify(GuildInviteContext(v.targetSid, v.target), n, body)) return false;
+        SendPacket(sess, PacketType::S2C_GuildInviteNotify, body.data(), body.size());
+        return true;
+    }
+
+    // S2C1058 to each side whose bound connection is still ready (cap-gated by the codec Context).
+    void SendGuildInviteClosed(const mmo::core::guildinv::Invite& v, uint8_t reason, bool toInviter = true, bool toTarget = true)
+    {
+        switch (reason) {
+        case 0: guildInviteStats.accepted++; break;
+        case 1: guildInviteStats.declined++; break;
+        case 2: guildInviteStats.expired++; break;
+        case 3: guildInviteStats.invalidated++; break;
+        default: guildInviteStats.offline++; break;
+        }
+        const GuildInviteWire::Closed c{ v.id, reason };
+        auto send = [&](uint32_t sid, int64_t character, uint64_t gen) {
+            if (!sid || CurrentGenerationOf(sid) != gen) return;
+            std::array<uint8_t, 5> body{};
+            if (!GuildInviteWire::EncodeClosed(GuildInviteContext(sid, character), c, body)) return;
+            if (auto sess = NetworkManager::GetInstance().GetSession(sid))
+                SendPacket(sess, PacketType::S2C_GuildInviteClosed, body.data(), body.size());
+        };
+        if (toInviter) send(v.inviterSid, v.inviter, v.inviterGen);
+        if (toTarget) send(v.targetSid, v.target, v.targetGen);
+    }
+
+    // C2S_GuildInvite {targetId = online session alias}. Both ends must be ready; refusals use S2C_Error.
+    void HandleGuildInvite(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        C2S_GuildInvite req;
+        if (size != sizeof(req)) return;
+        std::memcpy(&req, data, sizeof(req));
+        auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
+        if (!player || player->characterDbId <= 0 || busySessions.count(session->sessionId)) return;
+        const PlayerEntity* target = PlayerManager::GetInstance().GetPlayer(req.targetId);
+        const bool actorReady = GuildInviteReady(session->sessionId, player->characterDbId);
+        const bool targetReady = target && GuildInviteReady(req.targetId, target->characterDbId);
+        const mmo::core::GuildInviteCheck pre = mmo::core::PrecheckGuildInvite(*player, req.targetId, actorReady, targetReady);
+        if (pre != mmo::core::GuildInviteCheck::Ok)
+        {
+            guildInviteStats.refused++;
+            SendError(session, 409, mmo::core::GuildInviteCheckMessage(pre));
+            return;
+        }
+        mmo::core::guildinv::Invite v;
+        std::vector<mmo::core::guildinv::Invite> replaced;
+        const auto r = guildInvites.Offer(target->characterDbId, CurrentGenerationOf(req.targetId), req.targetId,
+            player->characterDbId, CurrentGenerationOf(session->sessionId), session->sessionId, player->guildId,
+            GuildInviteNow(), v, &replaced);
+        for (const auto& old : replaced) SendGuildInviteClosed(old, 2);
+        using OR = mmo::core::guildinv::OfferResult;
+        if (r != OR::Created && r != OR::Refreshed)
+        {
+            guildInviteStats.refused++;
+            SendError(session, 409,
+                r == OR::TargetBusy ? "Target already has a pending guild invite" :
+                r == OR::InviterLimit ? "Too many pending guild invites" :
+                r == OR::Exhausted ? "Guild invites are unavailable, try again later" : "Invalid guild invite");
+            return;
+        }
+        if (!SendGuildInviteNotify(v))
+        {
+            guildInvites.RemoveIf([&](const mmo::core::guildinv::Invite& x) { return x.id == v.id; });
+            guildInviteStats.refused++;
+            SendError(session, 409, "Guild invite could not be delivered");
+            return;
+        }
+        if (r == OR::Created) guildInviteStats.offered++; else guildInviteStats.refreshed++;
+    }
+
+    // Accept path shared by C2S54 accept and the invite-only C2S_GuildJoin: the invite is already taken (consumed).
+    // Rechecks on the cache, then the durable fenced join (PostGuildJoin: in-tx capacity + membership).
+    // Returns true when the join was posted.
+    bool AcceptInviteAndJoin(const std::shared_ptr<NetworkSession>& session, PlayerEntity& player, const mmo::core::guildinv::Invite& v)
+    {
+        const bool binding = v.targetSid == session->sessionId && v.targetGen == CurrentGenerationOf(session->sessionId) &&
+                             v.target == player.characterDbId;
+        const mmo::core::GuildAcceptCheck chk = mmo::core::RecheckGuildInviteAccept(v, &player, binding);
+        if (chk != mmo::core::GuildAcceptCheck::Ok)
+        {
+            SendGuildInviteClosed(v, 3);
+            SendError(session, 409, mmo::core::GuildAcceptCheckMessage(chk));
+            return false;
+        }
+        mmo::persist::Ticket t = TrackRequest(session);
+        if (!persistence->PostGuildJoin(t, v.guild, player.characterDbId, MAX_GUILD_MEMBERS))
+        {
+            UntrackRequest(t);
+            SendGuildInviteClosed(v, 3);
+            SendError(session, 503, "Server busy, try again");
+            return false;
+        }
+        SendGuildInviteClosed(v, 0);
+        return true;
+    }
+
+    // C2S54 {inviteId, accept}. Only the bound target (character + generation) consumes its own invite; a foreign or
+    // late id is refused and consumes nothing.
+    void HandleGuildInviteReply(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
+    {
+        GuildInviteWire::Reply r;
+        if (!GuildInviteWire::DecodeReply(data, size, r)) return;
+        auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
+        if (!player || player->characterDbId <= 0 || busySessions.count(session->sessionId)) return;
+        if (!GuildInviteReady(session->sessionId, player->characterDbId)) return;  // uncapped: the feature does not exist
+        mmo::core::guildinv::Invite v;
+        using TR = mmo::core::guildinv::TakeResult;
+        const TR took = guildInvites.Take(r.inviteId, player->characterDbId, CurrentGenerationOf(session->sessionId), GuildInviteNow(), v);
+        if (took == TR::Expired)
+        {
+            SendGuildInviteClosed(v, 2);
+            SendError(session, 410, "Guild invite expired");
+            return;
+        }
+        if (took != TR::Ok)
+        {
+            SendError(session, 404, "Guild invite not found");
+            return;
+        }
+        if (!r.accept)
+        {
+            SendGuildInviteClosed(v, 1);
+            return;
+        }
+        AcceptInviteAndJoin(session, *player, v);
+    }
+
+    // SimulationTick: monotonic expiry -> Closed reason 2 to both sides.
+    void GuildInviteExpireTick(int64_t nowMs)
+    {
+        if (guildInvites.Size() == 0) return;
+        for (const auto& v : guildInvites.RemoveExpired(nowMs)) SendGuildInviteClosed(v, 2);
+    }
+
+    // After any guild membership / rank change: drops invites whose guild, inviter permission or guildless bound
+    // target no longer hold (disband, leave, demotion, kick, target joined elsewhere) -> Closed reason 3.
+    void RevalidateGuildInvites()
+    {
+        if (guildInvites.Size() == 0) return;
+        for (const auto& v : guildInvites.RemoveIf([&](const mmo::core::guildinv::Invite& x) {
+                 return !mmo::core::GuildInviteStillValid(x) || CurrentGenerationOf(x.targetSid) != x.targetGen ||
+                        CurrentGenerationOf(x.inviterSid) != x.inviterGen; }))
+            SendGuildInviteClosed(v, 3);
+    }
+
+    // Disconnect / replacement of this connection: its capability and every invite its character sent or holds go;
+    // the other side (if still ready) gets reason 4.
+    void GuildInviteSessionEnded(const std::shared_ptr<NetworkSession>& session, const PlayerEntity* player)
+    {
+        if (auto it = guildCaps.find(session->sessionId);
+            it != guildCaps.end() && (it->second.session.expired() || it->second.session.lock().get() == session.get()))
+            guildCaps.erase(it);
+        if (!player || player->characterDbId <= 0) return;
+        const int64_t c = player->characterDbId;
+        const uint32_t sid = session->sessionId;
+        for (const auto& v : guildInvites.RemoveIf([&](const mmo::core::guildinv::Invite& x) {
+                 return (x.inviter == c && x.inviterSid == sid) || (x.target == c && x.targetSid == sid); }))
+            SendGuildInviteClosed(v, 4, v.inviter != c, v.target != c);
+    }
+
     void HandleGuildSetRank(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
     {
         C2S_GuildSetRank req;
@@ -6858,6 +7149,9 @@ private:
     // Guild replies update the cache even when the requesting session is gone (the DB already changed).
     void OnGuildReply(const mmo::persist::Reply& rep, const std::shared_ptr<NetworkSession>& session)
     {
+        // Guild invite v1: whatever this reply changed (disband, leave, demotion, kick, a target that joined), every
+        // pending invite is rechecked against the updated cache on every return path (Closed reason 3).
+        struct InviteRevalidate { GameServer* g; ~InviteRevalidate() { g->RevalidateGuildInvites(); } } inviteRevalidate{ this };
         using K = mmo::persist::Reply::Kind;
         const uint32_t guildId = (uint32_t)rep.guildId;
         const mmo::core::GuildReplyPlan plan = mmo::core::PlanGuildReply(rep, saves->IsFenced(rep.character.id));
@@ -8600,6 +8894,7 @@ private:
         ForgetMotion(session->sessionId);
         partyPeers.erase(session->sessionId);  // Party v1 capability, request cache and limiter end with the session
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
+        GuildInviteSessionEnded(session, player);  // guild invite v1: capability + every invite sent or held
         if (player)
         {
             printf("[LOGOUT] Player '%s' (session %u) logging out\n", player->name, session->sessionId);

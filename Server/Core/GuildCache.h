@@ -6,6 +6,7 @@
 #include "GuildReconcile.h"
 #include "PersistenceService.h"
 #include "GuildKickRules.h"
+#include "GuildInviteBook.h"
 
 #include <Protocol.h>
 
@@ -33,6 +34,8 @@ inline bool RefusedWhileReconciling(PacketType type)
     case PacketType::C2S_GuildSetRank:
     case PacketType::C2S_GuildTransferLeader:
     case PacketType::C2S_GuildKick:
+    case PacketType::C2S_GuildInvite:
+    case PacketType::C2S_GuildInviteReply:
         return true;
     default:
         return false;
@@ -223,6 +226,92 @@ public:
 private:
     std::unordered_set<int64_t> set_;
 };
+
+// ---- Guild invitation v1 (C2S_GuildInvite / C2S54 GuildInviteReply) ----
+// Game-thread checks on the cache. Readiness (accepted capability v1 on the current connection) is decided by
+// GameServer and passed in; everything about guild membership and rank is decided here.
+enum class GuildInviteCheck { Ok, NotInGuild, NoPermission, GuildFull, TargetOffline, Self, TargetInGuild, NotReady, TargetNotReady };
+
+inline bool GuildRankMayInvite(GuildRank r) { return r == GuildRank::Master || r == GuildRank::Officer; }
+
+// `character` is a cached member of `guildId` with a rank that may invite.
+inline bool GuildInviterAuthorized(int64_t character, uint32_t guildId)
+{
+    Guild* g = guildId ? GuildManager::GetInstance().GetGuild(guildId) : nullptr;
+    if (!g) return false;
+    for (const auto& m : g->members)
+        if (m.characterDbId == character) return GuildRankMayInvite(m.rank);
+    return false;
+}
+
+inline GuildInviteCheck PrecheckGuildInvite(const PlayerEntity& actor, uint32_t targetSession, bool actorReady, bool targetReady)
+{
+    if (!actorReady) return GuildInviteCheck::NotReady;
+    Guild* g = actor.guildId ? GuildManager::GetInstance().GetGuild(actor.guildId) : nullptr;
+    if (!g) return GuildInviteCheck::NotInGuild;
+    bool member = false;
+    for (const auto& m : g->members) member = member || m.characterDbId == actor.characterDbId;
+    if (!member) return GuildInviteCheck::NotInGuild;
+    if (!GuildInviterAuthorized(actor.characterDbId, actor.guildId)) return GuildInviteCheck::NoPermission;
+    if (g->IsFull()) return GuildInviteCheck::GuildFull;
+    PlayerEntity* t = PlayerManager::GetInstance().GetPlayer(targetSession);
+    if (!t || !t->characterCreated || t->characterDbId <= 0) return GuildInviteCheck::TargetOffline;
+    if (t->characterDbId == actor.characterDbId) return GuildInviteCheck::Self;
+    if (t->guildId != 0) return GuildInviteCheck::TargetInGuild;
+    if (!targetReady) return GuildInviteCheck::TargetNotReady;
+    return GuildInviteCheck::Ok;
+}
+
+inline const char* GuildInviteCheckMessage(GuildInviteCheck c)
+{
+    switch (c) {
+    case GuildInviteCheck::NotInGuild: return "Not in a guild";
+    case GuildInviteCheck::NoPermission: return "Only the guild leader or an officer can invite";
+    case GuildInviteCheck::GuildFull: return "Guild is full";
+    case GuildInviteCheck::TargetOffline: return "Target is not online";
+    case GuildInviteCheck::Self: return "Cannot invite yourself";
+    case GuildInviteCheck::TargetInGuild: return "Target is already in a guild";
+    case GuildInviteCheck::NotReady: return "Guild invites are not available on this connection";
+    case GuildInviteCheck::TargetNotReady: return "Target cannot receive guild invites";
+    default: return "";
+    }
+}
+
+// Accept-time recheck (after the bound target took the invite, before the durable join is posted).
+enum class GuildAcceptCheck { Ok, TargetInGuild, InviterNoPermission, GuildGone, GuildFull, SessionChanged };
+
+inline GuildAcceptCheck RecheckGuildInviteAccept(const guildinv::Invite& v, const PlayerEntity* target, bool bindingHolds)
+{
+    if (!bindingHolds || !target || !target->characterCreated || target->characterDbId != v.target)
+        return GuildAcceptCheck::SessionChanged;
+    if (target->guildId != 0) return GuildAcceptCheck::TargetInGuild;
+    Guild* g = GuildManager::GetInstance().GetGuild(v.guild);
+    if (!g) return GuildAcceptCheck::GuildGone;
+    if (!GuildInviterAuthorized(v.inviter, v.guild)) return GuildAcceptCheck::InviterNoPermission;
+    if (g->IsFull()) return GuildAcceptCheck::GuildFull;
+    return GuildAcceptCheck::Ok;
+}
+
+inline const char* GuildAcceptCheckMessage(GuildAcceptCheck c)
+{
+    switch (c) {
+    case GuildAcceptCheck::TargetInGuild: return "Already in a guild";
+    case GuildAcceptCheck::InviterNoPermission: return "The invite is no longer valid";
+    case GuildAcceptCheck::GuildGone: return "Guild not found";
+    case GuildAcceptCheck::GuildFull: return "Guild is full";
+    case GuildAcceptCheck::SessionChanged: return "The invite is no longer valid";
+    default: return "";
+    }
+}
+
+// Live invariant of a pending invite against the cache (disband / leave / demotion / kick / target joined).
+inline bool GuildInviteStillValid(const guildinv::Invite& v)
+{
+    if (!GuildManager::GetInstance().GetGuild(v.guild)) return false;
+    if (!GuildInviterAuthorized(v.inviter, v.guild)) return false;
+    const PlayerEntity* t = PlayerManager::GetInstance().GetPlayer(v.targetSid);
+    return t && t->characterCreated && t->characterDbId == v.target && t->guildId == 0;
+}
 
 struct ReloadedGuildChange
 {
