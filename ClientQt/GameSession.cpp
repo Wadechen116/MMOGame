@@ -1349,9 +1349,15 @@ void GameSession::receive(PacketType type,const QByteArray& bytes)
     case PacketType::S2C_Error: {
         READ_PACKET(S2C_Error)
         QString message; if (!text(value.message,message)) { protocolError(); return; }
+        const bool lootReserved = inGame && isLootReservationError(value.errorCode,message);
+        const auto display = lootReserved ? serverErrorUiText(value.errorCode,message) : serverUiText(message);
         if (busy) { busy = false; authTimeout_.stop(); wire.close(); }
-        if (error) error(serverUiText(message));
-        appendChat(tr("Server: %1").arg(serverUiText(message))); notify(Connection); break;
+        if (error) error(display);
+        appendChat(tr("Server: %1").arg(display));
+        // No connection state changed for this gameplay refusal. Refreshing Connection here would immediately
+        // replace the visible loot notice with "Connected" in GameWindow's status bar.
+        if (!lootReserved) notify(Connection);
+        break;
     }
     case PacketType::S2C_HeartbeatAck:
         if (bytes.size() != 1 || bytes[0] != '\1') { protocolError(); return; }

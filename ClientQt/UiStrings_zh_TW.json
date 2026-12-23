@@ -302,5 +302,6 @@
   "EXP %1 / %2": "經驗 %1 / %2",
   "Party reward · +%1 EXP, +%2 gold": "隊伍獎勵 · +%1 經驗值，+%2 金幣",
   " (capped)": "（已達上限）",
-  "WASD / arrows  Move   ·   Hold left-click  Move   ·   R  Walk / Run   ·   Double-click monster / Space  Attack   ·   Right-drag  Camera   ·   Wheel  Zoom": "WASD／方向鍵 移動 · 按住左鍵 持續移動 · R 行走／跑步 · 雙擊怪物／空白鍵 攻擊 · 按住右鍵拖曳 轉動鏡頭 · 滾輪 縮放"
+  "WASD / arrows  Move   ·   Hold left-click  Move   ·   R  Walk / Run   ·   Double-click monster / Space  Attack   ·   Right-drag  Camera   ·   Wheel  Zoom": "WASD／方向鍵 移動 · 按住左鍵 持續移動 · R 行走／跑步 · 雙擊怪物／空白鍵 攻擊 · 按住右鍵拖曳 轉動鏡頭 · 滾輪 縮放",
+  "This loot is temporarily reserved for another player or their party.": "此掉落暫由其他玩家或其隊伍保留。"
 }

@@ -133,7 +133,7 @@ QWidget* GameWindow::makeLogin()
     character_ = new QLineEdit(card); character_->setMaxLength(15); character_->setObjectName(QStringLiteral("characterName")); form->addRow(tr("Character"),character_);
     characterClass_ = new QComboBox(card); characterClass_->addItems({tr("Warrior"),tr("Mage"),tr("Archer"),tr("Assassin")}); form->addRow(tr("Class for new character"),characterClass_);
     layout->addLayout(form);
-    error_ = new QLabel(card); error_->setObjectName(QStringLiteral("loginError")); error_->setWordWrap(true); error_->setStyleSheet(QStringLiteral("color:#e6aa96;")); layout->addWidget(error_);
+    error_ = new QLabel(card); error_->setObjectName(QStringLiteral("loginError")); error_->setTextFormat(Qt::PlainText); error_->setWordWrap(true); error_->setStyleSheet(QStringLiteral("color:#e6aa96;")); layout->addWidget(error_);
     auto* actions = new QHBoxLayout;
     login_ = button(tr("Sign in"),card); login_->setObjectName(QStringLiteral("loginButton"));
     register_ = button(tr("Create account"),card); register_->setObjectName(QStringLiteral("registerButton"));

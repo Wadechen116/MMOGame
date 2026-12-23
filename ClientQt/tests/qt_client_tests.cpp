@@ -6,6 +6,7 @@
 #include <QMessageBox>
 #include <QThread>
 #include <QTableWidget>
+#include <QStatusBar>
 
 #include <QImage>
 #include <QLabel>
@@ -130,6 +131,67 @@ private slots:
         }
         const auto bad=rawFrame(PacketType::S2C_GuildInviteNotify,QByteArray(79,'\0'));
         mmo::client::PacketStream stream(2); QVERIFY(!stream.Append(bad.constData(),size_t(bad.size())));
+    }
+    void lootReservationNoticeUsesExactServerContract()
+    {
+        UiTranslator translator; QVERIFY(qApp->installTranslator(&translator));
+        StubServer server; QVERIFY(server.listening); server.scenario();
+        GameWindow window; window.setLoginRequest(credentials(server.port())); window.show(); window.startLogin();
+        auto& session=window.session(); QTRY_VERIFY(session.inGame && session.inventory[2].quantity==3);
+        session.pickup(55); QTRY_COMPARE(server.requests.count(PacketType::C2S_PickupItem),1);
+        const auto hp=session.local.hp; const auto quantity=session.inventory[2].quantity;
+        S2C_Error err{}; err.errorCode=409; std::memcpy(err.message,"Not your loot yet",17);
+        server.socket->write(frame(PacketType::S2C_Error,err));
+        auto* label=window.findChild<QLabel*>(QStringLiteral("loginError")); QVERIFY(label);
+        const auto notice=QStringLiteral("此掉落暫由其他玩家或其隊伍保留。");
+        QTRY_COMPARE(label->text(),notice); QCOMPARE(label->textFormat(),Qt::PlainText);
+        QCOMPARE(window.statusBar()->currentMessage(),notice);
+        QVERIFY(session.history.join(QLatin1Char('\n')).contains(QStringLiteral("伺服器：")+notice));
+        QVERIFY(session.inGame && session.wire.isConnected()); QCOMPARE(session.local.hp,hp); QCOMPARE(session.inventory[2].quantity,quantity);
+    }
+    void lootNoticeDoesNotClassifyOtherErrors_data()
+    {
+        QTest::addColumn<quint32>("code"); QTest::addColumn<QString>("message"); QTest::addColumn<QString>("expected");
+        QTest::newRow("403-exact-text")<<quint32(403)<<QStringLiteral("Not your loot yet")<<QStringLiteral("Not your loot yet");
+        QTest::newRow("400-exact-text")<<quint32(400)<<QStringLiteral("Not your loot yet")<<QStringLiteral("Not your loot yet");
+        QTest::newRow("409-suffix")<<quint32(409)<<QStringLiteral("Not your loot yet!")<<QStringLiteral("Not your loot yet!");
+        QTest::newRow("409-prefix")<<quint32(409)<<QStringLiteral("Busy: Not your loot yet")<<QStringLiteral("Busy: Not your loot yet");
+        QTest::newRow("409-case")<<quint32(409)<<QStringLiteral("not your loot yet")<<QStringLiteral("not your loot yet");
+        QTest::newRow("403-guild")<<quint32(403)<<QStringLiteral("This guild is invite-only: no live invite from it")<<QStringLiteral("This guild is invite-only: no live invite from it");
+        QTest::newRow("409-other-localized")<<quint32(409)<<QStringLiteral("Inventory full")<<QStringLiteral("背包已滿");
+        QTest::newRow("409-markup-fallback")<<quint32(409)<<QStringLiteral("<b>Reserved</b><a href='x'>text</a>")<<QStringLiteral("<b>Reserved</b><a href='x'>text</a>");
+    }
+    void lootNoticeDoesNotClassifyOtherErrors()
+    {
+        QFETCH(quint32,code); QFETCH(QString,message); QFETCH(QString,expected);
+        UiTranslator translator; QVERIFY(qApp->installTranslator(&translator));
+        StubServer server; QVERIFY(server.listening); server.scenario();
+        GameWindow window; window.setLoginRequest(credentials(server.port())); window.startLogin();
+        auto& session=window.session(); QTRY_VERIFY(session.inGame);
+        S2C_Error err{};err.errorCode=code;const auto raw=message.toUtf8();QVERIFY(raw.size()<qsizetype(sizeof(err.message)));
+        std::memcpy(err.message,raw.constData(),size_t(raw.size()));server.socket->write(frame(PacketType::S2C_Error,err));
+        auto* label=window.findChild<QLabel*>(QStringLiteral("loginError"));QVERIFY(label);
+        QTRY_COMPARE(label->text(),expected);QCOMPARE(label->textFormat(),Qt::PlainText);
+        QVERIFY(session.history.join(QLatin1Char('\n')).contains(expected));QVERIFY(session.inGame);
+        QVERIFY(!isLootReservationError(code,message));
+    }
+    void lootNoticeIsNotAnAuthenticationErrorMapping()
+    {
+        UiTranslator translator; QVERIFY(qApp->installTranslator(&translator));
+        StubServer server;QVERIFY(server.listening);
+        server.request=[&](PacketType type,const QByteArray&) {
+            if(type==PacketType::C2S_Register){S2C_Error err{};err.errorCode=409;std::memcpy(err.message,"Not your loot yet",17);server.socket->write(frame(PacketType::S2C_Error,err));}
+        };
+        GameSession session;QString error;session.error=[&](const QString& value){error=value;};
+        QVERIFY(session.login(credentials(server.port())));QTRY_COMPARE(error,QStringLiteral("Not your loot yet"));
+        QVERIFY(!session.inGame);QTRY_VERIFY(!session.wire.isConnected());
+    }
+    void lootNoticeWithoutTranslatorHasReadableFallback()
+    {
+        QVERIFY(isLootReservationError(409,QStringLiteral("Not your loot yet")));
+        QCOMPARE(serverErrorUiText(409,QStringLiteral("Not your loot yet")),QStringLiteral("This loot is temporarily reserved for another player or their party."));
+        QCOMPARE(serverErrorUiText(403,QStringLiteral("Not your loot yet")),QStringLiteral("Not your loot yet"));
+        QCOMPARE(serverUiText(QStringLiteral("Not your loot yet")),QStringLiteral("Not your loot yet"));
     }
     void guildInviteAcceptAndAuthoritativeMembership()
     {

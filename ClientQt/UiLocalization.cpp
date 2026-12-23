@@ -20,4 +20,11 @@ QString UiTranslator::translate(const char*,const char* source,const char*,int) 
 QString uiText(const char* source) { return QCoreApplication::translate("MMOGameUI",source); }
 QString serverUiText(const QString& source)
 { return uiText(source.toUtf8().constData()); }
+bool isLootReservationError(uint32_t code,const QString& source)
+{ return code == 409 && source == QStringLiteral("Not your loot yet"); }
+QString serverErrorUiText(uint32_t code,const QString& source)
+{
+    return isLootReservationError(code,source)
+        ? uiText("This loot is temporarily reserved for another player or their party.") : serverUiText(source);
+}
 } // namespace mmo::qtclient
