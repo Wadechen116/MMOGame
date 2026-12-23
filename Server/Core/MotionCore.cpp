@@ -100,7 +100,23 @@ static bool PartWellFormed(const char* bytes, size_t size)
 size_t SnapshotBuilder::LastSentCount(uint32_t observerId) const
 {
     auto it = lastSent_.find(observerId);
-    return it == lastSent_.end() ? 0 : it->second.size();
+    if (it == lastSent_.end()) return 0;
+    const Last& l = it->second;
+    if (!l.shared) return l.own.size();
+    size_t n = 0;
+    for (const Slot& sl : *l.shared) n += sl.key != l.excluded;
+    return n;
+}
+
+std::vector<SnapshotBuilder::Slot>& SnapshotBuilder::Last::Materialize()
+{
+    if (shared) {
+        own.clear();
+        own.reserve(shared->size());
+        for (const Slot& sl : *shared) if (sl.key != excluded) own.push_back(sl);
+        shared.reset();
+    }
+    return own;
 }
 
 SnapshotBuilder::Prepared SnapshotBuilder::Prepare(const AoiEntity& a)
@@ -133,6 +149,7 @@ bool SnapshotBuilder::BuildPreparedInto(uint32_t observerId, ServerTick tick, co
     r.parts.clear();
     auto prevIt = lastSent_.find(observerId);
     if (prevIt == lastSent_.end()) keyframe = true;
+    else prevIt->second.Materialize();
     r.keyframe = keyframe;
     if (count > MaxSnapshotEntities) { r.error = SnapshotError::TooManyEntities; return false; }
 
@@ -147,8 +164,8 @@ bool SnapshotBuilder::BuildPreparedInto(uint32_t observerId, ServerTick tick, co
     if (count <= MotionRules::MaxEntitiesPerPart) {
         const bool fast = presorted;
         if (fast) {
-            const Slot* pv = keyframe ? nullptr : prevIt->second.data();
-            const size_t pn = keyframe ? 0 : prevIt->second.size();
+            const Slot* pv = keyframe ? nullptr : prevIt->second.own.data();
+            const size_t pn = keyframe ? 0 : prevIt->second.own.size();
             spare_.resize(sizeof(S2C_WorldSnapshot) + count * sizeof(MotionEntity));
             char* dst = spare_.data() + sizeof(S2C_WorldSnapshot);
             next_.resize(count);
@@ -174,7 +191,7 @@ bool SnapshotBuilder::BuildPreparedInto(uint32_t observerId, ServerTick tick, co
                 r.parts[0].swap(spare_);
             }
             r.entityCount = out;
-            std::vector<Slot>& last = prevIt == lastSent_.end() ? lastSent_[observerId] : prevIt->second;
+            std::vector<Slot>& last = prevIt == lastSent_.end() ? lastSent_[observerId].own : prevIt->second.own;
             last.swap(next_);
             return true;
         }
@@ -211,7 +228,7 @@ bool SnapshotBuilder::BuildPreparedInto(uint32_t observerId, ServerTick tick, co
     // Changed flags: linear merge of the sorted current keys against the sorted last-sent slots.
     changed_.assign(count, 1);
     if (!keyframe) {
-        const std::vector<Slot>& prev = prevIt->second;
+        const std::vector<Slot>& prev = prevIt->second.own;
         size_t p = 0;
         for (const Item& it : items_) {
             while (p < prev.size() && prev[p].key < it.key) ++p;
@@ -250,8 +267,134 @@ bool SnapshotBuilder::BuildPreparedInto(uint32_t observerId, ServerTick tick, co
     // Commit: last-sent becomes exactly the current AOI (entities that left the AOI are dropped here).
     next_.resize(items_.size());
     for (size_t j = 0; j < items_.size(); ++j) next_[j] = Slot{ items_[j].key, aoi[items_[j].idx].q };
-    std::vector<Slot>& dst = prevIt == lastSent_.end() ? lastSent_[observerId] : prevIt->second;
+    std::vector<Slot>& dst = prevIt == lastSent_.end() ? lastSent_[observerId].own : prevIt->second.own;
     dst.swap(next_);
+    return true;
+}
+
+// ---- Shared encoding (R-04 H3) -----------------------------------------------------------------------------------
+// MMO_H3_MUTANT (test builds only): 1 = share the observer's own entity (recipient-specific) instead of skipping it;
+// 2 = serve the first cached delta to every observer regardless of its last-sent base. motion_shared_tests must fail.
+#ifndef MMO_H3_MUTANT
+#define MMO_H3_MUTANT 0
+#endif
+
+bool SnapshotBuilder::PrepareShared(SharedFrame& f, ServerTick tick, const Prepared* ents, size_t count)
+{
+    f.tick_ = tick;
+    f.ok_ = false;
+    f.deltas_.clear();  // releases the bases (refcounted) of the previous tick
+    f.all_.bytes.clear(); f.all_.keys.clear();
+    // Same acceptance as the fast/presorted path: every entity valid, keys strictly increasing. Anything else is
+    // left to the per-observer builder so errors (and their precedence) stay exactly as before.
+    for (size_t i = 0; i < count; ++i)
+        if (!ents[i].valid || (i != 0 && ents[i - 1].key >= ents[i].key)) { f.cur_.reset(); return false; }
+    if (count > MaxSnapshotEntities + 1) { f.cur_.reset(); return false; }  // even minus self: too many
+    auto st = std::make_shared<SharedFrame::State>();
+    st->resize(count);
+    f.all_.bytes.resize(count * sizeof(MotionEntity));
+    f.all_.keys.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+        (*st)[i] = Slot{ ents[i].key, ents[i].q };
+        std::memcpy(f.all_.bytes.data() + i * sizeof(MotionEntity), &ents[i].q, sizeof(MotionEntity));
+        f.all_.keys[i] = ents[i].key;
+        MotionEntity e; std::memcpy(&e, f.all_.bytes.data() + i * sizeof(MotionEntity), sizeof e);
+        if (!MotionRules::Valid(e)) { f.cur_.reset(); return false; }  // re-checked on the exact shared bytes, once
+    }
+    f.cur_ = std::move(st);
+    f.ok_ = true;
+    return true;
+}
+
+static bool SharedHeaderOk(const S2C_WorldSnapshot& p)
+{
+    return p.flags <= 1 && p.count <= MotionRules::MaxEntitiesPerPart && p.partCount && p.partCount <= MotionRules::MaxParts &&
+           p.partIndex < p.partCount;
+}
+
+bool SnapshotBuilder::BuildFromShared(uint32_t observerId, uint64_t selfKey, SharedFrame& f, bool keyframe,
+                                      std::vector<SharedPart>& out)
+{
+    out.clear();
+    if (!f.ok_ || !f.cur_) return false;
+    auto prevIt = lastSent_.find(observerId);
+    if (prevIt == lastSent_.end()) keyframe = true;
+    const SharedFrame::Run* run = &f.all_;
+    if (!keyframe) {
+        Last& last = prevIt->second;
+        // A delta is shareable only against a shared base (a frame state this observer was served from): its
+        // last-sent is exactly that state minus its own key, so diff(cur, base) minus self is its exact delta.
+        if (!last.shared || last.excluded != selfKey) return false;
+        const SharedFrame::State* base = last.shared.get();
+        SharedFrame::Delta* d = nullptr;
+        for (auto& x : f.deltas_) if (x.base.get() == base) { d = &x; break; }
+#if MMO_H3_MUTANT == 2
+        if (!f.deltas_.empty()) d = &f.deltas_.front();
+#endif
+        if (!d) {
+            f.deltas_.emplace_back();
+            d = &f.deltas_.back();
+            d->base = last.shared;
+            const SharedFrame::State& cur = *f.cur_;
+            const SharedFrame::State& pv = *base;
+            size_t p = 0;
+            d->run.bytes.reserve(cur.size() * sizeof(MotionEntity));
+            for (size_t i = 0; i < cur.size(); ++i) {
+                const uint64_t key = cur[i].key;
+                while (p < pv.size() && pv[p].key < key) ++p;
+                if (p < pv.size() && pv[p].key == key && Same(pv[p].e, cur[i].e)) continue;
+                const char* src = f.all_.bytes.data() + i * sizeof(MotionEntity);
+                d->run.bytes.insert(d->run.bytes.end(), src, src + sizeof(MotionEntity));
+                d->run.keys.push_back(key);
+            }
+        }
+        run = &d->run;
+    }
+    // Position of the observer's own entity in the run (skipped: snapshots never contain self).
+    const auto& keys = run->keys;
+    const size_t total = keys.size();
+    size_t selfIdx = SIZE_MAX;
+    auto it = std::lower_bound(keys.begin(), keys.end(), selfKey);
+    if (it != keys.end() && *it == selfKey) selfIdx = size_t(it - keys.begin());
+#if MMO_H3_MUTANT == 1
+    selfIdx = SIZE_MAX;
+#endif
+    // The observer's list size (frame minus self) must fit, exactly as BuildPreparedInto checks it.
+    {
+        const auto& ck = f.all_.keys;
+        const bool selfInCur = std::binary_search(ck.begin(), ck.end(), selfKey);
+        if (ck.size() - (selfInCur ? 1 : 0) > MaxSnapshotEntities) return false;
+    }
+    const size_t outCount = total - (selfIdx != SIZE_MAX ? 1 : 0);
+    const size_t per = MotionRules::MaxEntitiesPerPart;
+    const size_t partCount = outCount == 0 ? (keyframe ? 1 : 0) : (outCount + per - 1) / per;
+    out.resize(partCount);
+    const size_t E = sizeof(MotionEntity);
+    size_t idx = 0;  // index into the run (self-skipping)
+    for (size_t pi = 0; pi < partCount; ++pi) {
+        const size_t n = std::min(per, outCount - pi * per);
+        SharedPart& sp = out[pi];
+        S2C_WorldSnapshot h{};
+        h.serverTick = f.tick_; h.count = uint16_t(n); h.flags = keyframe ? 1 : 0;
+        h.partIndex = uint16_t(pi); h.partCount = uint16_t(partCount);
+        if (!SharedHeaderOk(h)) { out.clear(); return false; }
+        sp.header = h;
+        // n entities starting at run index idx, skipping selfIdx: one run, or two runs around self.
+        const size_t end = idx + n + ((selfIdx != SIZE_MAX && selfIdx >= idx && selfIdx < idx + n + 1) ? 1 : 0);
+        if (selfIdx != SIZE_MAX && selfIdx >= idx && selfIdx < end) {
+            sp.a = run->bytes.data() + idx * E; sp.an = (selfIdx - idx) * E;
+            sp.b = run->bytes.data() + (selfIdx + 1) * E; sp.bn = (end - selfIdx - 1) * E;
+        } else {
+            sp.a = run->bytes.data() + idx * E; sp.an = n * E;
+            sp.b = nullptr; sp.bn = 0;
+        }
+        idx = end;
+    }
+    // Commit: last-sent = the frame state minus self (shared, refcounted; materialized only on a fallback).
+    Last& last = prevIt == lastSent_.end() ? lastSent_[observerId] : prevIt->second;
+    last.own.clear();
+    last.shared = f.cur_;
+    last.excluded = selfKey;
     return true;
 }
 

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -109,6 +110,33 @@ struct SnapshotResult {
     bool ok() const { return error == SnapshotError::None; }
 };
 
+// ---- Shared encoding (R-04 H3) ---------------------------------------------------------------------------------
+// One part of a snapshot served from a SharedFrame: the header is per observer, the entity bytes are the frame's
+// shared bytes (at most two runs: the run before and the run after the observer's own entity). Pointers stay valid
+// until the next SnapshotBuilder::PrepareShared on the same frame. Bytes on the wire = header, then a[0..an), b[0..bn).
+struct SharedPart { S2C_WorldSnapshot header; const char* a; size_t an; const char* b; size_t bn; };
+
+class SnapshotBuilder;
+// Per-tick, per-view-group encoding cache. A view group is a set of observers whose snapshot entity list is the same
+// list `ents` minus each observer's own entity (selfKey). The frame encodes every entity once (keyframes) and, per
+// distinct last-sent base state, the delta once; observers then only get a header and pointers into those bytes.
+class SharedFrame {
+public:
+    bool ok() const { return ok_; }
+    size_t Count() const { return cur_ ? cur_->size() : 0; }
+private:
+    friend class SnapshotBuilder;
+    struct SlotV { uint64_t key; MotionEntity e; };
+    using State = std::vector<SlotV>;
+    struct Run { std::vector<char> bytes; std::vector<uint64_t> keys; };
+    struct Delta { std::shared_ptr<const State> base; Run run; };
+    ServerTick tick_ = 0;
+    bool ok_ = false;
+    std::shared_ptr<const State> cur_;  // the group's full state this tick (shared, refcounted, by every served observer)
+    Run all_;                            // every entity, encoded once (keyframes)
+    std::vector<Delta> deltas_;          // lazily computed, one per distinct base
+};
+
 class SnapshotBuilder {
 public:
     // Builds this tick's parts for one observer. keyframe=true sends all; otherwise only changed/new entities.
@@ -130,14 +158,34 @@ public:
     // Convenience: keyframe decided by IsKeyframeTick (or first build).
     SnapshotResult BuildAuto(uint32_t observerId, ServerTick tick, const std::vector<AoiEntity>& aoi)
     { return Build(observerId, tick, aoi, IsKeyframeTick(tick, observerId)); }
+    // Shared encoding (R-04 H3). PrepareShared validates and encodes `ents` (the group's full list, key-sorted,
+    // observers' own entities included) once for this tick; returns frame.ok(). An invalid, unsorted, duplicated or
+    // oversized list yields !ok() and every observer must use BuildPreparedInto (which reports the exact error).
+    static bool PrepareShared(SharedFrame& frame, ServerTick tick, const Prepared* ents, size_t count);
+    // Serves one observer from the frame: `out` gets exactly the parts BuildPreparedInto(observerId, tick,
+    // ents-minus-selfKey, keyframe) would produce (same bytes, same last-sent commit), as SharedParts. Returns false
+    // (nothing emitted, state untouched) when the frame cannot serve it; the caller then falls back to
+    // BuildPreparedInto with the observer's own list. Precondition (caller-verified): the observer's list equals the
+    // frame's list minus selfKey.
+    bool BuildFromShared(uint32_t observerId, uint64_t selfKey, SharedFrame& frame, bool keyframe,
+                         std::vector<SharedPart>& out);
+    static uint64_t KeyOf(uint8_t kind, uint32_t id) { return (uint64_t(kind) << 32) | id; }
     void ForgetObserver(uint32_t observerId) { lastSent_.erase(observerId); }
     size_t LastSentCount(uint32_t observerId) const;
     bool HasObserver(uint32_t observerId) const { return lastSent_.count(observerId) != 0; }
 private:
     // Last-sent state per observer: flat vector sorted by (kind,id) key (unique). Diffed by a linear merge.
-    struct Slot { uint64_t key; MotionEntity e; };
+    using Slot = SharedFrame::SlotV;
     struct Item { uint64_t key; uint32_t idx; };
-    std::unordered_map<uint32_t, std::vector<Slot>> lastSent_;
+    // Last-sent state: either owned slots, or (after a shared build) a refcounted frame state minus `excluded`
+    // (the observer's own key). Materialize() turns the shared form into owned slots before a per-observer diff.
+    struct Last {
+        std::vector<Slot> own;
+        std::shared_ptr<const SharedFrame::State> shared;
+        uint64_t excluded = 0;
+        std::vector<Slot>& Materialize();
+    };
+    std::unordered_map<uint32_t, Last> lastSent_;
     // Scratch reused across builds (single-threaded owner).
     std::vector<Prepared> prep_;
     std::vector<Item> items_;

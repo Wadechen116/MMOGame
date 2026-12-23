@@ -1772,6 +1772,13 @@ private:
     std::vector<uint64_t> motionCellStamp;                            // FlushMotion scratch: monster-AOI cell -> flush stamp
     std::vector<std::vector<uint32_t>> motionCellMonsters;            // FlushMotion scratch: cell -> sorted near monster ids
     mmo::motion::SnapshotResult motionSnapResult;                     // FlushMotion scratch (parts buffers reused)
+    // R-04 H3 shared encoding: observers with the same view group (player-AOI cell + monster-AOI cell, view verified
+    // per observer) are served from one SharedFrame per tick; any mismatch falls back to the per-observer builder.
+    struct MotionGroup { uint64_t stamp = 0; std::vector<mmo::core::EntityKey> raw; std::vector<mmo::motion::SnapshotBuilder::Prepared> ents; mmo::motion::SharedFrame frame; };
+    std::unordered_map<uint64_t, MotionGroup> motionGroups;            // FlushMotion scratch (per tick, keyed by cells)
+    std::vector<mmo::motion::SnapshotBuilder::Prepared> motionMonsterList; // FlushMotion scratch (per observer)
+    std::vector<mmo::motion::SharedPart> motionSharedParts;           // FlushMotion scratch
+    static constexpr bool motionSharedEncoding = true;
     // Monsters on the same cell grid as players, rebuilt per flush while any session is opted in: the monster part
     // of an opted-in observer's AOI (same map, same 3x3 cells). Legacy sessions never use it.
     mmo::core::AoiGrid monsterAoi{ (float)MAP_WIDTH, (float)MAP_HEIGHT, AOI_CELL };
@@ -2188,6 +2195,37 @@ private:
         const char* p = static_cast<const char*>(payload);
         out.bytes.insert(out.bytes.end(), h, h + sizeof(PacketHeader));
         out.bytes.insert(out.bytes.end(), p, p + payloadSize);
+    }
+
+    // SendFramed for a shared-encoding part (R-04 H3): the per-observer header plus the frame's shared entity runs,
+    // appended straight into the outbox (no intermediate part buffer). Same bytes as SendFramed of the joined body.
+    void SendFramedShared(const std::shared_ptr<NetworkSession>& session, const mmo::motion::SharedPart& sp, Outbox** box)
+    {
+        const size_t body = sizeof(sp.header) + sp.an + sp.bn;
+        if (!batching)
+        {
+            std::vector<char> joined(body);
+            std::memcpy(joined.data(), &sp.header, sizeof(sp.header));
+            if (sp.an) std::memcpy(joined.data() + sizeof(sp.header), sp.a, sp.an);
+            if (sp.bn) std::memcpy(joined.data() + sizeof(sp.header) + sp.an, sp.b, sp.bn);
+            SendPacket(session, PacketType::S2C_WorldSnapshot, joined.data(), joined.size());
+            return;
+        }
+        PacketHeader header{};
+        header.type = PacketType::S2C_WorldSnapshot;
+        header.size = (uint32_t)body;
+        metrics.Out(1, sizeof(PacketHeader) + body);
+        Outbox* b = box ? *box : nullptr;
+        if (!b) { b = &outbox[session->sessionId]; if (box) *box = b; }
+        Outbox& out = *b;
+        if (out.bytes.empty()) out.session = session;
+        const size_t at = out.bytes.size();
+        out.bytes.resize(at + sizeof(PacketHeader) + body);
+        char* w = out.bytes.data() + at;
+        std::memcpy(w, &header, sizeof(PacketHeader)); w += sizeof(PacketHeader);
+        std::memcpy(w, &sp.header, sizeof(sp.header)); w += sizeof(sp.header);
+        if (sp.an) { std::memcpy(w, sp.a, sp.an); w += sp.an; }
+        if (sp.bn) std::memcpy(w, sp.b, sp.bn);
     }
 
     void FlushOutbox()
@@ -5818,47 +5856,45 @@ private:
                         if (std::binary_search(view->begin(), view->end(), mc::MakeKey(mc::EntityKind::Player, id))) { reentered = true; break; }
                 peer.leftSinceSnapshot.clear();
             }
-            ents.clear();
-            if (const auto* view = interest.ViewOf(mc::MakeKey(mc::EntityKind::Player, sid)))
-                for (auto k : *view)
+            // Prepared entry of player `id` for this flush (computed once per player per flush).
+            auto playerEnt = [&](uint32_t id) -> MotionPlayerEnt& {
+                MotionPlayerEnt* slot;
+                bool fresh;
+                if (id < MotionDenseIds)
                 {
-                    if (mc::KindOf(k) != mc::EntityKind::Player) continue;
-                    const uint32_t id = mc::IdOf(k);
-                    MotionPlayerEnt* slot;
-                    bool fresh;
-                    if (id < MotionDenseIds)
-                    {
-                        if (motionPlayerStamp.size() <= id) { motionPlayerStamp.resize(size_t(id) + 1, 0); motionPlayerDense.resize(size_t(id) + 1); }
-                        slot = &motionPlayerDense[id];
-                        fresh = motionPlayerStamp[id] != motionFlushStamp;
-                        motionPlayerStamp[id] = motionFlushStamp;
-                    }
-                    else
-                    {
-                        auto ins = playerEnts.try_emplace(id);
-                        slot = &ins.first->second;
-                        fresh = ins.second;
-                    }
-                    MotionPlayerEnt& pe = *slot;
-                    if (fresh)
-                    {
-                        const PlayerEntity* p = players.GetPlayer(id);
-                        pe.present = p != nullptr;
-                        if (p)
-                        {
-                            auto d = motionDir.find(id);
-                            bool moving = movedThisTick.count(id) != 0;
-                            if (!moving && motionSnapshotInterval > 1)
-                            {
-                                auto lm = motionLastMove.find(id);
-                                moving = lm != motionLastMove.end() && mmo::motion::TickDiff(tick, lm->second) < (int32_t)motionSnapshotInterval;
-                            }
-                            const uint8_t state = p->hp <= 0 ? 3 : moving ? 1 : 0;
-                            pe.e = mmo::motion::SnapshotBuilder::Prepare({ id, (uint8_t)mc::EntityKind::Player, p->x, p->y, d == motionDir.end() ? (uint8_t)0 : d->second, state });
-                        }
-                    }
-                    if (pe.present) ents.push_back(pe.e);
+                    if (motionPlayerStamp.size() <= id) { motionPlayerStamp.resize(size_t(id) + 1, 0); motionPlayerDense.resize(size_t(id) + 1); }
+                    slot = &motionPlayerDense[id];
+                    fresh = motionPlayerStamp[id] != motionFlushStamp;
+                    motionPlayerStamp[id] = motionFlushStamp;
                 }
+                else
+                {
+                    auto ins = playerEnts.try_emplace(id);
+                    slot = &ins.first->second;
+                    fresh = ins.second;
+                }
+                MotionPlayerEnt& pe = *slot;
+                if (fresh)
+                {
+                    const PlayerEntity* p = players.GetPlayer(id);
+                    pe.present = p != nullptr;
+                    if (p)
+                    {
+                        auto d = motionDir.find(id);
+                        bool moving = movedThisTick.count(id) != 0;
+                        if (!moving && motionSnapshotInterval > 1)
+                        {
+                            auto lm = motionLastMove.find(id);
+                            moving = lm != motionLastMove.end() && mmo::motion::TickDiff(tick, lm->second) < (int32_t)motionSnapshotInterval;
+                        }
+                        const uint8_t state = p->hp <= 0 ? 3 : moving ? 1 : 0;
+                        pe.e = mmo::motion::SnapshotBuilder::Prepare({ id, (uint8_t)mc::EntityKind::Player, p->x, p->y, d == motionDir.end() ? (uint8_t)0 : d->second, state });
+                    }
+                }
+                return pe;
+            };
+            const mc::EntityKey selfKey = mc::MakeKey(mc::EntityKind::Player, sid);
+            const auto* view = interest.ViewOf(selfKey);
             // Near-monster list depends only on the observer's cell: computed once per cell per flush.
             const size_t cell = (size_t)monsterAoi.CellOf(self->x, self->y);
             if (motionCellStamp.size() != monsterAoi.CellCount()) { motionCellStamp.assign(monsterAoi.CellCount(), 0); motionCellMonsters.assign(monsterAoi.CellCount(), {}); }
@@ -5876,6 +5912,7 @@ private:
                 if (!std::binary_search(nearMonsters.begin(), nearMonsters.end(), *it)) { it = peer.seenMonsters.erase(it); monsterLeft = true; }
                 else ++it;
             }
+            motionMonsterList.clear();
             for (uint32_t id : nearMonsters)
             {
                 auto m = monsterById.find(id);
@@ -5883,11 +5920,66 @@ private:
                 if (peer.seenMonsters.insert(id).second) SendMonsterSpawnTo(to, *m->second);
                 auto mp = monsterEnts.try_emplace(id);
                 if (mp.second) mp.first->second = mmo::motion::SnapshotBuilder::Prepare({ id, (uint8_t)mc::EntityKind::Monster, m->second->x, m->second->y, 0, 0 });
-                ents.push_back(mp.first->second);
+                motionMonsterList.push_back(mp.first->second);
             }
-            mmo::motion::SnapshotResult& res = motionSnapResult;
+            const bool keyframe = monsterLeft || reentered || mmo::motion::IsKeyframeSlot(tick, sid, motionSnapshotInterval);
             MMO_BENCH_SCOPE(MotionBuild);
-            snapshots.BuildPreparedInto(sid, tick, ents.data(), ents.size(), monsterLeft || reentered || mmo::motion::IsKeyframeSlot(tick, sid, motionSnapshotInterval), res);
+            // R-04 H3: shared path. The group is keyed by (player-AOI cell, monster-AOI cell); the observer's list is
+            // [players in its view] + [monsters near its cell]. The founder's view plus itself defines the group's
+            // player keys; every other member is verified (its view == group keys minus itself), else per-observer.
+            const int pcell = view ? aoi.CellOfKey(selfKey) : -1;
+            if (motionSharedEncoding && pcell >= 0 && !interest.VisibilityFilterActive())
+            {
+                MotionGroup& g = motionGroups[(uint64_t(uint32_t(pcell)) << 32) | uint64_t(cell)];
+                bool member = true;
+                if (g.stamp != motionFlushStamp)
+                {
+                    g.stamp = motionFlushStamp;
+                    g.raw.clear();
+                    bool inserted = false;
+                    for (auto k : *view)
+                    {
+                        if (mc::KindOf(k) != mc::EntityKind::Player) continue;
+                        if (!inserted && selfKey < k) { g.raw.push_back(selfKey); inserted = true; }
+                        g.raw.push_back(k);
+                    }
+                    if (!inserted) g.raw.push_back(selfKey);
+                    g.ents.clear();
+                    for (auto k : g.raw) { MotionPlayerEnt& pe = playerEnt(mc::IdOf(k)); if (pe.present) g.ents.push_back(pe.e); }
+                    g.ents.insert(g.ents.end(), motionMonsterList.begin(), motionMonsterList.end());
+                    mmo::motion::SnapshotBuilder::PrepareShared(g.frame, tick, g.ents.data(), g.ents.size());
+                }
+                else
+                {
+                    size_t j = 0;
+                    for (auto k : *view)
+                    {
+                        if (mc::KindOf(k) != mc::EntityKind::Player) continue;
+                        if (j < g.raw.size() && g.raw[j] == selfKey) ++j;
+                        if (j >= g.raw.size() || g.raw[j] != k) { member = false; break; }
+                        ++j;
+                    }
+                    if (member && j < g.raw.size() && g.raw[j] == selfKey) ++j;
+                    member = member && j == g.raw.size();
+                }
+                if (member && g.frame.ok() &&
+                    snapshots.BuildFromShared(sid, mmo::motion::SnapshotBuilder::KeyOf((uint8_t)mc::EntityKind::Player, sid), g.frame, keyframe, motionSharedParts))
+                {
+                    for (const auto& sp : motionSharedParts) SendFramedShared(to, sp, &box);
+                    continue;
+                }
+            }
+            ents.clear();
+            if (view)
+                for (auto k : *view)
+                {
+                    if (mc::KindOf(k) != mc::EntityKind::Player) continue;
+                    MotionPlayerEnt& pe = playerEnt(mc::IdOf(k));
+                    if (pe.present) ents.push_back(pe.e);
+                }
+            ents.insert(ents.end(), motionMonsterList.begin(), motionMonsterList.end());
+            mmo::motion::SnapshotResult& res = motionSnapResult;
+            snapshots.BuildPreparedInto(sid, tick, ents.data(), ents.size(), keyframe, res);
             if (!res.ok())
             {
                 if (motionSnapshotErrors++ < 16)
