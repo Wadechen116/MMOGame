@@ -114,11 +114,29 @@ bool Exec(sqlite3* db, const char* sql) { return sqlite3_exec(db, sql, nullptr, 
 // rolls back only the work done inside this scope and never commits the caller's pending writes.
 // The OUTERMOST level runs the cap guard (detail::CapGuardCheck) right after its SAVEPOINT; on a mismatch it rolls
 // back and begun() is false with failure() == OwnershipLost.
+// R-33: at the OUTERMOST level a Write scope first takes the file write lock with BEGIN IMMEDIATE (busy_timeout
+// waits for it), then nests the SAVEPOINT. A deferred top-level SAVEPOINT took a read snapshot in the cap guard and
+// its later read->write upgrade failed at once with SQLITE_BUSY / SQLITE_BUSY_SNAPSHOT (no busy-handler retry) when
+// another connection had committed or held the write lock -> Error::Io. Read scopes stay deferred (BEGIN). Nested
+// scopes inherit the caller's transaction; the mode is ignored there.
 class Txn {
 public:
-    explicit Txn(sqlite3* db) : db_(db)
+    enum class Mode { Write, Read };
+    explicit Txn(sqlite3* db, Mode mode = Mode::Write) : db_(db)
     {
         const bool top = sqlite3_get_autocommit(db) != 0;
+        if (top) {
+#ifndef MMO_R33_MUTANT_DEFERRED  // mutant: old deferred top-level start (regression test must fail)
+            outer_ = Exec(db, mode == Mode::Write ? "BEGIN IMMEDIATE" : "BEGIN");
+#else
+            (void)mode;
+            outer_ = Exec(db, "BEGIN");
+#endif
+            if (!outer_) {
+                lost_ = detail::CapOwnershipLost(db);
+                return;
+            }
+        }
         active_ = Exec(db, "SAVEPOINT mmo_txn");
         if (active_ && top && !detail::CapGuardCheck(db)) {
             Exec(db_, "ROLLBACK TO mmo_txn");
@@ -128,6 +146,7 @@ public:
         } else if (!active_ && detail::CapOwnershipLost(db)) {
             lost_ = true;
         }
+        if (!active_) EndOuter();
     }
     ~Txn()
     {
@@ -135,7 +154,10 @@ public:
             Exec(db_, "ROLLBACK TO mmo_txn");
             Exec(db_, "RELEASE mmo_txn");
         }
+        EndOuter();
     }
+    Txn(const Txn&) = delete;
+    Txn& operator=(const Txn&) = delete;
     bool begun() const { return active_; }
     Error failure() const { return lost_ ? Error::OwnershipLost : Error::Io; }
     bool Commit()
@@ -143,11 +165,23 @@ public:
         if (!active_) return false;
         if (!Exec(db_, "RELEASE mmo_txn")) return false;  // destructor will roll back
         active_ = false;
+        if (outer_) {
+            if (!Exec(db_, "COMMIT")) return false;  // destructor rolls the outer transaction back
+            outer_ = false;
+        }
         return true;
     }
 
 private:
+    void EndOuter()
+    {
+        if (outer_) {
+            Exec(db_, "ROLLBACK");
+            outer_ = false;
+        }
+    }
     sqlite3* db_;
+    bool outer_ = false;
     bool active_ = false;
     bool lost_ = false;
 };
@@ -977,7 +1011,7 @@ Result<AccountId> AccountRepo::VerifyLogin(const std::string& username, const st
         std::string stored;
         bool found = false;
         {
-            Txn t(db_.Handle());
+            Txn t(db_.Handle(), Txn::Mode::Read);
             if (!t.begun()) return t.failure();
             Stmt s(db_.Handle(), "SELECT id, password_hash FROM accounts WHERE username = ?1");
             if (!s.valid()) return Error::Io;
@@ -1075,7 +1109,7 @@ Result<CharacterId> CharacterRepo::Create(AccountId account, const std::string& 
 
 Result<std::vector<CharacterRecord>> CharacterRepo::ListByAccount(AccountId account)
 {
-    Txn t(db_.Handle());  // v15 phase 3 C3a (S5): guarded read scope
+    Txn t(db_.Handle(), Txn::Mode::Read);  // v15 phase 3 C3a (S5): guarded read scope
     if (!t.begun()) return t.failure();
     std::vector<CharacterRecord> out;
     {
@@ -1097,7 +1131,7 @@ Result<std::vector<CharacterRecord>> CharacterRepo::ListByAccount(AccountId acco
 Result<CharacterRecord> CharacterRepo::Load(CharacterId id)
 {
     sqlite3* h = db_.Handle();
-    Txn snapshot(h);  // consistent snapshot across the three reads; nests inside a caller's txn
+    Txn snapshot(h, Txn::Mode::Read);  // consistent snapshot across the three reads; nests inside a caller's txn
     if (!snapshot.begun()) return snapshot.failure();
 
     std::string sql = std::string("SELECT ") + (exp16_ ? kCharColsExp16 : kCharCols) + " FROM characters WHERE id = ?1";
@@ -1352,7 +1386,7 @@ Result<Unit> GuildRepo::TransferLeader(GuildId g, CharacterId newLeader)
 Result<GuildRecord> GuildRepo::Load(GuildId g)
 {
     sqlite3* h = db_.Handle();
-    Txn snapshot(h);
+    Txn snapshot(h, Txn::Mode::Read);
     if (!snapshot.begun()) return snapshot.failure();
     Stmt s(h, "SELECT id, name, leader_id FROM guilds WHERE id = ?1");
     if (!s.valid()) return Error::Io;
@@ -1373,7 +1407,7 @@ Result<GuildRecord> GuildRepo::Load(GuildId g)
 
 Result<GuildId> GuildRepo::FindByCharacter(CharacterId c)
 {
-    Txn t(db_.Handle());  // v15 phase 3 C3a (S6): guarded read scope around the GuildOf helper
+    Txn t(db_.Handle(), Txn::Mode::Read);  // v15 phase 3 C3a (S6): guarded read scope around the GuildOf helper
     if (!t.begun()) return t.failure();
     int64_t g = GuildOf(db_.Handle(), c);
     if (g < 0) return Error::Io;

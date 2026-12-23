@@ -399,6 +399,12 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   target_link_libraries(c3a_autocommit_tests PRIVATE mmo_persistence mmo_sqlite)
   add_test(NAME c3a_autocommit_tests COMMAND c3a_autocommit_tests ${CMAKE_CURRENT_BINARY_DIR})
   set_tests_properties(c3a_autocommit_tests PROPERTIES TIMEOUT 300)
+  # R-33: top-level guarded write scopes take the write lock up front (BEGIN IMMEDIATE); deterministic two-connection
+  # regression (a commit after the guard read must not surface as Io).
+  add_executable(r33_txn_upgrade_tests ${MMO_ROOT}/tests/persistence/r33_txn_upgrade_tests.cpp)
+  target_link_libraries(r33_txn_upgrade_tests PRIVATE mmo_persistence mmo_sqlite)
+  add_test(NAME r33_txn_upgrade_tests COMMAND r33_txn_upgrade_tests ${CMAKE_CURRENT_BINARY_DIR})
+  set_tests_properties(r33_txn_upgrade_tests PROPERTIES TIMEOUT 120)
   # R-07: FromCapped fails closed on an uncapped or poisoned handle.
   add_executable(r07_fromcapped_tests ${MMO_ROOT}/tests/persistence/r07_fromcapped_tests.cpp)
   target_link_libraries(r07_fromcapped_tests PRIVATE mmo_persistence mmo_sqlite)

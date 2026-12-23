@@ -1478,6 +1478,11 @@ static void Scenario12Owner(const std::string& db, const std::string& dir)
     CHECK(WaitFile(db + ".a_go", 30000));  // the standby is tailing from here on
     const uint32_t a = Join("ava", "Ava");
     CHECK(Player(a) && Player(a)->characterCreated);
+    if (!Player(a) || !Player(a)->characterCreated) {  // R-33: a failed Join must fail the test, never crash it
+        std::printf("FAIL scenario 12 owner: Join failed, aborting the owner phase\n");
+        std::fflush(stdout);
+        return;
+    }
     const int64_t cid = Player(a)->characterDbId;
     Seed(a, 10, 0);
     // Kill 1 + pick its drop up.

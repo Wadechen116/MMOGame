@@ -112,19 +112,38 @@ private:
 // v15 phase 3 C3a: SAVEPOINT scope that nests inside a caller's transaction (the fenced SaveCharacterAndCreateGuild
 // calls the legacy one inside its guarded BEGIN IMMEDIATE). At the OUTERMOST level it runs the cap guard right after
 // the SAVEPOINT (same rule as persist::Txn); nested, the enclosing top-level scope already ran it.
+// R-33: used only for writes, so at the OUTERMOST level it first takes the file write lock with BEGIN IMMEDIATE
+// (busy_timeout waits), then nests the SAVEPOINT; a deferred start upgraded read->write after the guard read and
+// could fail at once with SQLITE_BUSY / SQLITE_BUSY_SNAPSHOT (-> Io). Same rule as persist::Txn Mode::Write.
 class GuardedSavepoint {
 public:
     explicit GuardedSavepoint(sqlite3* db) : db_(db)
     {
         const bool top = sqlite3_get_autocommit(db) != 0;
+        if (top) {
+#ifndef MMO_R33_MUTANT_DEFERRED  // mutant: old deferred top-level start (regression test must fail)
+            outer_ = sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK;
+#else
+            outer_ = sqlite3_exec(db, "BEGIN", nullptr, nullptr, nullptr) == SQLITE_OK;
+#endif
+            if (!outer_) {
+                lost_ = detail::CapOwnershipLost(db);
+                return;
+            }
+        }
         active_ = sqlite3_exec(db, "SAVEPOINT mmo_gs_sp", nullptr, nullptr, nullptr) == SQLITE_OK;
         if (active_ && top && !detail::CapGuardCheck(db)) {
             Undo();
             active_ = false;
         }
         lost_ = !active_ && detail::CapOwnershipLost(db);
+        if (!active_) EndOuter();
     }
-    ~GuardedSavepoint() { if (active_) Undo(); }
+    ~GuardedSavepoint()
+    {
+        if (active_) Undo();
+        EndOuter();
+    }
     GuardedSavepoint(const GuardedSavepoint&) = delete;
     GuardedSavepoint& operator=(const GuardedSavepoint&) = delete;
     bool begun() const { return active_; }
@@ -134,6 +153,10 @@ public:
         if (!active_) return false;
         if (sqlite3_exec(db_, "RELEASE mmo_gs_sp", nullptr, nullptr, nullptr) != SQLITE_OK) return false;  // dtor undoes
         active_ = false;
+        if (outer_) {
+            if (sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) return false;  // dtor rolls back
+            outer_ = false;
+        }
         return true;
     }
 private:
@@ -142,7 +165,15 @@ private:
         sqlite3_exec(db_, "ROLLBACK TO mmo_gs_sp", nullptr, nullptr, nullptr);
         sqlite3_exec(db_, "RELEASE mmo_gs_sp", nullptr, nullptr, nullptr);
     }
+    void EndOuter()
+    {
+        if (outer_) {
+            sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+            outer_ = false;
+        }
+    }
     sqlite3* db_;
+    bool outer_ = false;
     bool active_ = false;
     bool lost_ = false;
 };
