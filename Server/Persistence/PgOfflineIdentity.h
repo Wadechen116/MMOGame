@@ -145,8 +145,11 @@ private:
 //   NotDropped: the DROP failed or could not be attempted (the database with the created OID is left behind; the
 //     caller/operator must drop it). IdentityChanged: the name no longer refers to the created OID/owner (replaced);
 //     the session refused to drop the same-named database and reports it as a leftover for the operator.
+//   PossibleLeftover: CREATE DATABASE was dispatched but its outcome is unknown (acknowledgement lost / connection
+//     broken / exception before the created OID was recorded). A database named LastScratchName() MAY exist; its OID
+//     is unknown, so the session never drops it by name: the operator must reconcile it manually.
 // Evidence is minted ONLY after Dropped (drop-before-mint); any other value means Outcome != Proceed.
-enum class ScratchCleanup { None, Dropped, NotDropped, IdentityChanged };
+enum class ScratchCleanup { None, Dropped, NotDropped, IdentityChanged, PossibleLeftover };
 const char* ToString(ScratchCleanup c);
 
 class OfflineCanonical15IdentitySession {
@@ -244,13 +247,21 @@ void SetCommitAckLoss(AckLoss mode);
 void SetRestoreStreamSubstitute(const std::string& path);
 // TEST-ONLY: one-shot callbacks inside RestoreAndVerify with the scratch database name. BeforeCompare: after the
 // "alone" check, right before the comparison statements. BeforeScratchDrop: right before the OID/owner-bound drop.
-enum class RestorePoint { BeforeCompare, BeforeScratchDrop };
+// BeforeCreate: right before CREATE DATABASE is dispatched.
+enum class RestorePoint { BeforeCompare, BeforeScratchDrop, BeforeCreate };
 void SetRestoreHook(RestorePoint point, std::function<void(const std::string& scratchDb)> fn);
 // TEST-ONLY: one-shot std::bad_alloc. InStream: inside the artifact stream (writer thread) before the first pipe
 // write. AfterLaunch: on the calling thread right after the child and both I/O threads started.
 enum class ThrowPoint { None, InStream, AfterLaunch };
 // `before` (optional) runs right before the throw (the test uses it to wait until the child tree is running).
 void SetRestoreThrow(ThrowPoint point, std::function<void()> before = nullptr);
+// TEST-ONLY: one-shot. The next CREATE DATABASE of a RestoreAndVerify is executed by the server, then its reply is
+// discarded and treated as a broken connection (acknowledgement lost).
+void SetCreateAckLoss(bool on);
+// TEST-ONLY: one-shot. The cancel handle of the named connection is replaced by nullptr (models PQgetCancel failure).
+// Maintenance: the CREATE/REVOKE connection. Scratch: the first scratch-database connection.
+enum class CancelPoint { None, Maintenance, Scratch };
+void SetCancelFail(CancelPoint point);
 #endif
 }  // namespace testing
 

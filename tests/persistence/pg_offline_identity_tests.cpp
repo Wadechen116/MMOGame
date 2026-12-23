@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <functional>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <cstdlib>
 #include <sstream>
@@ -953,6 +954,116 @@ static void TestRestoreExceptionSafety()
         Check(IdentityRow(s) == "<absent>", name + "/no-write");
     }
 }
+// B1: a connection whose cancel handle cannot be obtained has no deadline mechanism (no server-side timeouts on these
+// connections): the restore must fail closed BEFORE issuing SQL on it. Nothing minted, accurate scratch state.
+static void TestCancelHandleFailClosed()
+{
+    struct Case { const char* name; testing::CancelPoint p; };
+    const Case cases[] = {{"maintenance", testing::CancelPoint::Maintenance}, {"scratch", testing::CancelPoint::Scratch}};
+    for (const auto& c : cases) {
+        const std::string name = std::string("cancel-null/") + c.name;
+        const std::string s = Fixture("cnl", Shape::NoTable);
+        Outcome o;
+        std::string d;
+        auto ss = OpenS(s, Id("CN"), o, d);
+        std::unique_ptr<ExportToken> t;
+        if (!ss || ss->ProbeAndExport(t, d) != Outcome::Proceed || !DumpAndSeal(*ss, *t, s, Art("cnl"))) { Check(false, name + "/setup", d); continue; }
+        bool createReached = false;
+        testing::SetRestoreHook(testing::RestorePoint::BeforeCreate, [&](const std::string&) { createReached = true; });
+        testing::SetCancelFail(c.p);
+        std::unique_ptr<VerifiedBackup> ev;
+        const Outcome r = ss->RestoreAndVerify(*t, g_pgRestore, ev, d, 120000);
+        testing::SetCancelFail(testing::CancelPoint::None);
+        testing::SetRestoreHook(testing::RestorePoint::BeforeCreate, nullptr);
+        const std::string info = std::string(ToString(r)) + " " + ToString(ss->LastScratchCleanup()) + "; " + d;
+        Check(r == Outcome::Io && !ev && d.find("cancel handle unavailable") != std::string::npos, name + "/io-fail-closed-no-mint", info);
+        if (c.p == testing::CancelPoint::Maintenance) {
+            Check(!createReached, name + "/no-sql-before-cancel", info);
+            Check(ss->LastScratchCleanup() == ScratchCleanup::None && CountDb(ss->LastScratchName()) == 0, name + "/no-scratch", info);
+        } else {
+            Check(ss->LastScratchCleanup() == ScratchCleanup::Dropped && CountDb(ss->LastScratchName()) == 0, name + "/scratch-dropped", info);
+        }
+        Check(IdentityRow(s) == "<absent>", name + "/no-write");
+        std::unique_ptr<VerifiedBackup> ev2;
+        Check(ss->RestoreAndVerify(*t, g_pgRestore, ev2, d) == Outcome::Proceed && ev2, name + "/retry-proceed", d);
+    }
+}
+
+// B2: the server executed CREATE DATABASE but the acknowledgement was lost -> Io, nothing minted, the generated name is
+// reported as a PossibleLeftover and is NOT dropped by name. A definite CREATE error (name taken by someone else)
+// reports None and leaves the foreign database alone.
+static void TestCreateAckLoss()
+{
+    {
+        const std::string name = "create-ack-loss";
+        const std::string s = Fixture("cal", Shape::NoTable);
+        Outcome o;
+        std::string d;
+        auto ss = OpenS(s, Id("CA"), o, d);
+        std::unique_ptr<ExportToken> t;
+        if (!ss || ss->ProbeAndExport(t, d) != Outcome::Proceed || !DumpAndSeal(*ss, *t, s, Art("cal"))) { Check(false, name + "/setup", d); }
+        else {
+            testing::SetCreateAckLoss(true);
+            std::unique_ptr<VerifiedBackup> ev;
+            const Outcome r = ss->RestoreAndVerify(*t, g_pgRestore, ev, d, 120000);
+            testing::SetCreateAckLoss(false);
+            const std::string db = ss->LastScratchName();
+            const std::string info = std::string(ToString(r)) + " " + ToString(ss->LastScratchCleanup()) + "; " + d;
+            Check(r == Outcome::Io && !ev, name + "/io-no-mint", info);
+            Check(ss->LastScratchCleanup() == ScratchCleanup::PossibleLeftover && !db.empty() && d.find(db) != std::string::npos,
+                  name + "/possible-leftover-reported", info);
+            Check(CountDb(db) == 1, name + "/not-dropped-by-name", info);
+            Check(IdentityRow(s) == "<absent>", name + "/no-write");
+            Raw(g_admDb)->Run("DROP DATABASE IF EXISTS " + db + " WITH (FORCE)");  // operator reconciliation
+            std::unique_ptr<VerifiedBackup> ev2;
+            Check(ss->RestoreAndVerify(*t, g_pgRestore, ev2, d) == Outcome::Proceed && ev2 && ss->LastScratchCleanup() == ScratchCleanup::Dropped,
+                  name + "/retry-proceed", d);
+        }
+    }
+    {
+        const std::string name = "create-definite-error";
+        const std::string s = Fixture("cde", Shape::NoTable);
+        Outcome o;
+        std::string d;
+        auto ss = OpenS(s, Id("CD"), o, d);
+        std::unique_ptr<ExportToken> t;
+        if (!ss || ss->ProbeAndExport(t, d) != Outcome::Proceed || !DumpAndSeal(*ss, *t, s, Art("cde"))) { Check(false, name + "/setup", d); return; }
+        std::string foreignOid;
+        testing::SetRestoreHook(testing::RestorePoint::BeforeCreate, [&](const std::string& db) {
+            auto a = Raw(g_admDb);
+            a->Run("CREATE DATABASE " + db);
+            foreignOid = Q1(*a, "SELECT oid::text FROM pg_database WHERE datname='" + db + "'");
+        });
+        std::unique_ptr<VerifiedBackup> ev;
+        const Outcome r = ss->RestoreAndVerify(*t, g_pgRestore, ev, d, 120000);
+        const std::string db = ss->LastScratchName();
+        const std::string info = std::string(ToString(r)) + " " + ToString(ss->LastScratchCleanup()) + "; " + d;
+        Check(r == Outcome::Io && !ev && ss->LastScratchCleanup() == ScratchCleanup::None && d.find("scratch create failed") != std::string::npos,
+              name + "/io-none", info);
+        Check(!foreignOid.empty() && Q1(*Raw(g_admDb), "SELECT coalesce((SELECT oid::text FROM pg_database WHERE datname='" + db + "'),'gone')") == foreignOid,
+              name + "/foreign-db-untouched", foreignOid);
+        Raw(g_admDb)->Run("DROP DATABASE IF EXISTS " + db + " WITH (FORCE)");
+    }
+}
+
+// Low: wrapping an acquired raw cancel object must not leak it when the wrapper allocation throws.
+static int g_cancelReleased = 0;
+static void TestAdoptCancelNoLeak()
+{
+    static int dummy;
+    g_cancelReleased = 0;
+    bool threw = false;
+    try {
+        auto h = pg::detail::AdoptCancel(&dummy, [](void*) { ++g_cancelReleased; }, [](void*) -> pg::CancelHandle* { throw std::bad_alloc(); });
+        (void)h;
+    } catch (const std::bad_alloc&) {
+        threw = true;
+    }
+    Check(threw && g_cancelReleased == 1, "cancel-adopt/bad-alloc-releases-raw", std::to_string(g_cancelReleased));
+    g_cancelReleased = 0;
+    auto h = pg::detail::AdoptCancel(&dummy, [](void*) { ++g_cancelReleased; }, [](void*) -> pg::CancelHandle* { return nullptr; });
+    Check(!h && g_cancelReleased == 1, "cancel-adopt/null-wrap-releases-raw", std::to_string(g_cancelReleased));
+}
 #endif
 
 int main()
@@ -1004,6 +1115,9 @@ int main()
     TestBoundedCompareLock();
     TestScratchCleanupOwnership();
     TestRestoreExceptionSafety();
+    TestCancelHandleFailClosed();
+    TestCreateAckLoss();
+    TestAdoptCancelNoLeak();
 #endif
     {
         // Every session-created scratch database was dropped by its session.

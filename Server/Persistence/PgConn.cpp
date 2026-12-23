@@ -221,7 +221,17 @@ std::unique_ptr<CancelHandle> Conn::MakeCancel() const
     if (!Healthy()) return nullptr;
     PGcancel* p = PQgetCancel(c_);
     if (!p) return nullptr;
-    return std::unique_ptr<CancelHandle>(new CancelHandle(p));
+    return detail::AdoptCancel(
+        p, [](void* q) { PQfreeCancel(static_cast<PGcancel*>(q)); }, [](void* q) { return new CancelHandle(q); });
+}
+std::unique_ptr<CancelHandle> detail::AdoptCancel(void* raw, void (*release)(void*), CancelHandle* (*make)(void*))
+{
+    if (!raw) return nullptr;
+    // RAII first: if wrapping throws (std::bad_alloc), the raw cancel object is still released.
+    std::unique_ptr<void, void (*)(void*)> guard(raw, release);
+    std::unique_ptr<CancelHandle> h(make(raw));
+    if (h) guard.release();
+    return h;
 }
 CancelHandle::~CancelHandle() { if (p_) PQfreeCancel(static_cast<PGcancel*>(p_)); }
 bool CancelHandle::Cancel()

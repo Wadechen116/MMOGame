@@ -41,7 +41,9 @@ namespace testing {
 namespace {
 AckLoss g_ackLoss = AckLoss::None;
 std::string g_substitute;
-std::function<void(const std::string&)> g_hooks[2];
+std::function<void(const std::string&)> g_hooks[3];
+bool g_createAckLoss = false;
+CancelPoint g_cancelFail = CancelPoint::None;
 std::atomic<int> g_throw{0};
 std::function<void()> g_beforeThrow;
 void RunRestoreHook(RestorePoint p, const std::string& db)
@@ -64,6 +66,8 @@ void MaybeThrow(ThrowPoint p)
 void SetCommitAckLoss(AckLoss mode) { g_ackLoss = mode; }
 void SetRestoreStreamSubstitute(const std::string& path) { g_substitute = path; }
 void SetRestoreHook(RestorePoint point, std::function<void(const std::string&)> fn) { g_hooks[int(point)] = std::move(fn); }
+void SetCreateAckLoss(bool on) { g_createAckLoss = on; }
+void SetCancelFail(CancelPoint point) { g_cancelFail = point; }
 void SetRestoreThrow(ThrowPoint point, std::function<void()> before)
 {
     g_beforeThrow = std::move(before);
@@ -79,6 +83,7 @@ const char* ToString(ScratchCleanup c)
     case ScratchCleanup::Dropped: return "Dropped";
     case ScratchCleanup::NotDropped: return "NotDropped";
     case ScratchCleanup::IdentityChanged: return "IdentityChanged";
+    case ScratchCleanup::PossibleLeftover: return "PossibleLeftover";
     }
     return "?";
 }
@@ -877,14 +882,25 @@ private:
     std::thread t_;
 };
 
-// Connection cancel registration with the watchdog (removed before the connection is closed).
+// Connection cancel registration with the watchdog (removed before the connection is closed). These connections have
+// no server-side statement/lock timeout, so the registered cancel handle is the ONLY deadline mechanism: callers must
+// check Ok() and fail closed (issue no SQL on the connection) when the handle could not be obtained.
 struct CancelReg {
     Watchdog* wd = nullptr;
     std::unique_ptr<pg::CancelHandle> h;
-    CancelReg(Watchdog& w, pg::Conn& c) : wd(&w), h(c.MakeCancel())
+    CancelReg(Watchdog& w, pg::Conn& c, int which) : wd(&w), h(c.MakeCancel())
     {
+#ifdef MMO_PGID_TEST_HOOKS
+        if (which != 0 && int(testing::g_cancelFail) == which) {
+            testing::g_cancelFail = testing::CancelPoint::None;
+            h.reset();
+        }
+#else
+        (void)which;
+#endif
         if (h) wd->Add(h.get());
     }
+    bool Ok() const { return h != nullptr; }
     ~CancelReg() { if (h) wd->Remove(h.get()); }
     CancelReg(const CancelReg&) = delete;
     CancelReg& operator=(const CancelReg&) = delete;
@@ -1010,13 +1026,40 @@ Outcome OfflineCanonical15IdentitySession::RestoreAndVerifyImpl(const ExportToke
     std::string e;
     auto mc = pg::Conn::Open(OwnConninfo(target_, target_.dbname, false, (remainingMs() + 999) / 1000), e);  // maintenance (CREATE DATABASE needs no tx)
     if (!mc || !mc->Idle()) { detail = "maintenance connect: " + e; return Outcome::Io; }
-    CancelReg mcReg(wd, *mc);
+    CancelReg mcReg(wd, *mc, 1);
+    if (!mcReg.Ok()) { detail = "maintenance cancel handle unavailable (deadline cannot be enforced; fail closed)"; return Outcome::Io; }
     {
         PgBinding mb;
         if (!ReadBinding(*mc, mb) || mb.addr != binding_.addr || mb.port != binding_.port) { detail = "maintenance binding rejected"; return Outcome::Io; }
     }
-    if (!mc->Run("CREATE DATABASE " + st.dbname + " TEMPLATE template0")) {
-        detail = wd.Stop() ? "deadline exceeded before the scratch database was created" : "scratch create failed (needs CREATEDB; name must be new)";
+#ifdef MMO_PGID_TEST_HOOKS
+    testing::RunRestoreHook(testing::RestorePoint::BeforeCreate, st.dbname);
+#endif
+    // From dispatch until the created OID is recorded the outcome is unknown: report a possible leftover (by name, for
+    // the operator; never dropped by name). Also covers an exception thrown in that window.
+    scratchCleanup_ = ScratchCleanup::PossibleLeftover;
+    const std::string failBefore = mc->LastFailure();
+    bool created = mc->Run("CREATE DATABASE " + st.dbname + " TEMPLATE template0");
+#ifdef MMO_PGID_TEST_HOOKS
+    if (testing::g_createAckLoss) {
+        testing::g_createAckLoss = false;
+        created = false;  // the server executed CREATE; the reply is lost with the connection
+        mc.reset();
+    }
+#endif
+    if (!created) {
+        // A definite error reply on a healthy connection means the server did not create it; anything else is unknown.
+        // (server SQLSTATE recorded by this very statement, connection still up and idle).
+        const bool definite = mc && mc->Idle() && mc->LastFailure() != failBefore && mc->LastFailure().compare(0, 5, "-----") != 0;
+        const bool expired = wd.Stop();
+        if (definite) {
+            scratchCleanup_ = ScratchCleanup::None;
+            detail = expired ? "deadline exceeded before the scratch database was created"
+                             : "scratch create failed (needs CREATEDB; name must be new): " + mc->LastFailure();
+        } else {
+            detail = std::string(expired ? "deadline exceeded; " : "") + "CREATE DATABASE outcome unknown (acknowledgement lost): scratch database " +
+                     st.dbname + " may exist with an unknown OID; not dropped by name, operator must reconcile";
+        }
         return Outcome::Io;
     }
     // Scratch cleanup bound to the CREATED database: OID and owner recorded right after CREATE; the drop runs only while
@@ -1026,7 +1069,11 @@ Outcome OfflineCanonical15IdentitySession::RestoreAndVerifyImpl(const ExportToke
     auto cleanup = [&]() {
         cleanupDone = true;
         scratchCleanup_ = ScratchCleanup::NotDropped;
-        if (oid0.empty()) { cleanupWhy = "created OID unknown; refusing a name-bound drop"; return; }
+        if (oid0.empty()) {
+            scratchCleanup_ = ScratchCleanup::PossibleLeftover;
+            cleanupWhy = "created OID unknown; refusing a name-bound drop, operator must reconcile";
+            return;
+        }
         std::string ce;
         auto cc = pg::Conn::Open(OwnConninfo(target_, target_.dbname, false, kScratchCleanupBudgetMs / 1000), ce);
         if (!cc || !cc->Idle()) { cleanupWhy = "cleanup connect: " + ce; return; }
@@ -1093,7 +1140,8 @@ Outcome OfflineCanonical15IdentitySession::RestoreAndVerifyImpl(const ExportToke
         if (remainingMs() == 0) { e = "deadline"; return false; }
         sc = pg::Conn::Open(OwnConninfo(st, st.dbname, true, (remainingMs() + 999) / 1000), e);
         if (!sc || !sc->Idle()) return false;
-        scReg.reset(new CancelReg(wd, *sc));
+        scReg.reset(new CancelReg(wd, *sc, 2));
+        if (!scReg->Ok()) { closeScratch(); e = "scratch cancel handle unavailable (deadline cannot be enforced; fail closed)"; return false; }
         return true;
     };
     {
