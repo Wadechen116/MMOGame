@@ -257,6 +257,8 @@ struct GameServerTestPeer {
         gs().movedThisTick[sid] = dir;
     }
     static void FlushWorld() { gs().FlushWorldSync(); }
+    // H2: hand pending normal chat to the transport now, without running a world-sync tick (no AOI side effects).
+    static void FlushChat() { gs().pendingNormalChat.FlushAll([](GameServer::PendingNormalChat::Entry&& e) { gs().SendPendingChat(std::move(e)); }); }
     static void MotionFlush() { gs().motionTick.Advance(); gs().FlushWorldSync(); }
     static void SetEnabled(bool on) { gs().gmCommandsEnabled = on; }
     static std::deque<std::string>& Audit() { return gs().gmAudit; }
@@ -440,6 +442,7 @@ static Reply Say(uint32_t sid, const char* text, bool resetRate = true)
     const size_t mk = g_net.Mark();
     P::net().Inject(sid, PacketType::C2S_Chat, c);
     P::Pump();
+    P::FlushChat();  // H2: release deferred normal chat (no world tick) so NothingRelayed stays meaningful
     Reply r;
     r.events = g_net.Since(mk);
     for (const auto& e : Of(r.events, sid, PacketType::S2C_ChatMessage)) {
@@ -589,6 +592,7 @@ static void Run()
         const size_t mk = g_net.Mark();
         P::net().Inject(alice, PacketType::C2S_Chat, c);
         P::Pump();
+        P::FlushChat();  // H2: normal chat is deferred until the next tick / barrier
         CHECK(!Of(g_net.Since(mk), eve, PacketType::S2C_ChatMessage).empty());
         // '/' on the party channel is also a command attempt, never relayed.
         C2S_Chat pc{};

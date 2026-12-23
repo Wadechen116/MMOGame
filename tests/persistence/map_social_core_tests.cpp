@@ -315,6 +315,7 @@ struct GameServerTestPeer {
         Pump();
     }
     static void PumpSocialOnly() { gs().PumpSocial(); }
+    static void FlushWorld() { gs().FlushWorldSync(); }
     static void AbandonLease(int64_t c) { gs().persistence->AbandonLease(c, gs().characterLeases.EpochOf(c)); }
     static void SetFailStopFlag(bool v) { gs().worldFailStop = v; }
     static void FailStop() { gs().FailStopWorld("test"); }
@@ -454,6 +455,7 @@ static void Scenario1()
     mmo::platform::CopyStr(c.message, "legacy hello");
     P::net().Inject(a, PacketType::C2S_Chat, c);
     P::Settle();
+    P::FlushWorld();  // H2: normal chat is delivered with the next world-sync tick
     const auto all = g_net.Since(m);
     CHECK(Count(To(all, b), PacketType::S2C_ChatMessage) == 1);
     CHECK(Count(To(all, a), PacketType::S2C_ChatMessage) == 1);
@@ -522,6 +524,7 @@ static void Scenario2()
     mmo::platform::CopyStr(c.message, "legacy");
     P::net().Inject(b, PacketType::C2S_Chat, c);
     P::Settle();
+    P::FlushWorld();  // H2: normal chat is delivered with the next world-sync tick
     CHECK(Count(To(g_net.Since(m), a), PacketType::S2C_ChatMessage) == 1);
 }
 

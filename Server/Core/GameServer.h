@@ -67,6 +67,7 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include "GmCommands.h"
 #include "BenchProfile.h"
 #include "TickTimer.h"
+#include "DeferredChatFrames.h"
 #include <atomic>
 #include <memory>
 #include <unordered_map>
@@ -274,6 +275,7 @@ public:
         world::g_width = world::g_height = opt.mapSize;
         spawnRandom = opt.spawnRandom;
         chatScope = opt.chatScope;
+        pendingNormalChat.Clear();
         gmCommandsEnabled = opt.gmCommands;
         gmHiddenSessions.clear();
         gmRate.clear();
@@ -1790,9 +1792,11 @@ private:
     std::unordered_map<uint32_t, const MonsterEntity*> monsterById;  // per-flush scratch
     uint64_t motionSnapshotErrors = 0;
     bool IsMotion(uint32_t sid) const { return !motion.empty() && motion.count(sid) != 0; }
-    struct Outbox { std::shared_ptr<NetworkSession> session; std::vector<char> bytes; };
+    struct Outbox { std::shared_ptr<NetworkSession> session; std::vector<char> bytes; bool chatPrefix = false; };
     std::unordered_map<uint32_t, Outbox> outbox;  // per-session frames batched during FlushWorldSync
     bool batching = false;
+    using PendingNormalChat = mmo::core::DeferredChatFrames<NetworkSession>;
+    PendingNormalChat pendingNormalChat;
     bool spawnRandom = false;
     std::mt19937 spawnRng;
     struct MapContext { uint32_t mapId = 1; std::string instanceId = "1"; } mapContext;  // session -> last direction; self correction at tick end
@@ -2161,6 +2165,7 @@ private:
             box.bytes.insert(box.bytes.end(), buffer.begin(), buffer.end());
             return;
         }
+        FlushPendingChatFor(session);  // immediate traffic may not overtake earlier normal chat
         QueueOwned(*session, buffer);  // exact-size frame: its allocation moves to the transport (same bytes)
     }
 
@@ -2180,6 +2185,54 @@ private:
     static void QueueOwnedImpl(S& s, std::vector<char>& bytes, long) { s.QueueSend(bytes.data(), bytes.size()); }
     template <typename S>
     static void QueueOwned(S& s, std::vector<char>& bytes) { QueueOwnedImpl(s, bytes, 0); }
+
+    // H2: only normal chat is deferred. Every immediate transport path is a same-recipient barrier.
+    void SendPendingChat(PendingNormalChat::Entry&& entry)
+    {
+        auto current = NetworkManager::GetInstance().GetSession(entry.session->sessionId);
+        if (!current || current.get() != entry.session.get() || !current->IsLive()) return;
+        std::vector<char> bytes;
+        bytes.reserve(entry.bytes);
+        for (const auto& frame : entry.frames) bytes.insert(bytes.end(), frame->begin(), frame->end());
+        QueueOwned(*entry.session, bytes);
+        metrics.Sends(1);
+    }
+    void FlushPendingChatFor(const std::shared_ptr<NetworkSession>& session)
+    {
+        // Nested immediate traffic must not pass chat already merged into the world outbox.
+        // Keep the Outbox object itself alive: Motion/H3 may cache its address for this flush.
+        if (session) {
+            auto it = outbox.find(session->sessionId);
+            if (it != outbox.end() && it->second.chatPrefix && it->second.session.get() == session.get()) {
+                auto& box = it->second;
+                if (!box.bytes.empty() && session->IsLive()) { QueueOwned(*session, box.bytes); metrics.Sends(1); }
+                box.bytes.clear(); box.session.reset(); box.chatPrefix = false;
+            }
+        }
+        pendingNormalChat.FlushFor(session, [&](PendingNormalChat::Entry&& entry) { SendPendingChat(std::move(entry)); });
+    }
+    void QueueNormalChat(const std::shared_ptr<NetworkSession>& session, const PendingNormalChat::Frame& frame)
+    {
+        if (!session) return;
+        auto h = helloStates.find(session->sessionId);
+        if (h == helloStates.end() || h->second.phase != HelloPhase::Accepted || h->second.session.lock().get() != session.get()) return;
+        pendingNormalChat.Enqueue(session, frame, [&](PendingNormalChat::Entry&& entry) { SendPendingChat(std::move(entry)); });
+    }
+    void MergePendingChatIntoOutbox()
+    {
+        pendingNormalChat.FlushAll([&](PendingNormalChat::Entry&& entry) {
+            auto current = NetworkManager::GetInstance().GetSession(entry.session->sessionId);
+            if (!current || current.get() != entry.session.get() || !current->IsLive()) return;
+            auto& box = outbox[entry.session->sessionId];
+            if (!box.bytes.empty() && box.session.get() != entry.session.get()) {
+                if (box.session && box.session->IsLive()) QueueOwned(*box.session, box.bytes);
+                box.bytes.clear(); box.session.reset();
+            }
+            if (box.bytes.empty()) box.session = entry.session;
+            box.chatPrefix = true;
+            for (const auto& frame : entry.frames) box.bytes.insert(box.bytes.end(), frame->begin(), frame->end());
+        });
+    }
 
     // SendPacket without the temporary frame vector: while batching, the header and payload are appended straight
     // into the session's outbox (same bytes, same metrics). Used by the Motion v1 flush.
@@ -2249,21 +2302,28 @@ private:
             }
             bytes.clear();  // keep capacity across ticks (a rejected buffer is still intact here)
             kv.second.session.reset();
+            kv.second.chatPrefix = false;
         }
         metrics.Sends(sends);
     }
 
-    void BroadcastPacket(PacketType type, const void* payload, size_t payloadSize, uint32_t excludeId = 0)
+    void BroadcastPacket(PacketType type, const void* payload, size_t payloadSize, uint32_t excludeId = 0, bool deferNormalChat = false)
     {
         std::vector<char> buffer(sizeof(PacketHeader) + payloadSize);
         PacketHeader* header = (PacketHeader*)buffer.data();
         header->type = type;
         header->size = (uint32_t)payloadSize;
         memcpy(buffer.data() + sizeof(PacketHeader), payload, payloadSize);
+        // Normal chat is encoded once; recipients and their connection binding are frozen at dispatch.
+        const PendingNormalChat::Frame shared = deferNormalChat && type == PacketType::S2C_ChatMessage
+            ? std::make_shared<const std::vector<char>>(buffer) : nullptr;
         // Only Hello-accepted connections: a pre-Hello / refused connection never receives gameplay traffic.
         for (const auto& kv : helloStates)
-            if (kv.first != excludeId && kv.second.phase == HelloPhase::Accepted)
-                NetworkManager::GetInstance().SendTo(kv.first, buffer.data(), buffer.size());
+            if (kv.first != excludeId && kv.second.phase == HelloPhase::Accepted) {
+                auto to = NetworkManager::GetInstance().GetSession(kv.first);
+                if (shared) QueueNormalChat(to, shared);
+                else { FlushPendingChatFor(to); NetworkManager::GetInstance().SendTo(kv.first, buffer.data(), buffer.size()); }
+            }
         size_t receivers = PlayerManager::GetInstance().GetPlayerCount();  // estimate: logged-in sessions
         if (excludeId && receivers) receivers--;
         metrics.Out(receivers, receivers * buffer.size());
@@ -2278,7 +2338,8 @@ private:
     // world-sync outbox) so the order against other immediate packets of the same tick (e.g. MonsterDie) is kept.
     // Optional v1 frame (v1Payload != nullptr): Motion v1 recipients get it instead of the legacy frame.
     void SendToSubjectAndObservers(uint32_t subjectId, PacketType type, const void* payload, size_t payloadSize,
-                                   PacketType v1Type = PacketType::C2S_Heartbeat, const void* v1Payload = nullptr, size_t v1Size = 0)
+                                   PacketType v1Type = PacketType::C2S_Heartbeat, const void* v1Payload = nullptr, size_t v1Size = 0,
+                                   bool deferNormalChat = false)
     {
         auto frame = [](PacketType t, const void* body, size_t n) {
             std::vector<char> buffer(sizeof(PacketHeader) + n);
@@ -2293,9 +2354,12 @@ private:
         const std::vector<char> v1Buffer = split ? frame(v1Type, v1Payload, v1Size) : std::vector<char>();
         auto& net = NetworkManager::GetInstance();
         size_t receivers = 0, bytes = 0;
+        const PendingNormalChat::Frame shared = deferNormalChat && type == PacketType::S2C_ChatMessage && !v1Payload
+            ? std::make_shared<const std::vector<char>>(buffer) : nullptr;
         auto send = [&](const std::shared_ptr<NetworkSession>& to, uint32_t id) {
             const std::vector<char>& b = split && motion.count(id) ? v1Buffer : buffer;
-            to->QueueSend(b.data(), b.size());
+            if (shared) QueueNormalChat(to, shared);
+            else { FlushPendingChatFor(to); to->QueueSend(b.data(), b.size()); }
             receivers++;
             bytes += b.size();
         };
@@ -3159,6 +3223,7 @@ private:
     int ShutdownGracefully()
     {
         ClearGatewayAuthority();  // before anything else: no new Gateway routes during shutdown
+        pendingNormalChat.FlushAll([&](PendingNormalChat::Entry&& entry) { SendPendingChat(std::move(entry)); });
         printf("[SHUTDOWN] stopping\n");
         StopSocial();  // before the persistence service stops: no delivery during the final saves
         StopWorldAuthority();  // finish queued world writes, apply their replies, release the region lease
@@ -3352,6 +3417,7 @@ private:
         auto& players = PlayerManager::GetInstance();
         size_t dirty = movedThisTick.size();
         batching = true;
+        MergePendingChatIntoOutbox();  // chat queued before this tick precedes its world snapshots
         {
         MMO_BENCH_SCOPE(InterestTick);
         interest.Tick(aoi, [&](mmo::core::EntityKey observer, const mmo::core::InterestManager::Delta& d) {
@@ -3983,6 +4049,7 @@ private:
     }
     template <size_t N> void QueueWideFrame(const std::shared_ptr<NetworkSession>& s, const std::array<uint8_t, N>& bytes)
     {
+        FlushPendingChatFor(s);
         s->QueueSend(bytes.data(), bytes.size());  // complete frame (header included): queued once, never via SendPacket
         exp16Wire.frames++;
     }
@@ -4052,6 +4119,7 @@ private:
             if (!to || !to->IsLive()) return;
             const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(id);
             if (!p || !p->characterCreated) return;
+            FlushPendingChatFor(to);
             if (!masked.empty() && id != killerSession && p->gmLevel == 0 && !GmSameParty(id, killerSession)) { to->QueueSend(masked.data(), masked.size()); receivers++; return; }
             to->QueueSend(buffer.data(), buffer.size());
             receivers++;
@@ -5357,7 +5425,7 @@ private:
     // Damage fan-out (AOI): legacy recipients get S2C_DamageResult, Motion v1 recipients S2C_CombatEvent.
     void EmitDamage(uint32_t attackerId, uint32_t targetId, int32_t damage, bool isCritical, bool isSkill, int32_t targetHp)
     {
-        S2C_DamageResult dmgResult;
+        S2C_DamageResult dmgResult{};
         dmgResult.attackerId = attackerId;
         dmgResult.targetId = targetId;
         dmgResult.damage = damage;
@@ -5791,7 +5859,7 @@ private:
 
     void SendMonsterSpawnTo(const std::shared_ptr<NetworkSession>& to, const MonsterEntity& monster)
     {
-        S2C_MonsterSpawn spawn;
+        S2C_MonsterSpawn spawn{};
         spawn.monsterId = monster.id;
         spawn.monsterType = (uint8_t)monster.type;
         spawn.x = monster.x;
@@ -6078,7 +6146,7 @@ private:
             return;
         }
         const auto members = parties.Members(pid);
-        S2C_ChatMessage msg;
+        S2C_ChatMessage msg{};
         msg.channel = (uint8_t)::ChatChannel::Party;
         msg.senderId = session->sessionId;
         mmo::platform::CopyStr(msg.senderName, player.name);
@@ -6603,7 +6671,7 @@ private:
 
         if (verbose) printf("[CHAT] %s (session %u): %s\n", player->name, session->sessionId, chat->message);
 
-        S2C_ChatMessage msg;
+        S2C_ChatMessage msg{};
         msg.channel = chat->channel;
         msg.senderId = session->sessionId;
         mmo::platform::CopyStr(msg.senderName, player->name);
@@ -6614,10 +6682,11 @@ private:
             // Sender (echo, as the legacy broadcast does) + its AOI observers on this map.
             // Only ChatChannel::Normal is AOI-scoped; Guild/Party/Whisper/System keep the routing below. The S2C
             // channel value is the client's, unchanged.
-            SendToSubjectAndObservers(session->sessionId, PacketType::S2C_ChatMessage, &msg, sizeof(msg));
+            SendToSubjectAndObservers(session->sessionId, PacketType::S2C_ChatMessage, &msg, sizeof(msg),
+                PacketType::C2S_Heartbeat, nullptr, 0, true);
             return;
         }
-        BroadcastPacket(PacketType::S2C_ChatMessage, &msg, sizeof(msg));
+        BroadcastPacket(PacketType::S2C_ChatMessage, &msg, sizeof(msg), 0, true);
     }
 
 
@@ -7459,7 +7528,7 @@ private:
         const std::vector<uint32_t> recipients = GuildManager::GetInstance().ChatRecipients(player->guildId, player->characterDbId);
         if (recipients.empty()) return;
 
-        S2C_GuildChat msg;
+        S2C_GuildChat msg{};
         msg.senderId = session->sessionId;
         mmo::platform::CopyStr(msg.senderName, player->name);
         mmo::platform::CopyStr(msg.message, chat->message);
@@ -7662,7 +7731,7 @@ private:
             s->pendingName.push_back(e);
             return;
         }
-        S2C_SocialDelivery pkt;
+        S2C_SocialDelivery pkt{};
         if (!mmo::core::social::BuildDelivery(e.delivery, *name, pkt)) return;
         // Recheck immediately before Send (nothing above may have changed it, but the rule is explicit).
         session.reset();
@@ -7959,6 +8028,7 @@ private:
             Exp16WireDispatch::RankingBatch batch;
             if (Exp16WireDispatch::PrepareRankings(Exp16Context(session), rows, batch))
             {
+                FlushPendingChatFor(session);
                 session->QueueSend(batch.bytes.data(), batch.bytes.size());
                 exp16Wire.rankingBatches++;
             }
@@ -7970,13 +8040,13 @@ private:
             return;
         }
 
-        S2C_LeaderboardData header;
+        S2C_LeaderboardData header{};
         header.entryCount = rankings.size();
         SendPacket(session, PacketType::S2C_LeaderboardData, &header, sizeof(header));
 
         for (auto& r : rankings)
         {
-            LeaderboardEntry entry;
+            LeaderboardEntry entry{};
             entry.playerId = r.playerId;
             mmo::platform::CopyStr(entry.name, r.name);
             entry.level = r.level;
@@ -8974,6 +9044,7 @@ private:
                 memcpy(frame, &header, sizeof(header));
                 memcpy(frame + sizeof(header), &msg, sizeof(msg));
                 metrics.Out(1, sizeof(frame));
+                FlushPendingChatFor(session);
                 session->QueueSend(frame, sizeof(frame));  // copying overload: the transport owns its own copy
                 tr::Wipe(reinterpret_cast<uint8_t*>(frame), sizeof(frame));
                 sent = true;
@@ -9020,6 +9091,8 @@ private:
 
     void HandleLogout(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
     {
+        FlushPendingChatFor(session);
+        pendingNormalChat.Forget(session);
         EndSocialSession(session->sessionId);  // ForgetRecipient with this session's token
         ForgetMotion(session->sessionId);
         partyPeers.erase(session->sessionId);  // Party v1 capability, request cache and limiter end with the session
@@ -9073,7 +9146,7 @@ private:
         };
 
         const int W = world::g_width, H = world::g_height;
-        S2C_MapData mapHeader;
+        S2C_MapData mapHeader{};
         mapHeader.mapId = mapContext.mapId;
         mapHeader.width = W;
         mapHeader.height = H;
@@ -9118,7 +9191,7 @@ private:
             float dist = sqrt(dx * dx + dy * dy);
             if (dist < 30.0f)
             {
-                S2C_MonsterSpawn spawn;
+                S2C_MonsterSpawn spawn{};
                 spawn.monsterId = monster.id;
                 spawn.monsterType = (uint8_t)monster.type;
                 spawn.x = monster.x;
@@ -9150,7 +9223,7 @@ private:
             return;
         }
 
-        S2C_ExpUpdate expUpdate;
+        S2C_ExpUpdate expUpdate{};
         expUpdate.currentExp = mmo::exp64::CheckedV15ExpU32(player->exp, "S2C_ExpUpdate.currentExp");
         expUpdate.requiredExp = mmo::exp64::CheckedV15ExpU32(player->GetRequiredExp(), "S2C_ExpUpdate.requiredExp");
         expUpdate.level = player->level;

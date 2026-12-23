@@ -932,6 +932,7 @@ static void RunChatScope()
         const size_t mk = g_net.Mark();
         P::net().Inject(s, PacketType::C2S_Chat, c);
         P::Pump();
+        P::FlushWorld();  // H2: normal chat is delivered with the next world-sync tick
         return g_net.Since(mk);
     };
     CHECK(P::ChatScope() == GameServer::Options::ChatScope::Legacy);  // default
