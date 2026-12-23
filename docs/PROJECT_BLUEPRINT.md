@@ -225,7 +225,7 @@ loop until stop:
 | 背包 | 50 格、裝備 6 格 | `Constants.h` |
 | 公會 | 建立花費 1000 金（經濟鎖保證原子）；加入／離開；公會聊天；會長離開＝解散；上限 50 人 | `GameServer`、`GuildRepo` |
 | 排行榜 | 線上玩家依等級、經驗 | `HandleLeaderboard` |
-| 未完成 | 隊伍／私訊路由、副本、公會邀請／踢人、地形碰撞、客戶端技能鍵 | — |
+| 未完成 | 隊伍／私訊路由、副本、公會邀請／踢人、地形碰撞、客戶端技能鍵（✅ 2026-12-23 核對：已完成，`ClientQt/WorldView.cpp:328-329`） | — |
 
 ### 6.1 登入流程
 1. `C2S_Register`／`C2S_Login` → worker 執行 PBKDF2（不阻塞 tick）。帳號名 3–31 字元 `[A-Za-z0-9_]`，密碼 6–63 bytes；未知帳號與錯誤密碼回同一錯誤，並以假驗證維持時間一致。
@@ -291,7 +291,7 @@ uint64 ID 以位元轉型（bit-cast）存入 INTEGER。
 - 失敗：保留快照，退避 `min(30s, 1s << min(failures,5))` 後重試；該帳號標為「不安全」，禁止重新登入。
 - 預算滿：標記 needsPost，下次 Retry 再送；**存檔永不默默丟棄**。
 - **經濟鎖（economy fence）**：付費公會建立期間，該角色的快照只保留不送出；交易提交 → 丟棄鎖前舊快照、送出鎖後的新快照；交易失敗 → 鎖後快照把花費加回。
-- **StaleSnapshot**：資料庫的 `data_version` 比快照新（代表資料庫直接發過獎勵／物品），則丟棄快照並由 `TakeStale()` 回報給擁有者重新載入（遊戲端重新載入尚未接上 ⬜）。
+- **StaleSnapshot**：資料庫的 `data_version` 比快照新（代表資料庫直接發過獎勵／物品），則丟棄快照並由 `TakeStale()` 回報給擁有者重新載入（✅ 2026-12-23 核對：遊戲端重新載入已接上，`Server/Core/GameServer.h:797` 每輪呼叫、`:2728-2730` `ReconcileStale` 消費 `TakeStale()`、`:2758` `OnReloadReply`）。
 - 關機：最多 10 輪重試＋等待；仍失敗者寫入隔離檔並以結束碼 3 結束；最後才關閉網路。
 
 ### 7.6 角色版本防護（data_version）✅
@@ -383,7 +383,7 @@ flowchart TB
 - 熱區切小再分配、冷區合併（動態切分合併待靜態區域 HA 穩定後才做）；搬移目標停頓 < 100 ms（目標值，非保證）。
 - 排空（drain）模式：維護前停止接收新玩家並交接區域。
 
-### 9.6 角色擁有權 ⬜
+### 9.6 角色擁有權 ✅（2026-12-23 核對：角色租約 CharacterLease 已實作，`Server/Persistence/GameStore.h:232-233`、`Server/Core/CharacterLease.h:24`、`Server/Core/GameServer.h:471`、`:2610`）
 `character_leases(character_id PK, owner_node, owner_boot, epoch, expires_ms)`；進入世界／交接時取得；`CharacterRepo::Save` 必須帶 Fence 並在同一交易檢查（加上 data_version）；交接＝release(epoch) → 一次性票證 → claim(epoch+1)。遊戲端處理 `TakeStale()`：只有仍持有角色／區域 lease 時才重新載入並合併位置；失去權限則斷開並拒絕後續命令。
 
 ---
@@ -548,12 +548,12 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
     - 2026-12-08（uncommitted (working tree)）：**schema v11** 怪物 checkpoint 同時存位置（`cx`/`cy` REAL，可為 NULL）；移動節流 0.5 單位；`RestoreRegion` 與熱備接手時，同世代存活怪物回到 checkpoint 位置。
     - **限制**：怪物位置只在 checkpoint 粒度（最多差 0.5 單位與一個 checkpoint 週期）；重啟後物品重新計算 30 s；GameServer 層的交錯（實際回覆遺失、藥水重現）只在判斷函式層級測試。
 14. ⬜ 怪物 AOI 同步（需 v2 協定）。
-15. ⬜ 遊戲功能缺口：隊伍、私訊、副本、公會邀請／踢人、地形碰撞、客戶端技能鍵。（✅ 2026-12-08 公會改階級／轉會長 C2S 21/22 已接 Core，僅限線上成員。）
+15. ⬜ 遊戲功能缺口：隊伍、私訊、副本、公會邀請／踢人、地形碰撞、客戶端技能鍵（✅ 2026-12-23 核對：技能鍵 1–4 已完成，`ClientQt/WorldView.cpp:328-329` → `ClientQt/GameSession.cpp:466-474` 送出 `C2S_UseSkill`）。（✅ 2026-12-08 公會改階級／轉會長 C2S 21/22 已接 Core，僅限線上成員。）
 16. ⬜ 大地圖完整地形（v2 分塊）。
 17. 🟡 **Map 端社交投遞（Core）**（2026-12-08，uncommitted (working tree)）：`MapSocialCore.h`＋可選注入的 `IMapSocialBridge`；C2S（Client-to-Server 客戶端到伺服器）23/24/25、S2C（Server-to-Client 伺服器到客戶端）1028/1029；玩家確認收到後才 Ack；發佈與投遞都受註冊健康閘門限制。✅ `Server/main.cpp`（約 411–451 行）在註冊健康後以 `MakeMapSocialWorker` 建立 bridge 並呼叫 `SetSocialBridge`（同機實測：`pg_social_map_process`、`pg_social_qt_process`，見 `docs/CURRENT_STATUS.md`）。⬜ 仍未完成：跨 OS 服務故障驗收、世界／隊伍路由。
 18. ✅ **戰鬥修正**（2026-12-08，uncommitted (working tree)）：`HandleUseSkill` 先驗證再扣 MP 與冷卻；`DamageResult`／`PlayerUpdate` 只送 AOI（Area Of Interest 興趣範圍）內（當事人＋其觀察範圍）；`PlayerUpdate` 只在變化時送；用格子版本跳過閒置 AOI tick。
     - 2026-12-08 晚（uncommitted (working tree)）：`EquipUpdate`、`LevelUp`、`MonsterDie`、`ItemDrop`、`ItemPickup` 也改為只送 AOI 範圍；新增地上物品的 AOI 進入（玩家走近時補送該物品）。
-    - ⬜ 已知缺口：沒有物品離開（item-leave）封包；距離遠的舊版客戶端永遠收不到 `MonsterDie`；`Chat` 仍廣播全伺服器（Codex 負責範圍）。
+    - ⬜ 已知缺口：沒有物品離開（item-leave）封包（✅ 2026-12-23 核對：已完成，`Shared/Protocol.h:94`、`Server/Core/GameServer.h:3823-3835`、`ClientQt/GameSession.cpp:1088`，見第 27 項）；距離遠的舊版客戶端永遠收不到 `MonsterDie`；`Chat` 仍廣播全伺服器（Codex 負責範圍）。
 19. 🟡 **Motion v1（選用協定）**（2026-12-08，uncommitted (working tree)）：C2S 26–29、S2C 1030–1035；輸入佇列、SelfAck、每位觀察者的 AOI `WorldSnapshot`（玩家＋怪物）、帶原因的 `ActionResult`、`CombatEvent`、`TimeSync`。舊版客戶端不變。2026-12-08 晚：`--motion-snapshot-interval 1..4`（每 N 個 tick 送一次快照，每位觀察者有各自相位以分散負載）；快照 CPU 優化（`PartWellFormed` 改用排序後檢查重複）。⬜ 無延遲補償（lag compensation）：尚無可信的伺服器端 RTT（Round-Trip Time 往返時間）。
 20. 🟡 **量測基線**（2026-12-08，程序內 bench、Release、i9-10980HK、只計 TCP payload），N=200 同一 AOI：
 
@@ -667,13 +667,30 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
 |---|---|---|---|---|
 | R-01 | 備份檔以檔名重新開啟（OA-01）：VACUUM INTO 與內容比對都用檔名開檔，若他人可寫入目標資料夾，中途換檔可能讓備份寫錯檔或比對錯檔 | 升級前備份可能不可信 | 🔴 升級工具（C5 命令列）須強制檢查目標資料夾僅本人可寫（POSIX 0700／Windows 僅擁有者 ACL），或改用握住的檔案代碼比對；審查 `.claude/proposals/c5-owned-artifact-review.md` | Codex |
 | R-02 | Windows 檔名尾端點／空白可繞過日誌暫存檔比對（BD4-01） | 備份可能寫到原資料庫的 WAL 檔 | ✅ R5 拒絕尾端點／空白（BoundBackup.h:49-53），兩平台測試通過（34/37） | Codex |
-| R-03 | PostgreSQL 熱讀取延遲：單一查詢改為完整交易後每次約 +1 ms（p50 204→1174 µs，C3b 實測） | 多人同步延遲 | 🔴 先確保擁有權檢查正確；之後以實測熱點、另行證明安全的方式優化，不使用 GuardedQuery 捷徑 | Claude |
+| R-03 | PostgreSQL 熱讀取延遲：單一查詢改為完整交易後每次約 +1 ms（p50 204→1174 µs，C3b 實測） | 多人同步延遲 | 🔴 已分析（2026-12-12，`.claude/proposals/r03-pg-latency-analysis.md`）：受檢讀取 8 次往返 1525 µs（實測）；主要熱點推測為租約續約。建議：交易開頭改管線化（實測降到 741 µs）、預先編譯查詢、租約續約批次化；不使用 CTE／GuardedQuery／快取判定。尚未實作，待 Codex 與使用者同意 | Claude |
 | R-04 | 200 人擠同一區時伺服器 CPU 72.5%（低負載實測；高負載時 95.7%），主因畫面資料 N² 與舊聊天逐人送 | 單機同區人數上限 | 🔴 分析見 `.claude/proposals/crowd-aoi-cpu-analysis.md`；H3 伺服器端共用編碼（Claude，待 Codex 同意）、H1 差量編碼與 H2 聊天批次（協定／網路屬 Codex） | 雙方 |
 | R-05 | 單一指令（autocommit）不檢查擁有權 | 失去擁有權後仍可能寫入 | 🟡 SQLite C3a、PostgreSQL C3b 已改為受檢交易並測試；整合分支 c3-int `a45d1ba` 完整測試 WSL 110/110、Windows 140/140（實測，待 Codex 驗收）；正式接線（C3d）前不得宣稱全部寫入受保護 | Claude |
 | R-06 | SQLite 重新雜湊密碼未比對舊值（C3a S3） | 併發改密碼可能被覆蓋 | ✅ C3a.1 `a45d1ba` 改為比對舊雜湊（compare-and-set）；新增「同時改密碼不被覆蓋」測試；整合分支 WSL 110/110、Windows 140/140（實測，2026-12-11，待 Codex 驗收） | Claude |
-| R-07 | 社交資料庫 FromCapped 未確認連線已裝檢查 | 可能接受未檢查的連線 | 🔴 C3d 接線前必修：實際檢查連線上的檢查標記並拒絕未檢查連線，附反例測試 | Claude |
+| R-07 | 盤點（2026-12-12，`.claude/proposals/c3e-inventory.md`）：21 個資料庫物件建立點全都沒有確認連線真的帶有檢查標記；16 個直接接受未檢查連線；PG 只確認「有」圍欄而非「正確」圍欄，且 InstallFence 公開可偽造；正式啟動流程完全沒用到受檢開啟（OpenCapped） | 正式環境的擁有權保護實際未啟用 | 🔴 C3d 必修：所有建立點實際驗證連線標記／圍欄目標、拒絕未檢查與離線連線（附反例測試）、正式流程改用受檢開啟；順序 C3f → GM → C3d → C4；2026-12-23 進度：SqliteGameStore／SqliteSocialStore 的 FromCapped 已改為拒絕未檢查或擁有權遺失的連線（本機 commit 73507af，`build-reports/r07-fromcapped/RESULT.md`，175/175、6/6 mutant）；其餘建立點是否已於 C3d 完成待逐項核對；L1 0a9912d 已關閉 OpenProfile 旁路（bypass）；L2/PG（PostgreSQL 資料庫）lanes（平行工作線）進行中 | Claude |
 | R-08 | `wan_relay_integrity` 在 ctest 下偶發逾時 | 完整測試無法宣稱全綠 | 🟡 直接執行兩版皆通過；疑為主機負載下的逾時，原因未證實；低負載下 ctest 連跑 3 次：Windows、WSL 各 3/3 通過（實測 2026-12-11），未重現；根因仍未證實，保持開啟 | 雙方 |
 | R-09 | **已證實（VERIFIED）**：main `a45d1ba` 的正式開啟流程會把資料庫自動從 v14 升到 v15。`Database::Open` 未指定版本時升到 kLatestVersion（Persistence.cpp:608），而 v15 遷移已加入陣列（91a6850 為 14，a45d1ba 為 15，Persistence.cpp:555）；PG 的 ApplyPgSchema 同樣。正式路徑 StoreFactory.cpp:200、PersistenceService.cpp:468、PgGameStore.cpp:342 等皆走此流程。此自動升級沒有部署鎖、沒有驗證過的備份、沒有明確身分 | 舊資料庫被新伺服器開啟即永久升到 v15，無法回到舊伺服器 | 🔴 固定在 v14 的修正不可行（2026-12-11 實測）：main 的資料庫程式已直接使用 v15 欄位（SqliteGameStore.cpp:399/460/560/872/880 等），固定 v14 後 111 項測試有 20 項真實失敗。待使用者在三案中選擇：(a) 程式同時支援 v14／v15、(b) 正式版關閉 v15 資料庫程式、(c) 正式採用 v15，但舊 v14 資料庫須先以明確升級指令（先做驗證過的備份）才能啟動 | 雙方 |
+| R-10 | 伺服器只能綁定 0.0.0.0（所有網路介面），沒有只聽本機（127.0.0.1）的選項；開啟 GM 指令的測試伺服器可能被同一區網的其他電腦連上 | GM 權限伺服器暴露在區網 | 🟡 GM commit `a07fa7e`（未進 main）已加入 `--bind`（只接受數字 IPv4，預設不變）；WSL 與 Windows 實測只聽 127.0.0.1（net_bind_tests 19/0）；測試包一律用 127.0.0.1。進 main 後關閉 | Claude |
+| R-11 | 失去擁有權後的處理（C4）未接上：檢查會觸發，但沒有程式讀取；現有世界停機路徑（exit 4，GameServer.h:3278）會先存檔，失去擁有權後存檔是錯的 | 失去擁有權時可能覆寫新擁有者的資料 | 🔴 C4：讀取擁有權失效、停止、不存檔、exit 8；在 C3d 之後做 | Claude |
+| R-12 | **已證實（VERIFIED，來源審查）**：升級門檻與經驗值累加會溢位。GameData.h 的 GetRequiredExp 把 100×1.5^(等級−1) 直接轉成 uint32，從第 45 級起超過 uint32 上限；MAX_LEVEL=100 的原始門檻連 uint64 都超過。GainExp 在 uint32 裡做 exp+=amount，沒有檢查溢位 | 高等級角色的升級門檻錯誤或經驗值繞回；組隊經驗值寫入時，錯誤會被永久存進資料庫 | 🔴 Codex 提供純規則的 normalizer：可表示範圍內不變，超過時固定在 uint32 上限，以寬整數檢查累加，並明確設定 MAX_LEVEL 上限。組隊經驗值只透過它寫入；原本的 GainExp 路徑另外再替換 | 雙方 |
+| R-13–R-20 | EXP64／schema16 工作線的風險（編號沿用 `docs/design/exp64-schema16.md` 風險表，見 exp16-docs 工作樹） | 見該表 | 見該表；R-19（PG 驗證器）已由 `d5f9bf4` 修正、R-20 已關 | 雙方 |
+| R-21 | WorldService 失去區域租約後，續約步驟不推進計時器，工作執行緒空轉、佇列不消化，Flush／正常關機永遠卡住（高 CPU 負載下觸發） | 伺服器無法正常關機，CPU 滿載 | ✅ `7ffb829` 修正＋LostLeaseDrainTest；Windows 151/151、WSL ASan 5/5、突變體被抓到、48+48 壓測 0 失敗（`build-reports/worldservice-livelock/RESULT.md`）；Codex 獨立審查無 H/M | Claude |
+| R-22 | 已上線的 PostgreSQL schema 15 資料庫沒有身分表（mmo_db_identity），也沒有正式工具能寫入資料庫身分；Codex 開發中的 PG 身分工具要求表已存在 | PostgreSQL 正式庫無法升級到 Exp16 | 🔴 Codex 製作 PG 身分工具並需定義補表步驟；上線順序 SQLite 先（`build-reports/laneB-upgrade-rollback/RESULT.md`） | Codex |
+| R-23 | Qt 6.5.1 msvc2019_64 標頭使用 stdext，VS 2026（MSVC 14.51）已移除，Qt 客戶端無法用 MSVC 建置 | 正式客戶端無法用目前的 MSVC 工具鏈建置 | 🟡 正式客戶端改用 MinGW 6.5.1 或升級 Qt（`build-reports/integration-2/RESULT.md`） | Codex |
+| R-24 | Codex 唯讀審查：schema17 16→17 升級（SQLite MigrateV16ToV17／RunSqliteParty17Upgrade）只做 VerifyExp16InTx，缺少 15→16 已有的「無有效租約、無已認領或未過期傳送票」靜止檢查；獨占鎖不等於沒有在途權威 | 伺服器未完全停止或有跨圖傳送進行中時升級，可能破壞進行中的權威狀態 | ✅ 已修正（claude/exp16-rehearsal）：SQLite 與 PG 16→17 同交易靜止檢查，負控 SQLite 12／PG 8，突變體 M1／M2 被抓到（`build-reports/party17-quiescence/RESULT.md`）；原始發現（`build-reports/party-live-readiness-20261222/README.md`） | Claude |
+| R-25 | 完整 ctest -j4 啟用 PostgreSQL 時，exp16_pg_upgrade、gameserver_party_award_pg_e2e／retry 偶發失敗，逐一單跑皆通過；另 registration_gate_tests 曾卡住一次。疑為多個 PG 測試平行執行時互相干擾（未證實） | 完整測試無法穩定全綠，可能掩蓋真問題 | ✅ 根因：三個測試隔離錯誤（共用身分導致部署鎖互搶、序列化鎖檢查誤判、當機測試誤殺他人連線），非產品問題；修正後 -j4 PG 連續 5 次 164/164（`build-reports/party17-quiescence/RESULT.md`） | Claude |
+| R-26 | registration_gate_tests 曾在無 PG 的 -j4 全套中卡住 766 秒（先印出 heartbeatCalls==1 失敗）；9 次全套、40 次單跑皆無法重現。疑為工作執行緒 90ms 內未首次心跳即觸發 fail-stop（推論，未證實），但無法解釋長時間卡住 | 完整測試偶發卡死，可能掩蓋真問題 | ✅ 已重現並修正（測試問題）：CPU 高負載時工作執行緒未及首次心跳即正確 fail-stop，測試卻無限等待 entered（堆疊證實）；所有等待改有上限＋未受測重試，壓力 0/200 失敗（`build-reports/r25-pg-parallel/RESULT.md`） | Claude |
+| R-27 | 正式候選版本無法重現建置：從同一 commit（54c2390）在不同路徑重建，5 個伺服器／工具執行檔的雜湊值都不同（工具僅連結時間戳不同；伺服器另有 RTTI 匿名命名空間雜湊不同，.text 相同）。疑因未用 /Brepro 且來源路徑不同（未經對照實驗證實） | 發布的 SHA256SUMS 無法由 commit 重新推導驗證，稽核與追溯困難 | 🟡 對照實驗已證實：編譯 /d1trimfile:<來源根> 加連結 /Brepro 後 5 個執行檔跨路徑位元組相同（`build-reports/r27-repro-build/RESULT.md`）；待 Codex 落地根 CMakeLists 並於 RC4 兩路徑驗證（`build-reports/rc3-54c2390/pg-runtime/RESULT.md`） | 雙方 |
+| R-28 | 升級前靜止檢查（quiescence）把所有「已認領」（claimed, state=1）的跨圖傳送票都算進行中，不看是否過期；依程式碼，只有該角色在舊版（schema 16）伺服器上正常登入才會作廢該票，停機等待無法自行清除（SQLite 已以真實程式碼與真實 CLI 重現：客戶端在認領後、完成前斷線即可造成，不需當機；兩支升級工具皆 exit 20；只有舊版登入、離線作廢或 24 小時後的背景清除能清掉；PG 尚未實跑） | 升級可能卡在結果代碼 20，必須重開舊版伺服器才能繼續；15→16 工具可能有相同問題 | 🟡 已實作（b）（Codex 議定）：兩支 CLI 新增 opt-in `--invalidate-expired-claims`（明確旗標，預設不變仍 20），同交易內作廢逾期已認領票（state 1→3）；SQLite／PG 實測通過，ctest 177/177，9/9 mutant；本機 commit 9254d90（`build-reports/r28-impl/RESULT.md`）；待 Codex 審查與 runbook 3.D 改寫後關閉 | 雙方 |
+| R-29 | PG 多行程測試 `pg_multi_process`：客戶端收不到怪物出生，攻擊從未提交擊殺（RC4 0/15、RC3 凍結伺服器 1/15，新庫亦同；RC3 早先曾通過），`pg_standby_process` 間歇逾時 1/3（`build-reports/rc4-f27318b/pg-runtime/RESULT.md`） | PG 多行程部署下戰鬥流程可能失效或測試不可信，阻擋 PG 發布判定 | 🟡 根因已找到：測試 fixture 只改 state 未清除怪物 checkpoint 欄位（hp/cx/cy），還原後怪物落在 AOI（Area of Interest，關注範圍）外；非伺服器回歸。修正只改測試，凍結 RC4／RC3 伺服器皆 6/6（`build-reports/r29-multiprocess/RESULT.md`）。`pg_standby_process` 間歇逾時根因（Codex 實機證實）：掉落物散落 ±1 格、撿取距離 2，測試原地撿取超距被靜默忽略；改為走到實際掉落點（standby-v2，已合入本機），兩輪 case all PASS。待 RC5 全套確認後關閉 | Claude |
+| R-30 | 測試隔離／環境：Python 3.14 `VERIFY_X509_STRICT` 拒絕測試憑證（two_entry、portal 失敗，清除旗標即通過）；`pg_capped_open_tests:672` 計入其他行程的全叢集 advisory key；registry／social store 測試 -j4 偶發失敗；另 `pg_world_store_tests` 不穩（-j4 PG 鎖逾時 0xc0000409、序列重跑 530 秒無訊息失敗，單獨直跑通過；`build-reports/guild-kick-pg/RESULT.md`），`world_authority_tests` -j4 偶發 | 全套 -j4 不乾淨，R-25 「-j4 可乾淨通過」的預期不成立，掩蓋真回歸 | 🟡 2026-12-23 已派修正 | Claude |
+| R-31 | 公會邀請接受時，邀請人權限只在遊戲執行緒快取中重核，未在加入交易內重核；降級尚未從資料庫回寫前接受，仍可能加入成功；另 Closed 0 在耐久加入前送出，資料庫拒絕時客戶端會先收到 Closed 0 再收到錯誤（`build-reports/guild-invite-server/RESULT.md`） | 被降級者短暫仍可讓人入會；客戶端狀態短暫不一致 | 🟡 需新增在交易內檢查邀請人階級的 fenced DAL 呼叫（Persistence.cpp／PgGameStore.cpp），待 R-07 PG lane 落地後處理 | Claude |
+| R-32 | R-07 L2 後，資料庫有身分記錄（第 15 版升級後）時，gmctl 寫入指令、registry_main、mmoctl 固定走 Legacy15 而被拒；`gameserver_interleave_tests` 情境 12 在 -j2 下失敗一次，原因未明（Codex review `build-reports/resume-20261224/legacy15-review.md`） | 營運工具無法操作已升級資料庫；潛在不穩定測試 | 🟡 需加入受信任的 exact `--db-instance-id` 入口或明列不支援；追查 interleave 12 | Claude |
+| R-33 | SQLite `Txn` 頂層用 deferred SAVEPOINT，`CapGuardCheck` 先讀取取得快照，之後升級為寫入時若另一程序已 commit 或持有寫鎖，立即回 SQLITE_BUSY / BUSY_SNAPSHOT（busy_timeout 不重試），被當成 Io。interleave scenario 12 重現 7/25、8/20（`build-reports/r32/s12-evidence/`） | 多程序寫同一 SQLite（hot standby 等）時，註冊等寫入隨機失敗 | 🟠 修正方向：頂層寫入改 `BEGIN IMMEDIATE` 再開 SAVEPOINT；目標迴圈 0/50；另修 Scenario12Owner Join 失敗後 null Player 崩潰 | Claude |
 
 ---
 
@@ -683,3 +700,24 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
 2. 實作順序遵循第 14 節；每一步都要：先與協作者確認介面 → 實作 → ASan/UBSan（WSL）＋MSVC 雙平台測試 → 回報數據。
 3. 任何寫入世界或經濟的程式碼都要通過第 8 節不變量；任何網路宣稱都要附 `[METRICS]` 與壓測 JSON。
 4. 不要把「單機 SQLite 通過」說成「HA 完成」；不要把「同機 loopback」說成「跨 PC」。
+
+### 15.1 進度紀錄 2026-12-23
+
+本機提交（commit，版本紀錄），分支（branch）`claude/exp16-rehearsal`：
+
+| commit | 主旨 |
+|---|---|
+| `9254d90` | feat(persistence): R-28 opt-in --invalidate-expired-claims for exp16/party17 upgrades |
+| `da5a7f0` | test(tools): read-only PG backup-to-restore per-table content compare（B2R，Backup-to-Restore 備份還原比對工具） |
+| `73507af` | fix(persistence): R-07 FromCapped refuses uncapped or ownership-lost handles |
+| `36204d2` | feat(guild): server-side guild kick (online targets)（公會踢人：僅伺服器端、線上目標） |
+| `0a9912d` | fix(persistence): R-07 L1 close SQLite OpenProfile bypass, add strict World/Party entries |
+
+- 公會邀請：使用者決定採方案 A（明確的邀請／接受／拒絕流程），Codex 正在新增協定（protocol）。
+- RC4（Release Candidate 4 第 4 版發佈候選）雙人真實組隊測試 **PASS**（`build-reports/resume-20261223/rc4-real-party/result.json`）。僅涵蓋正常路徑（positive path）與 SQLite；**未涵蓋** PG（PostgreSQL 資料庫）、重新連線（reconnect）、負向案例（negative cases）。
+- 文件核對（依 `build-reports/gap-audit-20261223/GAPS.md`，程式 HEAD `0a9912d`，只讀原始碼、未建置／未執行測試），以下項目確認已存在：
+  - StaleSnapshot（過期快照）重新載入：`Server/Core/GameServer.h:2728-2730`。
+  - 客戶端技能鍵：`ClientQt/WorldView.cpp:328-329`、`ClientQt/GameSession.cpp:466-474`。
+  - CharacterLease（角色租約）：`Server/Core/CharacterLease.h:24`、`Server/Core/GameServer.h:2610`。
+  - ItemLeave（物品離開視野封包）：`Shared/Protocol.h:94`、`Server/Core/GameServer.h:3823-3835`。
+  - 隊伍跟隨（party follow）：`ClientCore/Follow.h:33`、`ClientQt/GameSession.cpp:537`、`:568`、`ClientQt/GameWindow.cpp:262`。
