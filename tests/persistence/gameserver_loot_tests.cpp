@@ -1,6 +1,6 @@
 // Party loot windows wired into GameServer (owner: Claude). Usage: gameserver_loot_tests <scratch dir>
 // The kill captures owner = the killer's CharacterId and the killer's party at kill time; the world store refuses a
-// pickup outside the windows through the existing refusal path (S2C_Error 409, item stays). Windows are shortened
+// pickup outside the windows (S2C_Error 409 "Not your loot yet", item stays). Shared window: killer + party. Windows are shortened
 // through GameServer::Options (lootOwnerMs / lootPublicMs) and measured on the real DB clock. Real GameServer +
 // SQLite WorldStore, the in-process fake transport of gameserver_motion_tests (copied: each test file is a
 // standalone executable).
@@ -202,7 +202,7 @@ using namespace mmo;
 static int g_fail = 0, g_pass = 0;
 #define CHECK(cond) do { if (cond) ++g_pass; else { ++g_fail; std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); std::fflush(stdout); } } while (0)
 
-static constexpr int64_t kOwnerMs = 4000, kPublicMs = 8000;  // shortened windows (defaults: 30 s / 60 s)
+static constexpr int64_t kOwnerMs = 0, kPublicMs = 4000;  // shortened shared window (defaults: 0 / 30 s)
 static constexpr uint32_t kDropItem = 12;                      // --fixture-drop-item: every kill drops this item
 
 struct GameServerTestPeer {
@@ -214,7 +214,7 @@ struct GameServerTestPeer {
         o.allowUnpinnedCapsForTest = true;  // suites exercise non-release capability versions
         o.dbPath = db;
         o.kdfIterations = 1000;
-        o.monsters = 3;
+        o.monsters = 4;
         o.seed = 7;
         o.nodeId = 1;
         o.bootId = 0x4c4f;
@@ -317,7 +317,7 @@ static uint32_t Kill(uint32_t sid, uint32_t wire)
     return drops.empty() ? 0 : As<S2C_ItemDrop>(drops.back()).itemEntityId;
 }
 
-struct PickResult { bool picked = false; bool refused = false; };
+struct PickResult { bool picked = false; bool refused = false; bool notYours = false; };
 // Pickup by `sid` standing on the drop: picked = the item went to sid; refused = S2C_Error 409 to sid and no pickup.
 static PickResult Pickup(uint32_t sid, uint32_t itemWire, float x, float y)
 {
@@ -337,6 +337,9 @@ static PickResult Pickup(uint32_t sid, uint32_t itemWire, float x, float y)
     for (const auto& e : ev)
         if (e.kind == NetEvent::Kind::Packet && e.type == PacketType::S2C_ItemPickup && As<S2C_ItemPickup>(e).itemEntityId == itemWire) gone = true;
     r.refused = err409 && !gone && Held(sid) == before;
+    for (const auto& e : Of(ev, sid, PacketType::S2C_Error))
+        if (As<S2C_Error>(e).errorCode == 409 && std::strncmp(As<S2C_Error>(e).message, kNotYourLootMessage, sizeof(S2C_Error::message)) == 0)
+            r.notYours = r.refused;
     return r;
 }
 
@@ -359,11 +362,16 @@ static void Run(const std::string& db)
 {
     CHECK(P::HasWorld());
     if (!P::HasWorld()) return;
+    // Defaults carry the user decision: one 30 s window shared by the killer and its kill-time party.
+    {
+        const GameServer::Options def;
+        CHECK(def.lootOwnerMs == 0 && def.lootPublicMs == 30000);
+    }
     const uint32_t a = Join("lootkiller"), b = Join("lootmate"), c = Join("lootlate"), d = Join("lootstranger");
     CHECK(CharOf(a) > 0 && CharOf(b) > 0 && CharOf(c) > 0 && CharOf(d) > 0);
     CHECK(FormParty(a, b));
 
-    // Kill 1 by A (party A+B). C joins the party only afterwards.
+    // Kill 1 by A (party A+B). C joins the party only afterwards, B leaves it afterwards.
     const auto killed1 = std::chrono::steady_clock::now();
     const uint32_t w1 = Kill(a, 1);
     CHECK(w1 != 0);
@@ -377,28 +385,24 @@ static void Run(const std::string& db)
     CHECK(DbScalar(db, "SELECT COUNT(*) FROM world_ground_item_loot") == 2);
     CHECK(DbScalar(db, "SELECT COUNT(*) FROM world_ground_item_loot WHERE character_id=" + std::to_string(CharOf(b))) == 1);
     CHECK(DbScalar(db, "SELECT COUNT(*) FROM world_ground_item_loot WHERE character_id=" + std::to_string(CharOf(c))) == 0);
+    CHECK(DbScalar(db, "SELECT loot_owner_until_db_ms - loot_created_db_ms FROM world_ground_items WHERE loot_owner<>0 LIMIT 1") == 0);
     CHECK(DbScalar(db, "SELECT loot_public_at_db_ms - loot_owner_until_db_ms FROM world_ground_items WHERE loot_owner<>0 LIMIT 1") ==
-          kPublicMs - kOwnerMs);
+          kPublicMs);
 
-    // Owner window: B (member), C (later joiner) and D (stranger) are refused through the existing path.
-    {
-        const auto rb = Pickup(b, w1, x1, y1), rc = Pickup(c, w1, x1, y1), rd = Pickup(d, w1, x1, y1);
-        CHECK(std::chrono::steady_clock::now() < killed1 + std::chrono::milliseconds(kOwnerMs));  // still inside the window
-        CHECK(rb.refused && !rb.picked);
-        CHECK(rc.refused && !rc.picked);
-        CHECK(rd.refused && !rd.picked);
-    }
-    // Party window: C (joined after the kill) and D still refused; B (captured member) gets it.
-    SleepUntil(killed1 + std::chrono::milliseconds(kOwnerMs + 300));
+    // Window: C (later joiner) and D (stranger) are refused with the distinct loot message; B, who LEFT the party
+    // after the kill, is still eligible (snapshot) and gets it at once (no killer-only phase).
     {
         const auto rc = Pickup(c, w1, x1, y1), rd = Pickup(d, w1, x1, y1);
-        CHECK(std::chrono::steady_clock::now() < killed1 + std::chrono::milliseconds(kPublicMs));
-        CHECK(rc.refused && rd.refused);
+        CHECK(rc.refused && !rc.picked && rc.notYours);
+        CHECK(rd.refused && !rd.picked && rd.notYours);
+        CHECK(P::Parties().Leave(CharOf(b)).result == mmo::core::party::Result::Ok);
+        CHECK(P::Parties().PartyOf(CharOf(b)) == 0);
         const auto rb = Pickup(b, w1, x1, y1);
+        CHECK(std::chrono::steady_clock::now() < killed1 + std::chrono::milliseconds(kPublicMs));  // inside the window
         CHECK(rb.picked && !rb.refused);
     }
 
-    // Kill 2 by A, then A reconnects (new session, same CharacterId) and picks it up inside the owner window.
+    // Kill 2 by A, then A goes offline and reconnects (new session, same CharacterId) and picks it up in the window.
     const uint32_t w2 = Kill(a, 2);
     CHECK(w2 != 0);
     MonsterEntity* m2 = MonsterManager::GetInstance().GetMonster(2);
@@ -407,7 +411,7 @@ static void Run(const std::string& db)
     const auto killed2 = std::chrono::steady_clock::now();
     {
         const auto rd = Pickup(d, w2, x2, y2);
-        CHECK(rd.refused);
+        CHECK(rd.refused && rd.notYours);
     }
     P::net().InjectDisconnect(a);
     P::Settle();
@@ -415,21 +419,45 @@ static void Run(const std::string& db)
     CHECK(a2 != a && CharOf(a2) == charA);
     if (w2 != 0) {
         const auto ra = Pickup(a2, w2, x2, y2);
-        CHECK(std::chrono::steady_clock::now() < killed2 + std::chrono::milliseconds(kOwnerMs));
+        CHECK(std::chrono::steady_clock::now() < killed2 + std::chrono::milliseconds(kPublicMs));
         CHECK(ra.picked && !ra.refused);
     }
 
-    // Kill 3 by B (now in A's party with C): stranger D is refused until publicAt, then anyone may take it.
+    // Kill 3 by B, now partyless (solo): A (B's former partner) and D are refused until publicAt, then anyone.
     const auto killed3 = std::chrono::steady_clock::now();
     const uint32_t w3 = Kill(b, 3);
     CHECK(w3 != 0);
     MonsterEntity* m3 = MonsterManager::GetInstance().GetMonster(3);
     const float x3 = m3 ? m3->x : 0, y3 = m3 ? m3->y : 0;
     if (w3 != 0) {
-        CHECK(Pickup(d, w3, x3, y3).refused);
+        CHECK(Pickup(a2, w3, x3, y3).notYours);
+        CHECK(Pickup(d, w3, x3, y3).notYours);
         SleepUntil(killed3 + std::chrono::milliseconds(kPublicMs + 300));
         const auto rd = Pickup(d, w3, x3, y3);
         CHECK(rd.picked && !rd.refused);
+    }
+
+    // Kill 4 by C (party: A, C): A and C pick up in the same tick -> exactly one winner, the other is refused.
+    // A's disconnect removed it from the party (PartyCore OnCharacterOffline); rebuild {A, C} from scratch.
+    if (P::Parties().PartyOf(CharOf(c)) != 0) P::Parties().Leave(CharOf(c));
+    if (P::Parties().PartyOf(charA) != 0) P::Parties().Leave(charA);
+    CHECK(FormParty(a2, c));
+    const uint32_t w4 = Kill(c, 4);
+    CHECK(w4 != 0);
+    MonsterEntity* m4 = MonsterManager::GetInstance().GetMonster(4);
+    if (w4 != 0 && m4) {
+        P::PlaceAt(a2, m4->x, m4->y);
+        P::PlaceAt(c, m4->x, m4->y);
+        const int ha = Held(a2), hc = Held(c);
+        C2S_PickupItem pk{};
+        pk.itemEntityId = w4;
+        P::net().Inject(a2, PacketType::C2S_PickupItem, pk);
+        P::net().Inject(c, PacketType::C2S_PickupItem, pk);
+        P::Settle();
+        const int gained = (Held(a2) - ha) + (Held(c) - hc);
+        CHECK(gained == 1);
+        CHECK(DbScalar(db, "SELECT COUNT(*) FROM world_ground_items WHERE taken_by IN (" + std::to_string(charA) + "," +
+                           std::to_string(CharOf(c)) + ")") >= 1);
     }
 }
 

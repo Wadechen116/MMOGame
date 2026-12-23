@@ -82,6 +82,9 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include <deque>
 #include <variant>
 
+// S2C_Error text of a pickup refused by the party loot window (WErr::NotLootEligible); code stays 409.
+inline constexpr const char* kNotYourLootMessage = "Not your loot yet";
+
 // Party loot decision of one kill (PartyLootCore.h), taken once at kill time from the killer's party as it is then.
 // eligible = the killer's party members ONLINE ON THIS MAP SERVER at kill time, in PartyCore Members() order
 // (DESIGN CHOICE, conservative: same map is the only test; alive or dead does not matter; no range test; an
@@ -184,10 +187,12 @@ public:
         // Basic party loot windows of monster drops, measured from the drop's creation (the kill commit, DB clock):
         // before lootOwnerMs only the killer may pick up, then until lootPublicMs the killer or a member of the
         // killer's party AT KILL TIME, afterwards anyone. Enforced by the world store (CommitPickup), persisted as
-        // absolute deadlines. DESIGN CHOICE: 30 s / 60 s are placeholders, NOT verified Dekaron values.
+        // absolute deadlines. USER DECISION (2026-12-24): the killer and its kill-time party share one exclusive
+        // window of 30 s, then anyone -> lootOwnerMs = 0 (no killer-only phase), lootPublicMs = 30000.
+        // A solo killer's eligible set is the killer alone. Refusal: S2C_Error 409 kNotYourLootMessage.
         // Clamped to 0 <= lootOwnerMs <= lootPublicMs <= mmo::store::kMaxLootWindowMs.
-        int64_t lootOwnerMs = 30000;
-        int64_t lootPublicMs = 60000;
+        int64_t lootOwnerMs = 0;
+        int64_t lootPublicMs = 30000;
         // Party loot modes (PartyLootCore.h): seed of the Random mode (reproducible; tests inject their own).
         uint64_t partyLootSeed = 0x5EED5EEDull;
         // Party v3 loot-mode wire (C2S 43 / S2C 1047). OFF by default: Sequential/Random owners and the money split
@@ -877,7 +882,7 @@ private:
     mmo::core::party::PartyCore parties;
     mmo::core::partyloot::PartyLootCore partyLoot;  // per-party loot mode + Sequential cursor (Basic if untouched)
     std::vector<PartyLootPlan> partyLootPlans;      // last kGameServerMaxLootPlans non-Basic plans (diagnostics)
-    int64_t lootOwnerMs = 30000, lootPublicMs = 60000;  // Options::lootOwnerMs / lootPublicMs (clamped)
+    int64_t lootOwnerMs = 0, lootPublicMs = 30000;  // Options::lootOwnerMs / lootPublicMs (clamped)
     bool partyLootV3Enabled = false;   // Options::enablePartyLootV3 (off: v3 never negotiated)
 
     // ---- Client release gate (C2S 44 / S2C 1048, Shared/ClientReleaseRules.h) ----
@@ -4994,6 +4999,14 @@ private:
         case w::PickupAction::Refused:
             worldLedger->ResolvePickup(p.itemWire);
             worldItems.FinalizePickup(p.itemWire, groundItems.Find(p.itemWire) != nullptr);
+            if (rep.error == mmo::store::WErr::NotLootEligible)
+            {
+                // Loot window (killer + kill-time party) still running for someone else: the item stays, the
+                // picker gets a distinct message on the existing 409 path (no new wire code).
+                printf("[WORLD] pickup of item %llu refused: %s\n", (unsigned long long)p.entityId, mmo::store::ToString(rep.error));
+                if (session) SendError(session, 409, kNotYourLootMessage);
+                break;
+            }
             if (rep.error == mmo::store::WErr::Conflict) LogFirstUseRequestConflict("pickup", rep.request);
             printf("[WORLD] pickup of item %llu refused: %s\n", (unsigned long long)p.entityId, mmo::store::ToString(rep.error));
             if (w::IsActorRefusal(rep.error))

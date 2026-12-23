@@ -1,6 +1,8 @@
 // PartyLootCore: who may pick up a monster drop, and how dropped money is split, when the killer is in a party.
-// Pure and deterministic: no I/O, no clock, no globals, no throw. The caller passes `now` (ms). Not wired into
-// GameServer yet (today ground items have no owner: anyone may pick them up).
+// Pure and deterministic: no I/O, no clock, no globals, no throw. The caller passes `now` (ms). The ENFORCED
+// pickup rule of the live server is the world store's LootAllows (WorldStoreCommon.h): same windows as CanPickUp, but
+// the party phase checks the kill-time eligible set (snapshot), never the picker's current party; GameServer feeds it
+// (GameServer::Options lootOwnerMs = 0 / lootPublicMs = 30000).
 //
 // Reference: classic Dekaron party loot modes. These are only PARTLY VERIFIED against the original game; the rules
 // below are a design choice of this server, not a faithful reproduction.

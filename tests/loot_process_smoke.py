@@ -236,9 +236,9 @@ def exercise(server, timeout, identities):
         drop_wire = drops[0][0][0]
         item = ground(database)[0]
         original_eligible = tuple(sorted(ids[:2]))
-        verify('CommitKill stores permanent owner, captured party and unmodified 30s/60s DB windows',
+        verify('CommitKill stores permanent owner, captured party and the default shared 30s DB window',
                item[3:7] == (0, 1, 1, ids[0]) and item[7] > 0 and
-               item[8]-item[7] == 30000 and item[9]-item[7] == 60000 and
+               item[8]-item[7] == 0 and item[9]-item[7] == 30000 and
                eligible(database, item) == original_eligible and
                rows(database, 'SELECT killer_character_id FROM world_kills') == [(ids[0],)] and
                inventory(database, ids) == baseline)
@@ -252,35 +252,34 @@ def exercise(server, timeout, identities):
         verify('a later real party join cannot mutate the kill-time eligibility snapshot',
                eligible(database, item) == original_eligible and ground(database)[0] == item)
         STAGE = 'owner-window-denial'
-        for contender in (member, later):
+        for contender in (later,):
             clear(players)
-            check(db_now(database) + 1000 < item[8], 'owner window expired before denial test')
+            check(db_now(database) + 1000 < item[9], 'loot window expired before denial test')
             contender.connection.send(packet(10, struct.pack('<I', drop_wire)))
             def refused():
                 contender.drain()
                 return decoded(contender, 1026, ERROR)
             errors = wait_until(refused, timeout, 'contender pickup did not return a refusal')
             barrier(players)
-            verify(('captured party member' if contender is member else 'later party joiner') +
-                   ' receives store-path 409 without consuming the owned item',
-                   errors == [(409, b'Pickup failed'.ljust(128, b'\0'))] and
-                   db_now(database) < item[8] and ground(database)[0] == item and
+            verify('later party joiner receives the distinct not-your-loot 409 without consuming the owned item',
+                   errors == [(409, b'Not your loot yet'.ljust(128, b'\0'))] and
+                   db_now(database) < item[9] and ground(database)[0] == item and
                    eligible(database, item) == original_eligible and inventory(database, ids) == baseline and
                    not any(player.matching(1016) or player.matching(1017) for player in players))
-        STAGE = 'owner-pickup'
+        STAGE = 'member-pickup'
         clear(players)
-        check(db_now(database) + 1000 < item[8], 'owner window expired before owner pickup')
-        owner.connection.send(packet(10, struct.pack('<I', drop_wire)))
+        check(db_now(database) + 1000 < item[9], 'loot window expired before member pickup')
+        member.connection.send(packet(10, struct.pack('<I', drop_wire)))
         def granted():
             barrier(players)
-            return all(decoded(player, 1016, PICKUP) for player in players) and ground(database)[0][3] == ids[0]
-        wait_until(granted, timeout, 'owner pickup did not commit')
+            return all(decoded(player, 1016, PICKUP) for player in players) and ground(database)[0][3] == ids[1]
+        wait_until(granted, timeout, 'captured member pickup did not commit')
         after = inventory(database, ids)
-        verify('only owner gains one item and every observer sees one owner pickup',
-               all(decoded(player, 1016, PICKUP) == [(drop_wire, owner.alias)] for player in players) and
-               tuple(a-b for a, b in zip(after, baseline)) == (1, 0, 0) and
-               len(decoded(owner, 1017, INVENTORY)) == 1 and
-               not member.matching(1017) and not later.matching(1017) and
+        verify('only the captured member gains one item inside the shared window; every observer sees one pickup',
+               all(decoded(player, 1016, PICKUP) == [(drop_wire, member.alias)] for player in players) and
+               tuple(a-b for a, b in zip(after, baseline)) == (0, 1, 0) and
+               len(decoded(member, 1017, INVENTORY)) == 1 and
+               not owner.matching(1017) and not later.matching(1017) and
                ground(database)[0][6:] == item[6:] and eligible(database, item) == original_eligible)
         STAGE = 'pickup-replay'
         clear(players)
@@ -288,7 +287,7 @@ def exercise(server, timeout, identities):
             player.connection.send(packet(10, struct.pack('<I', drop_wire)))
         barrier(players)
         verify('replayed pickup cannot grant again or alter the permanent tombstone',
-               inventory(database, ids) == after and ground(database)[0][3] == ids[0] and
+               inventory(database, ids) == after and ground(database)[0][3] == ids[1] and
                ground(database)[0][6:] == item[6:] and eligible(database, item) == original_eligible and
                not any(player.matching(1016) or player.matching(1017) for player in players))
         for player in players:
@@ -342,7 +341,7 @@ def main():
             # Own child log is inspected privately, never printed. This excludes
             # a generic Busy/full-inventory 409 from passing the ownership test.
             refused = log_path.read_bytes().count(b'refused: NotLootEligible')
-            verify('both denials are explicitly NotLootEligible in the owned store reply path', refused == 2)
+            verify('the denial is explicitly NotLootEligible in the owned store reply path', refused == 1)
         report = {'status': 'passed', 'checks': CHECKS,
                   'elapsedSeconds': round(time.monotonic()-started, 3),
                   'dropFixture': 'existing deterministic item-1 CommitKill fixture',

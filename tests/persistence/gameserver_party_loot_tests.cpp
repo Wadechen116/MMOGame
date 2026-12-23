@@ -356,7 +356,7 @@ static void Run(const std::string& db)
         CHECK(Player(a)->gold == goldA + reward && Player(b)->gold == goldB);
         const auto plan = gs.PlanPartyLootForTest(A, 5, 9, 1000);  // Basic: killer owns; money still split (core rule)
         CHECK(plan.mode == pl::Mode::Basic && plan.item.owner == A);
-        CHECK(plan.item.ownerUntilMs == 1000 + 30000 && plan.item.partyUntilMs == 1000 + 60000);
+        CHECK(plan.item.ownerUntilMs == 1000 + 0 && plan.item.partyUntilMs == 1000 + 30000);  // defaults 0 / 30 s
     }
 
     // ---- Leader-only mode change.

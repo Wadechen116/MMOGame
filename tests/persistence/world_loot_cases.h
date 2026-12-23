@@ -275,6 +275,41 @@ inline void Run(Store& A, Store& B, const Hooks& h)
         CHECK(h.scalar("SELECT COUNT(*) FROM world_ground_item_loot WHERE entity_id=70511") == 3);
     }
 
+    // --- shared party window (user decision 2026-12-24, GameServer defaults lootOwnerMs = 0 / lootPublicMs = 30 s):
+    // the killer AND every member of the kill-time party may take the drop from its creation; later joiners and
+    // strangers only from publicAt (exact boundary); a solo kill's set is the killer alone.
+    {
+        constexpr int64_t kShared = 30000;
+        clk = T0;
+        CHECK(KillWithDrop(w, 70060, 70560, hero, party, 0, kShared) == WErr::Ok);
+        CHECK(KillWithDrop(w, 70061, 70561, hero, party, 0, kShared) == WErr::Ok);
+        CHECK(KillWithDrop(w, 70062, 70562, stranger, {stranger}, 0, kShared) == WErr::Ok);
+        GroundItem g;
+        CHECK(OnGround(A, R, 70560, &g) && g.lootOwner == hero && g.lootOwnerUntilDbMs == T0 &&
+              g.lootPublicAtDbMs == T0 + kShared);
+        ExpectRefused(w, h, R, 70560, late);      // joined after the kill: never in the snapshot
+        ExpectRefused(w, h, R, 70560, stranger);
+        const int64_t mateBefore = Held(h, mate);
+        CHECK(Pick(w, 70560, mate) == WErr::Ok);  // captured member, at the very creation instant (not killer-only)
+        CHECK(Held(h, mate) == mateBefore + 1);
+        clk = T0 + kShared - 1;
+        ExpectRefused(w, h, R, 70561, stranger);  // last refused millisecond
+        ExpectRefused(w, h, R, 70562, hero);      // solo kill by `stranger`: nobody else, not even an old partner
+        CHECK(Pick(w, 70562, stranger) == WErr::Ok);
+        clk = T0 + kShared;                       // boundary: public
+        CHECK(Pick(w, 70561, late) == WErr::Ok);
+        CHECK(Pick(w, 70561, stranger) == WErr::AlreadyTaken);  // exactly one winner
+        // Pure rule (LootAllows) with ownerUntil == created: eligibility alone decides inside the window.
+        using detail::LootAllows;
+        CHECK(LootAllows(hero, T0, T0 + kShared, true, mate, T0));
+        CHECK(!LootAllows(hero, T0, T0 + kShared, false, late, T0));
+        CHECK(!LootAllows(hero, T0, T0 + kShared, false, late, T0 + kShared - 1));
+        CHECK(LootAllows(hero, T0, T0 + kShared, false, late, T0 + kShared));
+        CHECK(LootAllows(hero, T0, T0 + kShared, false, hero, T0));   // the killer even if not flagged eligible
+        CHECK(LootAllows(0, 0, 0, false, late, 0));                     // ownerless (player/legacy) item: public
+        CHECK(!LootAllows(hero, T0 + 1, T0 + kShared, true, mate, T0)); // a killer-only phase still binds members
+    }
+
     // --- rollback: a failure after the inventory write loses neither the item nor the window.
     {
         clk = T0;
