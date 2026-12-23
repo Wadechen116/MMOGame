@@ -616,30 +616,50 @@ void StopIsBoundedWhileHeartbeatIsStalled(Fixtures& fixtures)
     std::string reason; CHECK(!worker->ShouldFailStop(reason));
     client->Close(); ++checks;
 }
+// Test-only progress trace: one flushed line on stdout and stderr at the start and end of each
+// scenario, so a hang under the ctest timeout can be located from the captured output.
+void ProgressLine(const char* phase, const char* name)
+{
+    static const auto start = std::chrono::steady_clock::now();
+    const long long ms = static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count());
+    std::printf("registry_control_client_tests: [%lld ms] %s %s\n", ms, phase, name);
+    std::fflush(stdout);
+    std::fprintf(stderr, "registry_control_client_tests: [%lld ms] %s %s\n", ms, phase, name);
+    std::fflush(stderr);
+}
+template <typename Fn> void RunScenario(const char* name, Fn&& fn)
+{
+    ProgressLine("BEGIN", name);
+    fn();
+    ProgressLine("END", name);
+}
 } // namespace
 
 int main(int argc, char** argv)
 {
     try
     {
+        ProgressLine("BEGIN", "Fixtures");
         Fixtures fixtures;
+        ProgressLine("END", "Fixtures");
         if (argc > 1 && std::string(argv[1]) == "--only-stop-bound")
         {
-            StopIsBoundedWhileHeartbeatIsStalled(fixtures);
+            RunScenario("StopIsBoundedWhileHeartbeatIsStalled", [&] { StopIsBoundedWhileHeartbeatIsStalled(fixtures); });
             std::printf("registry_control_client_tests: stop-bound passed\n");
             return 0;
         }
-        PersistentFlowAndCoreAdapter(fixtures);
-        StickyRevocationAndEpochPin(fixtures);
-        PendingHeartbeatIsImmutable(fixtures);
-        LostHeartbeatReplyReplaysAcrossTlsReconnect(fixtures);
-        CompletedHeartbeatReplayRetainsItsFirstOrigin(fixtures);
-        RegistrationOriginStartsOnlyWhenItCouldHaveBeenSent(fixtures);
-        RealHeartbeatWorkerDoesNotRefreshHealthFromDelayedReplay(fixtures);
-        RealDaemonIdleClosureUsesFastHeartbeatRetry(fixtures);
-        CorrelationAndMalformedProviderReplies(fixtures);
-        WholeRpcDeadlineAndInvalidConfiguration(fixtures);
-        StopIsBoundedWhileHeartbeatIsStalled(fixtures);
+        RunScenario("PersistentFlowAndCoreAdapter", [&] { PersistentFlowAndCoreAdapter(fixtures); });
+        RunScenario("StickyRevocationAndEpochPin", [&] { StickyRevocationAndEpochPin(fixtures); });
+        RunScenario("PendingHeartbeatIsImmutable", [&] { PendingHeartbeatIsImmutable(fixtures); });
+        RunScenario("LostHeartbeatReplyReplaysAcrossTlsReconnect", [&] { LostHeartbeatReplyReplaysAcrossTlsReconnect(fixtures); });
+        RunScenario("CompletedHeartbeatReplayRetainsItsFirstOrigin", [&] { CompletedHeartbeatReplayRetainsItsFirstOrigin(fixtures); });
+        RunScenario("RegistrationOriginStartsOnlyWhenItCouldHaveBeenSent", [&] { RegistrationOriginStartsOnlyWhenItCouldHaveBeenSent(fixtures); });
+        RunScenario("RealHeartbeatWorkerDoesNotRefreshHealthFromDelayedReplay", [&] { RealHeartbeatWorkerDoesNotRefreshHealthFromDelayedReplay(fixtures); });
+        RunScenario("RealDaemonIdleClosureUsesFastHeartbeatRetry", [&] { RealDaemonIdleClosureUsesFastHeartbeatRetry(fixtures); });
+        RunScenario("CorrelationAndMalformedProviderReplies", [&] { CorrelationAndMalformedProviderReplies(fixtures); });
+        RunScenario("WholeRpcDeadlineAndInvalidConfiguration", [&] { WholeRpcDeadlineAndInvalidConfiguration(fixtures); });
+        RunScenario("StopIsBoundedWhileHeartbeatIsStalled", [&] { StopIsBoundedWhileHeartbeatIsStalled(fixtures); });
         std::printf("registry_control_client_tests: %u scenario groups passed (actual mTLS/daemon, mock authority; no DB/HA)\n",checks);
         return 0;
     }
