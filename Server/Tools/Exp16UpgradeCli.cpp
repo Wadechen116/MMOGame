@@ -335,13 +335,20 @@ std::unique_ptr<deploy::FileDeployLock> LockExclusive(const std::string& p, std:
 // ---------------------------------------------------------------- SQLite dry run
 // R-28: read-only claim policy listing on the held handle. Returns -1 to continue (Eligible or Clean), else an exit
 // code (20 Blocked / 50 Integrity / 50 Io). Prints the eligible ids and every blocker either way.
-int ClaimVerdict(Database& h, const std::string& db, const deploy::FileDeployLock& lock, std::ostream& o, bool dryRun)
+int ClaimVerdict(Database& h, const std::string& db, const deploy::FileDeployLock& lock, std::ostream& o, bool dryRun,
+                 std::vector<std::string>* claimed = nullptr)
 {
     persist::claims::Input in;
     persist::claims::Plan plan;
     const OfflineStatus s = offline::InspectExpiredClaims(h, db, lock, in, plan);
     if (s != OfflineStatus::Ok) return Done(o, kExitNotChanged, std::string("claimed-ticket inspection failed: ") + offline::ToString(s));
     o << "  expired-claim policy: " << plan.Summary(in) << "\n";
+    const std::vector<std::string> ids = persist::claims::ClaimedIds(in);
+    if (claimed) *claimed = ids;
+    if (plan.verdict == persist::claims::Verdict::Integrity || plan.verdict == persist::claims::Verdict::Blocked)
+        o << persist::claims::TicketIdLine("not-invalidated", ids);
+    else if (dryRun)
+        o << persist::claims::TicketIdLine("would-invalidate", ids);
     switch (plan.verdict) {
     case persist::claims::Verdict::Integrity:
         return Done(o, kExitNotChanged, std::string(dryRun ? "the upgrade would be refused (claimed-ticket integrity, not guessed)"
@@ -400,7 +407,13 @@ int SqliteDryRun(const std::string& db, std::ostream& o, bool invalidateClaims)
         if (rc != SQLITE_DONE) return Done(o, kExitNotChanged, "character scan failed");
     }
     const auto plan = offline::exp16::PlanUpgrade(rows, Exp16Migration::BuildOldCurve(), Exp16Migration::BuildNewCurve());
-    if (!plan.ok) return Done(o, kExitNotChanged, "the upgrade would be refused: " + plan.detail);
+    if (!plan.ok) {
+        persist::claims::Input in;
+        persist::claims::Plan cplan;
+        if (invalidateClaims && offline::InspectExpiredClaims(*h, db, *lock, in, cplan) == OfflineStatus::Ok)
+            o << persist::claims::TicketIdLine("not-invalidated", persist::claims::ClaimedIds(in));
+        return Done(o, kExitNotChanged, "the upgrade would be refused: " + plan.detail);
+    }
     std::size_t atFull = 0;
     for (const auto& p : plan.plans) atFull += p.atFull ? 1 : 0;
     o << "  plan: " << rows.size() << " character(s), " << plan.changed << " exp value(s) rescaled, " << atFull
@@ -409,8 +422,10 @@ int SqliteDryRun(const std::string& db, std::ostream& o, bool invalidateClaims)
         if (!invalidateClaims || leases < 0 || tickets < 0) {
             persist::claims::Input in;  // listing only (same policy as the opt-in); the verdict stays 20 without the flag
             persist::claims::Plan cplan;
-            if (offline::InspectExpiredClaims(*h, db, *lock, in, cplan) == OfflineStatus::Ok)
+            if (offline::InspectExpiredClaims(*h, db, *lock, in, cplan) == OfflineStatus::Ok) {
                 o << "  expired-claim policy (NOT enabled; " << kInvalidateFlag << " not given): " << cplan.Summary(in) << "\n";
+                if (invalidateClaims) o << persist::claims::TicketIdLine("not-invalidated", persist::claims::ClaimedIds(in));
+            }
             return Done(o, kExitRefusedInFlight, "the upgrade would be refused now: " + Counts(leases, tickets));
         }
         const int c = ClaimVerdict(*h, db, *lock, o, true);
@@ -418,6 +433,7 @@ int SqliteDryRun(const std::string& db, std::ostream& o, bool invalidateClaims)
         return Done(o, kExitOk, "dry run: the upgrade would proceed AND invalidate the eligible claimed ticket(s) listed above "
                                 "in the same transaction (NOT EXECUTED, nothing written)");
     }
+    if (invalidateClaims) o << persist::claims::TicketIdLine("would-invalidate", {});
     return Done(o, kExitOk, "dry run: the upgrade would proceed (nothing written)");
 #endif
 }
@@ -493,6 +509,13 @@ int SqliteUpgrade(const std::string& db, const std::string& backup, std::ostream
 
     // 1. Open offline, read the state, pre-check in-flight work, checkpoint, CLOSE.
     offline::DbState state;
+    std::vector<std::string> claimed;  // R-28: claimed ids seen by the pre-check (stable under the exclusive lock)
+    bool claimsScanned = false;
+    // A non-committed exit after the pre-check names exactly the tickets that stay claimed.
+    auto unchanged = [&](int exitCode, const std::string& msg) {
+        if (claimsScanned) o << persist::claims::TicketIdLine("not-invalidated", claimed);
+        return Done(o, exitCode, msg);
+    };
     {
         std::unique_ptr<Database> h;
         OfflineStatus s = offline::OpenOffline(db, *lock, h);
@@ -515,31 +538,32 @@ int SqliteUpgrade(const std::string& db, const std::string& backup, std::ostream
 #endif
             if ((l > 0 || t > 0) && invalidateClaims) {
                 o << "  " << Counts(l, t) << "\n";
-                const int c = ClaimVerdict(*h, db, *lock, o, false);
+                const int c = ClaimVerdict(*h, db, *lock, o, false, &claimed);
                 if (c >= 0) return c;  // the final decision is re-made inside the migration transaction
             }
+            claimsScanned = invalidateClaims;
         }
         char* err = nullptr;
         if (sqlite3_exec(h->Handle(), "PRAGMA wal_checkpoint(TRUNCATE)", nullptr, nullptr, &err) != SQLITE_OK) {
             const std::string m = err ? err : "?";
             sqlite3_free(err);
-            return Done(o, kExitBackupFailed, "checkpoint before backup failed: " + m);
+            return unchanged(kExitBackupFailed, "checkpoint before backup failed: " + m);
         }
     }  // closed: the main file is complete and quiescent; the exclusive lock is still held
     if (FileSizeOr0(db + "-wal") > 0 || FileExists(db + "-journal"))
-        return Done(o, kExitBackupFailed, "a -wal/-journal sidecar remained after checkpoint+close; not backing up");
+        return unchanged(kExitBackupFailed, "a -wal/-journal sidecar remained after checkpoint+close; not backing up");
 
     // 2. Same durable backup implementation, shared with explicit identity provisioning.
     SqliteBackupEvidence verified;
     std::string backupError;
-    if (!VerifiedSqliteBackupImpl(db, backup, state, verified, backupError, &o)) return Done(o, kExitBackupFailed, backupError);
+    if (!VerifiedSqliteBackupImpl(db, backup, state, verified, backupError, &o)) return unchanged(kExitBackupFailed, backupError);
     const std::string& h1 = verified.sha256;
     o << "backup verified: " << backup << " sha256 " << h1 << " (" << verified.bytes << " bytes)\n";
 
     // 3. Migrate with the verified digest.
     std::unique_ptr<Database> h;
     OfflineStatus s = offline::OpenOffline(db, *lock, h);
-    if (s != OfflineStatus::Ok) return Done(o, kExitNotChanged, std::string("offline reopen failed: ") + offline::ToString(s));
+    if (s != OfflineStatus::Ok) return unchanged(kExitNotChanged, std::string("offline reopen failed: ") + offline::ToString(s));
     offline::Exp16UpgradeReport rep;
     persist::claims::ExpiredClaimOptions claimOptions;
     claimOptions.invalidateExpiredClaims = invalidateClaims;
@@ -549,6 +573,10 @@ int SqliteUpgrade(const std::string& db, const std::string& backup, std::ostream
     if (s == OfflineStatus::CommittedCleanupFailed) h.reset();  // discard the handle (header contract)
     // (AlreadyMigrated here is impossible under the held exclusive lock after the version-15 read above; if it happens
     //  MigrateV15ToV16 has itself run the full VerifyExp16InTx before reporting it.)
+    if (invalidateClaims && (s == OfflineStatus::Ok || s == OfflineStatus::CommittedCleanupFailed))
+        o << persist::claims::TicketIdLine("invalidated", rep.invalidatedClaims);
+    else if (claimsScanned && s != OfflineStatus::AlreadyMigrated)
+        o << persist::claims::TicketIdLine("not-invalidated", claimed);
     return MapOffline(o, s, rep, l, t);
 }
 
@@ -603,7 +631,9 @@ int PgUpgrade(const Args& a, std::ostream& o)
     v.fromVersion = rep.fromVersion;
     v.alreadyVerified = rep.alreadyVerified;
     v.rows = rep.rows;
-    v.invalidatedClaims = static_cast<long long>(rep.invalidatedClaims.size());
+    v.invalidatedClaims = rep.invalidatedClaims;
+    v.claimsScanned = rep.claimsScanned;
+    v.claimedTickets = rep.claimedTickets;
     v.detail = std::string(store::ToString(rep.why)) + " / " + store::ToString(rep.outcome) + (e.empty() ? "" : ": " + e);
     return MapPgResult(v, o);
 #endif
@@ -635,12 +665,22 @@ bool CreateVerifiedSqliteBackup(const std::string& source, const std::string& ba
 
 int MapPgResult(const PgResultView& r, std::ostream& o)
 {
+    // R-28: the exact ids first, on every outcome. UNKNOWN always prints them (the operator must check these rows).
+    const bool inconsistent = r.outcome == PgResultView::Committed && !r.connectionPoisoned &&
+                              r.why != PgResultView::CommittedCleanupFailed && !(r.ok && r.why == PgResultView::None);
+    if (r.outcome == PgResultView::Unknown || inconsistent)
+        o << persist::claims::TicketIdLine("unknown-expected-invalidated", r.invalidatedClaims);
+    else if (r.outcome == PgResultView::Committed) {
+        if (r.claimsScanned || !r.invalidatedClaims.empty()) o << persist::claims::TicketIdLine("invalidated", r.invalidatedClaims);
+    } else if (r.claimsScanned) {
+        o << persist::claims::TicketIdLine("not-invalidated", r.claimedTickets);
+    }
     if (r.outcome == PgResultView::Committed) {
         if (r.why == PgResultView::CommittedCleanupFailed || r.connectionPoisoned)
             return Done(o, kExitCommittedCleanupFailed, "upgrade COMMITTED, connection unusable: " + r.detail);
         if (r.ok && r.why == PgResultView::None)
             return Done(o, kExitOk, "upgraded to schema 16: " + std::to_string(r.rows) + " character(s)" +
-                                        (r.invalidatedClaims > 0 ? ", " + std::to_string(r.invalidatedClaims) +
+                                        (!r.invalidatedClaims.empty() ? ", " + std::to_string(r.invalidatedClaims.size()) +
                                                                        " expired claimed ticket(s) invalidated in the same transaction"
                                                                  : std::string()) +
                                         (r.committedByReprobe ? " (commit confirmed by re-probe)" : ""));

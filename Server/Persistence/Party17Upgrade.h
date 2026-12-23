@@ -38,6 +38,9 @@ struct Result {
     bool claimIntegrity = false;
     // R-28: transfer ids (lowercase hex) invalidated 1 -> 3 in the committed migration (code == kOk only).
     std::vector<std::string> invalidatedClaims;
+    // R-28 opt-in diagnostics: the claimed ids read before the backup (also set on a refusal / backup failure).
+    bool claimsScanned = false;
+    std::vector<std::string> claimedTickets;
 };
 
 // claimOptions default: old behaviour (any claimed ticket refuses). With invalidateExpiredClaims the backup is still

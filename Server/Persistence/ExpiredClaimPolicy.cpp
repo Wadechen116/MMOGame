@@ -1,8 +1,10 @@
 // R-28 option (b): pure eligibility evaluation for --invalidate-expired-claims. See ExpiredClaimPolicy.h.
 // MMO_R28_MUTANT (tests only, default 0) deletes one guard so the r28 suites can prove each guard is load-bearing:
 //   1 ticket TTL, 2 finalize_by, 3 global live lease, 4 live issued ticket, 5 fence match, 6 claim metadata,
-//   7 missing lease row tolerated, 8 matching claim lease liveness.
+//   7 missing lease row tolerated, 8 matching claim lease liveness, 10 ticket-id line keeps only the count.
 #include "ExpiredClaimPolicy.h"
+
+#include <algorithm>
 
 #ifndef MMO_R28_MUTANT
 #define MMO_R28_MUTANT 0
@@ -93,6 +95,23 @@ std::string Plan::Summary(const Input& in) const
     for (const auto& b : blockers) s += "\n    blocker: " + b;
     for (const auto& b : integrity) s += "\n    integrity: " + b;
     return s;
+}
+
+std::vector<std::string> ClaimedIds(const Input& in)
+{
+    std::vector<std::string> ids;
+    for (const auto& t : in.claimed) ids.push_back(t.transferIdHex);
+    return ids;
+}
+
+std::string TicketIdLine(const char* label, std::vector<std::string> ids)
+{
+    std::sort(ids.begin(), ids.end());
+    std::string s = std::string("  expired-claim ticket ids ") + label + ": " + std::to_string(ids.size()) + " [";
+#if MMO_R28_MUTANT != 10  // mutant 10: the ids are dropped, only the count survives
+    for (std::size_t i = 0; i < ids.size(); ++i) s += (i ? "," : "") + ids[i];
+#endif
+    return s + "]\n";
 }
 
 }  // namespace mmo::persist::claims

@@ -77,7 +77,11 @@ struct PgResultView {
     bool ok = false, connectionPoisoned = false, committedByReprobe = false, alreadyVerified = false;
     int fromVersion = -1;
     long long rows = 0;
-    long long invalidatedClaims = 0;  // R-28: tickets invalidated 1 -> 3 in the committed transaction
+    // R-28: exact ids, printed on every outcome. invalidated = set 1 -> 3 (committed, or expected when unknown);
+    // claimed = every claimed id the opted-in gate read (claimsScanned).
+    std::vector<std::string> invalidatedClaims;
+    bool claimsScanned = false;
+    std::vector<std::string> claimedTickets;
     std::string detail;
 };
 int MapPgResult(const PgResultView& r, std::ostream& out);

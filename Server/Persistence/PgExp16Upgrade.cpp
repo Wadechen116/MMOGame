@@ -139,7 +139,8 @@ PgQuiet PgQuiescentInTx(pg::Conn& c, const std::string& S, std::string& msg)
 // R-28 option (b) gate (PgExp16Upgrade.h). Without the opt-in: exactly PgQuiescentInTx. Caller holds the SERIALIZABLE
 // transaction with character_leases + transfer_tickets ACCESS EXCLUSIVE locked.
 PgQuiet PgClaimAwareGateInTx(pg::Conn& c, const std::string& S, const persist::claims::ExpiredClaimOptions& o,
-                             std::string& msg, std::vector<std::string>& invalidated, std::string& summary)
+                             std::string& msg, std::vector<std::string>& invalidated, std::string& summary,
+                             std::vector<std::string>& claimed, bool& scanned)
 {
     invalidated.clear();
     if (!o.invalidateExpiredClaims) return PgQuiescentInTx(c, S, msg);
@@ -183,6 +184,8 @@ PgQuiet PgClaimAwareGateInTx(pg::Conn& c, const std::string& S, const persist::c
         t.leaseExpiresDbMs = r.I(i, 13);
         in.claimed.push_back(std::move(t));
     }
+    claimed = cl::ClaimedIds(in);
+    scanned = true;
     const cl::Plan plan = cl::Evaluate(in);
     summary = plan.Summary(in);
     msg = summary;
@@ -457,7 +460,8 @@ bool UpgradePgSchemaExplicitOnConn(pg::Conn& c, persist::DeploymentSession& sess
     // No active character lease, no map transfer in flight (shared gate, also used by 16 -> 17).
     {
         std::string msg;
-        switch (PgClaimAwareGateInTx(c, S, claimOptions, msg, rep.invalidatedClaims, rep.claimSummary)) {
+        switch (PgClaimAwareGateInTx(c, S, claimOptions, msg, rep.invalidatedClaims, rep.claimSummary,
+                                     rep.claimedTickets, rep.claimsScanned)) {
         case PgQuiet::Ok: break;
         case PgQuiet::Io: return io(msg);
         case PgQuiet::ActiveLeases: return refuse(PgExp16Refusal::ActiveLeases, msg);
@@ -731,7 +735,8 @@ bool UpgradePgParty17Explicit(persist::DeploymentSession& session, bool operator
 #if MMO_PARTY17_MUTANT != 2  // mutant 2: the PG 16 -> 17 quiescence gate removed
     {
         std::string msg;
-        const PgQuiet q = PgClaimAwareGateInTx(c, S, claimOptions, msg, rep.invalidatedClaims, rep.claimSummary);
+        const PgQuiet q = PgClaimAwareGateInTx(c, S, claimOptions, msg, rep.invalidatedClaims, rep.claimSummary,
+                                                  rep.claimedTickets, rep.claimsScanned);
         if (q == PgQuiet::Io) return io(msg);
         if (q == PgQuiet::ClaimIntegrity) { rep.claimIntegrity = true; return refuse(msg); }
         if (q != PgQuiet::Ok) { rep.refusedInFlight = true; return refuse(msg); }
@@ -747,12 +752,14 @@ bool UpgradePgParty17Explicit(persist::DeploymentSession& session, bool operator
         std::string why;
         if (!ValidatePgParty17SchemaInTx(c, why)) return io("post-DDL v17 validation: " + why);
     }
-    const CommitResult cr = tx.Commit();
+    CommitResult cr = tx.Commit();
+    const bool noProbe = FaultHit(exp16_testing::Fault::CommitLostNoProbe);  // TEST SEAM: ack lost and no re-probe
+    if (cr == CommitResult::Committed && noProbe) cr = CommitResult::Unknown;
     const bool cleanOk = sguard.Release();
     if (cr == CommitResult::RolledBack) return io("COMMIT answered ROLLBACK");
     if (cr == CommitResult::Unknown) {
         std::string d;
-        const PgExp16Outcome o = ReprobeParty17(session, d, rep.invalidatedClaims);
+        const PgExp16Outcome o = noProbe ? PgExp16Outcome::Unknown : ReprobeParty17(session, d, rep.invalidatedClaims);
         if (o != PgExp16Outcome::Committed) {
             if (o == PgExp16Outcome::NotCommitted) rep.invalidatedClaims.clear();
             rep.outcome = o;

@@ -9,7 +9,8 @@
 // Time: the r28 reproduction waited 40 s. Most cases age the stranded ticket with a raw, explicit DB-clock shift of
 // its timestamps (issued/expires and/or claimed/finalize_by and/or the claim lease expiry) so every case is
 // deterministic; one case per backend waits the real 30 s finalize window with no shift at all.
-// Mutants: a build with -DMMO_R28_MUTANT=1..9 must FAIL (pure catches 1-8, sqlite/pg catch 1-9).
+// Mutants: a build with -DMMO_R28_MUTANT=1..10 must FAIL (pure catches 1-8 and 10, sqlite/pg catch 1-10).
+// Ticket ids: every CLI outcome (dry run, success, refusal, unknown) must print the exact id set on its own line.
 #ifdef _WIN32
 #define _CRT_SECURE_NO_WARNINGS
 #endif
@@ -66,6 +67,51 @@ static void Check(bool ok, const std::string& name, const std::string& detail = 
     std::fflush(stdout);
 }
 static bool Has(const std::string& s, const std::string& x) { return s.find(x) != std::string::npos; }
+
+// The expected console line, built independently of claims::TicketIdLine. `ids` must be given in sorted order.
+static std::string IdLine(const std::string& label, const std::vector<std::string>& ids)
+{
+    std::string s = "  expired-claim ticket ids " + label + ": " + std::to_string(ids.size()) + " [";
+    for (std::size_t i = 0; i < ids.size(); ++i) s += (i ? "," : "") + ids[i];
+    return s + "]\n";
+}
+
+// PostgreSQL result -> console mapping of both CLIs (no server): the exact ids on every outcome.
+template <class View, class Map>
+static void PgMappingIds(const std::string& cli, Map map)
+{
+    const std::vector<std::string> ids{std::string(32, 'a'), std::string(32, 'b')};
+    auto run = [&](const View& v, int& code) {
+        std::ostringstream o;
+        code = map(v, o);
+        return o.str();
+    };
+    int code = 0;
+    View u;
+    u.outcome = View::Unknown;
+    u.claimsScanned = true;
+    u.claimedTickets = ids;
+    u.invalidatedClaims = {ids[1], ids[0]};  // printed sorted
+    std::string out = run(u, code);
+    Check(code == 40 && Has(out, IdLine("unknown-expected-invalidated", ids)), cli + "-map-unknown-exact-ids", out);
+    View z;
+    z.outcome = View::Unknown;
+    out = run(z, code);
+    Check(code == 40 && Has(out, IdLine("unknown-expected-invalidated", {})), cli + "-map-unknown-zero-tickets", out);
+    View bad = u;
+    bad.outcome = View::Committed;  // ok == false, not poisoned: inconsistent report -> 40
+    out = run(bad, code);
+    Check(code == 40 && Has(out, IdLine("unknown-expected-invalidated", ids)), cli + "-map-inconsistent-commit-exact-ids", out);
+    View poisoned = bad;
+    poisoned.connectionPoisoned = true;
+    out = run(poisoned, code);
+    Check(code == 30 && Has(out, IdLine("invalidated", ids)), cli + "-map-committed-cleanup-failed-exact-ids", out);
+    View ref = u;
+    ref.outcome = View::NotCommitted;
+    ref.invalidatedClaims.clear();
+    out = run(ref, code);
+    Check(code == 50 && Has(out, IdLine("not-invalidated", ids)), cli + "-map-refusal-exact-ids", out);
+}
 
 // ============================================================================================== pure policy
 static cl::ClaimedTicket GoodTicket(int64_t now, const std::string& id = "aa")
@@ -160,6 +206,8 @@ static int MainPure()
         auto p = cl::Evaluate(in);
         Check(Has(p.Summary(in), "eligible: ticket abcd") && Has(p.Summary(in), "verdict=Eligible"), "P-summary-lists-eligible", p.Summary(in));
     }
+    PgMappingIds<e16::PgResultView>("exp16", [](const e16::PgResultView& v, std::ostream& o) { return e16::MapPgResult(v, o); });
+    PgMappingIds<p17::PgView>("party17", [](const p17::PgView& v, std::ostream& o) { return p17::MapPgResult(v, o); });
     std::printf("SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
@@ -624,6 +672,57 @@ static void SqliteVersionSuite(int v)
         Check(r2.code == 0 && TicketState(g.path, g.tickets[0].hex) == "3" && TicketState(g.path, g.tickets[1].hex) == "3" &&
                   UserVersion(g.path) == target, V + "after-rollback-rerun-exit-0", r2.out);
     }
+    // ---- exact ticket ids on every SQLite CLI outcome (two tickets; listed in hex order).
+    {
+        TicketSpec a; a.fill = 0x31;
+        TicketSpec b; b.fill = 0x51;
+        Fixture g = MakeStuck(V + "ids", v, {a, b});
+        Check(g.ok, V + "ids-fixture");
+        if (g.ok) {
+            const std::vector<std::string> ids{g.tickets[0].hex, g.tickets[1].hex};
+            Run d = Cli(v, DryArgs(g.path, true));
+            Check(d.code == 0 && Has(d.out, IdLine("would-invalidate", ids)), V + "ids-dry-run", d.out);
+            e16::testing::SetAfterBackupCopyHook([](const std::string& p) {
+                std::ofstream(fs::u8path(p), std::ios::binary | std::ios::app) << 'x';
+            });
+            Run bf = Cli(v, UpArgs(g.path, g.path + ".bak-bad", true));
+            e16::testing::SetAfterBackupCopyHook(nullptr);
+            Check(bf.code == 4 && Has(bf.out, IdLine("not-invalidated", ids)), V + "ids-backup-failed", bf.out);
+            offline::exp16::SetFaultForTest(offline::exp16::Fault::AfterClaimInvalidation);
+            Run fr = Cli(v, UpArgs(g.path, g.path + ".bak", true));
+            offline::exp16::SetFaultForTest(offline::exp16::Fault::None);
+            Check(fr.code == 50 && Has(fr.out, IdLine("not-invalidated", ids)) && !Has(fr.out, "ids invalidated:"),
+                  V + "ids-rolled-back-in-transaction", fr.out);
+            Run s = Cli(v, UpArgs(g.path, g.path + ".bak2", true));
+            Check(s.code == 0 && Has(s.out, IdLine("invalidated", ids)), V + "ids-success", s.out);
+        }
+    }
+    {
+        TicketSpec a; a.fill = 0x31;
+        TicketSpec b; b.fill = 0x41; b.ageFinalize = false;
+        Fixture g = MakeStuck(V + "idsref", v, {a, b});
+        Check(g.ok, V + "ids-refusal-fixture");
+        if (g.ok) {
+            const std::vector<std::string> ids{g.tickets[0].hex, g.tickets[1].hex};
+            Run d = Cli(v, DryArgs(g.path, true));
+            Check(d.code == 20 && Has(d.out, IdLine("not-invalidated", ids)), V + "ids-dry-run-refusal", d.out);
+            Run r = Cli(v, UpArgs(g.path, g.path + ".bak", true));
+            Check(r.code == 20 && Has(r.out, IdLine("not-invalidated", ids)), V + "ids-pre-check-refusal", r.out);
+            if (v == 16) {  // the library's in-transaction gate refuses (CLI pre-check skipped)
+                p17::testing::SetSkipSqlitePrecheck(true);
+                Run t = Cli(v, UpArgs(g.path, g.path + ".bak-tx", true));
+                p17::testing::SetSkipSqlitePrecheck(false);
+                Check(t.code == 20 && Has(t.out, IdLine("not-invalidated", ids)), V + "ids-in-transaction-refusal", t.out);
+            }
+        }
+    }
+    {
+        Fixture g = MakeStuck(V + "ids0", v, {});
+        Run d = Cli(v, DryArgs(g.path, true));
+        Check(g.ok && d.code == 0 && Has(d.out, IdLine("would-invalidate", {})), V + "ids-zero-dry-run", d.out);
+        Run s = Cli(v, UpArgs(g.path, g.path + ".bak", true));
+        Check(s.code == 0 && Has(s.out, IdLine("invalidated", {})), V + "ids-zero-success", s.out);
+    }
     // ---- default library options stay the old gate (direct API, no CLI).
     {
         Fixture g = MakeStuck(V + "lib", v, {TicketSpec{}});
@@ -935,6 +1034,7 @@ static int MainPg()
             const PgImage gi = image(g);
             Run r = cli(v, args(g, true));
             Check(g.ok && r.code == 20 && image(g).all == gi.all, V + "mixed-exit-20-atomic-refusal", r.out);
+            Check(g.ok && Has(r.out, IdLine("not-invalidated", {g.tickets[0].hex, g.tickets[1].hex})), V + "ids-refusal", r.out);
         }
         {
             TicketSpec a; a.fill = 0x31;
@@ -947,9 +1047,21 @@ static int MainPg()
             store::exp16_testing::SetFault(store::exp16_testing::Fault::None);
             Check(g.ok && r.code == 50 && hits == 1 && image(g).all == gi.all && state(g, g.tickets[0].hex) == "1" &&
                       state(g, g.tickets[1].hex) == "1" && version(g) == from, V + "fault-after-invalidation-full-rollback", r.out);
+            Check(Has(r.out, IdLine("not-invalidated", {g.tickets[0].hex, g.tickets[1].hex})), V + "ids-rolled-back", r.out);
             Run r2 = cli(v, args(g, true));
             Check(r2.code == 0 && state(g, g.tickets[0].hex) == "3" && state(g, g.tickets[1].hex) == "3" && version(g) == target,
                   V + "after-rollback-rerun-exit-0", r2.out);
+            Check(Has(r2.out, IdLine("invalidated", {g.tickets[0].hex, g.tickets[1].hex})), V + "ids-success", r2.out);
+        }
+        {   // COMMIT acknowledgement lost and no re-probe: UNKNOWN names exactly the two expected tickets.
+            TicketSpec a; a.fill = 0x31;
+            TicketSpec b; b.fill = 0x51;
+            PgFx g = make("unknown", v, {a, b});
+            store::exp16_testing::SetFault(store::exp16_testing::Fault::CommitLostNoProbe);
+            Run r = cli(v, args(g, true));
+            store::exp16_testing::SetFault(store::exp16_testing::Fault::None);
+            Check(g.ok && r.code == 40 && Has(r.out, IdLine("unknown-expected-invalidated", {g.tickets[0].hex, g.tickets[1].hex})),
+                  V + "ids-unknown", r.out);
         }
     }
     // Lost COMMIT acknowledgement (15 -> 16 seams): the re-probe decides on BOTH the schema and the ticket outcome.

@@ -50,6 +50,14 @@ Result RunSqliteParty17Upgrade(const std::string& db, const std::string& backupO
     if (!lock) return Done(ls == deploy::LockStatus::Busy ? kLockBusy : kNotChanged, std::string("exclusive lock: ") + deploy::ToString(ls) + " " + e);
 
     offline::DbState state;
+    claims::Input claimed;
+    bool claimsScanned = false;
+    // Every exit after the ticket read reports the claimed ids it saw (the exclusive lock keeps the set stable).
+    auto seen = [&](Result r) {
+        r.claimsScanned = claimsScanned;
+        r.claimedTickets = claims::ClaimedIds(claimed);
+        return r;
+    };
     {
         std::unique_ptr<Database> h;
         OfflineStatus s = offline::OpenOffline(db, *lock, h);
@@ -65,18 +73,22 @@ Result RunSqliteParty17Upgrade(const std::string& db, const std::string& backupO
         if (state.version != kV16Schema) return Done(kNotChanged, "schema " + std::to_string(state.version) + " is not 16");
         const OfflineStatus v16 = offline::VerifyExp16(*h, db, *lock);
         if (v16 != OfflineStatus::Ok) return Done(kNotChanged, std::string("not a genuine v16: ") + offline::ToString(v16));
+        if (claimOptions.invalidateExpiredClaims) {
+            claims::Plan plan;
+            claimsScanned = offline::InspectExpiredClaims(*h, db, *lock, claimed, plan) == OfflineStatus::Ok;
+        }
         if (sqlite3_exec(h->Handle(), "PRAGMA wal_checkpoint(TRUNCATE)", nullptr, nullptr, nullptr) != SQLITE_OK)
-            return Done(kBackupFailed, "checkpoint before backup failed");
+            return seen(Done(kBackupFailed, "checkpoint before backup failed"));
     }  // closed; the exclusive lock is still held
-    if (SizeOr0(db + "-wal") > 0 || Exists(db + "-journal")) return Done(kBackupFailed, "-wal/-journal remained after checkpoint+close");
+    if (SizeOr0(db + "-wal") > 0 || Exists(db + "-journal")) return seen(Done(kBackupFailed, "-wal/-journal remained after checkpoint+close"));
 
     tools::exp16cli::SqliteBackupEvidence ev;
     std::string be;
-    if (!tools::exp16cli::CreateVerifiedSqliteBackup(db, backupOut, *lock, state, ev, be)) return Done(kBackupFailed, "backup: " + be);
+    if (!tools::exp16cli::CreateVerifiedSqliteBackup(db, backupOut, *lock, state, ev, be)) return seen(Done(kBackupFailed, "backup: " + be));
 
     std::unique_ptr<Database> h;
     OfflineStatus s = offline::OpenOffline(db, *lock, h);
-    if (s != OfflineStatus::Ok) return Done(kNotChanged, std::string("offline reopen: ") + offline::ToString(s));
+    if (s != OfflineStatus::Ok) return seen(Done(kNotChanged, std::string("offline reopen: ") + offline::ToString(s)));
     std::string why;
     std::vector<std::string> invalidated;
     s = offline::MigrateV16ToV17(*h, db, *lock, migratedBy, ev.sha256, &why, claimOptions, &invalidated);
@@ -88,7 +100,7 @@ Result RunSqliteParty17Upgrade(const std::string& db, const std::string& backupO
     r.claimIntegrity = s == OfflineStatus::ClaimIntegrity;
     if (s == OfflineStatus::Ok) r.invalidatedClaims = std::move(invalidated);
     r.detail = std::string(offline::ToString(s)) + (why.empty() ? "" : ": " + why);
-    return r;
+    return seen(std::move(r));
 }
 
 }  // namespace mmo::persist::party17upgrade

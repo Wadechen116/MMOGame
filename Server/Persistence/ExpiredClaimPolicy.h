@@ -69,4 +69,9 @@ struct Plan {
 
 Plan Evaluate(const Input& in);
 
+// Operator diagnostics shared by both upgrade CLIs: every claimed id of one gathered input, and the exact-ID console line
+// "  expired-claim ticket ids <label>: <n> [id,id]" (sorted; "0 []" when the set is empty).
+std::vector<std::string> ClaimedIds(const Input& in);
+std::string TicketIdLine(const char* label, std::vector<std::string> ids);
+
 }  // namespace mmo::persist::claims

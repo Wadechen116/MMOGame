@@ -27,6 +27,9 @@ struct PgParty17Report {
     bool claimIntegrity = false;      // R-28 opt-in: integrity refusal (missing/mismatching lease, fence or metadata)
     std::vector<std::string> invalidatedClaims;  // R-28: ids set 1 -> 3 (meaningful when outcome == Committed)
     std::string claimSummary;
+    // R-28 opt-in diagnostics: every claimed id the gate read (kept on refusal / rollback, unlike invalidatedClaims).
+    bool claimsScanned = false;
+    std::vector<std::string> claimedTickets;
 };
 
 // claimOptions: R-28 option (b), same contract as UpgradePgSchemaExplicit (PgExp16Upgrade.h); default OFF.

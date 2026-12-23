@@ -73,6 +73,9 @@ struct PgExp16Report {
     // claim policy summary (also on a refusal).
     std::vector<std::string> invalidatedClaims;
     std::string claimSummary;
+    // R-28 opt-in diagnostics: every claimed id the gate read (kept on refusal / rollback, unlike invalidatedClaims).
+    bool claimsScanned = false;
+    std::vector<std::string> claimedTickets;
 };
 
 // toVersion must be kPgExp16SchemaVersion (16). Returns true iff outcome == Committed (why is None, or
