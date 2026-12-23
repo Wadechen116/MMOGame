@@ -320,7 +320,11 @@ def prepare_combat(fleet,database,map_id,node_id):
         "data_version=data_version+1 WHERE id=%d; " % char_id +
         "INSERT INTO equipment(character_id,equip_slot,item_id) VALUES(%d,0,5),(%d,1,9) " % (char_id,char_id) +
         "ON CONFLICT(character_id,equip_slot) DO UPDATE SET item_id=excluded.item_id; " +
-        "UPDATE world_entities SET state=convert_to('m1 0 60.5 50 50','UTF8') "
+        # Also void the v8/v11 HP+position checkpoint: if the monster patrolled
+        # >0.5 tiles during the setup run, the owner flushed cx/cy, and restore
+        # prefers that checkpoint over `state`, leaving the slime out of AOI.
+        "UPDATE world_entities SET state=convert_to('m1 0 60.5 50 50','UTF8'),"
+        "hp=0,hp_generation=0,cx=NULL,cy=NULL "
         "WHERE world_id=1 AND map_id=%d AND region_id=1 AND entity_id=%d; COMMIT;" % (map_id,(map_id<<32)|1))
     baseline = character(database,identity["character"])
     server.start()
