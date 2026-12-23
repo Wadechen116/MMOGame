@@ -22,6 +22,7 @@ public:
     static std::unique_ptr<SqliteSocialStore> FromCapped(std::unique_ptr<persist::Database> db,
                                                          const social::SocialConfig& config, std::string& error);
     // Explicit schema/profile adoption. Exp16 requires a validated V16 capped handle; no schema work.
+    // R-07 L1: every profile requires IsCapped() && !OwnershipLost() (Legacy included; uncapped only via Open(path)).
     // The optional owned deployment lock is destroyed only after the database/transaction objects.
     static std::unique_ptr<SqliteSocialStore> OpenProfile(std::unique_ptr<persist::Database> db, ExperienceProfile profile,
         const social::SocialConfig& config, std::string& error, std::unique_ptr<deploy::FileDeployLock> lock = {});
@@ -36,6 +37,10 @@ protected:
 private:
     SqliteSocialStore(std::unique_ptr<persist::Database> db, const social::SocialConfig& config,
         ExperienceProfile profile, std::unique_ptr<deploy::FileDeployLock> lock);
+    // R-07 L1: the one adoption body. allowUncappedLegacy is true ONLY for Open(path) (the raw default path).
+    static std::unique_ptr<SqliteSocialStore> OpenChecked(std::unique_ptr<persist::Database> db, ExperienceProfile profile,
+        const social::SocialConfig& config, std::string& error, std::unique_ptr<deploy::FileDeployLock> lock,
+        bool allowUncappedLegacy);
     const ExperienceProfile profile_;
     std::unique_ptr<deploy::FileDeployLock> lock_;
     std::unique_ptr<persist::Database> db_;

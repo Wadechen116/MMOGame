@@ -484,6 +484,13 @@ std::unique_ptr<WorldStore> WorldStore::Open(persist::Database& db, ExperiencePr
     return std::unique_ptr<WorldStore>(new WorldStore(db, ExperienceProfile::Exp16));
 }
 
+std::unique_ptr<WorldStore> WorldStore::OpenCapped(persist::Database& db, ExperienceProfile profile, std::string& error)
+{
+    error.clear();
+    if (!db.IsCapped() || db.OwnershipLost()) { error = "WorldStore::OpenCapped: handle is not capped"; return nullptr; }
+    return Open(db, profile, error);
+}
+
 WResult<KillOutcome> WorldStore::CommitKill(const Fence& f, uint64_t expectedSeq, const KillRequest& k)
 {
     if (profile_ == ExperienceProfile::Exp16) return CommitKill16(f, expectedSeq, k);  // Legacy path below unchanged

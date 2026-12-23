@@ -332,6 +332,9 @@ std::unique_ptr<SqliteGameStore> SqliteGameStore::OpenProfile(std::unique_ptr<Da
     } cleanup{db, lock};
     if (!db || !db->Handle()) { error = "OpenProfile: no database handle"; return nullptr; }
     if (profile == store::ExperienceProfile::Legacy) {
+        // R-07 L1 (S4b): the public Legacy adoption takes only a live capped handle (same rule as FromCapped); the
+        // uncapped Legacy store stays reachable only through Open(path) (the default factory path, unchanged).
+        if (!db->IsCapped() || db->OwnershipLost()) { error = "OpenProfile(Legacy): handle is not capped"; return nullptr; }
         const int v = db->SchemaVersion();
         if (v < 0 || v > kProductionSchemaVersion) { error = "Legacy profile refused on schema " + std::to_string(v); return nullptr; }
     } else if (profile == store::ExperienceProfile::Exp16) {

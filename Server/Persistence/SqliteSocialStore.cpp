@@ -395,7 +395,7 @@ std::unique_ptr<SqliteSocialStore> SqliteSocialStore::Open(const std::string& pa
     if (!Validate(config)) { error = "invalid social store configuration"; return nullptr; }
     auto db = persist::Database::Open(path);
     if (!db) { error = std::string("cannot open SQLite database: ") + persist::ToString(db.error()); return nullptr; }
-    return OpenProfile(std::move(db.value()), ExperienceProfile::Legacy, config, error);
+    return OpenChecked(std::move(db.value()), ExperienceProfile::Legacy, config, error, {}, /*allowUncappedLegacy=*/true);
 }
 
 std::unique_ptr<SqliteSocialStore> SqliteSocialStore::FromCapped(std::unique_ptr<persist::Database> db,
@@ -410,6 +410,14 @@ std::unique_ptr<SqliteSocialStore> SqliteSocialStore::OpenProfile(std::unique_pt
     ExperienceProfile profile, const SocialConfig& config, std::string& error,
     std::unique_ptr<deploy::FileDeployLock> lock)
 {
+    // R-07 L1 (S4b): the public adoption never takes an uncapped handle; only Open(path) may (private flag).
+    return OpenChecked(std::move(db), profile, config, error, std::move(lock), /*allowUncappedLegacy=*/false);
+}
+
+std::unique_ptr<SqliteSocialStore> SqliteSocialStore::OpenChecked(std::unique_ptr<persist::Database> db,
+    ExperienceProfile profile, const SocialConfig& config, std::string& error,
+    std::unique_ptr<deploy::FileDeployLock> lock, bool allowUncappedLegacy)
+{
     // Locals guarantee database-before-lock destruction on every refusal, independent of parameter destruction order.
     auto ownedLock = std::move(lock);
     auto ownedDb = std::move(db);
@@ -419,6 +427,7 @@ std::unique_ptr<SqliteSocialStore> SqliteSocialStore::OpenProfile(std::unique_pt
         error = "unknown social store experience profile"; return nullptr;
     }
     if (!ownedDb || ownedDb->OwnershipLost()) { error = "null or lost database handle"; return nullptr; }
+    if (!allowUncappedLegacy && !ownedDb->IsCapped()) { error = "OpenProfile: handle is not capped"; return nullptr; }
     if (ownedLock) {
         const char* filename = sqlite3_db_filename(ownedDb->Handle(), "main");
         std::string expected;

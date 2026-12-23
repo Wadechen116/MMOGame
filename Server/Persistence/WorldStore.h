@@ -39,6 +39,10 @@ public:
     // approved mmo_exp_profile row, and the canonical v16 definitions of mmo_exp_profile / mmo_exp16_migration /
     // world_kills / characters incl. their triggers and CHECKs). Any mismatch: nullptr + error, nothing written.
     static std::unique_ptr<WorldStore> Open(persist::Database& db, ExperienceProfile profile, std::string& error);
+    // R-07 L1 (S7): the strict opener for capped deployments: refuses (nullptr + error) unless db.IsCapped() &&
+    // !db.OwnershipLost(), then applies exactly Open(db, profile). Open(Legacy) and the explicit constructor still take
+    // a raw handle because the default Legacy factory path opens raw (see build-reports/r07-l1/DESIGN.md).
+    static std::unique_ptr<WorldStore> OpenCapped(persist::Database& db, ExperienceProfile profile, std::string& error);
     ExperienceProfile Profile() const { return profile_; }
     // Schema17 (party award): Exp16 profile on a handle from OpenCapped(DbMode::V17) that passes the read-only v17
     // validation (everything Open(Exp16) checks except the version, which must be exactly 17, plus the mmo_party17

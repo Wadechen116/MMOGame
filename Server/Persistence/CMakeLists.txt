@@ -391,6 +391,10 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   target_link_libraries(r07_fromcapped_tests PRIVATE mmo_persistence mmo_sqlite)
   add_test(NAME r07_fromcapped_tests COMMAND r07_fromcapped_tests ${CMAKE_CURRENT_BINARY_DIR})
   set_tests_properties(r07_fromcapped_tests PROPERTIES TIMEOUT 120)
+  add_executable(r07_sqlite_entry_tests ${MMO_ROOT}/tests/persistence/r07_sqlite_entry_tests.cpp)
+  target_link_libraries(r07_sqlite_entry_tests PRIVATE mmo_store_factory mmo_persistence mmo_sqlite)
+  add_test(NAME r07_sqlite_entry_tests COMMAND r07_sqlite_entry_tests ${CMAKE_CURRENT_BINARY_DIR})
+  set_tests_properties(r07_sqlite_entry_tests PROPERTIES TIMEOUT 120)
   # v15 phase 3 C3c: error surfacing (BeginV15 / Registry / Social OwnershipLost + process latch). SQLite always;
   # PostgreSQL cases when built with libpq AND MMO_PG_CONNINFO is set (otherwise reported NOT TESTED).
   add_executable(c3c_error_surface_tests ${MMO_ROOT}/tests/persistence/c3c_error_surface_tests.cpp
