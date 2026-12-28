@@ -312,6 +312,20 @@ void DropPartyInvites(State& w, PartyId p, std::vector<uint64_t>& dropped)
 }
 }  // namespace
 
+// R-39 Phase 0 heir filter: Online (not a logout intent) counts as within grace (d = 0: no deadline yet);
+// Offline/Unbound: within grace while origin + grace > now (d = that deadline); Tombstone / no row: not.
+bool PartyAuthorityV15Model::WithinGraceIn(const State& w, CharId c, int64_t now, int64_t& d) const
+{
+    d = 0;
+    auto pi = w.presence.find(c);
+    if (pi == w.presence.end()) return false;
+    const PresenceRow& P = pi->second;
+    if (P.state == PresenceState::Online) return !P.logoutIntent;
+    if (P.state != PresenceState::Offline && P.state != PresenceState::Unbound) return false;
+    d = Deadline(P.offlineSinceDbMs);
+    return now < d;
+}
+
 bool PartyAuthorityV15Model::Elect(State& w, PartyId p, CharId departing, int64_t now, Fc& fc,
                                    std::vector<uint64_t>& dropped, bool graceExpiry)
 {
@@ -319,12 +333,26 @@ bool PartyAuthorityV15Model::Elect(State& w, PartyId p, CharId departing, int64_
     std::vector<CharId> e;
     for (const Member& m : pr.party.members) if (m.id != departing && EligibleIn(w, m.id, now)) e.push_back(m.id);
     if (e.empty() && graceExpiry) {
-        // R-39 Phase 0: nobody online -> the earliest-joined remaining member (smallest membership epoch) leads.
-        // It is not a §9.5 winner: it need not be eligible at now_f (no fc.winners entry).
+        // R-39 Phase 0: nobody online -> the earliest-joined remaining member (smallest membership epoch) STILL
+        // WITHIN ITS OWN GRACE leads (Online presence, or Offline/Unbound with origin + grace > now; a member whose
+        // grace already expired but is not swept yet is skipped, Codex review 2026-12-28). Its deadline joins the
+        // FC grace checks. Nobody within grace -> the party is deleted (the expired members are gone). It is not a
+        // §9.5 winner: it need not be eligible at now_f (no fc.winners entry).
+        const bool filter = cfg_.mutantForTest != LeaderGraceMutant::NoGraceFilterAtExpiry;
         auto t = pr.party.members.end();
-        for (auto it = pr.party.members.begin(); it != pr.party.members.end(); ++it)
-            if (it->id != departing && (t == pr.party.members.end() || it->epoch < t->epoch)) t = it;
-        if (t == pr.party.members.end()) return true;  // unreachable: the caller deletes an empty party
+        int64_t td = 0;
+        for (auto it = pr.party.members.begin(); it != pr.party.members.end(); ++it) {
+            if (it->id == departing) continue;
+            int64_t d = 0;
+            if (filter && !WithinGraceIn(w, it->id, now, d)) continue;
+            if (t == pr.party.members.end() || it->epoch < t->epoch) { t = it; td = d; }
+        }
+        if (t == pr.party.members.end()) {
+            for (const Member& m : pr.party.members) w.memberOf.erase(m.id);
+            w.parties.erase(p);  // every remaining member's grace has expired: disband (invites: DropBrokenInvites)
+            return true;
+        }
+        if (td != 0) fc.graceDeadlines.push_back(td);
         std::rotate(pr.party.members.begin(), t, t + 1);
         pr.pendingElection = false;
         DropPartyInvites(w, p, dropped);

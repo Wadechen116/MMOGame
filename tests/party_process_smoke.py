@@ -148,7 +148,8 @@ def exercise(server, timeout):
             password = 'fixture_' + uuid.uuid4().hex[:12]
             check(credentials(player.connection, REGISTER, username, password)[0] == 1, 'registration failed')
             login(player.connection, username, password)
-            player.alias = create(player.connection, 'Pc%d%s' % (index, suffix), 0)
+            player.account = (username, password, 'Pc%d%s' % (index, suffix))
+            player.alias = create(player.connection, player.account[2], 0)
             player.drain()
         STAGE = 'capabilities'
         # Both non-pinned versions return one Error 400 without enabling Party.
@@ -331,7 +332,34 @@ def exercise(server, timeout):
         for member in (a, c):
             check(member.wait_snapshot(auto_party, a.alias, [a.alias, c.alias]) == b.alias,
                   'leader logout snapshot has wrong subject')
-        print('PASS leader logout hands leadership to the next member', flush=True)
+        # R-39 Phase 0: the logged-out leader keeps membership AND leadership for the
+        # offline grace (the v1 wire only lists online members, so the others see
+        # [a, c] exactly as before); a, who looks first, cannot invite.
+        a.command(36, 1, struct.pack('<II', auto_party, d.alias), expected=3)
+        print('PASS leader logout keeps the party; offline leader still leads (NotLeader for others)', flush=True)
+
+        STAGE = 'leader-reconnect-within-grace'
+        clear()
+        b2 = Player(stack.enter_context(peer(server.host, server.port, timeout)))
+        login(b2.connection, b.account[0], b.account[1])
+        b2.alias = create(b2.connection, b.account[2], 0)
+        b2.drain()
+        b2.capable = True
+        b2.connection.send(packet(35, struct.pack('<H', PARTY_VERSION)))
+        b2.drain()
+        check(b2.snapshot(auto_party, b2.alias, [b2.alias, a.alias, c.alias]) == 0,
+              'reconnected leader did not get its party back by Sync')
+        for member in (a, c):
+            check(member.wait_snapshot(auto_party, b2.alias, [b2.alias, a.alias, c.alias]) == b2.alias,
+                  'reconnect snapshot has wrong subject')
+        players.append(b2)
+        online.append(b2)
+        clear()
+        logout(b2.connection)
+        online.remove(b2)
+        for member in (a, c):
+            member.wait_snapshot(auto_party, a.alias, [a.alias, c.alias])
+        print('PASS leader reconnect within grace: same party, same leader, roster restored', flush=True)
 
         STAGE = 'leader-disconnect-handover'
         clear()

@@ -631,6 +631,11 @@ static void Run()
     { const auto& p = Tick(300); CHECK(IsFull(C) && p.at(C).slots.size() == 4); }
     Disconnect(c);
     CHECK(P::Vitals().TrackedCount() == 3 && !P::Vitals().Find(C) && !P::Recipients().count(C));
+    // R-39 Phase 0: C is still a member (offline grace) but untracked; a Full to B omits it, then it expires.
+    CHECK(P::Parties().IsMember(PartyOf(b), C) && P::gs().PartyMemberOfflineForTest(C));
+    { const auto& p = Tick(300); CHECK(IsFull(B) && !Mentions(C)); }
+    P::gs().PartyGraceTickForTest(INT64_MAX / 2);
+    CHECK(!P::Parties().IsMember(PartyOf(b), C));
     P::PortalExit(d);
     CHECK(P::Vitals().TrackedCount() == 2 && !P::Vitals().Find(D) && !P::Recipients().count(D));
     P::Hp(d, 1000); P::Hp(b, -(P::Pl(b).vitals.maxHp / 3));

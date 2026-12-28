@@ -185,6 +185,10 @@ public:
         bool gmCommands = false;
         // Same-map parties (PartyCore.h, Party v1 wire 35..42 / 1041..1045): pending invite lifetime (clamped 1..600000).
         int64_t partyInviteTtlMs = 30000;
+        // R-39 Phase 0 (user decision): disconnect, crash and normal logout keep party membership for this grace
+        // (clamped 1..300000 ms, default 5 min); the leader stays leader while offline and hands off only at expiry.
+        // A portal exit still leaves the party at once (fixed in P1).
+        int64_t partyOfflineGraceMs = 300000;
         // Basic party loot windows of monster drops, measured from the drop's creation (the kill commit, DB clock):
         // before lootOwnerMs only the killer may pick up, then until lootPublicMs the killer or a member of the
         // killer's party AT KILL TIME, afterwards anyone. Enforced by the world store (CommitPickup), persisted as
@@ -294,6 +298,10 @@ public:
             pc.inviteTtlMs = opt.partyInviteTtlMs;
             pc.inviteTtlMs = partyInviteTtlMs = (std::min)((std::max)(opt.partyInviteTtlMs, (int64_t)1), (int64_t)PartyRules::MaxInviteTtlMs);
             parties = mmo::core::party::PartyCore(pc);
+            partyOfflineGraceMs = (std::min)((std::max)(opt.partyOfflineGraceMs, (int64_t)1), (int64_t)300000);
+            partyGraceUntil.clear();
+            partyJoinSeq.clear();
+            partyJoinCounter = 0;
             mmo::core::partyloot::Config lc;
             lc.ownerWindowMs = (uint64_t)lootOwnerMs;
             lc.publicAfterMs = (uint64_t)lootPublicMs;
@@ -755,7 +763,7 @@ public:
             for (const int64_t c : parties.Members(plan.party))
             {
                 uint32_t sid = 0;
-                if (FindOnlineCharacter(c, sid)) candidates.push_back(c);  // same map server, alive or not
+                if (!partyGraceUntil.count(c) && FindOnlineCharacter(c, sid)) candidates.push_back(c);  // same map server, alive or not
             }
         }
         plan.eligible = mmo::core::partyloot::PartyLootCore::Sanitize(candidates, killer);
@@ -782,6 +790,11 @@ public:
     std::function<void(int64_t, uint32_t, mmo::core::partyloot::Mode, PartyLootEmitReason)> testOnPartyLootState;
     // Test seam: Party vitals tracking (partyVitalsReleased holds this tick's sent 1046 bodies).
     const mmo::core::partyvitals::PartyVitalsCore& PartyVitalsForTest() const { return partyVitals; }
+    // Test seam (R-39 Phase 0): offline-in-grace members and the grace sweep with an injected clock.
+    bool PartyMemberOfflineForTest(int64_t c) const { return partyGraceUntil.count(c) != 0; }
+    void PartyGraceTickForTest(int64_t nowMs) { PartyGraceTick(nowMs); }
+    // Must-fail mutant: the pre-Phase-0 immediate leave on disconnect/logout (tests require it to be caught).
+    bool partyImmediateLeaveMutantForTest = false;
 #endif
 
 private:
@@ -824,6 +837,7 @@ private:
         PumpPendingRespawns(now);
         AutoRespawnDue(now);
         PartyExpireTick((int64_t)now);  // Party v1: expired invites -> InviteClosed Expired
+        PartyGraceTick((int64_t)now);   // R-39 Phase 0: offline members past their grace leave (leader handoff)
         GuildInviteExpireTick(GuildInviteNow());  // Guild invite v1: expired invites -> 1058 Closed reason 2
         { MMO_BENCH_SCOPE(MarkMoved); MarkMovedMonsters(); }
         { MMO_BENCH_SCOPE(GroundItems); ExpireGroundItems(now); }
@@ -884,6 +898,12 @@ private:
     // Same-map parties keyed by characterDbId. A character leaves its party when its session leaves the game
     // (HandleLogout / lease-lost drop) or when it leaves this map by portal (OnCharacterOffline is idempotent).
     mmo::core::party::PartyCore parties;
+    // R-39 Phase 0 offline grace: character -> deadline (ms). A member here is still in `parties` (same roster,
+    // same leader) but has no alias: snapshots, vitals, chat, loot plans and awards treat it as offline.
+    int64_t partyOfflineGraceMs = 300000;
+    std::map<int64_t, int64_t> partyGraceUntil;
+    std::map<int64_t, uint64_t> partyJoinSeq;  // join order (earliest-joined heir when nobody is online)
+    uint64_t partyJoinCounter = 0;
     mmo::core::partyloot::PartyLootCore partyLoot;  // per-party loot mode + Sequential cursor (Basic if untouched)
     std::vector<PartyLootPlan> partyLootPlans;      // last kGameServerMaxLootPlans non-Basic plans (diagnostics)
     int64_t lootOwnerMs = 0, lootPublicMs = 30000;  // Options::lootOwnerMs / lootPublicMs (clamped)
@@ -1023,7 +1043,7 @@ private:
     uint32_t PartyAliasOf(int64_t characterDbId)
     {
         uint32_t sid = 0;
-        if (characterDbId <= 0 || !FindOnlineCharacter(characterDbId, sid)) return 0;
+        if (characterDbId <= 0 || partyGraceUntil.count(characterDbId) || !FindOnlineCharacter(characterDbId, sid)) return 0;
         return portalCommitted.count(sid) ? 0 : sid;
     }
     // Live, created, Party-v1-capable session still bound to `characterDbId` (re-checked before every send).
@@ -1273,6 +1293,7 @@ private:
             if (st.party != 0)
                 for (const int64_t c : parties.Members(st.party))  // [0] = leader: Snapshot order
                 {
+                    if (partyGraceUntil.count(c)) continue;  // offline in grace: not in the Snapshot either
                     const pv::Vitals v = PartyVitalsOf(c);
                     if (v.hpMax == 0 || !PartyAliasOf(c) || full.slots.size() >= PartyRules::MaxMembers) { ok = false; break; }
                     full.slots.emplace_back(c, v);
@@ -1339,6 +1360,7 @@ private:
     {
         // GM /hide: party members see a hidden GM (GmVisibleTo); a membership change must rebuild the views.
         if (!gmHiddenSessions.empty()) interest.InvalidateViews();
+        PartyGraceMembership(fx);
         PartyVitalsMembership(fx, nowMs);
         if (fx.syncTo)
         {
@@ -1411,8 +1433,134 @@ private:
         if (FindOnlineCharacter(characterDbId, sid)) fx.subjectAlias = sid;  // may already be portal-committed
         CapturePartyPre(fx, parties.PartyOf(characterDbId));
         CapturePartyInvites(fx);
+        mmo::core::party::Outcome pre = PartyHandoffBeforeLeave(characterDbId, false);
         fx.out = parties.OnCharacterOffline(characterDbId, now);
+        PartyMergeOutcome(pre, fx.out);
+        partyGraceUntil.erase(characterDbId);
         ApplyPartyEffects(fx, 0, now);
+    }
+
+    // ---- R-39 Phase 0: offline grace (docs/design/cross-map-party-r2.md Phase 0, v15 authority semantics) ----
+    // Disconnect / crash / normal logout: the character stays a member (roster order and leadership unchanged, its
+    // pending invites as leader stay valid) for partyOfflineGraceMs; the others get a MembershipChanged snapshot
+    // without it (the Party v1 wire has no offline flag: build-reports/phase0gs/RESULT.md proposal). Partyless:
+    // the old path (its invites are closed Offline).
+    void PartyGoOffline(int64_t c)
+    {
+        if (c <= 0) return;
+        const auto pid = parties.PartyOf(c);
+#ifdef MMO_GAMESERVER_TEST_SEAM
+        if (partyImmediateLeaveMutantForTest) { PartyOffline(c); return; }
+#endif
+        if (pid == 0) { PartyOffline(c); return; }
+        uint32_t sid = 0;
+        if (!FindOnlineCharacter(c, sid)) sid = 0;
+        const int64_t now = (int64_t)mmo::platform::NowMs();
+        partyGraceUntil[c] = now + partyOfflineGraceMs;
+        partyVitals.OnLeft(c);
+        partyVitalsRecipients.erase(c);
+        PartyVitalsPruneRecipients();
+        printf("[PARTY] character %lld offline: kept in party %u for %lld ms\n", (long long)c, pid, (long long)partyOfflineGraceMs);
+        PartyRosterRefresh(pid, sid, c);
+    }
+    // World entry of a character (select or transfer): back within its grace -> same party, same role. The others get
+    // a MembershipChanged snapshot; the client gets its Sync snapshot (and the invite it holds) at its Party handshake.
+    void PartyCharacterEntered(int64_t c, uint32_t sid)
+    {
+        auto it = partyGraceUntil.find(c);
+        if (it == partyGraceUntil.end()) return;
+        partyGraceUntil.erase(it);
+        const auto pid = parties.PartyOf(c);
+        if (pid == 0) return;
+        const int64_t now = (int64_t)mmo::platform::NowMs();
+        partyVitals.OnJoined(c, pid, PartyVitalsOf(c), now);
+        printf("[PARTY] character %lld back within grace: party %u kept\n", (long long)c, pid);
+        PartyRosterRefresh(pid, sid, c);
+    }
+    // MembershipChanged snapshot (+ vitals Full due) to every online member of `pid` except `skip`.
+    void PartyRosterRefresh(mmo::core::party::PartyId pid, uint32_t subject, int64_t skip)
+    {
+        if (!gmHiddenSessions.empty()) interest.InvalidateViews();
+        for (const int64_t m : parties.Members(pid))
+        {
+            if (m == skip) continue;
+            auto s = PartyRecipient(PartyAliasOf(m), m);
+            if (!s) continue;
+            const auto snap = BuildPartySnapshot(pid, PartySnapshotReason::MembershipChanged, subject);
+            SendPacket(s, PacketType::S2C_PartySnapshot, &snap, sizeof(snap));
+            PartyVitalsSnapshotSent(m, snap.partyId);
+        }
+    }
+    // Grace expiry: the member leaves. A leader hands off first (v15 order): the first ONLINE member in roster order;
+    // nobody online -> the earliest-joined remaining member; nobody left -> the party is deleted. All are notified.
+    void PartyGraceTick(int64_t nowMs)
+    {
+        if (partyGraceUntil.empty()) return;
+        std::vector<int64_t> due;
+        for (const auto& kv : partyGraceUntil)
+            if (nowMs >= kv.second) due.push_back(kv.first);
+        for (const int64_t c : due)
+        {
+            partyGraceUntil.erase(c);
+            const auto pid = parties.PartyOf(c);
+            if (pid == 0) continue;
+            PartyEffects fx;
+            fx.offline = true;
+            fx.exclude = c;
+            fx.reason = PartySnapshotReason::Left;
+            CapturePartyPre(fx, pid);
+            CapturePartyInvites(fx);
+            mmo::core::party::Outcome pre = PartyHandoffBeforeLeave(c, true);
+            fx.out = parties.OnCharacterOffline(c, nowMs);
+            PartyMergeOutcome(pre, fx.out);
+            printf("[PARTY] character %lld grace expired: left party %u\n", (long long)c, pid);
+            ApplyPartyEffects(fx, 0, nowMs);
+        }
+    }
+    // Leader about to leave a party with others in it: Delegate to the first online member (roster order) unless that
+    // is already Members[1]; nobody online -> graceExpiry: earliest joined, else PartyCore's Members[1].
+    mmo::core::party::Outcome PartyHandoffBeforeLeave(int64_t leaving, bool graceExpiry)
+    {
+        mmo::core::party::Outcome none;
+        const auto pid = parties.PartyOf(leaving);
+        if (pid == 0 || parties.Leader(pid) != leaving) return none;
+        const auto ms = parties.Members(pid);
+        if (ms.size() < 2) return none;
+        int64_t heir = 0;
+        for (size_t i = 1; i < ms.size() && !heir; i++)
+            if (!partyGraceUntil.count(ms[i]) && PartyAliasOf(ms[i])) heir = ms[i];
+        if (!heir && graceExpiry)
+        {
+            uint64_t best = UINT64_MAX;
+            for (size_t i = 1; i < ms.size(); i++)
+            {
+                auto j = partyJoinSeq.find(ms[i]);
+                const uint64_t seq = j != partyJoinSeq.end() ? j->second : UINT64_MAX - 1;
+                if (seq < best) { best = seq; heir = ms[i]; }
+            }
+        }
+        if (!heir || heir == ms[1]) return none;
+        return parties.Delegate(leaving, heir);
+    }
+    static void PartyMergeOutcome(const mmo::core::party::Outcome& pre, mmo::core::party::Outcome& out)
+    {
+        if (pre.events.empty() && pre.droppedInvites.empty()) return;
+        out.events.insert(out.events.begin(), pre.events.begin(), pre.events.end());
+        out.droppedInvites.insert(out.droppedInvites.end(), pre.droppedInvites.begin(), pre.droppedInvites.end());
+    }
+    // Join order and grace entries follow membership events.
+    void PartyGraceMembership(const PartyEffects& fx)
+    {
+        using EK = mmo::core::party::EventKind;
+        for (const auto& e : fx.out.events)
+        {
+            if (e.kind == EK::Joined) partyJoinSeq[e.who] = ++partyJoinCounter;
+            else if (e.kind == EK::Left || e.kind == EK::Kicked) { partyJoinSeq.erase(e.who); partyGraceUntil.erase(e.who); }
+            else if (e.kind == EK::Disbanded)
+                if (auto it = fx.pre.find(e.party); it != fx.pre.end())
+                    for (const int64_t m : it->second)
+                        if (parties.PartyOf(m) == 0) { partyJoinSeq.erase(m); partyGraceUntil.erase(m); }
+        }
     }
 
     // Periodic (SimulationTick): server-side invite expiry -> InviteClosed Expired to inviter and invitee.
@@ -1702,7 +1850,9 @@ private:
         fx.subjectAlias = sid;
         CapturePartyPre(fx, parties.PartyOf(actor));
         CapturePartyInvites(fx);
+        mmo::core::party::Outcome pre = PartyHandoffBeforeLeave(actor, false);
         fx.out = parties.Leave(actor);
+        PartyMergeOutcome(pre, fx.out);
         res.result = PartyWireResult(fx.out.result);
     }
     void RunPartyOp(uint32_t, int64_t actor, const C2S_PartyKick& r, S2C_PartyResult& res, PartyEffects& fx, uint32_t&, int64_t)
@@ -2787,7 +2937,7 @@ private:
                 ForgetMotion(sid);
                 ForgetPortalSession(sid);
                 partyPeers.erase(sid);
-                PartyOffline(p->characterDbId);
+                PartyGoOffline(p->characterDbId);  // R-39 Phase 0: kept for the offline grace
                 PlayerManager::GetInstance().RemovePlayer(sid);  // session already gone: just drop the player
             }
         }
@@ -3318,6 +3468,7 @@ private:
     void EnterWorld(const std::shared_ptr<NetworkSession>& session, PlayerEntity& player)
     {
         player.characterCreated = true;
+        if (player.characterDbId > 0) PartyCharacterEntered(player.characterDbId, session->sessionId);
         player.movement.Reset(mmo::platform::NowMs());
         player.skills.clear();
         for (auto& skill : ItemDatabase::GetInstance().GetClassSkills(player.characterClass))
@@ -9287,7 +9438,10 @@ private:
                 GuildManager::GetInstance().SetMemberSession(player->guildId, player->characterDbId, 0);
             }
 
-            PartyOffline(player->characterDbId);  // leaves the party (idempotent: a portal exit already did)
+            // R-39 Phase 0: disconnect / crash / normal logout keep the party for the offline grace; a portal exit
+            // (committed: the character is on another map) still leaves at once (P1 fixes portals).
+            if (portalCommitted.count(session->sessionId)) PartyOffline(player->characterDbId);
+            else PartyGoOffline(player->characterDbId);
             PortalOnLogout(session->sessionId, *player);  // before the save: an in-flight issue keeps the lease
             SaveCharacter(session->sessionId, *player);  // dropped by SaveCoordinator if the lease was lost
             if (player->characterCreated && player->characterDbId != 0 &&

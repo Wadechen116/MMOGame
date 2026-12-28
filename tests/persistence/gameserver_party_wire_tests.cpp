@@ -252,6 +252,29 @@ struct GameServerTestPeer {
         g_ttl = ms;
     }
     static bool HasPeer(uint32_t sid) { return gs().partyPeers.count(sid) != 0; }
+    // R-39 Phase 0 offline grace seams.
+    static bool Offline(int64_t c) { return gs().PartyMemberOfflineForTest(c); }
+    static void GraceTick(int64_t now) { gs().PartyGraceTickForTest(now); }
+    static void ExpireAllGrace() { gs().PartyGraceTickForTest(INT64_MAX / 2); }
+    static int64_t GraceMs() { return gs().partyOfflineGraceMs; }
+    static void Mutant(bool on) { gs().partyImmediateLeaveMutantForTest = on; }
+    static PartyLootPlan Plan(int64_t killer, uint64_t gold) { return gs().PlanPartyLootForTest(killer, 0, gold, mmo::platform::NowMs()); }
+    // The schema17 award freeze (EXP + gold lines) of a kill by `killer` at its own position.
+    static bool FreezeAward(uint32_t killerSid, mmo::store::KillPartyRequest& out)
+    {
+        PlayerEntity* k = PlayerManager::GetInstance().GetPlayer(killerSid);
+        if (!k) return false;
+        MonsterEntity m{};
+        m.level = k->level;
+        m.goldReward = 70;
+        m.x = k->x;
+        m.y = k->y;
+        mmo::core::world::PendingKill pk;
+        pk.killerCharacterId = k->characterDbId;
+        pk.exp = 100;
+        pk.gold = 70;
+        return gs().FreezePartyAward(*k, m, pk, out);
+    }
     static const GameServer::PartyPeer& Peer(uint32_t sid) { return gs().partyPeers.at(sid); }
 };
 using P = GameServerTestPeer;
@@ -449,6 +472,7 @@ static void RunHandshake()
     }
     Disconnect(a);
     Disconnect(legacy);
+    P::ExpireAllGrace();  // R-39 Phase 0: disconnected members leave at grace expiry
     CHECK(P::Parties().PartyCount() == 0);
 }
 
@@ -603,12 +627,14 @@ static void RunInviteLifecycle()
         CHECK(Code(last, a) == kOk && ResultOf(last, a).partyId == 0);
         const auto s = SnapOf(last, a);
         CHECK(s.memberCount == 0 && s.reason == (uint8_t)PartySnapshotReason::Disbanded && s.subjectAlias == a);
+        P::ExpireAllGrace();  // R-39 Phase 0: disconnected members leave at grace expiry
         CHECK(P::Parties().PartyCount() == 0);
         const auto none = Send(a, PacketType::C2S_PartyLeave, C2S_PartyLeave{ Rid(a), pid });
         CHECK(Code(none, a) == (uint8_t)PartyResultCode::PartyMismatch);
     }
     for (uint32_t x : { a, b, c }) P::net().InjectDisconnect(x);
     P::Settle();
+    P::ExpireAllGrace();  // R-39 Phase 0: disconnected members leave at grace expiry
     CHECK(P::Parties().PartyCount() == 0 && P::Parties().InviteCount() == 0);
 }
 
@@ -637,33 +663,38 @@ static void RunCap()
         CHECK(order);
         CHECK(PartyPackets(s, m[0]).empty());
     }
-    // Disconnect of a member: the remaining six get one Left snapshot.
+    // R-39 Phase 0: disconnect of a member keeps it in the party (offline grace); the remaining six get one
+    // MembershipChanged snapshot without it (no offline flag on the v1 wire).
     {
         const size_t mk = g_net.Mark();
         Disconnect(m[2]);
         const auto ev2 = g_net.Since(mk);
         CheckWire(ev2);
+        CHECK(P::Parties().Members(pid).size() == 7);
         for (int i = 0; i < 7; i++)
         {
             if (i == 2) continue;
             const auto s = SnapOf(ev2, m[i]);
-            CHECK(s.memberCount == 6 && s.reason == (uint8_t)PartySnapshotReason::Left && s.subjectAlias == m[2]);
+            CHECK(s.memberCount == 6 && s.reason == (uint8_t)PartySnapshotReason::MembershipChanged && s.subjectAlias == m[2]);
         }
     }
-    // Disconnect of the leader with a pending invite out: invite closed Offline to the invitee, next member leads.
+    // Disconnect of the leader: it stays leader (v15) and the offline m[2] still holds its slot (party full: 7);
+    // the v1 wire can only show the online members (members[0] = first online member). (Invites of an offline
+    // leader: RunOfflineGrace.)
     {
-        CHECK(Code(Invite(m[0], m[7]), m[0]) == kOk);
         const size_t mk = g_net.Mark();
         Disconnect(m[0]);
         const auto ev2 = g_net.Since(mk);
         CheckWire(ev2);
-        const auto cl = Of(ev2, m[7], PacketType::S2C_PartyInviteClosed);
-        CHECK(cl.size() == 1 && As<S2C_PartyInviteClosed>(cl[0]).reason == (uint8_t)PartyInviteCloseReason::Offline);
+        CHECK(P::Parties().Leader(pid) == CharOf(m[0]) || P::Offline(P::Parties().Leader(pid)));
+        CHECK(P::Parties().Members(pid).size() == 7);
         const auto s = SnapOf(ev2, m[1]);
         CHECK(s.memberCount == 5 && s.leaderAlias == m[1]);
+        CHECK(Code(Invite(m[1], m[7]), m[1]) == (uint8_t)PartyResultCode::NotLeader);
     }
     for (int i = 1; i < 8; i++) if (i != 2) P::net().InjectDisconnect(m[i]);
     P::Settle();
+    P::ExpireAllGrace();
     CHECK(P::Parties().PartyCount() == 0 && P::Parties().InviteCount() == 0);
 }
 
@@ -711,6 +742,7 @@ static void RunReplay()
     CHECK(P::Peer(a).highWater == rid);
     Disconnect(a);
     Disconnect(b);
+    P::ExpireAllGrace();  // R-39 Phase 0: disconnected members leave at grace expiry
     CHECK(P::Parties().PartyCount() == 0 && P::Parties().InviteCount() == 0);
 }
 
@@ -718,6 +750,7 @@ static void RunReplay()
 // closes Expired exactly once to both sides, the new one is open.
 static void RunExpiredReplace()
 {
+    P::ExpireAllGrace();  // R-39 Phase 0: disconnected members leave at grace expiry
     CHECK(P::Parties().PartyCount() == 0 && P::Parties().InviteCount() == 0);
     P::SetTtl(200);
     const uint32_t a = Join("er_a", "ErA"), b = Join("er_b", "ErB");
@@ -743,7 +776,184 @@ static void RunExpiredReplace()
     CHECK(P::Parties().InviteFor(CharOf(b)) && P::Parties().InviteFor(CharOf(b))->inviteId == r2.inviteId);
     Disconnect(a);
     Disconnect(b);
+    P::ExpireAllGrace();  // R-39 Phase 0: disconnected members leave at grace expiry
     CHECK(P::Parties().PartyCount() == 0 && P::Parties().InviteCount() == 0);
+}
+
+
+// ---- R-39 Phase 0: disconnect / logout keep the party for the offline grace (user decision 2026-12-28) ----
+static bool HasLine(const mmo::store::KillPartyRequest& r, int64_t c)
+{
+    for (const auto& l : r.awards) if (l.characterId == c) return true;
+    return false;
+}
+static void RunOfflineGrace()
+{
+    CHECK(P::GraceMs() == 300000);  // default 5 min
+    const uint32_t a = Join("og_a", "OgA"), b = Join("og_b", "OgB"), c = Join("og_c", "OgC"), d = Join("og_d", "OgD");
+    for (uint32_t x : { a, b, c, d }) Hs(x);
+    const int64_t ca = CharOf(a), cb = CharOf(b), cc = CharOf(c), cd = CharOf(d);
+    CHECK(FormParty(a, b) && FormParty(a, c));
+    const uint32_t pid = PartyOf(a);
+    CHECK(pid != 0);
+    // (1) Member disconnect: still a member, shown as absent (no Left) to the others.
+    {
+        const size_t mk = g_net.Mark();
+        Disconnect(b);
+        const auto ev = g_net.Since(mk);
+        CheckWire(ev);
+        CHECK(P::Parties().PartyOf(cb) == pid && P::Parties().Members(pid).size() == 3 && P::Offline(cb));
+        for (uint32_t x : { a, c })
+        {
+            const auto s = SnapOf(ev, x);
+            CHECK(s.reason == (uint8_t)PartySnapshotReason::MembershipChanged && s.memberCount == 2 && s.leaderAlias == a);
+        }
+        // Offline member gets no loot share / item turn and no EXP / gold line.
+        const auto plan = P::Plan(ca, 90);
+        CHECK(std::find(plan.eligible.begin(), plan.eligible.end(), cb) == plan.eligible.end());
+        CHECK(std::find(plan.eligible.begin(), plan.eligible.end(), cc) != plan.eligible.end());
+        bool bMoney = false;
+        for (const auto& mny : plan.money) if (mny.first == cb) bMoney = true;
+        CHECK(!bMoney);
+        mmo::store::KillPartyRequest award;
+        CHECK(P::FreezeAward(a, award));
+        CHECK(!HasLine(award, cb) && HasLine(award, ca) && HasLine(award, cc));
+    }
+    // (2) Reconnect within grace: same party, same leader; the client gets the roster at its handshake.
+    uint32_t b2 = 0;
+    {
+        const size_t mk = g_net.Mark();
+        b2 = Join("og_b", "OgB");
+        CHECK(CharOf(b2) == cb && !P::Offline(cb) && P::Parties().PartyOf(cb) == pid && P::Parties().Leader(pid) == ca);
+        const auto ev = g_net.Since(mk);
+        const auto s = SnapOf(ev, a);
+        CHECK(s.reason == (uint8_t)PartySnapshotReason::MembershipChanged && s.memberCount == 3);
+        const auto h = Hs(b2);
+        const auto sn = SnapOf(h, b2);
+        CHECK(sn.partyId == pid && sn.memberCount == 3 && sn.leaderAlias == a && sn.reason == (uint8_t)PartySnapshotReason::Sync);
+        mmo::store::KillPartyRequest award;
+        CHECK(P::FreezeAward(a, award) && HasLine(award, cb));  // back online: shares again
+    }
+    // (3) Leader offline with an invite out: stays leader; members cannot invite; the invite can still be accepted.
+    uint32_t e = Join("og_e", "OgE");
+    Hs(e);
+    {
+        const auto iv = Invite(a, d);
+        CHECK(Code(iv, a) == kOk);
+        const uint32_t inviteId = ResultOf(iv, a).inviteId;
+        const size_t mk = g_net.Mark();
+        Disconnect(a);
+        const auto ev = g_net.Since(mk);
+        CHECK(Of(ev, d, PacketType::S2C_PartyInviteClosed).empty());  // the offline leader's invite stays valid
+        CHECK(P::Parties().Leader(pid) == ca && P::Offline(ca));
+        CHECK(Code(Invite(b2, e), b2) == (uint8_t)PartyResultCode::NotLeader);
+        const auto acc = Respond(d, inviteId, true);
+        CHECK(Code(acc, d) == kOk && P::Parties().PartyOf(cd) == pid && P::Parties().Leader(pid) == ca);
+        CHECK(P::Parties().Members(pid).size() == 4);
+    }
+    // (4) Leader back within grace: still leader (leaderAlias = its new session).
+    uint32_t a2 = Join("og_a", "OgA");
+    {
+        CHECK(!P::Offline(ca) && P::Parties().Leader(pid) == ca);
+        const auto sn = SnapOf(Hs(a2), a2);
+        CHECK(sn.partyId == pid && sn.leaderAlias == a2 && sn.memberCount == 4);
+    }
+    // (5) Grace expiry of the leader: just before -> nothing; at the deadline -> leaves, first online member leads.
+    {
+        const int64_t t0 = (int64_t)mmo::platform::NowMs();
+        Disconnect(a2);
+        CHECK(P::Offline(ca));
+        P::GraceTick(t0 + P::GraceMs() - 1000);  // the deadline is >= t0 + grace
+        CHECK(P::Parties().PartyOf(ca) == pid && P::Parties().Leader(pid) == ca);
+        const size_t mk = g_net.Mark();
+        P::GraceTick((int64_t)mmo::platform::NowMs() + P::GraceMs());
+        const auto ev = g_net.Since(mk);
+        CheckWire(ev);
+        CHECK(P::Parties().PartyOf(ca) == 0 && !P::Offline(ca));
+        CHECK(P::Parties().Leader(pid) == cb && P::Parties().Members(pid).size() == 3);
+        for (uint32_t x : { b2, c, d })
+        {
+            const auto s = SnapOf(ev, x);
+            CHECK(s.reason == (uint8_t)PartySnapshotReason::Left && s.memberCount == 3 && s.leaderAlias == b2);
+        }
+    }
+    // (6) Everyone offline, all graces expire: the party is deleted (heir order: RunOfflineGraceHeirOrder).
+    {
+        Disconnect(b2);
+        Disconnect(c);
+        Disconnect(d);
+        CHECK(P::Parties().Members(pid).size() == 3 && P::Parties().Leader(pid) == cb);
+        P::ExpireAllGrace();
+        CHECK(P::Parties().PartyOf(cb) == 0 && P::Parties().PartyOf(cc) == 0 && P::Parties().PartyOf(cd) == 0);
+    }
+    // (7) Must-fail mutant: the old immediate leave breaks the grace expectations.
+    {
+        P::Mutant(true);
+        const uint32_t x = Join("og_x", "OgX"), y = Join("og_y", "OgY");
+        Hs(x);
+        Hs(y);
+        const int64_t cy = CharOf(y);
+        int violations = 0;
+        if (FormParty(x, y))
+        {
+            const uint32_t px = PartyOf(x);
+            Disconnect(y);
+            if (P::Parties().PartyOf(cy) != px) violations++;
+            if (!P::Offline(cy)) violations++;
+        }
+        else violations = -100;
+        P::Mutant(false);
+        std::printf("mutant immediate-leave: %d violations (must be > 0)\n", violations);
+        CHECK(violations > 0);
+        P::net().InjectDisconnect(x);
+        P::Settle();
+    }
+    P::net().InjectDisconnect(e);
+    P::Settle();
+    P::ExpireAllGrace();
+    CHECK(P::Parties().PartyCount() == 0);
+}
+
+// Heir choice. Online leader leaving: the first ONLINE member, not an offline Members[1]. Grace expiry of a leader
+// with nobody online: the EARLIEST-JOINED remaining member (not roster order, which Delegate reshuffles).
+static void RunOfflineGraceHeirOrder()
+{
+    const uint32_t l = Join("oh_l", "OhL"), a = Join("oh_a", "OhA"), b = Join("oh_b", "OhB"), c = Join("oh_c", "OhC");
+    for (uint32_t x : { l, a, b, c }) Hs(x);
+    const int64_t cl = CharOf(l), ca = CharOf(a), cb = CharOf(b), cc = CharOf(c);
+    CHECK(FormParty(l, a) && FormParty(l, b) && FormParty(l, c));  // join order L < A < B < C
+    const uint32_t pid = PartyOf(l);
+    // Online leader leaving with an offline Members[1].
+    {
+        Disconnect(a);  // roster [L, A(offline), B, C]
+        CHECK(Code(Leave(l), l) == kOk && P::Parties().Leader(pid) == cb && P::Parties().PartyOf(ca) == pid);
+        const auto ms = P::Parties().Members(pid);
+        CHECK(ms.size() == 3 && ms[0] == cb);
+    }
+    const uint32_t a2 = Join("oh_a", "OhA");
+    Hs(a2);
+    const auto iv = Invite(b, l);
+    CHECK(Code(iv, b) == kOk && Code(Respond(l, ResultOf(iv, b).inviteId, true), l) == kOk);
+    // Join order now A < B < C < L (L rejoined last). Delegate B -> C: roster [C, B, A, L].
+    CHECK(Code(Delegate(b, c), b) == kOk);
+    {
+        const auto ms = P::Parties().Members(pid);
+        CHECK(ms.size() == 4 && ms[0] == cc && ms[1] == cb);
+    }
+    // Leader C goes offline first, the rest later; only C's grace expires: nobody online -> earliest joined = A
+    // (roster order would give B).
+    Disconnect(c);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const int64_t tRest = (int64_t)mmo::platform::NowMs();
+    Disconnect(a2);
+    Disconnect(b);
+    Disconnect(l);
+    P::GraceTick(tRest + P::GraceMs() - 1);
+    CHECK(P::Parties().PartyOf(cc) == 0);
+    CHECK(P::Parties().Leader(pid) == ca && P::Parties().Members(pid).size() == 3);
+    P::ExpireAllGrace();
+    CHECK(P::Parties().PartyOf(ca) == 0 && P::Parties().PartyOf(cb) == 0 && P::Parties().PartyOf(cl) == 0);
+    CHECK(P::Parties().PartyCount() == 0);
 }
 
 int main(int argc, char** argv)
@@ -757,6 +967,8 @@ int main(int argc, char** argv)
     RunCap();
     RunReplay();
     RunExpiredReplace();
+    RunOfflineGrace();
+    RunOfflineGraceHeirOrder();
     P::Shutdown();
     std::printf("gameserver_party_wire_tests: %d checks passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

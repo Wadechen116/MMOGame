@@ -62,6 +62,13 @@ struct LgWorld {
               [&] { return p.d->ReleasePresenceAndLease(au, md); });
         return a;
     }
+    SweepReport SweepN(uint32_t limit)
+    {
+        mmo::core::partyauth::v15::PaResult<SweepReport> a;
+        p.Mut("LG SweepN", [&] { a = p.m.SweepExpiredBindings(A, limit); return a; },
+              [&] { return p.d->SweepExpiredBindings(A, limit); });
+        return a.value;
+    }
     SweepReport Sweep()
     {
         mmo::core::partyauth::v15::PaResult<SweepReport> a;
@@ -235,8 +242,9 @@ inline int LeaderGraceScenarios(const Hooks& h, LeaderGraceMutant mu, bool quiet
         LG_C(w, w.Leader(1) == 1 && w.p.G(1) == g);
         w.Inv(__LINE__);
     }
-    // LG-07: every member's grace expires: the leader hands off to the earliest-joined remaining member, which is
-    // released next; the party is deleted (disband).
+    // LG-07: every member's grace expires: at the leader's expiry no remaining member is within its own grace, so
+    // the party is deleted at once (disband); the other expired members are then tombstoned (Codex review
+    // 2026-12-28: an expired member is never elected).
     {
         LgWorld w(h, 107, run, mu);
         LG_C(w, w.p.Login(1, A) && w.p.Login(2, A) && w.p.Login(3, A));
@@ -247,7 +255,7 @@ inline int LeaderGraceScenarios(const Hooks& h, LeaderGraceMutant mu, bool quiet
         w.Release(3, ReleaseMode::Offline);
         w.p.mc.now += kDefaultGraceMs;
         const auto rep = w.Sweep();
-        LG_C(w, rep.left == 3);
+        LG_C(w, rep.left == 1 && rep.tombstoned >= 2);
         LG_C(w, w.p.m.FindParty(pid) == nullptr && w.P(1) == 0 && w.P(2) == 0 && w.P(3) == 0);
         LG_C(w, w.p.m.PresenceOf(2)->state == PresenceState::Tombstone);
         w.Inv(__LINE__);
@@ -314,6 +322,118 @@ inline int LeaderGraceScenarios(const Hooks& h, LeaderGraceMutant mu, bool quiet
         w.Advance(kDefaultGraceMs, { 1, 3 });
         w.Sweep();
         LG_C(w, w.P(2) == 0 && w.Leader(1) == 1 && w.p.m.InviteFor(3) != nullptr);
+        w.Inv(__LINE__);
+    }
+    // LG-12 (Codex counterexample, reconnect-triggered): [1,2,3]; Release Offline 2 at t, leader 1 at t+1000, 3 at
+    // t+2000; leader 1 reconnects at origin(1)+grace: 2 (deadline t+grace, already expired, not swept) must NOT be
+    // chosen; 3 (still within grace) leads.
+    {
+        LgWorld w(h, 112, run, mu);
+        LG_C(w, w.p.Login(1, A) && w.p.Login(2, A) && w.p.Login(3, A));
+        w.p.MakeParty({ 1, 2, 3 });
+        LG_C(w, w.EpochOf(2) < w.EpochOf(3));
+        const PartyId pid = w.P(1);
+        w.Release(2, ReleaseMode::Offline);
+        w.p.mc.now += 1000;
+        w.Release(1, ReleaseMode::Offline);
+        w.p.mc.now += 1000;
+        w.Release(3, ReleaseMode::Offline);
+        w.p.mc.now = w.p.m.PresenceOf(1)->offlineSinceDbMs + kDefaultGraceMs;
+        LG_C(w, w.p.Login(1, A));
+        LG_C(w, w.P(1) == 0 && w.p.m.Leader(pid) == 3 && !w.p.m.PendingElection(pid));
+        w.Inv(__LINE__);
+        w.Sweep();  // 2 is swept out afterwards; 3 keeps leading
+        LG_C(w, w.P(2) == 0 && w.p.m.Leader(pid) == 3);
+        w.Inv(__LINE__);
+    }
+    // LG-13: same, sweep-triggered with sweep limit 1 (the leader, lowest id, is the only row processed).
+    {
+        LgWorld w(h, 113, run, mu);
+        LG_C(w, w.p.Login(1, A) && w.p.Login(2, A) && w.p.Login(3, A));
+        w.p.MakeParty({ 1, 2, 3 });
+        const PartyId pid = w.P(1);
+        w.Release(2, ReleaseMode::Offline);
+        w.p.mc.now += 1000;
+        w.Release(1, ReleaseMode::Offline);
+        w.p.mc.now += 1000;
+        w.Release(3, ReleaseMode::Offline);
+        w.p.mc.now = w.p.m.PresenceOf(1)->offlineSinceDbMs + kDefaultGraceMs;
+        const auto rep = w.SweepN(1);
+        LG_C(w, rep.left == 1 && w.P(1) == 0);
+        LG_C(w, w.P(2) == pid && w.p.m.Leader(pid) == 3 && !w.p.m.PendingElection(pid));
+        w.Inv(__LINE__);
+    }
+    // LG-14: reconnect-triggered, every remaining member expired -> disband (no expired heir, no pending).
+    {
+        LgWorld w(h, 114, run, mu);
+        LG_C(w, w.p.Login(1, A) && w.p.Login(2, A) && w.p.Login(3, A));
+        w.p.MakeParty({ 1, 2, 3 });
+        const PartyId pid = w.P(1);
+        w.Release(2, ReleaseMode::Offline);
+        w.Release(3, ReleaseMode::Offline);
+        w.p.mc.now += 1000;
+        w.Release(1, ReleaseMode::Offline);
+        w.p.mc.now = w.p.m.PresenceOf(1)->offlineSinceDbMs + kDefaultGraceMs;
+        LG_C(w, w.p.Login(1, A));
+        LG_C(w, w.p.m.FindParty(pid) == nullptr && w.P(1) == 0 && w.P(2) == 0 && w.P(3) == 0);
+        w.Inv(__LINE__);
+        w.Sweep();
+        LG_C(w, w.p.m.PresenceOf(2)->state == PresenceState::Tombstone && w.p.m.PresenceOf(3)->state == PresenceState::Tombstone);
+        w.Inv(__LINE__);
+    }
+    // LG-15: sweep-triggered (limit 1), every remaining member expired -> disband.
+    {
+        LgWorld w(h, 115, run, mu);
+        LG_C(w, w.p.Login(1, A) && w.p.Login(2, A) && w.p.Login(3, A));
+        w.p.MakeParty({ 1, 2, 3 });
+        const PartyId pid = w.P(1);
+        w.Release(2, ReleaseMode::Offline);
+        w.Release(3, ReleaseMode::Offline);
+        w.p.mc.now += 1000;
+        w.Release(1, ReleaseMode::Offline);
+        w.p.mc.now = w.p.m.PresenceOf(1)->offlineSinceDbMs + kDefaultGraceMs;
+        const auto rep = w.SweepN(1);
+        LG_C(w, rep.examined == 1);
+        LG_C(w, w.p.m.FindParty(pid) == nullptr && w.P(2) == 0 && w.P(3) == 0);
+        w.Inv(__LINE__);
+    }
+    // LG-16 / LG-17 (Codex boundary): the offline fallback heir is in grace at the decision clock but expired at the
+    // final-check clock. Its deadline is an FC grace predicate: the DAL transaction restarts and re-decides at the
+    // later clock (never commits an expired leader). DAL run with the pre-final-check hook moving the clock D-1 -> D;
+    // the model runs the same op at D; results and complete states must match. LG-16: re-decision picks the next
+    // member still in grace (4); GEN bumped, the old leader's invite dropped. LG-17: nobody left in grace -> disband.
+    for (int variant = 0; variant < 2; ++variant) {
+        LgWorld w(h, 116 + variant, run, mu);
+        const bool four = variant == 0;
+        LG_C(w, w.p.Login(1, A) && w.p.Login(2, A) && w.p.Login(3, A) && w.p.Login(4, A) && w.p.Login(5, A));
+        if (four) w.p.MakeParty({ 1, 2, 3, 4 }); else w.p.MakeParty({ 1, 2, 3 });
+        const PartyId pid = w.P(1);
+        LG_C(w, w.Invite(1, 5) == Result::Ok);
+        w.Release(2, ReleaseMode::Offline);
+        w.p.mc.now += 1000;
+        w.Release(1, ReleaseMode::Offline);
+        w.p.mc.now += 1000;
+        w.Release(3, ReleaseMode::Offline);
+        w.p.mc.now += 1000;
+        if (four) w.Release(4, ReleaseMode::Offline);
+        const uint64_t g0 = w.p.G(1);
+        const int64_t d3 = w.p.m.PresenceOf(3)->offlineSinceDbMs + kDefaultGraceMs;
+        w.p.mc.now = d3 - 1;  // decision: 1 and 2 expired, 3 still in grace -> fallback heir 3
+        int64_t* clk = &w.p.mc.now;
+        w.p.d->SetPreFinalCheckHookForTests([clk, d3] { *clk = d3; });
+        auto b = w.p.d->SweepExpiredBindings(A, 1);  // leader 1 (lowest due id) only
+        w.p.d->SetPreFinalCheckHookForTests({});
+        LG_C(w, w.p.mc.now == d3);
+        auto a = w.p.m.SweepExpiredBindings(A, 1);  // the model decides at d3 directly
+        w.p.Eq("LG-16/17 sweep", a, b);
+        w.p.Same("LG-16/17 sweep");
+        LG_C(w, a.value.left == 1 && w.P(1) == 0);
+        if (four) {
+            LG_C(w, w.p.m.Leader(pid) == 4 && !w.p.m.PendingElection(pid));  // never the expired 3
+            LG_C(w, w.p.G(4) > g0 && w.p.m.InviteFor(5) == nullptr);
+        } else {
+            LG_C(w, w.p.m.FindParty(pid) == nullptr && w.P(2) == 0 && w.P(3) == 0 && w.p.m.InviteFor(5) == nullptr);
+        }
         w.Inv(__LINE__);
     }
     const int pairFails = diffFails();
@@ -397,13 +517,14 @@ inline void RunLeaderGrace(const Hooks& h, int randomOps)
     std::printf("  leader-grace (R-39 Phase 0) scenarios\n");
     const int f = LeaderGraceScenarios(h, LeaderGraceMutant::None, false);
     CHECK(f == 0);
-    if (f == 0) std::printf("  PASS LG-01..LG-11: offline leader keeps leadership; expiry handoff online > earliest > disband\n");
+    if (f == 0) std::printf("  PASS LG-01..LG-15: offline leader keeps leadership; expiry handoff online > earliest > disband\n");
     for (uint64_t seed : { 11ull, 12ull, 13ull, 14ull }) CHECK(LeaderGraceRandom(h, seed, randomOps, LeaderGraceMutant::None, false) == 0);
     // negative controls: every mutant must be detected (scenarios or random)
     const struct { LeaderGraceMutant m; const char* name; } mutants[] = {
         { LeaderGraceMutant::HandoffOnOffline, "handoff-on-offline (old behaviour)" },
         { LeaderGraceMutant::NoExpiryHandoff, "no-handoff-at-grace-expiry" },
         { LeaderGraceMutant::ILeadRequiresOnline, "I-LEAD-requires-Online" },
+        { LeaderGraceMutant::NoGraceFilterAtExpiry, "no-grace-filter-at-expiry (f62d2c3 bug)" },
     };
     std::printf("  --- mutant runs: any 'FAIL'/'mismatch' lines until '--- mutants done' are the expected detections ---\n");
     for (auto& mu : mutants) {

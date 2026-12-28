@@ -1526,9 +1526,46 @@ static int LeaderGraceModel(LeaderGraceMutant mu)
         E(rep.value.left == 1 && w.m.Leader(w.m.PartyOf(1)) == 1 && !w.m.PendingElection(w.m.PartyOf(1)));
         inv(w);
         w.clk.now += 1000;
-        rep = w.m.SweepExpiredBindings(A, 64);  // everybody else expires: disband
-        E(rep.value.left == 3 && w.m.GetState().parties.empty());
+        rep = w.m.SweepExpiredBindings(A, 64);  // everybody else expires: leader 1 (lowest id) finds no heir within
+        E(rep.value.left == 1 && rep.value.tombstoned >= 2 && w.m.GetState().parties.empty());  // grace -> disband
         inv(w);
+    }
+    {   // Codex counterexample (2026-12-28): an expired-but-unswept older member is never the heir
+        World w(cfg);
+        w.MakeParty({ 1, 2, 3 });
+        w.Release(2, ReleaseMode::Offline);
+        w.clk.now += 1000;
+        w.Release(1, ReleaseMode::Offline);
+        w.clk.now += 1000;
+        w.Release(3, ReleaseMode::Offline);
+        const PartyId pid = w.m.PartyOf(1);
+        w.clk.now = w.m.PresenceOf(1)->offlineSinceDbMs + kDefaultGraceMs;
+        E(w.Login(1) && w.last.graceExpiredLeave && w.m.Leader(pid) == 3);
+        inv(w);
+    }
+    {   // the same through Sweep (limit 1), and all-expired -> disband
+        World w(cfg);
+        w.MakeParty({ 1, 2, 3 });
+        w.Release(2, ReleaseMode::Offline);
+        w.clk.now += 1000;
+        w.Release(1, ReleaseMode::Offline);
+        w.clk.now += 1000;
+        w.Release(3, ReleaseMode::Offline);
+        const PartyId pid = w.m.PartyOf(1);
+        w.clk.now = w.m.PresenceOf(1)->offlineSinceDbMs + kDefaultGraceMs;
+        auto rep = w.m.SweepExpiredBindings(A, 1);
+        E(rep.value.left == 1 && w.m.Leader(pid) == 3);
+        inv(w);
+        World x(cfg);
+        x.MakeParty({ 1, 2, 3 });
+        x.Release(2, ReleaseMode::Offline);
+        x.Release(3, ReleaseMode::Offline);
+        x.clk.now += 1000;
+        x.Release(1, ReleaseMode::Offline);
+        x.clk.now = x.m.PresenceOf(1)->offlineSinceDbMs + kDefaultGraceMs;
+        rep = x.m.SweepExpiredBindings(A, 1);
+        E(rep.value.left == 1 && x.m.GetState().parties.empty());
+        inv(x);
     }
     {   // explicit leave keeps the old pending rule
         World w(cfg);
@@ -1583,8 +1620,10 @@ static void TestLeaderGracePolicy()
     const int m1 = LeaderGraceModel(LeaderGraceMutant::HandoffOnOffline);
     const int m2 = LeaderGraceModel(LeaderGraceMutant::NoExpiryHandoff);
     const int m3 = LeaderGraceModel(LeaderGraceMutant::ILeadRequiresOnline);
+    const int m4 = LeaderGraceModel(LeaderGraceMutant::NoGraceFilterAtExpiry);
     std::printf("leader-grace mutants (failed expectations, must be > 0): handoff-on-offline %d, no-expiry-handoff %d, "
-                "ilead-online %d\n", m1, m2, m3);
+                "ilead-online %d, no-grace-filter %d\n", m1, m2, m3, m4);
+    CHECK(m4 > 0);
     CHECK(m1 > 0);
     CHECK(m2 > 0);
     CHECK(m3 > 0);

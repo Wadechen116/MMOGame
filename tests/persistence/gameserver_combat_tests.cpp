@@ -1062,6 +1062,10 @@ static void RunPartyChat()
     P::net().InjectDisconnect(b);
     P::Settle();
     CHECK(!Player(b));
+    // R-39 Phase 0: B stays a member (offline) for the grace; chat already reaches only online members.
+    CHECK(P::Parties().PartyOf(bId) == abParty && P::gs().PartyMemberOfflineForTest(bId));
+    soloEcho(SayParty(a, "anyone yet?"), a, { c }, "anyone yet?");
+    P::gs().PartyGraceTickForTest(INT64_MAX / 2);  // grace expiry: B leaves
     CHECK(P::Parties().PartyOf(bId) == 0 && P::Parties().PartyOf(CharOf(a)) == abParty && P::Parties().PartyCount() == 1);
     CHECK(P::Parties().Members(abParty).size() == 1 && P::Parties().Leader(abParty) == CharOf(a));
     soloEcho(SayParty(a, "anyone?"), a, { c }, "anyone?");
@@ -1081,7 +1085,7 @@ static void RunPartyChat()
     const int64_t dId = CharOf(d);
     P::net().InjectDisconnect(d);
     P::Settle();
-    CHECK(!Player(d) && P::Parties().PartyOf(dId) == 0);
+    CHECK(!Player(d) && P::Parties().PartyOf(dId) != 0 && P::gs().PartyMemberOfflineForTest(dId));  // grace: kept
     CHECK(P::Parties().PartyOf(CharOf(a)) != 0 && P::Parties().PartyOf(CharOf(a)) == P::Parties().PartyOf(CharOf(c)));
     {
         const auto ev = SayParty(a, "two left");
@@ -1094,8 +1098,11 @@ static void RunPartyChat()
         got(ev, a, c, "still here");
         got(ev, c, c, "still here");
     }
+    P::gs().PartyGraceTickForTest(INT64_MAX / 2);
+    CHECK(P::Parties().PartyOf(dId) == 0);
     for (uint32_t x : { a, c }) P::net().InjectDisconnect(x);
     P::Settle();
+    P::gs().PartyGraceTickForTest(INT64_MAX / 2);
     CHECK(P::Parties().PartyCount() == 0 && P::Parties().InviteCount() == 0);
 
     // Cap 7 (user decision 2026-12-09): a full 7-party, spread over the map, gets each Party message exactly once
@@ -1122,6 +1129,7 @@ static void RunPartyChat()
         CHECK(Of(ev, m[7], PacketType::S2C_ChatMessage).empty());
         for (uint32_t x : m) P::net().InjectDisconnect(x);
         P::Settle();
+        P::gs().PartyGraceTickForTest(INT64_MAX / 2);
         CHECK(P::Parties().PartyCount() == 0 && P::Parties().InviteCount() == 0);
     }
 }

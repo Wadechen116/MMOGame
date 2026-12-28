@@ -279,6 +279,7 @@ enum class LeaderGraceMutant : uint8_t {
     HandoffOnOffline,     // old behaviour: elect a successor when the leader goes offline
     NoExpiryHandoff,      // grace-expiry leave of the leader: no successor selection (next slot silently leads)
     ILeadRequiresOnline,  // old I-LEAD: the non-pending leader must be Online
+    NoGraceFilterAtExpiry,  // f62d2c3 bug: the earliest-joined fallback ignores the heir's own grace deadline
 };
 
 struct ModelConfig {
@@ -381,6 +382,7 @@ private:
     static OriginResult OriginIn(const State& w, CharId c, int64_t now);
     static void Retain(State& w, CharId c, uint64_t newSeq, uint64_t oldSeq);
     int64_t Deadline(int64_t origin) const;
+    bool WithinGraceIn(const State& w, CharId c, int64_t now, int64_t& d) const;
     bool Elect(State& w, PartyId p, CharId departing, int64_t now, Fc& fc, std::vector<uint64_t>& dropped,
                bool graceExpiry = false);
     bool OnOffline(State& w, CharId who, int64_t now, Fc& fc, std::vector<uint64_t>& dropped);

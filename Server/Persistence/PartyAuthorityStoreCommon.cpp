@@ -897,6 +897,17 @@ public:
         for (const Member& m : s1.members) if (m.id == c) return party;
         return 0;
     }
+    bool WithinGrace(CharId c, int64_t now, int64_t& d) const
+    {
+        d = 0;
+        auto pi = pres.find(c);
+        if (pi == pres.end()) return false;
+        const PresenceRow& P = pi->second;
+        if (P.state == PresenceState::Online) return !P.logoutIntent;
+        if (P.state != PresenceState::Offline && P.state != PresenceState::Unbound) return false;
+        d = Deadline(P.offlineSinceDbMs);
+        return now < d;
+    }
     // s9.5; false = Io (entropy failure or 16 rejections).
     // graceExpiry (R-39 Phase 0, model Elect): nobody eligible -> the earliest-joined remaining member (smallest
     // membership epoch) leads, without pending_election and without a winner FC entry; invites dropped as on an
@@ -906,10 +917,18 @@ public:
         std::vector<CharId> e;
         for (const Member& m : s1.members) if (m.id != departing && Eligible(m.id, now)) e.push_back(m.id);
         if (e.empty() && graceExpiry) {
+            // Only members still within their OWN grace (model WithinGraceIn; Codex review 2026-12-28): an expired
+            // but not yet swept member is skipped; nobody within grace -> the party is deleted.
             auto t = s1.members.end();
-            for (auto it = s1.members.begin(); it != s1.members.end(); ++it)
-                if (it->id != departing && (t == s1.members.end() || it->epoch < t->epoch)) t = it;
-            if (t == s1.members.end()) return true;
+            int64_t td = 0;
+            for (auto it = s1.members.begin(); it != s1.members.end(); ++it) {
+                if (it->id == departing) continue;
+                int64_t d = 0;
+                if (!WithinGrace(it->id, now, d)) continue;
+                if (t == s1.members.end() || it->epoch < t->epoch) { t = it; td = d; }
+            }
+            if (t == s1.members.end()) { deleted = true; return true; }
+            if (td != 0) graceDeadlines.push_back(td);
             std::rotate(s1.members.begin(), t, t + 1);
             pend1 = false;
             elected = true;
