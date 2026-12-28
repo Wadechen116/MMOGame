@@ -65,5 +65,36 @@ int main()
     Check(ItemRules::Consume(202, bag) == -1 && bag[0].quantity == 0, "Repeated consume cannot underflow");
     bag[0] = {202, 0};
     Check(ItemRules::Consume(202, bag) == -1, "Zero-count items are not owned");
+    uint64_t restoredLifetime = 0;
+    Check(ItemRules::RestoreLifetime(30000, 4600000, 1001000, 30000, restoredLifetime) && restoredLifetime == 3629000,
+          "Restored old reservation must retain a public pickup interval after a shorter configuration");
+    ItemRules::GroundItems restoredItems(4, 30000);
+    const auto reserved = restoredItems.Spawn(12, 1, 1, 700, restoredLifetime);
+    const auto freshItem = restoredItems.Spawn(12, 1, 1, 700);
+    const auto freshExpired = restoredItems.Expire(30700);
+    Check(freshExpired.size() == 1 && freshExpired[0] == freshItem && restoredItems.Find(reserved),
+          "Restored lifetime override must not extend new items");
+    Check(restoredItems.InReach(reserved, 1, 1, 1, 1, 3629699) &&
+          !restoredItems.InReach(reserved, 1, 1, 1, 1, 3629700), "Restored expiry boundary is exclusive");
+    Check(restoredItems.Expire(3629700).size() == 1, "Restored expiry must use the same override as reach");
+    Check(!ItemRules::RestoreLifetime(30000, -1, 1, 30000, restoredLifetime) &&
+          !ItemRules::RestoreLifetime(30000, 1, 0, 30000, restoredLifetime), "Invalid durable clock metadata must refuse restore");
+    Check(ItemRules::RestoreLifetime(60000, 0, 0, 30000, restoredLifetime) && restoredLifetime == 60000 &&
+          ItemRules::RestoreLifetime(60000, 10, 11, 30000, restoredLifetime) && restoredLifetime == 60000,
+          "Public legacy and elapsed reservations retain configured lifetime");
+    Check(ItemRules::RestoreLifetime(30000, INT64_MAX, 1, 30000, restoredLifetime) &&
+          restoredLifetime == uint64_t(INT64_MAX) - 1 + 30000,
+          "Remaining reservation arithmetic is unsigned and exact");
+    Check(!ItemRules::RestoreLifetime(30000, INT64_MAX, 1, UINT64_MAX, restoredLifetime),
+          "Restore lifetime addition overflow must refuse restore");
+    ItemRules::GroundItems clockGuard(4, 60000);
+    const auto overrideItem = clockGuard.Spawn(12, 1, 1, 100, 100000);
+    const auto ordinaryItem = clockGuard.Spawn(12, 1, 1, 100);
+    clockGuard.SetLifetime(30000);
+    Check(clockGuard.InReach(overrideItem, 1, 1, 1, 1, 30100) &&
+          !clockGuard.InReach(ordinaryItem, 1, 1, 1, 1, 30100), "Only restored lifetime ignores later global changes");
+    Check(!clockGuard.InReach(overrideItem, 1, 1, 1, 1, 99), "Monotonic rollback still rejects reach");
+    const auto nearOverflow = clockGuard.Spawn(12, 1, 1, UINT64_MAX - 100, 100000);
+    Check(clockGuard.InReach(nearOverflow, 1, 1, 1, 1, UINT64_MAX), "Override expiry must subtract rather than add timestamp");
     std::cout << "Item integrity tests passed\n";
 }

@@ -120,24 +120,43 @@ int RunChild()
     }
     while (*p == L' ' || *p == L'\t') ++p;
     std::wstring cl(p);
+    // Contain the process before it can run or spawn descendants. Any job/setup failure is fail-closed.
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (!job) {
+        std::fprintf(stderr, "PG-PRIVATE-DB: cannot create child job (error %lu)\n", GetLastError());
+        return 1;
+    }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li)) {
+        std::fprintf(stderr, "PG-PRIVATE-DB: cannot configure child job (error %lu)\n", GetLastError());
+        CloseHandle(job);
+        return 1;
+    }
     STARTUPINFOW si{};
     si.cb = sizeof si;
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, &cl[0], nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+    if (!CreateProcessW(nullptr, &cl[0], nullptr, nullptr, TRUE, CREATE_SUSPENDED, nullptr, nullptr, &si, &pi)) {
         std::fprintf(stderr, "PG-PRIVATE-DB: cannot start the test command (error %lu)\n", GetLastError());
+        CloseHandle(job);
         return 1;
     }
-    // Kill-on-close job: if ctest kills the launcher on timeout the test tree dies with it.
-    HANDLE job = CreateJobObjectW(nullptr, nullptr);
-    if (job) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
-        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li);
-        AssignProcessToJobObject(job, pi.hProcess);
+    if (!AssignProcessToJobObject(job, pi.hProcess) || ResumeThread(pi.hThread) == DWORD(-1)) {
+        std::fprintf(stderr, "PG-PRIVATE-DB: cannot contain/resume child (error %lu)\n", GetLastError());
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(job);
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return 1;
     }
-    WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
+    if (WaitForSingleObject(pi.hProcess, INFINITE) != WAIT_OBJECT_0 || !GetExitCodeProcess(pi.hProcess, &code)) {
+        std::fprintf(stderr, "PG-PRIVATE-DB: cannot wait/read child result (error %lu)\n", GetLastError());
+        code = 1;
+    }
+    // Closing also stops any child descendants before the caller drops its private database.
+    CloseHandle(job);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     std::fflush(stdout);

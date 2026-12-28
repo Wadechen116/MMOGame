@@ -26,6 +26,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -208,19 +209,19 @@ static constexpr uint32_t kDropItem = 12;                      // --fixture-drop
 struct GameServerTestPeer {
     static GameServer& gs() { return GameServer::GetInstance(); }
     static NetworkManager& net() { return NetworkManager::GetInstance(); }
-    static bool Start(const std::string& db)
+    static bool Start(const std::string& db, int64_t publicMs = kPublicMs)
     {
         GameServer::Options o;
         o.allowUnpinnedCapsForTest = true;  // suites exercise non-release capability versions
         o.dbPath = db;
         o.kdfIterations = 1000;
-        o.monsters = 4;
+        o.monsters = 10;
         o.seed = 7;
         o.nodeId = 1;
         o.bootId = 0x4c4f;
         o.fixtureDropItem = kDropItem;
         o.lootOwnerMs = kOwnerMs;
-        o.lootPublicMs = kPublicMs;
+        o.lootPublicMs = publicMs;
         return gs().Initialize(o);
     }
     static void Pump() { gs().PumpIngress(); }
@@ -233,7 +234,38 @@ struct GameServerTestPeer {
         }
         Pump();
     }
-    static void Shutdown() { gs().ShutdownGracefully(); }
+    // Pickup waiting queue seams: emulate a local loot gate that opens before the DB window (clock skew: BeginKill
+    // earlier than the DB created_at) or a drop without a local gate (restored / evicted), and bound the queue.
+    static void SkewLootGates(uint64_t by) { for (auto& kv : gs().localLootGates) kv.second.openMs -= by; }
+    static void ForgetLootGates() { gs().localLootGates.clear(); gs().localLootGateOrder.clear(); }
+    static bool OnGround(uint32_t wire) { return gs().groundItems.Find(wire) != nullptr; }
+    static uint64_t WaitsTotal() { return gs().pickupWaitsTotal; }
+    static void SetWaiterCap(size_t n) { gs().pickupWaiterCap = n; }
+    static size_t Waiters() { size_t n = 0; for (const auto& kv : gs().pickupWaiters) n += kv.second.size(); return n; }
+    static void Lifetime(int64_t publicMs)
+    {
+        CHECK(gs().lootPublicMs == publicMs);
+        const uint64_t start = 1000, publicAt = start + uint64_t(publicMs);
+        const uint64_t end = publicAt + uint64_t(ITEM_DESPAWN_TIME_MS);
+        const auto wire = gs().groundItems.Spawn(kDropItem, 0.f, 0.f, start);
+        CHECK(wire != 0);
+        CHECK(gs().groundItems.InReach(wire, 0.f, 0.f, 1, 1.f, publicAt));
+        CHECK(gs().groundItems.InReach(wire, 0.f, 0.f, 1, 1.f, end - 1));
+        CHECK(gs().groundItems.Expire(end - 1).empty());
+        CHECK(!gs().groundItems.InReach(wire, 0.f, 0.f, 1, 1.f, end));
+        CHECK(gs().groundItems.Expire(end) == std::vector<uint32_t>{wire});
+        CHECK(gs().groundItems.Expire(end + 1).empty());
+        const auto next = gs().groundItems.Spawn(kDropItem, 0.f, 0.f, end + 1);
+        CHECK(next > wire);
+        gs().groundItems.SetLifetime(uint64_t(publicMs) + uint64_t(ITEM_DESPAWN_TIME_MS));
+        CHECK(gs().groundItems.Find(next) != nullptr);
+        CHECK(gs().groundItems.Remove(next));
+        const auto last = gs().groundItems.Spawn(kDropItem, 0.f, 0.f, end + 1);
+        CHECK(last > next);
+        CHECK(gs().groundItems.Remove(last));
+    }
+    static inline bool shutDown = false;
+    static void Shutdown() { if (!shutDown) gs().ShutdownGracefully(); shutDown = true; }
     static bool HasWorld() { return gs().worldSvc != nullptr; }
     static mmo::core::party::PartyCore& Parties() { return gs().PartiesForTest(); }
     static void PlaceAt(uint32_t sid, float x, float y)
@@ -459,6 +491,171 @@ static void Run(const std::string& db)
         CHECK(DbScalar(db, "SELECT COUNT(*) FROM world_ground_items WHERE taken_by IN (" + std::to_string(charA) + "," +
                            std::to_string(CharOf(c)) + ")") >= 1);
     }
+
+    // Kills 5 / 6 by D (solo): an INELIGIBLE request arriving first must not occupy the item's in-flight pickup slot.
+    // C's request comes first, D's (the killer's) second: D gets the item, C gets 409 "Not your loot yet".
+    // Kill 5: both in the same tick. Kill 6: C in one tick, D in the next (C's request is not yet answered).
+    for (const uint32_t mw : { 5u, 6u }) {
+        const uint32_t w = Kill(d, mw);
+        CHECK(w != 0);
+        MonsterEntity* m = MonsterManager::GetInstance().GetMonster(mw);
+        if (w == 0 || !m) continue;
+        P::PlaceAt(c, m->x, m->y);
+        P::PlaceAt(d, m->x, m->y);
+        const int hc = Held(c), hd = Held(d);
+        const size_t mk = g_net.Mark();
+        const uint64_t waits = P::WaitsTotal();
+        C2S_PickupItem pk{};
+        pk.itemEntityId = w;
+        P::net().Inject(c, PacketType::C2S_PickupItem, pk);
+        if (mw == 6) P::Pump();
+        P::net().Inject(d, PacketType::C2S_PickupItem, pk);
+        P::Settle();
+        const auto ev = g_net.Since(mk);
+        bool cNotYours = false, dError = false;
+        for (const auto& e : Of(ev, c, PacketType::S2C_Error))
+            cNotYours = cNotYours || (As<S2C_Error>(e).errorCode == 409 &&
+                std::strncmp(As<S2C_Error>(e).message, kNotYourLootMessage, sizeof(S2C_Error::message)) == 0);
+        dError = !Of(ev, d, PacketType::S2C_Error).empty();
+        std::printf("race kill %u: killer gained %d, other gained %d, other notYours %d, killer error %d\n", mw,
+            Held(d) - hd, Held(c) - hc, (int)cNotYours, (int)dError);
+        CHECK(Held(d) == hd + 1);
+        CHECK(Held(c) == hc);
+        CHECK(cNotYours);
+        CHECK(!dError);
+        CHECK(P::WaitsTotal() == waits);  // fast path: the ineligible request never held the slot, nobody waited
+    }
+
+    // Kills 7..9 by D: the local gate lets the ineligible C through (it cannot know), C occupies the in-flight slot and
+    // the DB refuses it. The killer's request must WAIT (never dropped) and start once C's refusal arrives.
+    auto errorsTo = [](const std::vector<NetEvent>& ev, uint32_t sid, const char* msg) {
+        int n = 0;
+        for (const auto& e : Of(ev, sid, PacketType::S2C_Error))
+            if (As<S2C_Error>(e).errorCode == 409 && std::strncmp(As<S2C_Error>(e).message, msg, sizeof(S2C_Error::message)) == 0) n++;
+        return n;
+    };
+    {   // Kill 7: clock skew (local gate already public, DB window still running); C first, the killer queued.
+        const uint32_t w = Kill(d, 7);
+        MonsterEntity* m = MonsterManager::GetInstance().GetMonster(7);
+        CHECK(w != 0 && m);
+        if (w != 0 && m) {
+            P::SkewLootGates((uint64_t)kPublicMs + 1);
+            P::PlaceAt(c, m->x, m->y);
+            P::PlaceAt(d, m->x, m->y);
+            const int hc = Held(c), hd = Held(d);
+            const size_t mk = g_net.Mark();
+            const uint64_t waits = P::WaitsTotal();
+            C2S_PickupItem pk{};
+            pk.itemEntityId = w;
+            P::net().Inject(c, PacketType::C2S_PickupItem, pk);
+            P::net().Inject(d, PacketType::C2S_PickupItem, pk);
+            P::Settle();
+            P::Settle();
+            const auto ev = g_net.Since(mk);
+            std::printf("queue skew: killer gained %d, other gained %d, other notYours %d, killer errors %zu, waiters %zu\n",
+                Held(d) - hd, Held(c) - hc, errorsTo(ev, c, kNotYourLootMessage), Of(ev, d, PacketType::S2C_Error).size(), P::Waiters());
+            CHECK(Held(d) == hd + 1);
+            CHECK(Held(c) == hc);
+            CHECK(errorsTo(ev, c, kNotYourLootMessage) == 1);
+            CHECK(Of(ev, d, PacketType::S2C_Error).empty());
+            CHECK(P::Waiters() == 0);
+            CHECK(P::WaitsTotal() == waits + 1);  // the killer waited instead of being dropped
+        }
+    }
+    {   // Kill 8: no local gate (restored/evicted), queue capacity 1: C in flight, D waits, B gets an explicit busy 409.
+        const uint32_t w = Kill(d, 8);
+        MonsterEntity* m = MonsterManager::GetInstance().GetMonster(8);
+        CHECK(w != 0 && m);
+        if (w != 0 && m) {
+            P::ForgetLootGates();
+            P::SetWaiterCap(1);
+            P::PlaceAt(b, m->x, m->y);
+            P::PlaceAt(c, m->x, m->y);
+            P::PlaceAt(d, m->x, m->y);
+            const int hb = Held(b), hc = Held(c), hd = Held(d);
+            const size_t mk = g_net.Mark();
+            C2S_PickupItem pk{};
+            pk.itemEntityId = w;
+            P::net().Inject(c, PacketType::C2S_PickupItem, pk);
+            P::net().Inject(d, PacketType::C2S_PickupItem, pk);
+            P::net().Inject(b, PacketType::C2S_PickupItem, pk);
+            P::Settle();
+            P::Settle();
+            const auto ev = g_net.Since(mk);
+            std::printf("queue overflow: killer gained %d, other gained %d, third busy %d, other notYours %d, waiters %zu\n",
+                Held(d) - hd, Held(c) - hc, errorsTo(ev, b, "Item is already being picked up"), errorsTo(ev, c, kNotYourLootMessage), P::Waiters());
+            CHECK(Held(d) == hd + 1);
+            CHECK(Held(c) == hc && Held(b) == hb);
+            CHECK(errorsTo(ev, b, "Item is already being picked up") == 1);
+            CHECK(errorsTo(ev, c, kNotYourLootMessage) == 1);
+            CHECK(Of(ev, d, PacketType::S2C_Error).empty());
+            CHECK(P::Waiters() == 0);
+            P::SetWaiterCap(8);
+        }
+    }
+    {   // Kill 9: no local gate; the waiting killer disconnects before C's refusal: its wait is dropped, the item stays.
+        const uint32_t w = Kill(d, 9);
+        MonsterEntity* m = MonsterManager::GetInstance().GetMonster(9);
+        CHECK(w != 0 && m);
+        if (w != 0 && m) {
+            P::ForgetLootGates();
+            P::PlaceAt(c, m->x, m->y);
+            P::PlaceAt(d, m->x, m->y);
+            const int hc = Held(c);
+            const size_t mk = g_net.Mark();
+            C2S_PickupItem pk{};
+            pk.itemEntityId = w;
+            P::net().Inject(c, PacketType::C2S_PickupItem, pk);
+            P::net().Inject(d, PacketType::C2S_PickupItem, pk);
+            P::net().InjectDisconnect(d);
+            P::Settle();
+            P::Settle();
+            const auto ev = g_net.Since(mk);
+            std::printf("queue disconnect: other gained %d, other notYours %d, waiters %zu, item on ground %d\n",
+                Held(c) - hc, errorsTo(ev, c, kNotYourLootMessage), P::Waiters(), (int)P::OnGround(w));
+            CHECK(Held(c) == hc);
+            CHECK(errorsTo(ev, c, kNotYourLootMessage) == 1);
+            CHECK(P::Waiters() == 0);
+            CHECK(P::OnGround(w));
+            CHECK(Of(ev, d, PacketType::S2C_Error).empty() && Of(ev, d, PacketType::S2C_InventoryUpdate).empty());
+        }
+    }
+    {   // Kill 10: shutdown with a refusal chain. C in flight, B (ineligible) and the killer D waiting; the server stops
+        // before any reply is applied. No waiter may be posted after Stop begins (its reply could be lost): the waiters
+        // get 503 and no pickup commits behind the final reply drains.
+        auto errorsCode = [](const std::vector<NetEvent>& ev, uint32_t sid, uint16_t code) {
+            int n = 0;
+            for (const auto& e : Of(ev, sid, PacketType::S2C_Error)) n += As<S2C_Error>(e).errorCode == code;
+            return n;
+        };
+        const uint32_t kd = Join("lootstranger");  // D reconnects (disconnected in kill 9)
+        const uint32_t w = Kill(kd, 10);
+        MonsterEntity* m = MonsterManager::GetInstance().GetMonster(10);
+        CHECK(w != 0 && m);
+        if (w != 0 && m) {
+            P::ForgetLootGates();
+            P::PlaceAt(b, m->x, m->y);
+            P::PlaceAt(c, m->x, m->y);
+            P::PlaceAt(kd, m->x, m->y);
+            const int64_t takenBefore = DbScalar(db, "SELECT COUNT(*) FROM world_ground_items WHERE taken_by>0");
+            const size_t mk = g_net.Mark();
+            C2S_PickupItem pk{};
+            pk.itemEntityId = w;
+            P::net().Inject(c, PacketType::C2S_PickupItem, pk);
+            P::net().Inject(b, PacketType::C2S_PickupItem, pk);
+            P::net().Inject(kd, PacketType::C2S_PickupItem, pk);
+            P::Pump();  // C posted, B and D wait; no reply applied yet
+            const size_t waiting = P::Waiters();
+            P::Shutdown();
+            const auto ev = g_net.Since(mk);
+            const int64_t takenAfter = DbScalar(db, "SELECT COUNT(*) FROM world_ground_items WHERE taken_by>0");
+            std::printf("shutdown chain: waiting %zu, taken before %lld after %lld, killer 503 %d\n", waiting,
+                (long long)takenBefore, (long long)takenAfter, errorsCode(ev, kd, 503));
+            CHECK(waiting == 2);
+            CHECK(takenAfter == takenBefore);
+            CHECK(errorsCode(ev, kd, 503) == 1 && errorsCode(ev, b, 503) == 1);
+        }
+    }
 }
 
 int main(int argc, char** argv)
@@ -467,8 +664,16 @@ int main(int argc, char** argv)
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const std::string db = std::string(argv[1]) + "/gameserver_loot.db";
     for (const char* sfx : { "", "-wal", "-shm" }) std::remove((db + sfx).c_str());
-    if (!P::Start(db)) { std::printf("FAIL: Initialize failed\n"); return 1; }
-    Run(db);
+    const std::string mode = argc >= 3 ? argv[2] : "";
+    int64_t requested = kPublicMs, expected = kPublicMs;
+    if (mode == "lifetime-zero") requested = expected = 0;
+    else if (mode == "lifetime-default") requested = expected = 30000;
+    else if (mode == "lifetime-max") requested = expected = mmo::store::kMaxLootWindowMs;
+    else if (mode == "lifetime-clamp-high") { requested = (std::numeric_limits<int64_t>::max)(); expected = mmo::store::kMaxLootWindowMs; }
+    else if (mode == "lifetime-clamp-low") { requested = -1; expected = 0; }
+    else if (!mode.empty()) { std::printf("unknown lifetime mode\n"); return 2; }
+    if (!P::Start(db, requested)) { std::printf("FAIL: Initialize failed\n"); return 1; }
+    if (mode.empty()) Run(db); else P::Lifetime(expected);
     P::Shutdown();
     for (const char* sfx : { "", "-wal", "-shm" }) std::remove((db + sfx).c_str());
     std::printf("gameserver_loot_tests: %d checks passed, %d failed\n", g_pass, g_fail);

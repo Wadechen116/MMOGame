@@ -18,7 +18,23 @@ struct GroundItem
     float x;
     float y;
     uint64_t createdAt;
+    uint64_t lifetimeOverride = 0;  // restored item only; zero uses the configured lifetime
 };
+
+// Convert remaining durable reservation to a local lifetime without comparing different clocks.
+// Snapshot dbNow is sampled before restore, so elapsed load/restore time only extends this minimum.
+// This preserves the existing full-lifetime-on-restore policy; it is not a durable expiry timestamp.
+inline bool RestoreLifetime(uint64_t configured, int64_t publicAtDbMs, int64_t snapshotDbNowMs,
+                            uint64_t publicLifetime, uint64_t& out)
+{
+    if (publicAtDbMs < 0 || (publicAtDbMs > 0 && snapshotDbNowMs <= 0)) return false;
+    const uint64_t remaining = publicAtDbMs > snapshotDbNowMs && publicAtDbMs > 0
+        ? uint64_t(publicAtDbMs) - uint64_t(snapshotDbNowMs) : 0;
+    if (remaining > std::numeric_limits<uint64_t>::max() - publicLifetime) return false;
+    const uint64_t minimum = remaining + publicLifetime;
+    out = configured > minimum ? configured : minimum;
+    return true;
+}
 
 class GroundItems
 {
@@ -26,14 +42,17 @@ public:
     explicit GroundItems(std::size_t capacity, uint64_t lifetime)
         : capacity_(capacity), lifetime_(lifetime) {}
 
-    uint32_t Spawn(uint32_t itemId, float x, float y, uint64_t now)
+    // Configure before spawning/restoring a map. Preserve items and the never-reused process-local ID sequence.
+    void SetLifetime(uint64_t lifetime) { lifetime_ = lifetime; }
+
+    uint32_t Spawn(uint32_t itemId, float x, float y, uint64_t now, uint64_t lifetimeOverride = 0)
     {
         if (itemId == 0 || !std::isfinite(x) || !std::isfinite(y) ||
             items_.size() >= capacity_ || nextId_ > std::numeric_limits<uint32_t>::max())
             return 0;
         // Never reuse an entity ID during this process, including after expiry.
         const auto id = static_cast<uint32_t>(nextId_++);
-        items_.emplace(id, GroundItem{id, itemId, x, y, now});
+        items_.emplace(id, GroundItem{id, itemId, x, y, now, lifetimeOverride});
         return id;
     }
 
@@ -49,7 +68,7 @@ public:
         const auto* drop = Find(entityId);
         if (!drop || hp <= 0 || !std::isfinite(x) || !std::isfinite(y) ||
             !std::isfinite(range) || range < 0 || now < drop->createdAt ||
-            now - drop->createdAt >= lifetime_)
+            now - drop->createdAt >= (drop->lifetimeOverride ? drop->lifetimeOverride : lifetime_))
             return false;
         const double dx = static_cast<double>(x) - drop->x;
         const double dy = static_cast<double>(y) - drop->y;
@@ -81,7 +100,7 @@ public:
         std::vector<uint32_t> expired;
         for (auto it = items_.begin(); it != items_.end(); )
         {
-            if (now >= it->second.createdAt && now - it->second.createdAt >= lifetime_)
+            if (now >= it->second.createdAt && now - it->second.createdAt >= (it->second.lifetimeOverride ? it->second.lifetimeOverride : lifetime_))
             {
                 expired.push_back(it->first);
                 it = items_.erase(it);

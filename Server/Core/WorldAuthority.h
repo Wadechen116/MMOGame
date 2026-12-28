@@ -100,6 +100,7 @@ struct RestoredItem {
     int32_t itemId = 0, count = 0;
     bool hasPosition = false;  // stored drop position (schema v6); false for rows without one (0,0)
     float x = 0, y = 0;
+    int64_t lootOwner = 0, lootPublicAtDbMs = 0;  // preserve durable reservation through the restore plan
 };
 
 // Startup plan from the region read at boot.

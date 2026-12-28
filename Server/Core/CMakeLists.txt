@@ -276,7 +276,12 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
     target_compile_options(gameserver_loot_tests PRIVATE /utf-8 /bigobj)
   endif()
   add_test(NAME gameserver_loot_tests COMMAND gameserver_loot_tests ${CMAKE_CURRENT_BINARY_DIR})
-  set_tests_properties(gameserver_loot_tests PROPERTIES TIMEOUT 180)
+  set_tests_properties(gameserver_loot_tests PROPERTIES TIMEOUT 180 RESOURCE_LOCK gameserver_loot_db)
+  # Ground-item lifetime = loot public window + ITEM_DESPAWN_TIME_MS (same executable, same DB path -> one at a time).
+  foreach(mode IN ITEMS zero default max clamp-high clamp-low)
+    add_test(NAME gameserver_loot_lifetime_${mode} COMMAND gameserver_loot_tests ${CMAKE_CURRENT_BINARY_DIR} lifetime-${mode})
+    set_tests_properties(gameserver_loot_lifetime_${mode} PROPERTIES TIMEOUT 180 RESOURCE_LOCK gameserver_loot_db)
+  endforeach()
   # Party loot modes + money split wired into GameServer (server-internal API, no wire packet).
   add_executable(gameserver_party_loot_tests ${MMO_ROOT}/tests/persistence/gameserver_party_loot_tests.cpp)
   target_include_directories(gameserver_party_loot_tests PRIVATE ${MMO_ROOT}/Shared)

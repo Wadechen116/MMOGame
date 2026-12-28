@@ -287,6 +287,8 @@ public:
         interest.SetVisibilityFilterActive(false);
         lootPublicMs = (std::min)((std::max)(opt.lootPublicMs, (int64_t)0), mmo::store::kMaxLootWindowMs);
         lootOwnerMs = (std::min)((std::max)(opt.lootOwnerMs, (int64_t)0), lootPublicMs);
+        // Keep the existing public pickup lifetime AFTER the bounded reservation window (default: 30s + 30s).
+        groundItems.SetLifetime(uint64_t(lootPublicMs) + uint64_t(ITEM_DESPAWN_TIME_MS));
         {
             mmo::core::party::Config pc;
             pc.inviteTtlMs = opt.partyInviteTtlMs;
@@ -2139,6 +2141,7 @@ private:
         if (verbose) printf("[DISCONNECT] Player '%s' (session %u) disconnected\n", name, session->sessionId);
         if (verbose) printf("[DISCONNECT] Remaining players: %zu\n", PlayerManager::GetInstance().GetPlayerCount());
         HandleLogout(session, nullptr, 0);
+        DropPickupWaiter(session->sessionId);
         // Only this instance's entry: a stale disconnect never erases a newer connection's state.
         if (auto it = helloStates.find(session->sessionId);
             it != helloStates.end() && (it->second.session.expired() || it->second.session.lock().get() == session.get()))
@@ -3513,6 +3516,27 @@ private:
     };
     std::vector<DeferredKill> deferredKills;
     std::unordered_map<int64_t, int> worldGrantsInFlight;  // characterDbId -> posted, unanswered world grants
+    // Local copy of each fresh drop's loot set (owner = killer, kill-time eligible roster), keyed by the drop's DB
+    // entityId, so a pickup the world store would certainly refuse (NotLootEligible) is answered 409 BEFORE it claims
+    // the item's single in-flight pickup slot: an ineligible request can never block the eligible killer/party.
+    // openMs = local clock at BeginKill, which is never later than the DB commit that stamps the windows, so
+    // openMs + window <= the DB deadline: a local refusal implies a DB refusal (conservative; in the last moments of a
+    // window, or for items restored from the DB / evicted here, the request goes to the store as before).
+    struct LocalLootGate { int64_t owner = 0; std::vector<int64_t> eligible; uint64_t openMs = 0; };
+    static constexpr size_t kMaxLocalLootGates = 4096;  // overflow evicts the oldest (falls back to the store check)
+    std::unordered_map<uint64_t, LocalLootGate> localLootGates;
+    std::deque<std::pair<uint64_t, uint64_t>> localLootGateOrder;  // (entityId, openMs) in insertion order
+    // Pickup requests that arrived while another pickup of the same item was in flight (item wire -> session ids,
+    // FIFO). A request is never dropped for that reason: it waits here (bounded) and is started when the in-flight one
+    // is refused by the store, or answered "Item already taken" when it commits. A full queue answers an explicit 409.
+    // Invariant: an entry exists only while the item's pickup is pending. Entries leave on disconnect.
+    static constexpr size_t kMaxPickupWaiters = 8;
+    size_t pickupWaiterCap = kMaxPickupWaiters;  // tests may lower it (GameServerTestPeer)
+    std::unordered_map<uint32_t, std::deque<uint32_t>> pickupWaiters;
+    uint64_t pickupWaitsTotal = 0;  // requests that had to wait (diagnostics / tests)
+    // Set when StopWorldAuthority begins: no pickup is posted any more (the fixed reply drains could miss its reply);
+    // waiting requests are answered explicitly instead of being started. Cleared by a fresh ledger (RestoreRegion).
+    bool pickupsStopping = false;
     std::atomic<bool> worldFailStop{false};  // game-thread writes; atomic so SocialAuthorityProbe() may read it
     bool worldResyncWanted = false, worldResyncInflight = false;
     uint64_t worldResyncNotBefore = 0;
@@ -3646,6 +3670,8 @@ private:
         namespace w = mmo::core::world;
         auto& monsters = MonsterManager::GetInstance().GetMonsters();
         worldLedger = std::make_unique<w::WorldLedger>(node.boot);
+        pickupWaiters.clear();  // a fresh ledger has no pending pickup to wait for
+        pickupsStopping = false;
         w::RegionPlan plan = w::PlanRegion(snapshot, opt.mapId, (uint32_t)monsters.size());
         const uint64_t now = mmo::platform::NowMs();
         int restoredDead = 0;
@@ -3714,7 +3740,8 @@ private:
         worldLedger->SetMonsters(std::move(plan.monsters));
         // Ground items still on the ground (expired and picked-up items are tombstones the store never returns).
         // Placed at their stored drop position (schema v6); rows without one fall back to the dropping monster's
-        // patrol point, then the map center. The despawn time is not stored: a restored item gets a full lifetime.
+        // patrol point, then the map center. A restored item gets at least its remaining durable reservation
+        // plus the public pickup interval; otherwise a shorter new config could tombstone it before public access.
         size_t restoredItems = 0;
         for (const auto& it : plan.items)
         {
@@ -3724,7 +3751,15 @@ private:
             float x = 0, y = 0;
             w::PlaceRestoredItem(it, world::W(), world::H(), haveMonster,
                 haveMonster ? monsters[it.monsterWire - 1].patrolX : 0.f, haveMonster ? monsters[it.monsterWire - 1].patrolY : 0.f, x, y);
-            if (ShowWorldItem(it.entityId, it.generation, (uint32_t)it.itemId, x, y, false)) restoredItems++;
+            uint64_t restoredLifetime = 0;
+            if (!ItemRules::RestoreLifetime(uint64_t(lootPublicMs) + uint64_t(ITEM_DESPAWN_TIME_MS),
+                    it.lootOwner ? it.lootPublicAtDbMs : 0, snapshot.lease.dbNowMs,
+                    uint64_t(ITEM_DESPAWN_TIME_MS), restoredLifetime))
+            {
+                printf("[WORLD] FAILED: invalid restored item loot deadline\n");
+                return false;
+            }
+            if (ShowWorldItem(it.entityId, it.generation, (uint32_t)it.itemId, x, y, false, 0, restoredLifetime)) restoredItems++;
         }
         MonsterManager::GetInstance().respawnGate = [this](MonsterEntity& m) { return OnRespawnDue(m); };
         printf("[WORLD] authority for map %u: node=%llu boot=%016llx epoch=%llu seq=%llu monsters=%zu (new %zu, dead %d, ignored %zu) ground_items=%zu/%zu\n",
@@ -3802,6 +3837,16 @@ private:
     void StopWorldAuthority()
     {
         if (!worldSvc) return;
+        // First: no new pickup may be posted from here on (a refused in-flight pickup would otherwise start the next
+        // FIFO waiter after the last reply drain, and that reply would never be applied). Waiters are answered.
+        pickupsStopping = true;
+        {
+            auto& net = NetworkManager::GetInstance();
+            for (const auto& kv : pickupWaiters)
+                for (const uint32_t sid : kv.second)
+                    if (auto s = net.GetSession(sid)) SendError(s, 503, "Server shutting down");
+            pickupWaiters.clear();
+        }
         PumpWorldExpiry(mmo::platform::NowMs());  // queued despawns go out before the lease is released
         worldSvc->Flush();
         ProcessWorldReplies();  // committed kills/pickups reach the characters before their final save
@@ -3864,11 +3909,11 @@ private:
     // Adds a committed ground item to the view. False if already shown or the view is full.
     // broadcast: send the drop now to the players whose AOI (3x3 cells) contains it, and always to the killer.
     bool ShowWorldItem(uint64_t entityId, uint64_t generation, uint32_t itemId, float x, float y, bool broadcast,
-                       uint32_t killerSession = 0)
+                       uint32_t killerSession = 0, uint64_t lifetimeOverride = 0)
     {
         if (worldItems.KnowsEntity(entityId)) return false;
         const uint64_t now = mmo::platform::NowMs();
-        const uint32_t wire = groundItems.Spawn(itemId, x, y, now);
+        const uint32_t wire = groundItems.Spawn(itemId, x, y, now, lifetimeOverride);
         if (!wire)
         {
             // Never a permanent invisible drop: the committed item is despawned durably right away.
@@ -4360,6 +4405,8 @@ private:
             return;
         }
         const uint64_t now = mmo::platform::NowMs();
+        if (!req.lootEligible.empty() && lootPublicMs > 0)
+            for (const auto& d : k.drops) RememberLocalLootGate(d.entityId, k.killerCharacterId, req.lootEligible, now);
         if (k.party)
         {
             partyReq.base = std::move(req);
@@ -5015,6 +5062,11 @@ private:
         namespace w = mmo::core::world;
         w::PendingPickup p;
         if (!worldLedger->TakePickup(rep.request, p)) return;  // duplicate reply: nothing
+        const auto action = w::ClassifyPickup(rep.error);
+        struct SettleOnExit {  // every outcome but Unknown resolves the slot: answer or start the waiters then
+            GameServer& gs; uint32_t wire; bool taken;
+            ~SettleOnExit() { if (gs.worldLedger && !gs.worldLedger->PickupPending(wire)) gs.SettlePickupWaiters(wire, taken); }
+        } settle{ *this, p.itemWire, action == w::PickupAction::Grant || action == w::PickupAction::Gone };
         EndWorldGrant(p.characterId);
         auto session = NetworkManager::GetInstance().GetSession(p.session);
         switch (w::ClassifyPickup(rep.error))
@@ -5215,6 +5267,7 @@ private:
             if (!onGround) RemoveWorldItem(p.itemWire, 0);  // taken: the character reload shows whether by us
             else worldItems.FinalizePickup(p.itemWire, groundItems.Find(p.itemWire) != nullptr);  // expired locally meanwhile
             printf("[WORLD] unknown pickup of item %llu resolved: %s\n", (unsigned long long)p.entityId, onGround ? "not taken" : "taken");
+            SettlePickupWaiters(p.itemWire, !onGround);
         }
     }
 
@@ -6690,9 +6743,102 @@ private:
     }
 
 
+    void PruneLocalLootGates(uint64_t now)
+    {
+        while (!localLootGateOrder.empty() &&
+               (localLootGateOrder.size() > kMaxLocalLootGates || now >= localLootGateOrder.front().second + (uint64_t)lootPublicMs))
+        {
+            const auto [id, openMs] = localLootGateOrder.front();
+            localLootGateOrder.pop_front();
+            const auto it = localLootGates.find(id);
+            if (it != localLootGates.end() && it->second.openMs == openMs) localLootGates.erase(it);
+        }
+    }
+
+    void RememberLocalLootGate(uint64_t entityId, int64_t owner, const std::vector<int64_t>& eligible, uint64_t now)
+    {
+        PruneLocalLootGates(now);
+        localLootGates[entityId] = LocalLootGate{ owner, eligible, now };  // a retried kill restamps: later = safer
+        localLootGateOrder.emplace_back(entityId, now);
+        PruneLocalLootGates(now);
+    }
+
+    // True: the store's LootAllows would certainly refuse `picker` now (see LocalLootGate). False: unknown or allowed.
+    bool LocalLootRefuses(uint64_t entityId, int64_t picker, uint64_t now)
+    {
+        PruneLocalLootGates(now);
+        const auto it = localLootGates.find(entityId);
+        if (it == localLootGates.end()) return false;
+        const LocalLootGate& g = it->second;
+        if (picker == g.owner || now >= g.openMs + (uint64_t)lootPublicMs) return false;
+        const bool eligible = std::find(g.eligible.begin(), g.eligible.end(), picker) != g.eligible.end();
+        return !(eligible && now >= g.openMs + (uint64_t)lootOwnerMs);
+    }
+
     void HandlePickupItem(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
     {
-        C2S_PickupItem* pickup = (C2S_PickupItem*)data;
+        const uint32_t wire = ((const C2S_PickupItem*)data)->itemEntityId;
+        TryPickup(session, wire);
+        if (worldLedger && !worldLedger->PickupPending(wire)) SettlePickupWaiters(wire, false);  // slot free: never strand waiters
+    }
+
+    // Answers or starts the requests waiting for `wire` once its in-flight pickup is resolved (no longer pending).
+    // taken: the item is gone (committed pickup / already taken) -> every waiter gets 409 "Item already taken".
+    // Otherwise the waiters are started in FIFO order until one occupies the slot again (the rest keep waiting).
+    void SettlePickupWaiters(uint32_t wire, bool taken)
+    {
+        auto it = pickupWaiters.find(wire);
+        if (it == pickupWaiters.end()) return;
+        auto& net = NetworkManager::GetInstance();
+        if (pickupsStopping)
+        {
+            const std::deque<uint32_t> q = std::move(it->second);
+            pickupWaiters.erase(it);
+            for (const uint32_t sid : q)
+                if (auto s = net.GetSession(sid)) SendError(s, 503, "Server shutting down");
+            return;
+        }
+        if (taken || !groundItems.Find(wire))
+        {
+            const std::deque<uint32_t> q = std::move(it->second);
+            pickupWaiters.erase(it);
+            for (const uint32_t sid : q)
+                if (auto s = net.GetSession(sid)) SendError(s, 409, "Item already taken");
+            return;
+        }
+        while (worldLedger && !worldLedger->PickupPending(wire))
+        {
+            it = pickupWaiters.find(wire);
+            if (it == pickupWaiters.end()) return;
+            if (it->second.empty()) { pickupWaiters.erase(it); return; }
+            const uint32_t sid = it->second.front();
+            it->second.pop_front();
+            if (auto s = net.GetSession(sid)) TryPickup(s, wire);
+        }
+        it = pickupWaiters.find(wire);
+        if (it != pickupWaiters.end() && it->second.empty()) pickupWaiters.erase(it);
+    }
+
+    void DropPickupWaiter(uint32_t sid)
+    {
+        for (auto it = pickupWaiters.begin(); it != pickupWaiters.end();)
+        {
+            auto& q = it->second;
+            q.erase(std::remove(q.begin(), q.end(), sid), q.end());
+            it = q.empty() ? pickupWaiters.erase(it) : std::next(it);
+        }
+    }
+
+    void TryPickup(const std::shared_ptr<NetworkSession>& session, uint32_t itemWire)
+    {
+        C2S_PickupItem pickupStorage{};
+        pickupStorage.itemEntityId = itemWire;
+        const C2S_PickupItem* pickup = &pickupStorage;
+        if (pickupsStopping)
+        {
+            SendError(session, 503, "Server shutting down");
+            return;
+        }
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
         if (!player || player->isInDungeon || !player->characterCreated || player->characterDbId == 0) return;
         if (Refused(*player, mmo::core::vitals::GatedAction::PickupItem)) return;
@@ -6704,10 +6850,26 @@ private:
         if (!meta || !worldSvc || worldFailStop) return;
         if (!groundItems.InReach(pickup->itemEntityId, player->x, player->y, player->hp, ATTACK_RANGE, mmo::platform::NowMs()))
             return;
+        // Loot window first: an ineligible picker is refused here and never occupies the in-flight slot.
+        if (LocalLootRefuses(meta->entityId, player->characterDbId, mmo::platform::NowMs()))
+        {
+            printf("[WORLD] pickup of item %llu refused locally: loot window\n", (unsigned long long)meta->entityId);
+            SendError(session, 409, kNotYourLootMessage);
+            return;
+        }
         if (RefuseIfWorldGrantBusy(session, *player)) return;  // one world grant per character at a time
         if (worldLedger->PickupPending(pickup->itemEntityId))
         {
-            SendError(session, 409, "Item is already being picked up");  // second attempt refused locally
+            // Another request holds the item's single in-flight slot: wait for its outcome (never dropped).
+            auto& q = pickupWaiters[pickup->itemEntityId];
+            if (std::find(q.begin(), q.end(), session->sessionId) != q.end()) return;  // already waiting: one answer
+            if (q.size() >= pickupWaiterCap)
+            {
+                SendError(session, 409, "Item is already being picked up");  // queue full: explicit busy
+                return;
+            }
+            q.push_back(session->sessionId);
+            pickupWaitsTotal++;
             return;
         }
         if (!HasRoomFor(*player, drop->itemId))

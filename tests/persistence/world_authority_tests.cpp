@@ -176,6 +176,20 @@ RegionPlan Boot(WorldService& s, const store::RegionSnapshot& snap, WorldLedger&
 
 void PureTests()
 {
+    // A shorter restart configuration must not lose a persisted reservation during planning.
+    {
+        store::RegionSnapshot snapshot;
+        store::GroundItem item;
+        item.entityId = 123; item.generation = 4; item.itemId = 12; item.count = 1;
+        item.lootOwner = 7; item.lootPublicAtDbMs = 4600000;
+        snapshot.items.push_back(item);
+        const auto restored = PlanRegion(snapshot, 1, 0);
+        CHECK(restored.items.size() == 1);
+        CHECK(restored.items[0].lootOwner == 7 && restored.items[0].lootPublicAtDbMs == 4600000);
+        const RestoredItem legacyAggregate{123, 4, 0, 12, 1, true, 1, 2};
+        CHECK(legacyAggregate.hasPosition && legacyAggregate.x == 1 && legacyAggregate.y == 2 && legacyAggregate.lootOwner == 0);
+    }
+
     // Ids: monsters and drops never collide; drops round-trip and are unique per (monster, generation, index).
     CHECK(MonsterEntityId(3, 9) == ((3ull << 32) | 9));
     uint32_t wire = 0;

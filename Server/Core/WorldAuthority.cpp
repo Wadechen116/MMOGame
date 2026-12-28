@@ -100,6 +100,8 @@ RegionPlan PlanRegion(const store::RegionSnapshot& snap, uint32_t mapId, uint32_
         r.generation = g.generation;
         r.itemId = g.itemId;
         r.count = g.count;
+        r.lootOwner = g.lootOwner;
+        r.lootPublicAtDbMs = g.lootPublicAtDbMs;
         r.hasPosition = g.x != 0.0f || g.y != 0.0f;
         r.x = g.x;
         r.y = g.y;
