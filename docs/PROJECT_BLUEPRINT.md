@@ -696,6 +696,8 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
 | R-36 | `pg_gateway_tls_process` 在 PG 全套序列執行時失敗一次（staged Gateway process verification did not complete；bootstrap 與 Map701 已 PASS），單獨重跑 3/3 通過（`build-reports/r34/logs/pg-gwtls-ctest.log`） | 間歇性失敗，可能掩蓋 Gateway TLS 分段驗證的時序問題 | 🟡 追加分段日誌並迴圈重現；定位前不關閉 | Claude |
 | R-37 | 伺服器無地形碰撞（Terrain Collision）：`MovementRules::Move` 只夾地圖外框（Shared/MovementRules.h:19-59），地圖格僅供客戶端顯示（GameServer.h:9160-9172），怪物直線前進（GameData.h:626-636） | 玩家可穿牆／走入水域，伺服器權威不完整 | 🟠 設計稿 `build-reports/design-20261228/terrain-collision.md`；待 Codex 審查與使用者決定 T1–T5 | Claude/Codex |
 | R-38 | 技能距離檢查無延遲容忍（GameServer.h:5384；普攻固定 +1.0 格 5328），伺服器無可信 RTT（MotionCore.cpp:437-440） | 有延遲時邊緣距離技能打移動目標被誤判超距 | 🟠 設計稿 `build-reports/design-20261228/lag-compensation.md`（第一階段動態容忍＋伺服器 Ping/Pong） | Claude/Codex |
+| R-39 | 斷線立即離隊（GameServer.h:2787、:9110），傳送門也會離隊（:8442），與使用者 2026-12-10 決定「斷線保留 5 分鐘」不一致 | 隊員短暫斷線即失去隊伍與掉落／組隊資格 | 🟠 設計稿 `build-reports/design-20261228/cross-map-party.md`；需先核對 12-10 決定原文後修正 | Claude |
+| R-40 | 副本前置：怪物 entity_id 由 mapId 推導，`world_entities` 主鍵 `(world_id, entity_id)`（Persistence.cpp:268-273），同圖兩實例會撞鍵；`C2S_EnterDungeon` 無伺服器處理器 | 實作副本實例時持久化衝突 | 🟡 設計稿 `dungeon-instances.md`；副本實作前必修 | Claude |
 
 ---
 
