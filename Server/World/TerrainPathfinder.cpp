@@ -20,6 +20,12 @@
 #define MMO_PF_BUDGET_SCALE 1
 #endif
 
+#if defined(MMO_PF_MUTANT_QUOTA)
+#define MMO_PF_QUOTA_ENFORCED 0
+#else
+#define MMO_PF_QUOTA_ENFORCED 1
+#endif
+
 namespace mmo::world {
 namespace {
 
@@ -148,11 +154,12 @@ PathResult TerrainPathfinder::FindPath(const IPassability& grid, Cell start, Cel
         res.status = PathStatus::AlreadyThere;
         return res;
     }
-    if (!tick.TryConsume()) {
+    if ((MMO_PF_QUOTA_ENFORCED && tick.NodesRemaining() <= 0) || !tick.TryConsume()) {
         res.status = PathStatus::TickBudget;
         return res;
     }
 
+    const int quota = tick.NodesRemaining();
     const std::int64_t w = grid.Width();
     const int gw = grid.Width();
     const int gh = grid.Height();
@@ -176,6 +183,13 @@ PathResult TerrainPathfinder::FindPath(const IPassability& grid, Cell start, Cel
         }
         if (res.expanded >= nodeBudget_) {
             res.status = PathStatus::NodeBudget;
+            tick.ConsumeNodes(res.expanded);
+            ResetScratch();
+            return res;
+        }
+        if (MMO_PF_QUOTA_ENFORCED && res.expanded >= quota) {  // R-52 per-tick node quota hit mid-search
+            res.status = PathStatus::TickBudget;
+            tick.ConsumeNodes(res.expanded);
             ResetScratch();
             return res;
         }
@@ -209,6 +223,7 @@ PathResult TerrainPathfinder::FindPath(const IPassability& grid, Cell start, Cel
         }
     }
 
+    tick.ConsumeNodes(res.expanded);
     if (goalSlot < 0) {
         res.status = PathStatus::Unreachable;
         ResetScratch();

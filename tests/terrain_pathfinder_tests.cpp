@@ -139,7 +139,7 @@ std::uint64_t Fnv(std::uint64_t h, std::int64_t v) {
 }
 
 PathResult Run(TerrainPathfinder& pf, const Grid& m, Cell s, Cell g, std::vector<Cell>& out) {
-    PathTickBudget tick(1);
+    PathTickBudget tick(1, 1 << 30);
     return pf.FindPath(m, s, g, tick, out);
 }
 
@@ -249,6 +249,88 @@ void TestBudgets() {
         tick.Reset();
         CHECK(pf.FindPath(open, Cell{0, 0}, Cell{3, 3}, tick, out).status == PathStatus::Found);
         CHECK(tick.Used() == 1);
+    }
+}
+
+// R-52: deterministic per-tick node quota shared by all searches in a tick.
+Grid WallMap() {  // 64x64, wall at x=32 except the last row: a 2-cell hop always exhausts 256 nodes
+    Grid m(64, 64, true);
+    for (int y = 0; y < 63; ++y) m.Set(32, y, false);
+    return m;
+}
+
+void TestNodeQuota() {
+    TerrainPathfinder pf;
+    std::vector<Cell> out;
+    const Grid m = WallMap();
+    {
+        PathTickBudget tick;
+        CHECK(tick.NodesRemaining() == kDefaultNodesPerTick);
+        CHECK(tick.NodesUsed() == 0);
+    }
+    {   // quota 1024 = exactly four 256-node searches; the 5th is refused before searching
+        PathTickBudget tick(32, 1024);
+        for (int i = 0; i < 4; ++i) {
+            const PathResult r = pf.FindPath(m, Cell{31, i}, Cell{33, i}, tick, out);
+            CHECK(r.status == PathStatus::NodeBudget);
+            CHECK(r.expanded == 256);
+        }
+        CHECK(tick.NodesUsed() == 1024);
+        CHECK(tick.NodesRemaining() == 0);
+        CHECK(tick.Used() == 4);
+        const PathResult r = pf.FindPath(m, Cell{31, 5}, Cell{33, 5}, tick, out);
+        CHECK(r.status == PathStatus::TickBudget);
+        CHECK(r.expanded == 0);
+        CHECK(out.empty());
+        CHECK(tick.Used() == 4);  // refused search does not take a search slot
+        // even a trivial open-field search is refused once the quota is gone
+        CHECK(pf.FindPath(m, Cell{0, 0}, Cell{1, 0}, tick, out).status == PathStatus::TickBudget);
+        // AlreadyThere stays free
+        CHECK(pf.FindPath(m, Cell{0, 0}, Cell{0, 0}, tick, out).status == PathStatus::AlreadyThere);
+        tick.Reset();
+        CHECK(tick.NodesRemaining() == 1024);
+        CHECK(pf.FindPath(m, Cell{0, 0}, Cell{3, 0}, tick, out).status == PathStatus::Found);
+    }
+    {   // quota runs out mid-search: TickBudget, no path, exactly the remaining quota expanded
+        PathTickBudget tick(32, 600);
+        CHECK(pf.FindPath(m, Cell{31, 0}, Cell{33, 0}, tick, out).status == PathStatus::NodeBudget);
+        CHECK(pf.FindPath(m, Cell{31, 1}, Cell{33, 1}, tick, out).status == PathStatus::NodeBudget);
+        const PathResult r = pf.FindPath(m, Cell{31, 2}, Cell{33, 2}, tick, out);
+        CHECK(r.status == PathStatus::TickBudget);
+        CHECK(r.expanded == 600 - 512);
+        CHECK(out.empty());
+        CHECK(tick.NodesRemaining() == 0);
+    }
+    {   // Found / Unreachable searches are charged their expansions too
+        PathTickBudget tick(32, 1 << 20);
+        const PathResult a = pf.FindPath(m, Cell{0, 0}, Cell{10, 10}, tick, out);
+        CHECK(a.status == PathStatus::Found);
+        CHECK(tick.NodesUsed() == a.expanded);
+        Grid boxed(8, 8, true);
+        for (int i = 0; i < 3; ++i) { boxed.Set(i, 2, false); boxed.Set(2, i, false); }
+        const PathResult b = pf.FindPath(boxed, Cell{0, 0}, Cell{7, 7}, tick, out);
+        CHECK(b.status == PathStatus::Unreachable);
+        CHECK(tick.NodesUsed() == a.expanded + b.expanded);
+    }
+    {   // determinism: identical request sequence => identical status/expanded sequence
+        auto runSeq = [&](std::uint64_t seed) {
+            Rng rng(seed);
+            std::uint64_t h = 1469598103934665603ull;
+            for (int t = 0; t < 50; ++t) {
+                PathTickBudget tick;  // default quota
+                for (int i = 0; i < 32; ++i) {
+                    const Cell s{rng.Below(64), rng.Below(64)}, g{rng.Below(64), rng.Below(64)};
+                    const PathResult r = pf.FindPath(m, s, g, tick, out);
+                    h = Fnv(h, static_cast<int>(r.status));
+                    h = Fnv(h, r.expanded);
+                    if (r.expanded > tick.NodesUsed()) h = Fnv(h, -1);
+                }
+                if (tick.NodesUsed() > kDefaultNodesPerTick) h = Fnv(h, -2);
+            }
+            return h;
+        };
+        const std::uint64_t h1 = runSeq(42), h2 = runSeq(42);
+        CHECK(h1 == h2);
     }
 }
 
@@ -401,7 +483,7 @@ void TestFuzz() {
     pf.ReservePath(out);
     const Cell* data0 = out.data();
     int bad = 0;
-    PathTickBudget tick(1 << 30);
+    PathTickBudget tick(1 << 30, 1 << 30);
     for (int i = 0; i < 20000; ++i) {
         const int w = 1 + rng.Below(40), h = 1 + rng.Below(40);
         const Grid m = RandomMap(rng, w, h, rng.Below(70));
@@ -446,7 +528,7 @@ void Bench(int size, int wallPercent, int searches, int maxDist) {
     }
     int counts[8] = {};
     long long expanded = 0;
-    PathTickBudget tick(1 << 30);
+    PathTickBudget tick(1 << 30, 1 << 30);
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < searches; ++i) {
         const PathResult r = pf.FindPath(m, starts[static_cast<std::size_t>(i)], goals[static_cast<std::size_t>(i)],
@@ -469,7 +551,7 @@ void BenchWorst() {  // every search exhausts the 256-node budget (detour behind
     TerrainPathfinder pf;
     std::vector<Cell> out;
     pf.ReservePath(out);
-    PathTickBudget tick(1 << 30);
+    PathTickBudget tick(1 << 30, 1 << 30);
     const int n = 20000;
     int budget = 0;
     const auto t0 = std::chrono::steady_clock::now();
@@ -483,6 +565,35 @@ void BenchWorst() {  // every search exhausts the 256-node budget (detour behind
                 budget, n, us, 32 * us);
 }
 
+// R-52: whole-tick cost with the node quota. Each tick offers 32 worst-case searches (every one would
+// exhaust the 256-node cap) under PathTickBudget(32, quota); reports us/tick averaged over many ticks.
+void BenchQuotaTick(int quota) {
+    const int size = 4096;
+    Grid m(size, size, true);
+    for (int y = 0; y < size - 1; ++y) m.Set(2048, y, false);
+    TerrainPathfinder pf;
+    std::vector<Cell> out;
+    pf.ReservePath(out);
+    const int ticks = 1000;
+    long long nodes = 0;
+    int refused = 0;
+    int k = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int t = 0; t < ticks; ++t) {
+        PathTickBudget tick(kDefaultSearchesPerTick, quota);
+        for (int i = 0; i < 32; ++i, ++k) {
+            const int y = (k * 131) % 3000;
+            refused += pf.FindPath(m, Cell{2047, y}, Cell{2049, y}, tick, out).status == PathStatus::TickBudget;
+        }
+        nodes += tick.NodesUsed();
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / ticks;
+    std::printf("bench quota-tick 4096x4096 worst quota=%d: %.1f us/tick, nodes/tick=%.0f, refused/tick=%.1f%s\n",
+                quota, us, static_cast<double>(nodes) / ticks, static_cast<double>(refused) / ticks,
+                quota == kDefaultNodesPerTick ? " (DEFAULT)" : "");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -490,6 +601,7 @@ int main(int argc, char** argv) {
     TestGolden();
     TestNoCornerCut();
     TestBudgets();
+    TestNodeQuota();
     TestUnreachableAndInvalid();
     TestPlacement();
     TestRandomVsReference();
@@ -499,6 +611,7 @@ int main(int argc, char** argv) {
         Bench(4096, 25, 20000, 15);
         Bench(4096, 25, 20000, 60);
         BenchWorst();
+        for (const int q : {512, 768, 1024, 1536, 2048, 8192}) BenchQuotaTick(q);
     }
     std::printf("terrain_pathfinder_tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

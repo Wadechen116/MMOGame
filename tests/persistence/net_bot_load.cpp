@@ -30,6 +30,13 @@
 // Usage: net_bot_load --server EXE --scratch DIR [--out FILE.json] [--platform NAME] [--bots 50,100,200,400]
 //        [--intervals 1,2] [--modes spread,crowd] [--warmup 5] [--measure 30] [--monsters 200] [--map-size 1000]
 //        [--spread-radius 30] [--crowd-radius 6] [--no-attack] [--impair "none;rtt=100,jitter=15,loss=0.5"]
+//        [--bot-delay "rtt=MS|up=MS,down=MS[,jitter=MS][,seed=N][,cap=N]"]
+//
+// --bot-delay (design X1, default off): plain per-bot latency injection, BotDelayQueue.h. Each bot delays its
+// outgoing encoded frames by up (+-jitter) and its incoming parsed frames by down (+-jitter); jitter comes from a
+// splitmix64 RNG seeded with seed ^ bot index (deterministic); FIFO order preserved; at most cap frames queued per
+// direction (overflow force-releases the oldest). rtt=MS sets up = down = MS/2. Unlike --impair it does not turn on
+// the client prediction / interpolation model; it only shifts timing. Cannot be combined with --impair.
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -81,6 +88,7 @@ typedef pollfd pollfd_t;
 #include "../../ClientCore/Motion.h"
 
 #include <algorithm>
+#include "BotDelayQueue.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -187,6 +195,16 @@ struct Config
     bool attack = true;
     std::vector<std::string> serverExtraArgs;  // --server-extra-args "A B ...": appended to the server command line
     std::vector<Impair> impairs{Impair{}};
+    // --bot-delay (X1). Off unless the flag is given.
+    mmo::bench::DelayProfile delayUp, delayDown;
+    std::uint64_t delaySeed = 1;
+    bool DelayOn() const { return delayUp.On() || delayDown.On(); }
+    std::string DelayLabel() const
+    {
+        if (!DelayOn()) return "none";
+        char b[128]; snprintf(b, sizeof b, "up=%lldus,down=%lldus,jitter=%lldus,seed=%llu,cap=%zu", (long long)delayUp.delayUs,
+            (long long)delayDown.delayUs, (long long)delayUp.jitterUs, (unsigned long long)delaySeed, delayUp.maxItems); return b;
+    }
 };
 
 struct Scenario { int n; int interval; std::string mode; Impair imp; };
@@ -280,6 +298,10 @@ struct Bot
     std::deque<InItem> downQ;
     ImpairLane upLane, downLane;
     std::mt19937 irng;
+    // --bot-delay queues (only used when Config::DelayOn()).
+    bool delayOn = false;
+    mmo::bench::DelayQueue<std::string> delayUpQ;
+    mmo::bench::DelayQueue<mmo::client::ServerFrame> delayDownQ;
     // Client prediction and remote interpolation (ClientCore/Motion.h, as the Qt client).
     mmo::client::SelfPrediction pred;
     struct Track { mmo::client::RemoteTrack tr; int64_t lastMs = 0, lastArrivalUs = 0; float lx = 0, ly = 0; };
@@ -301,6 +323,11 @@ static bool Send(Bot& b, PacketType t, const void* p, size_t n)
 {
     auto f = mmo::client::EncodeClientFrame(t, (const char*)p, n);
     if (!f) return false;
+    if (b.delayOn)
+    {
+        b.delayUpQ.Push(NowUs(), std::string(f->data(), f->size()), [&](std::string&& s) { b.out += s; });
+        return true;
+    }
     if (b.imp && b.imp->On())
     {
         const int64_t now = NowUs();
@@ -332,6 +359,13 @@ public:
             b.rng.seed(0x9e3779b9u * (uint32_t)(first + i + 1));
             b.irng.seed(0x85ebca6bu * (uint32_t)(first + i + 1));
             b.imp = &rs_.sc.imp;
+            if (rs_.cfg && rs_.cfg->DelayOn())
+            {
+                b.delayOn = true;
+                const std::uint64_t seed = rs_.cfg->delaySeed ^ (0x9E3779B97F4A7C15ull * (std::uint64_t)(first + i + 1));
+                b.delayUpQ.Configure(rs_.cfg->delayUp, seed);
+                b.delayDownQ.Configure(rs_.cfg->delayDown, seed ^ 0xD1B54A32D192ED03ull);
+            }
         }
     }
     ThreadStats stats;
@@ -391,6 +425,7 @@ private:
         int64_t q = INT64_MAX;
         if (!b.upQ.empty()) q = std::min(q, b.upQ.front().at);
         if (!b.downQ.empty()) q = std::min(q, b.downQ.front().at);
+        if (b.delayOn) q = std::min({q, b.delayUpQ.FrontAt(), b.delayDownQ.FrontAt()});
         if ((b.st == BotState::Registering || b.st == BotState::LoggingIn) && b.retryAtUs) return std::min(q, b.retryAtUs);
         if (b.st != BotState::Active) return q;
         return std::min({q, b.nextTickUs, b.nextActionUs, b.nextSyncUs, b.nextHbUs});
@@ -400,12 +435,24 @@ private:
     void Pump(Bot& b, int64_t now)
     {
         while (!b.upQ.empty() && b.upQ.front().at <= now) { b.out += b.upQ.front().bytes; b.upQ.pop_front(); }
+        if (b.delayOn)
+        {
+            b.delayUpQ.PopDue(now, [&](std::string&& s) { b.out += s; });
+            DrainDelayDown(b, now);
+        }
         while (!b.downQ.empty() && b.downQ.front().at <= now && b.st != BotState::Dead)
         {
             Bot::InItem it = std::move(b.downQ.front());
             b.downQ.pop_front();
             OnFrame(b, it.f, NowUs());
         }
+    }
+
+    // Delivers due delayed incoming frames (stops if the bot dies while handling one).
+    void DrainDelayDown(Bot& b, int64_t now)
+    {
+        while (b.st != BotState::Dead && b.delayDownQ.FrontAt() <= now)
+            b.delayDownQ.PopDue(b.delayDownQ.FrontAt(), [&](mmo::client::ServerFrame&& f) { if (b.st != BotState::Dead) OnFrame(b, f, NowUs()); });
     }
 
     void Kill(Bot& b, const std::string& why)
@@ -631,11 +678,18 @@ private:
                 auto r = b.in.Next(f);
                 if (r == mmo::client::PacketStream::Result::Pending) break;
                 if (r == mmo::client::PacketStream::Result::Invalid) { Kill(b, "invalid frame from server"); return; }
+                if (b.delayOn)
+                {
+                    b.delayDownQ.Push(now, std::move(f), [&](mmo::client::ServerFrame&& ff) { if (b.st != BotState::Dead) OnFrame(b, ff, NowUs()); });
+                    f = {};
+                    if (b.st == BotState::Dead) return;
+                    continue;
+                }
                 if (b.imp && b.imp->On()) { b.downQ.push_back({b.downLane.Release(now, *b.imp, b.irng), std::move(f)}); f = {}; continue; }
                 OnFrame(b, f, now);
                 if (b.st == BotState::Dead) return;
             }
-            if (b.imp && b.imp->On()) { Pump(b, NowUs()); if (b.st == BotState::Dead) return; }
+            if ((b.imp && b.imp->On()) || b.delayOn) { Pump(b, NowUs()); if (b.st == BotState::Dead) return; }
         }
     }
 
@@ -1469,6 +1523,32 @@ int main(int argc, char** argv)
             }
             if (cfg.impairs.empty()) cfg.impairs.push_back(Impair{});
         }
+        else if (a == "--bot-delay" && hv)
+        {
+            std::stringstream ps(argv[++i]); std::string kv; bool bad = false;
+            long long up = -1, down = -1, rtt = -1, jit = 0, cap = 4096; unsigned long long seed = 1;
+            while (std::getline(ps, kv, ','))
+            {
+                auto eq = kv.find('=');
+                if (eq == std::string::npos) { bad = true; break; }
+                const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
+                if (k == "rtt") rtt = atoll(v.c_str());
+                else if (k == "up") up = atoll(v.c_str());
+                else if (k == "down") down = atoll(v.c_str());
+                else if (k == "jitter") jit = atoll(v.c_str());
+                else if (k == "seed") seed = strtoull(v.c_str(), nullptr, 10);
+                else if (k == "cap") cap = atoll(v.c_str());
+                else bad = true;
+            }
+            if (rtt >= 0) { if (up >= 0 || down >= 0) bad = true; up = rtt / 2; down = rtt - rtt / 2; }
+            if (up < 0) up = 0;
+            if (down < 0) down = 0;
+            if (bad || jit < 0 || cap < 1 || up > 10000 || down > 10000 || jit > 10000) { fprintf(stderr, "bad --bot-delay profile\n"); return 2; }
+            cfg.delayUp.delayUs = up * 1000; cfg.delayDown.delayUs = down * 1000;
+            cfg.delayUp.jitterUs = cfg.delayDown.jitterUs = jit * 1000;
+            cfg.delayUp.maxItems = cfg.delayDown.maxItems = (size_t)cap;
+            cfg.delaySeed = seed;
+        }
         else if (a == "--server-extra-args" && hv)
         {
             std::stringstream ss(argv[++i]); std::string t;
@@ -1480,6 +1560,11 @@ int main(int argc, char** argv)
     {
         fprintf(stderr, "usage: net_bot_load --server EXE --scratch DIR [--out FILE.json] [--platform NAME] [--bots 50,100,200,400] [--intervals 1,2] [--modes spread,crowd] [--warmup 5] [--measure 30] [--monsters 200] [--map-size 1000] [--spread-radius 30] [--crowd-radius 6] [--no-attack] [--server-extra-args \"ARGS\"] [--impair \"none;rtt=MS,jitter=MS,loss=PCT;...\"]\n");
         return 2;
+    }
+    if (cfg.DelayOn())
+    {
+        for (auto& im : cfg.impairs) if (im.On()) { fprintf(stderr, "--bot-delay cannot be combined with --impair\n"); return 2; }
+        printf("bot-delay: %s\n", cfg.DelayLabel().c_str());
     }
     for (auto& m : cfg.modes) if (m != "spread" && m != "crowd") { fprintf(stderr, "mode must be spread or crowd\n"); return 2; }
     const std::string password = GenPassword();  // shared by all bots of this run; never printed or written
@@ -1508,7 +1593,7 @@ int main(int argc, char** argv)
           << "not packet-level netem; prediction/interpolation = ClientCore/Motion.h SelfPrediction + RemoteTrack\",\"server\":\"" << JsonEscape(cfg.server)
           << "\",\"map_size\":" << cfg.mapSize << ",\"monsters\":" << cfg.monsters << ",\"warmup_s\":" << cfg.warmupS << ",\"measure_s\":" << cfg.measureS
           << ",\"spread_radius\":" << cfg.spreadRadius << ",\"crowd_radius\":" << cfg.crowdRadius << ",\"attack\":" << (cfg.attack ? "true" : "false")
-          << ",\"bots_per_thread\":" << kBotsPerThread << ",\"tick_hz\":" << kTickHz << ",\"scenarios\":[";
+          << ",\"bot_delay\":\"" << cfg.DelayLabel() << "\"" << ",\"bots_per_thread\":" << kBotsPerThread << ",\"tick_hz\":" << kTickHz << ",\"scenarios\":[";
         for (size_t i = 0; i < js.size(); i++) f << (i ? "," : "") << js[i];
         f << "]}\n";
         printf("\nJSON written to %s\n", cfg.out.c_str());

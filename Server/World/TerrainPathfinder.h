@@ -14,7 +14,11 @@
 //    So the "expanded grid consistent with body radius" equals the plain walkable grid for this R.
 //  * Node budget (default 256 expansions) is a WORK LIMIT, not a completeness bound: exceeding it returns
 //    PathStatus::NodeBudget (no path written), never a partial path and never "Unreachable".
-//  * Per-tick search budget (default 32) is a caller-owned PathTickBudget object.
+//  * Per-tick budget is a caller-owned PathTickBudget object with TWO deterministic limits (R-52):
+//    a search count (default 32) and a total node-expansion quota shared by all searches in the tick
+//    (default kDefaultNodesPerTick). Both are work counts, never wall-clock, so results are reproducible.
+//    When the quota runs out (before or during a search) FindPath returns PathStatus::TickBudget and the
+//    caller falls back (patrol / previous path) and retries next tick. The per-search cap is unchanged.
 //  * Deterministic: integer arithmetic only, fixed neighbour order, heap ordered by (f, h, cell index).
 //  * No path smoothing (the design does not specify any; waypoints are cell centres).
 //  * Bounded memory: all scratch is allocated in the constructor; a search never allocates provided the
@@ -52,24 +56,37 @@ struct Cell {
 constexpr int kBodyHalfWidth64 = 20;          // 0.3125 tile in 1/64 fixed point (design §3.1, T2-e)
 constexpr int kDefaultNodeBudget = 256;       // design §4 rule 3
 constexpr int kDefaultSearchesPerTick = 32;   // design §4 rule 5
+// R-52: total expansions per tick across all searches. Sized from the worst-case benchmark
+// (build-reports/quota-bot/RESULT.md) so a tick of worst-case searches stays at about 1 ms.
+constexpr int kDefaultNodesPerTick = 1024;
 constexpr int kCostOrthogonal = 10;
 constexpr int kCostDiagonal = 14;
 
 // Caller-owned per-tick search budget. Reset() at the start of each server tick.
 class PathTickBudget {
 public:
-    explicit PathTickBudget(int maxSearches = kDefaultSearchesPerTick) : max_(maxSearches) {}
+    explicit PathTickBudget(int maxSearches = kDefaultSearchesPerTick, int maxNodes = kDefaultNodesPerTick)
+        : max_(maxSearches), maxNodes_(maxNodes) {}
+    // Takes one search slot. FindPath additionally refuses (TickBudget) when NodesRemaining() == 0.
     bool TryConsume() {
         if (used_ >= max_) return false;
         ++used_;
         return true;
     }
-    void Reset() { used_ = 0; }
+    void ConsumeNodes(int n) { nodesUsed_ += n; }
+    void Reset() {
+        used_ = 0;
+        nodesUsed_ = 0;
+    }
     int Used() const { return used_; }
     int Remaining() const { return max_ - used_; }
+    int NodesUsed() const { return nodesUsed_; }
+    int NodesRemaining() const { return maxNodes_ > nodesUsed_ ? maxNodes_ - nodesUsed_ : 0; }
 private:
     int max_;
+    int maxNodes_;
     int used_ = 0;
+    int nodesUsed_ = 0;
 };
 
 enum class PathStatus : std::uint8_t {
@@ -77,7 +94,8 @@ enum class PathStatus : std::uint8_t {
     AlreadyThere,   // start == goal; out = {start}; no tick budget consumed
     Unreachable,    // open set exhausted within the node budget: no path exists on this grid
     NodeBudget,     // work limit hit: unknown; caller pauses / retries next tick / returns to patrol
-    TickBudget,     // per-tick search budget exhausted; nothing searched
+    TickBudget,     // per-tick search count or node quota exhausted (before or during the search); no path
+                    // written; deterministic; caller falls back to patrol / previous path, retries next tick
     InvalidStart,   // start out of range or not walkable (caller must run placement recovery)
     InvalidGoal,    // goal out of range or not walkable
 };
