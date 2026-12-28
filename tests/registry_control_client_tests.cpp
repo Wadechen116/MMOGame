@@ -6,6 +6,7 @@
 #include <chrono>
 #include <string>
 #include <cstdio>
+#include <cstdlib>
 #include <future>
 #include <mutex>
 #include <stdexcept>
@@ -577,7 +578,7 @@ void WholeRpcDeadlineAndInvalidConfiguration(Fixtures& fixtures)
 // RegistryControlClient I/O carries the whole-RPC deadline. A registry that
 // accepts the Heartbeat and never replies must not hold Stop() past
 // rpcTimeoutMs (+ margin). Mutant: Exchange without its deadline -> fails.
-void StopIsBoundedWhileHeartbeatIsStalled(Fixtures& fixtures)
+void StopIsBoundedWhileHeartbeatIsStalled(Fixtures& fixtures, bool injectFailureWhileServerParked = false)
 {
     constexpr uint32_t kRpcTimeoutMs = 300;
     constexpr int64_t kMarginMs = 700; // scheduling/TLS teardown slack on a loaded Windows host
@@ -591,9 +592,20 @@ void StopIsBoundedWhileHeartbeatIsStalled(Fixtures& fixtures)
         static_cast<void>(Read(*channel,ControlType::Heartbeat));
         heartbeatSeen.set_value();
         // Never reply: hold the connection open until the test has measured Stop().
-        released.wait_for(std::chrono::seconds(70));
+        // R-35: bounded well below the 60 s ctest timeout; ReleaseOnExit below also wakes this on
+        // any early exit, so an exception in the main thread can never park ~future() here.
+        released.wait_for(std::chrono::seconds(15));
         channel->Close();
     });
+    // R-35: declared after `server`, so it runs before ~future() joins the server thread. Without
+    // it, a CHECK failing between heartbeatSeen and release.set_value() unwinds into ~future(),
+    // which blocks for the whole server wait (formerly 70 s > ctest TIMEOUT 60) before main's
+    // catch can print anything: a silent ctest Timeout.
+    struct ReleaseOnExit {
+        std::promise<void>& promise; bool done = false;
+        void Release() { if (!done) { done = true; promise.set_value(); } }
+        ~ReleaseOnExit() { Release(); }
+    } releaseOnExit{release};
     auto config = Config(fixtures,port,801); config.rpcTimeoutMs = kRpcTimeoutMs;
     auto client = std::make_shared<RegistryControlClient>(config);
     const auto registered = client->Register(2,200,{"127.0.0.1",9002},100);
@@ -605,16 +617,63 @@ void StopIsBoundedWhileHeartbeatIsStalled(Fixtures& fixtures)
     heartbeatConfig.initialReferenceMs = registered.freshnessReferenceMs;
     auto worker = mmo::core::RegistrationHeartbeat::Start(heartbeatConfig); CHECK(worker);
     CHECK(seen.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    // R-35 regression hook (test-only): fail exactly in the window where the server thread is parked.
+    if (injectFailureWhileServerParked) CHECK(!"R-35 injected failure while the server is parked");
     std::this_thread::sleep_for(std::chrono::milliseconds(20)); // worker is now blocked inside ReceiveFrame
     const auto began = Clock::now();
     worker->Stop();
     const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - began).count();
     std::printf("hb-stop-bound: Stop() returned in %lld ms (rpcTimeoutMs=%u, limit=%lld ms)\n",
         static_cast<long long>(elapsedMs), kRpcTimeoutMs, static_cast<long long>(kRpcTimeoutMs + kMarginMs));
-    release.set_value(); server.get();
+    releaseOnExit.Release(); server.get();
     CHECK(elapsedMs < static_cast<int64_t>(kRpcTimeoutMs) + kMarginMs);
     std::string reason; CHECK(!worker->ShouldFailStop(reason));
     client->Close(); ++checks;
+}
+// R-35 root cause: RegistryDaemon::RequestStop() stored `stop` and notified queuedCv without the
+// queue mutex. A worker that had just found (stop == false, queue empty) but had not yet blocked missed
+// that notification and slept forever, so Stop() joined it forever: a silent ctest Timeout (cdb on a
+// reproduced hang: main in _Thrd_join under RegistryDaemon::Stop, the worker in _Cnd_wait).
+// Deterministic: the test seam parks the worker in exactly that window while Stop() is requested.
+// Fixed: RequestStop blocks on the mutex until the worker is really waiting, then wakes it.
+// Mutant (RequestStop without the mutex): the notify lands in the window -> hang -> this fails in 5 s.
+void DaemonStopNeverLosesIdleWorkerWakeup(Fixtures& fixtures)
+{
+    auto state = std::make_shared<State>();
+    std::promise<void> inWindow; std::atomic<bool> armed{false};
+    RegistryDaemonConfig config;
+    config.tls = fixtures.Tls(1, 500);
+    config.peers = {{2, ControlRole::Map, {true,true,true}}};
+    config.maxWorkers = 1; config.maxQueued = 4; config.maxRequests = 64;
+    config.backendOpener = [state](std::string&) { return std::make_unique<Backend>(state); };
+    config.testBeforeIdleWait = [&] {
+        if (!armed.exchange(false)) return;
+        inWindow.set_value();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300)); // Stop() is requested meanwhile
+    };
+    std::string error;
+    auto daemon = RegistryDaemon::Start(config, error);
+    CHECK(daemon && error.empty());
+    // Arm only now (the first idle wait happens inside Start()), then let the worker serve one real
+    // connection so it returns to its idle wait — the same path as the reproduced hang.
+    armed = true;
+    {
+        RegistryControlClient client(Config(fixtures, daemon->BoundPort(), 901));
+        CHECK(client.Register().status == WireStatus::Ok);
+        client.Close();
+    }
+    CHECK(inWindow.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    auto stopped = std::async(std::launch::async, [&] { daemon->Stop(); });
+    if (stopped.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+    {
+        std::fprintf(stderr, "registry_control_client_tests: R-35 RegistryDaemon::Stop() hung > 5 s "
+            "(lost idle-worker wakeup)\n");
+        std::fflush(stderr);
+        std::_Exit(3); // the stuck worker can never be joined; do not wait for ctest's timeout
+    }
+    stopped.get();
+    std::printf("daemon-stop-wakeup: Stop() woke the worker parked in its pre-wait window\n");
+    ++checks;
 }
 // Test-only progress trace: one flushed line on stdout and stderr at the start and end of each
 // scenario, so a hang under the ctest timeout can be located from the captured output.
@@ -643,6 +702,17 @@ int main(int argc, char** argv)
         ProgressLine("BEGIN", "Fixtures");
         Fixtures fixtures;
         ProgressLine("END", "Fixtures");
+        if (argc > 1 && std::string(argv[1]) == "--only-daemon-stop-wakeup")
+        {
+            RunScenario("DaemonStopNeverLosesIdleWorkerWakeup", [&] { DaemonStopNeverLosesIdleWorkerWakeup(fixtures); });
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--r35-inject-parked-failure")
+        {
+            // Must fail fast with a message (exit 1, well under 15 s). Mutant (no ReleaseOnExit) parks ~70 s / 15 s silently.
+            RunScenario("StopIsBoundedWhileHeartbeatIsStalled(injected)", [&] { StopIsBoundedWhileHeartbeatIsStalled(fixtures, true); });
+            return 2; // unreachable unless the injection is broken
+        }
         if (argc > 1 && std::string(argv[1]) == "--only-stop-bound")
         {
             RunScenario("StopIsBoundedWhileHeartbeatIsStalled", [&] { StopIsBoundedWhileHeartbeatIsStalled(fixtures); });
@@ -660,6 +730,7 @@ int main(int argc, char** argv)
         RunScenario("CorrelationAndMalformedProviderReplies", [&] { CorrelationAndMalformedProviderReplies(fixtures); });
         RunScenario("WholeRpcDeadlineAndInvalidConfiguration", [&] { WholeRpcDeadlineAndInvalidConfiguration(fixtures); });
         RunScenario("StopIsBoundedWhileHeartbeatIsStalled", [&] { StopIsBoundedWhileHeartbeatIsStalled(fixtures); });
+        RunScenario("DaemonStopNeverLosesIdleWorkerWakeup", [&] { DaemonStopNeverLosesIdleWorkerWakeup(fixtures); });
         std::printf("registry_control_client_tests: %u scenario groups passed (actual mTLS/daemon, mock authority; no DB/HA)\n",checks);
         return 0;
     }
