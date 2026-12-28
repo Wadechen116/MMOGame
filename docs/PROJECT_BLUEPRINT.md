@@ -701,6 +701,7 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
 | R-52 | 怪物 A*（Server/World/TerrainPathfinder）最壞每 tick 32 次×256 節點實測 4.5–6.9 ms（33.3 ms tick 的 14–21%），設計估約 1.3 ms（`build-reports/pathfinder/RESULT.md`；R-41..R-51 已保留給設計稿提案） | 接線後高怪物密度時 tick 超時、延遲上升 | 🟠 接線前改為每 tick 約 8 次或 1 ms 時間預算／31×31 本地快取，並以 256/1000 bot 實測 | Claude | 2026-12-28 緩解：每 tick 決定性總節點配額 1024，最壞 121–161 µs/tick（`build-reports/quota-bot/RESULT.md`）；接線＋256/1000 bot 實測前不關閉 |
 | R-53 | `SocialDaemon.cpp` 有與 R-35 相同的遺失喚醒：RequestStop（48–52 行）未持鎖 notify，worker `queuedCv.wait`（174 行）無逾時 | MMOSocial 關閉時可能永久卡住 | 🟠 比照 R-35 修正並加確定性回歸 | Claude |
 | R-54 | registry 控制測試負載下計時失敗：WholeRpcDeadline（234/235）58/200、DelayedReplay（426/427）40/200、IdleClosure 3 s deadline（463）單獨跑亦 2/200 | 測試不穩定，可能掩蓋真回歸 | 🟡 分析各 deadline 是否過緊或真延遲；RUN_SERIAL 只是隔離 | Claude |
+| R-55 | 2.5D QPainter 離屏繪製量測（Codex `native-preparation/profile-run-v1-first`，同機 MSVC 負載下）：baseline 1角色1怪 front p95 17.4 ms、rotated p95 120.6 ms；mixed256 各相機 p50 258–379 ms、p95 366–513 ms | 多人同畫面時客戶端畫面嚴重卡頓，無法達成順暢 360° 控制體驗 | 🟠 Codex 進行 ground quad 保守裁切與同 process A/B；無負載重測；必要時以同源 slice 比較 QtQuick/OpenGL | Codex |  |
 
 ---
 
