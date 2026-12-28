@@ -898,10 +898,23 @@ public:
         return 0;
     }
     // s9.5; false = Io (entropy failure or 16 rejections).
-    bool Elect(CharId departing, int64_t now)
+    // graceExpiry (R-39 Phase 0, model Elect): nobody eligible -> the earliest-joined remaining member (smallest
+    // membership epoch) leads, without pending_election and without a winner FC entry; invites dropped as on an
+    // election.
+    bool Elect(CharId departing, int64_t now, bool graceExpiry = false)
     {
         std::vector<CharId> e;
         for (const Member& m : s1.members) if (m.id != departing && Eligible(m.id, now)) e.push_back(m.id);
+        if (e.empty() && graceExpiry) {
+            auto t = s1.members.end();
+            for (auto it = s1.members.begin(); it != s1.members.end(); ++it)
+                if (it->id != departing && (t == s1.members.end() || it->epoch < t->epoch)) t = it;
+            if (t == s1.members.end()) return true;
+            std::rotate(s1.members.begin(), t, t + 1);
+            pend1 = false;
+            elected = true;
+            return true;
+        }
         if (e.empty()) { pend1 = true; return true; }
         const uint64_t n = e.size();
         const uint64_t rem = (uint64_t(0) - n) % n;  // 2^64 mod n
@@ -919,13 +932,9 @@ public:
         }
         return false;
     }
-    bool Handoff(CharId who, int64_t now)
-    {
-        if (PartyOfW(who) == 0) return true;
-        if (pend1 || s1.members.front().id != who) return true;
-        return Elect(who, now);
-    }
-    bool LeaveW(CharId who, int64_t now, PartyId* out)
+    // R-39 Phase 0: going offline keeps membership AND leadership for the grace period (no election here).
+    bool OnOffline(CharId, int64_t) { return true; }
+    bool LeaveW(CharId who, int64_t now, PartyId* out, bool graceExpiry = false)
     {
         const PartyId p = PartyOfW(who);
         if (out) *out = p;
@@ -933,7 +942,7 @@ public:
         const bool wasLeader = !pend1 && s1.members.front().id == who;
         s1.members.erase(std::find_if(s1.members.begin(), s1.members.end(), [&](const Member& m) { return m.id == who; }));
         if (s1.members.empty()) deleted = true;
-        else if (wasLeader) return Elect(who, now);
+        else if (wasLeader) return Elect(who, now, graceExpiry);
         return true;
     }
     bool DropBroken(std::vector<uint64_t>& dropped)
@@ -985,7 +994,8 @@ public:
         if (f) g = x.generation;
         return true;
     }
-    // I-LEAD (stored state) for one party, on the rows this transaction holds.
+    // I-LEAD (stored state) for one party, on the rows this transaction holds: unless pending_election, the leader
+    // Members[0] is a current member within grace (presence not a tombstone).
     bool ILeadOk(PartyId p, bool& ok)
     {
         ok = true;
@@ -1000,7 +1010,7 @@ public:
         bool pf = false;
         PresenceRow pr;
         if (!t_->LoadPresenceV15(x.members.front().id, pf, pr)) return false;
-        ok = pf && pr.state == PresenceState::Online;
+        ok = pf && pr.state != PresenceState::Tombstone;  // R-39 Phase 0: Online or within grace
         return true;
     }
     // Writes every presence of the working set that differs from its locked value.
@@ -1157,7 +1167,7 @@ public:
             if (o.kind == v15::OriginKind::InFlight) { refusal = v15::kBindingMismatch; return Flow::Rollback; }
             if (o.kind != v15::OriginKind::Origin) return Flow::Io;
             if (p == 0) { Tombstone(it->second); return Flow::Commit; }
-            if (!Handoff(who, now)) return Flow::Io;
+            if (!OnOffline(who, now)) return Flow::Io;
             PresenceRow& P = pres[who];
             P.state = PresenceState::Offline;
             P.offlineSinceDbMs = o.origin;
@@ -1167,7 +1177,7 @@ public:
             if (p == 0) { Tombstone(P); return Flow::Commit; }
             const int64_t d = Deadline(P.offlineSinceDbMs);
             if (d <= now) {
-                if (!LeaveW(who, now, nullptr)) return Flow::Io;
+                if (!LeaveW(who, now, nullptr, true)) return Flow::Io;
                 Tombstone(pres[who]);
                 gel = true;
             } else {
@@ -1587,7 +1597,7 @@ PaResult<Outcome> PartyAuthorityStoreBase::ReleasePresenceAndLease(const Mutatio
             if (!v.LeaveW(actor, v.nowD, &p)) return Flow::Io;
             Tombstone(staged);
         } else {
-            if (!v.Handoff(actor, v.nowD)) return Flow::Io;
+            if (!v.OnOffline(actor, v.nowD)) return Flow::Io;
             staged.state = PresenceState::Offline;
         }
         bool ex = false;
@@ -1682,7 +1692,7 @@ PaResult<SweepReport> PartyAuthorityStoreBase::SweepExpiredBindings(PeerIdentity
                     Tombstone(P);
                     k = K::Tomb;
                 } else {
-                    if (!v.Handoff(c.first, v.nowD)) return Flow::Io;
+                    if (!v.OnOffline(c.first, v.nowD)) return Flow::Io;
                     PresenceRow& P2 = v.pres[c.first];
                     P2.state = PresenceState::Offline;
                     P2.offlineSinceDbMs = o.origin;  // the durable origin, never now
@@ -1697,7 +1707,7 @@ PaResult<SweepReport> PartyAuthorityStoreBase::SweepExpiredBindings(PeerIdentity
                 } else {
                     const int64_t d = v.Deadline(P3.offlineSinceDbMs);
                     if (d <= v.nowD) {
-                        if (!v.LeaveW(c.first, v.nowD, nullptr)) return Flow::Io;
+                        if (!v.LeaveW(c.first, v.nowD, nullptr, true)) return Flow::Io;
                         Tombstone(v.pres[c.first]);
                         k = K::Left;
                     } else if (k == K::Offline) {

@@ -9,6 +9,7 @@
 // side in every iteration, I-LEAD and the presence CHECK invariants hold, and the server's deadlock counter for the
 // test database (pg_stat_database.deadlocks; database-wide, the DB is shared) is reported.
 #include "party_authority_v15_acceptance_cases.h"
+#include "party_authority_v15_leader_grace_cases.h"
 #include "PgGameStore.h"
 #include "PgRegistryStore.h"
 
@@ -53,8 +54,9 @@ inline bool ILeadAll(IPartyAuthorityV15& s)
     for (auto& kv : st.parties) {
         if (kv.second.party.members.empty()) return false;
         if (kv.second.pendingElection) continue;
+        // R-39 Phase 0 I-LEAD: the non-pending leader is a member within grace (not a tombstone)
         auto p = st.presence.find(kv.second.party.members.front().id);
-        if (p == st.presence.end() || p->second.state != PresenceState::Online) return false;
+        if (p == st.presence.end() || p->second.state == PresenceState::Tombstone) return false;
     }
     for (auto& kv : st.presence)
         if (kv.second.state == PresenceState::Offline && kv.second.offlineSinceDbMs <= 0) return false;
@@ -325,9 +327,10 @@ inline void Concurrency(Env15& e, Hooks& hk, int kIter)
                      [&] { return ok(other->SweepExpiredBindings(A, 64).status); }, st, obs, pidPa);
                 break;
             }
-            case 4: {  // leader 1 (node A) releases -> election among {2 (A), 3 (B)}; node B's boot is retired meanwhile
+            case 4: {  // leader 1 (node A) releases (Leave: R-39 Phase 0, Offline no longer elects) -> election among
+                       // {2 (A), 3 (B)}; node B's boot is retired meanwhile
                 auto a1 = p.Au(1);
-                Race(*cur, [&] { return ok(cur->ReleasePresenceAndLease(a1, ReleaseMode::Offline).status); },
+                Race(*cur, [&] { return ok(cur->ReleasePresenceAndLease(a1, ReleaseMode::Leave).status); },
                      [&] { return reg->SetPolicy(B.node, mmo::services::ControlRole::Map, false) == WErr::Ok; }, st, obs, pidReg);
                 break;
             }
@@ -924,7 +927,7 @@ inline void PgC02(Hooks& hk, Env15& e, int iters)
     }
 }
 
-// PG-C03: election (leader 1 on A releases; candidates 2 on B, 3 on A; entropy draw 0 picks the first eligible)
+// PG-C03: election (leader 1 on A releases with Leave - R-39 Phase 0: an Offline release keeps the leader; candidates 2 on B, 3 on A; entropy draw 0 picks the first eligible)
 // vs Registry SetPolicy(B disable). (a) party first: the election linearizes first, its then-live winner 2 stands
 // (model-checked), the later revocation does not change it. (b) registry first: 2 is excluded, 3 wins.
 inline void PgC03(Hooks& hk, Env15& e, int iters)
@@ -946,9 +949,9 @@ inline void PgC03(Hooks& hk, Env15& e, int iters)
                      WErr rw = WErr::Io;
                      auto disable = [&] { rw = w.reg->SetPolicy(B.node, mmo::services::ControlRole::Map, false); };
                      RaceR r = order == 0
-                                   ? PartyFirst(*w.cur, w.pidCur, [&] { rr = w.cur->ReleasePresenceAndLease(au, ReleaseMode::Offline); }, disable, w.pidReg, *w.obs)
+                                   ? PartyFirst(*w.cur, w.pidCur, [&] { rr = w.cur->ReleasePresenceAndLease(au, ReleaseMode::Leave); }, disable, w.pidReg, *w.obs)
                                    : GateFirst(w.fx(), *w.obs, "registry_node_policy", disable, w.pidReg,
-                                               [&] { rr = w.cur->ReleasePresenceAndLease(au, ReleaseMode::Offline); }, w.pidCur);
+                                               [&] { rr = w.cur->ReleasePresenceAndLease(au, ReleaseMode::Leave); }, w.pidCur);
                      ReportRace(order == 0 ? "PG-C03a" : "PG-C03b", it, r);
                      w.Diag("PG-C03", StOk(rr.status), rw == WErr::Ok);
                      CHECK(StOk(rr.status) && rr.value.result == Result::Ok && rw == WErr::Ok);
@@ -957,7 +960,7 @@ inline void PgC03(Hooks& hk, Env15& e, int iters)
                      if (st.parties.empty()) continue;
                      const PartyRow& pr = st.parties.begin()->second;
                      if (order == 0) {
-                         auto mr = p.m.ReleasePresenceAndLease(au, ReleaseMode::Offline);  // same entropy, registry unchanged
+                         auto mr = p.m.ReleasePresenceAndLease(au, ReleaseMode::Leave);  // same entropy, registry unchanged
                          CHECK(mr.value == rr.value);
                          CHECK(!pr.pendingElection && pr.party.members.front().id == p.m.Leader(p.m.PartyOf(2)) && pr.party.members.front().id == 2);
                      } else {
@@ -1337,6 +1340,7 @@ inline void RunPgV15(const std::string& base, pg::Conn& admin, const std::string
         if (!quick) {
             RunAll(hk, 1000);  // 3 seeds x 1000
             RunAcceptance(hk);
+            RunLeaderGrace(hk, 300);  // R-39 Phase 0 leader-grace policy
             e.DropMig();
         }
         hk.fresh();

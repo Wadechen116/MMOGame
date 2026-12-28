@@ -100,6 +100,9 @@ public:
             model_.RegisterNode(2,200,model::kRoleMap);
             if(scenario_==Scenario::EntropyIo) {
                 Login(101,Map); CHECK(model_.Create(Auth(101,Map,1),0).value.result==pa::Result::Ok);
+                // R-39 Phase 0: a reconnect no longer hands off the (offline) leader, so the finalize only draws
+                // entropy for a pending election; pending set as the v14 migration leaves it.
+                model_.MutableStateForTest().parties[model_.PartyOf(101)].pendingElection=true;
             } else CHECK(Acquire(101,Map)==1);
         }
         CHECK(model_.CheckInvariants());

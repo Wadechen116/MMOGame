@@ -219,8 +219,8 @@ struct Pair {
     uint64_t sgc = 0;
     int mismatches = 0;
     std::string lastOp;
-    Pair(const Hooks& hk, uint64_t seed, int64_t graceMs = kDefaultGraceMs)
-        : h(hk), mrng(seed), drng(seed), m(mc, me, ModelConfig{ Config{}, graceMs, kDefaultLeaseTtlMs })
+    Pair(const Hooks& hk, uint64_t seed, int64_t graceMs = kDefaultGraceMs, LeaderGraceMutant mutant = LeaderGraceMutant::None)
+        : h(hk), mrng(seed), drng(seed), m(mc, me, ModelConfig{ Config{}, graceMs, kDefaultLeaseTtlMs, mutant })
     {
         me.rng = &mrng;
         de.rng = &drng;
@@ -255,7 +255,19 @@ struct Pair {
         ds.nextTicketId = ms.nextTicketId;
         const char* diff = StateDiff(ms, ds);
         if (diff) {
-            if (++mismatches <= 5) std::printf("  state mismatch after %s: %s\n", what, diff);
+            if (++mismatches <= 5) {
+                std::printf("  state mismatch after %s: %s\n", what, diff);
+                auto dumpParties = [](const char* side, const State& st) {
+                    for (auto& kv : st.parties) {
+                        std::printf("    %s party %lld gen %llu pending %d members", side, (long long)kv.first,
+                                    (unsigned long long)kv.second.party.generation, int(kv.second.pendingElection));
+                        for (const Member& mm : kv.second.party.members)
+                            std::printf(" %lld/e%llu", (long long)mm.id, (unsigned long long)mm.epoch);
+                        std::printf("\n");
+                    }
+                };
+                if (std::string(diff) == "parties") { dumpParties("model", ms); dumpParties("dal", ds); }
+            }
             CHECK(diff == nullptr);
             return false;
         }
@@ -441,11 +453,13 @@ inline void GenerationAndInvites(const Hooks& h)
         CHECK(p.Login(1, A));
         const uint64_t g1 = p.m.Generation(p.m.PartyOf(1));
         CHECK(p.m.Leader(p.m.PartyOf(1)) == 1 && !p.m.PendingElection(p.m.PartyOf(1)));
-        if (path == 0) CHECK(g1 == g0);      // net 0: Offline->pending->re-elect in one transaction
-        else CHECK(g1 == g0 + 2);            // sweep (+1 pending) then finalize (+1 elected)
+        // R-39 Phase 0: neither the sweep (marks 1 offline) nor the reconnect within grace touches the party
+        CHECK(g1 == g0);
         p.Same("G1");
     }
-    // (b) invites are invalidated on every observed leader loss, also on re-election of the same id.
+    // (b) R-39 Phase 0: a leader whose binding died and who reconnects within grace never lost the lead, so its
+    // invites stay valid (the old rule re-elected 1 and dropped them). Invite drops on a real leader change are
+    // covered by party_authority_v15_leader_grace_cases.h (LG-05/LG-06).
     {
         Pair p(h, 43);
         CHECK(p.Login(1, A) && p.Login(2, A) && p.Login(3, A));
@@ -456,7 +470,7 @@ inline void GenerationAndInvites(const Hooks& h)
         CHECK(inv.value.result == Result::Ok && p.m.InviteFor(3));
         p.mc.now += 60000;  // everybody's lease expired; 1 re-logs in -> it is the only eligible: re-elected
         CHECK(p.Login(1, A));
-        CHECK(p.m.InviteFor(3) == nullptr);  // dropped although the leader id is the same
+        CHECK(p.m.InviteFor(3) != nullptr && p.m.Leader(p.m.PartyOf(1)) == 1);
         p.Same("invite-invalidation");
     }
 }
@@ -663,7 +677,7 @@ inline void FrWinnerExpiry(const Hooks& h)
     p.d->SetPlanHookForTests([clk, X, &plans](int) { *clk = X - 1; ++plans; });
     p.d->SetPreFinalCheckHookForTests([clk, X, &finals] { *clk = X; ++finals; });
     auto au = p.Au(1);
-    auto r = p.d->ReleasePresenceAndLease(au, ReleaseMode::Offline);
+    auto r = p.d->ReleasePresenceAndLease(au, ReleaseMode::Leave);  // R-39 Phase 0: only a Leave elects here
     p.d->SetPlanHookForTests({});
     p.d->SetPreFinalCheckHookForTests({});
     CHECK(r.status == mmo::store::StoreStatus::Io);
@@ -760,7 +774,7 @@ inline void G1Equivalence(const Hooks& h)
         CHECK(Decide(a, 2) == Decide(b, 2));
         ++compared;
     }
-    // (c) election: the leader 1 crashes; a sweep elects among {2,3} early; or the leader's reconnect elects later
+    // (c) leader crash: a sweep marks 1 offline early, or 1's reconnect unbinds later; both keep 1 as leader
     {
         Pair a(h, 33), b(h, 33);
         for (Pair* p : { &a, &b }) {
@@ -785,7 +799,8 @@ inline void G1Equivalence(const Hooks& h)
         }
         const Decisions da = Decide(a, 3), db = Decide(b, 3);
         CHECK(da == db);
-        CHECK(!da.lead.empty() && da.lead.begin()->second.first != 1);  // the old leader did not regain the lead
+        // R-39 Phase 0: the crashed leader kept the lead through the sweep and the reconnect within grace
+        CHECK(!da.lead.empty() && da.lead.begin()->second.first == 1 && !da.lead.begin()->second.second);
         ++compared;
     }
     std::printf("  G1 equivalence: %d scenario pairs compared\n", compared);
@@ -803,7 +818,7 @@ inline void SilentZero(const Hooks& h)
         { "character_leases", "UPDATE", 0, "W1 marker (Release revoke)" },
         { "character_leases", "UPDATE", 2, "W2 marker (FinalizeLogin)" },
         { "transfer_tickets", "UPDATE", 3, "ticket finalize (FinalizeTransfer, finalize_by window)" },
-        { "party_auth_parties", "UPDATE", 4, "pending_election (leader release, nobody eligible)" },
+        { "party_auth_parties", "UPDATE", 4, "pending_election (leader Leave release, nobody eligible)" },
         { "party_auth_requests", "INSERT", 5, "v15 dedupe row (presence_seq key)" },
         { "party_auth_sessions", "INSERT", 5, "v15 dedupe high-water (presence_seq key)" },
     };
@@ -831,7 +846,7 @@ inline void SilentZero(const Hooks& h)
         case 2: st = p.d->FinalizeLoginPresence({ A, 2, e, 900 }).status; break;
         case 3: st = p.d->FinalizeTransferWithPresence(B, mmo::store::detail::FixtureId(tk), mmo::store::detail::FixtureId(5),
                                                        TransferFence{ 2, B, ce }, 901).status; break;
-        case 4: { auto au = p.Au(1); st = p.d->ReleasePresenceAndLease(au, ReleaseMode::Offline).status; break; }
+        case 4: { auto au = p.Au(1); st = p.d->ReleasePresenceAndLease(au, ReleaseMode::Leave).status; break; }
         case 5: { auto au = p.Au(1); st = p.d->Create(au, 0).status; break; }
         }
         CHECK(h.silentWrite(c.table, c.ev, false));

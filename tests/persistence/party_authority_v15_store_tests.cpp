@@ -21,6 +21,7 @@ static int g_fail = 0, g_pass = 0;
 #define CHECK(c) do { if (c) ++g_pass; else { ++g_fail; std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
 #include "party_authority_v15_acceptance_cases.h"
+#include "party_authority_v15_leader_grace_cases.h"
 #include "sqlite3.h"
 
 static int64_t Scalar(sqlite3* h, const std::string& sql)
@@ -167,6 +168,7 @@ static void RunCases(const std::string& dir)
     };
     pa15::RunAll(hk, 1100);  // 3 seeds x 1100 = 3300 differential ops
     pa15::RunAcceptance(hk);
+    pa15::RunLeaderGrace(hk, 400);  // R-39 Phase 0 leader-grace policy: scenarios, 4 seeds x 400, 3 mutants
     worlds.clear();
     for (const std::string& p : paths) Clean(p);
 }

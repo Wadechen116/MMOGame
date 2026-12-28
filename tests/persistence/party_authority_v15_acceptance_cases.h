@@ -630,8 +630,9 @@ inline void Num03(const Hooks& h)
                 State before;
                 CHECK(p.d->SnapshotV15ForTest(before));
                 auto au = p.Au(1);
-                auto a = p.m.ReleasePresenceAndLease(au, ReleaseMode::Offline);
-                auto b = p.d->ReleasePresenceAndLease(au, ReleaseMode::Offline);
+                // R-39 Phase 0: a leader Offline release is presence-only; the leader's Leave changes the party
+                auto a = p.m.ReleasePresenceAndLease(au, ReleaseMode::Leave);
+                auto b = p.d->ReleasePresenceAndLease(au, ReleaseMode::Leave);
                 p.Eq("NUM-03 gen", a, b);
                 p.Same("NUM-03 gen");
                 if (g == MAX) {

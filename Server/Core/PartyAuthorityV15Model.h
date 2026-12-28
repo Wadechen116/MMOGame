@@ -260,10 +260,32 @@ struct State {
     bool operator!=(const State& o) const { return !(*this == o); }
 };
 
+// R-39 Phase 0 leader policy (2026-12-28): an offline member - including the leader - keeps its membership for the
+// grace period (graceMs, default 300000). Going offline (ReleasePresenceAndLease Offline, a Reconnect that ends the
+// old binding, SweepExpiredBindings marking a dead binding offline) NEVER hands off leadership. Leadership moves
+// only on an explicit Delegate / Leave / logout-intent leave (unchanged §9.5 election, pending_election fallback),
+// or when the leader's grace expires and the leader is released (Reconnect or Sweep, "grace-expiry leave"):
+//   1. random §9.5 election among the remaining ELIGIBLE (online, live binding) members;
+//   2. none eligible: the remaining member with the smallest membership epoch (earliest joined; all remaining
+//      members are still members, i.e. online or within their own grace) becomes leader, deterministically,
+//      without pending_election;
+//   3. no remaining member: the party is deleted (disband).
+// Every successor change ends the old leadership term: all invites of the party are dropped (as an election does).
+// I-LEAD: unless pending_election, the structural leader Members[0] is a current member whose presence is not a
+// tombstone (Online, Offline or Unbound = within grace). It no longer requires Online.
+// Test-only mutants of this policy (negative controls; production always uses None).
+enum class LeaderGraceMutant : uint8_t {
+    None,
+    HandoffOnOffline,     // old behaviour: elect a successor when the leader goes offline
+    NoExpiryHandoff,      // grace-expiry leave of the leader: no successor selection (next slot silently leads)
+    ILeadRequiresOnline,  // old I-LEAD: the non-pending leader must be Online
+};
+
 struct ModelConfig {
     Config party;                           // inviteTtl clamped like PartyAuthorityCore
     int64_t graceMs = kDefaultGraceMs;      // partyOfflineGraceMs, clamped to 1..300000
     int64_t leaseTtlMs = kDefaultLeaseTtlMs;
+    LeaderGraceMutant mutantForTest = LeaderGraceMutant::None;
 };
 
 // Fixture lease-writer results (stand-ins for GameStore errors).
@@ -351,17 +373,19 @@ private:
     static Result CheckFence(const State& w, CharId c, PeerIdentity owner, uint64_t epoch, int64_t now);
     static bool EligibleIn(const State& w, CharId c, int64_t now);
     static void W1(LeaseRow& l, int64_t now);
-    static bool ILead(const State& w, PartyId p);
-    static bool ILeadAll(const State& w);
+    static bool ILead(const State& w, PartyId p, bool requireOnline);
+    bool ILeadAll(const State& w) const;
     static bool ApplyGen(State& w, const std::map<PartyId, PartyRow>& s0);
     static void DropBrokenInvites(State& w, std::vector<uint64_t>& dropped);
     static PartyId PartyOfIn(const State& w, CharId c);
     static OriginResult OriginIn(const State& w, CharId c, int64_t now);
     static void Retain(State& w, CharId c, uint64_t newSeq, uint64_t oldSeq);
     int64_t Deadline(int64_t origin) const;
-    bool Elect(State& w, PartyId p, CharId departing, int64_t now, Fc& fc, std::vector<uint64_t>& dropped);
-    bool HandoffIfLeader(State& w, CharId who, int64_t now, Fc& fc, std::vector<uint64_t>& dropped);
-    bool LeaveParty(State& w, CharId who, int64_t now, Fc& fc, std::vector<uint64_t>& dropped, PartyId* partyOut);
+    bool Elect(State& w, PartyId p, CharId departing, int64_t now, Fc& fc, std::vector<uint64_t>& dropped,
+               bool graceExpiry = false);
+    bool OnOffline(State& w, CharId who, int64_t now, Fc& fc, std::vector<uint64_t>& dropped);
+    bool LeaveParty(State& w, CharId who, int64_t now, Fc& fc, std::vector<uint64_t>& dropped, PartyId* partyOut,
+                    bool graceExpiry = false);
     Flow Reconnect(State& w, CharId who, int64_t now, Fc& fc, bool& graceExpiredLeave, Result& refusal);
     Flow CheckFc(const State& w, const Fc& fc, int64_t nowF, Result& refusal) const;
     PaResult<Outcome> Mutate(const MutationAuth& a, const RequestBody& body,

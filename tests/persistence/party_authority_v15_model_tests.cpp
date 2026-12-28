@@ -562,23 +562,27 @@ static void TestElection()
         const uint64_t g = w.G(1);
         // n = 3 (2,3,4): 2^64 mod 3 = 1, so UINT64_MAX is the only rejected value
         w.ent.q = { kMax, kMax - 1 };  // reject, then (MAX-1) % 3 = 2 -> member 4
-        auto r = w.Release(1, ReleaseMode::Offline);
-        CHECK(r.status == Status::Ok && r.value.result == Result::Ok && w.ent.draws == 2);
+        // R-39 Phase 0: going offline keeps the leader; the election is driven by the leader's explicit Leave.
         const PartyId p = w.m.PartyOf(1);
-        CHECK(w.m.Leader(p) == 4 && !w.m.PendingElection(p) && w.m.Generation(p) == g + 1);
+        auto off = w.Release(1, ReleaseMode::Offline);
+        CHECK(off.value.result == Result::Ok && w.ent.draws == 0 && w.m.Leader(p) == 1 && w.m.Generation(p) == g);
         CHECK(w.m.PresenceOf(1)->state == PresenceState::Offline && w.m.PartyOf(1) == p);
-        // old leader reconnects within grace: plain member
-        uint64_t e = 0;
+        uint64_t e = 0;  // reconnect within grace: still the leader
         CHECK(w.m.AcquireLease(1, A, &e) == EnvResult::Ok);
-        CHECK(w.m.FinalizeLoginPresence({ A, 1, e, 99 }).value.result == Result::Ok);
-        CHECK(w.m.Leader(p) == 4 && w.m.Generation(p) == g + 1);
+        auto fin = w.m.FinalizeLoginPresence({ A, 1, e, 99 });
+        CHECK(fin.value.result == Result::Ok && w.m.Leader(p) == 1 && w.m.Generation(p) == g);
+        w.s[1] = World::Sess{ A, e, 99, fin.value.presenceSeq, 0 };
+        auto r = w.Release(1, ReleaseMode::Leave);
+        CHECK(r.status == Status::Ok && r.value.result == Result::Ok && w.ent.draws == 2);
+        CHECK(w.m.Leader(p) == 4 && !w.m.PendingElection(p) && w.m.Generation(p) == g + 1);
+        CHECK(w.m.PresenceOf(1)->state == PresenceState::Tombstone && w.m.PartyOf(1) == 0);
         CHECK(w.Inv());
     }
     {   // n = 6: rem = 2^64 mod 6 = 4; MAX-4 accepted, MAX-3 rejected
         World w;
         w.MakeParty({ 1, 2, 3, 4, 5, 6, 7 });
         w.ent.q = { kMax - 3, kMax - 2, kMax - 1, kMax, kMax - 4 };
-        CHECK(w.Release(1, ReleaseMode::Offline).value.result == Result::Ok);
+        CHECK(w.Release(1, ReleaseMode::Leave).value.result == Result::Ok);
         CHECK(w.ent.draws == 5);
         const uint64_t idx = (kMax - 4) % 6;  // eligible order 2..7
         CHECK(w.m.Leader(w.m.PartyOf(2)) == CharId(2 + idx));
@@ -587,7 +591,7 @@ static void TestElection()
         World w;
         w.MakeParty({ 1, 2, 3 });
         w.ent.q = { kMax };
-        CHECK(w.Release(1, ReleaseMode::Offline).value.result == Result::Ok && w.m.Leader(w.m.PartyOf(2)) == 3);
+        CHECK(w.Release(1, ReleaseMode::Leave).value.result == Result::Ok && w.m.Leader(w.m.PartyOf(2)) == 3);
     }
     {   // 16 rejections -> Io, nothing changed; entropy failure -> Io
         World w;
@@ -595,18 +599,18 @@ static void TestElection()
         const State b = w.m.GetState();
         for (int i = 0; i < 16; ++i) w.ent.q.push_back(kMax);
         w.ent.q.push_back(0);  // a 17th draw would be accepted; it must never be taken
-        auto r = w.Release(1, ReleaseMode::Offline);
+        auto r = w.Release(1, ReleaseMode::Leave);
         CHECK(r.status == Status::Io && w.m.GetState() == b && w.ent.draws == 16);
         w.ent.q.clear();
         w.ent.failWhenEmpty = true;
-        CHECK(w.Release(1, ReleaseMode::Offline).status == Status::Io && w.m.GetState() == b);
+        CHECK(w.Release(1, ReleaseMode::Leave).status == Status::Io && w.m.GetState() == b);
         w.ent.failWhenEmpty = false;
         // committed elections are never rerolled: a retry of the same release is refused by the fence
         MutationAuth au = w.Au(1);
-        CHECK(w.m.ReleasePresenceAndLease(au, ReleaseMode::Offline).value.result == Result::Ok);
+        CHECK(w.m.ReleasePresenceAndLease(au, ReleaseMode::Leave).value.result == Result::Ok);
         const int d = w.ent.draws;
         const CharId leader = w.m.Leader(w.m.PartyOf(2));
-        CHECK(w.m.ReleasePresenceAndLease(au, ReleaseMode::Offline).value.result == kLeaseExpired);
+        CHECK(w.m.ReleasePresenceAndLease(au, ReleaseMode::Leave).value.result == kLeaseExpired);
         CHECK(w.ent.draws == d && w.m.Leader(w.m.PartyOf(2)) == leader);
     }
     {   // exclusions: offline, in transfer, unregistered node, expired lease, logout intent -> pending
@@ -623,8 +627,8 @@ static void TestElection()
         const PartyId p = w.m.PartyOf(1);
         const uint64_t g = w.m.Generation(p);
         const int d = w.ent.draws;
-        CHECK(w.Release(1, ReleaseMode::Offline).value.result == Result::Ok);
-        CHECK(w.m.PendingElection(p) && w.m.Leader(p) == 1 && w.m.Generation(p) == g + 1 && w.ent.draws == d);
+        CHECK(w.Release(1, ReleaseMode::Leave).value.result == Result::Ok);  // explicit leave: old rule (pending)
+        CHECK(w.m.PendingElection(p) && w.m.PartyOf(1) == 0 && w.m.Generation(p) == g + 1 && w.ent.draws == d);
         CHECK(w.Inv());
     }
 }
@@ -641,7 +645,11 @@ static void TestPendingAndElectOnReturn()
     const PartyId p = w.m.PartyOf(1);
     const uint64_t g = w.m.Generation(p);
     CHECK(w.Release(1, ReleaseMode::Offline).value.result == Result::Ok);
-    CHECK(w.m.PendingElection(p) && w.m.Generation(p) == g + 1 && w.m.Leader(p) == 1);
+    // R-39 Phase 0: an all-offline party keeps its offline leader (no pending, no generation change) ...
+    CHECK(!w.m.PendingElection(p) && w.m.Generation(p) == g && w.m.Leader(p) == 1 && w.m.InviteFor(4));
+    // ... pending_election now arises only from an explicit leader Leave or the v14 migration: fixture (migration).
+    w.m.MutableStateForTest().parties[p].pendingElection = true;
+    w.m.MutableStateForTest().parties[p].party.generation = g + 1;
     // O13(b): Accept into a pending party -> LeaderPending, recorded, invite kept, nothing else changed
     const std::size_t ds = w.m.DedupeSize(4);
     CHECK(w.Accept(4) == kLeaderPending && w.m.InviteFor(4) && w.m.DedupeSize(4) == ds + 1 && w.m.PartyOf(4) == 0);
@@ -725,9 +733,9 @@ static void TestC02()
     const State b2 = w.m.GetState();
     const int d = w.ent.draws;
     CHECK(w.m.Leave(bad, w.G(2)).value.result == kLeaseNotOwner && w.m.GetState() == b2 && w.ent.draws == d);
-    // after the first sweep: 1 offline, election (idx 0 -> 2), invites of the old term dropped
+    // after the first sweep: 1 offline but still the leader (R-39 Phase 0: no election on going offline)
     auto sw = w.m.SweepExpiredBindings(A, 64);
-    CHECK(sw.value.markedOffline >= 1 && w.m.Leader(p) == 2);
+    CHECK(sw.value.markedOffline >= 1 && w.m.Leader(p) == 1 && w.ent.draws == d);
     CHECK(w.m.PresenceOf(1)->offlineSinceDbMs == ea);
     CHECK(w.Inv());
 }
@@ -786,7 +794,10 @@ static void TestGeneration()
                 CHECK(w.Release(2, ReleaseMode::Offline).value.result == Result::Ok);
                 CHECK(w.Release(3, ReleaseMode::Offline).value.result == Result::Ok);
             }
-            if (sc == FinalizeClears) CHECK(w.Release(1, ReleaseMode::Offline).value.result == Result::Ok && w.m.PendingElection(p));
+            if (sc == FinalizeClears) {  // R-39 Phase 0: offline keeps the leader; pending via the migration fixture
+                CHECK(w.Release(1, ReleaseMode::Offline).value.result == Result::Ok && !w.m.PendingElection(p));
+                w.m.MutableStateForTest().parties[p].pendingElection = true;
+            }
             if (sc == FinalizeExpiry) {
                 CHECK(w.Release(3, ReleaseMode::Offline).value.result == Result::Ok);
                 w.clk.now += 300000;
@@ -804,7 +815,8 @@ static void TestGeneration()
             Status st = Status::Ok;
             bool presenceOnly = false;
             switch (sc) {
-            case OffLeader: case OffPending: r = w.Release(1, ReleaseMode::Offline).value.result; break;
+            case OffLeader: case OffPending:  // R-39 Phase 0: presence-only (no election, no generation change)
+                r = w.Release(1, ReleaseMode::Offline).value.result; presenceOnly = true; break;
             case IntentLeader: r = w.Intent(1).value.result; break;
             case LeaveLeader: r = w.Leave(1); recorded = true; break;
             case FinalizeClears: case FinalizeExpiry: {
@@ -820,8 +832,8 @@ static void TestGeneration()
             case SweepElect: {
                 auto s = w.m.SweepExpiredBindings(A, 64);
                 st = s.status;
-                if (g == kMax) { CHECK(s.value.exhausted == 1); r = Result::IdsExhausted; }
-                else r = s.value.markedOffline == 1 ? Result::Ok : Result::InvalidId;
+                presenceOnly = true;  // R-39 Phase 0: marking the dead leader offline is presence-only
+                r = s.value.markedOffline == 1 && s.value.exhausted == 0 ? Result::Ok : Result::InvalidId;
                 break;
             }
             case DelegateOk: r = w.Delegate(1, 2); recorded = true; break;
@@ -1001,18 +1013,18 @@ static void TestReleaseFr()
         MutationAuth au = w.Au(1);
         if (c == 0) {
             w.clk.script = { E - 10, E, E + 1, E + 2 };
-            auto r = w.m.ReleasePresenceAndLease(au, ReleaseMode::Offline);
+            auto r = w.m.ReleasePresenceAndLease(au, ReleaseMode::Leave);  // R-39 Phase 0: only Leave elects
             CHECK(r.value.result == Result::Ok && w.m.LastAttempts() == 2 && w.m.PendingElection(p));
-            CHECK(w.m.PresenceOf(1)->offlineSinceDbMs == E + 2 && w.m.LeaseOf(1)->partyEndDbMs == E + 2);
+            CHECK(w.m.PartyOf(1) == 0 && w.m.LeaseOf(1)->partyEndDbMs == E + 2);
         } else if (c == 1) {
             w.clk.script = { E - 10, E - 1 };
-            CHECK(w.m.ReleasePresenceAndLease(au, ReleaseMode::Offline).value.result == Result::Ok && w.m.Leader(p) == 2);
+            CHECK(w.m.ReleasePresenceAndLease(au, ReleaseMode::Leave).value.result == Result::Ok && w.m.Leader(p) == 2);
         } else {  // the winner's expiry crosses FR on every attempt -> Io after 3 attempts, nothing changed
             int64_t t = E - 100;
             w.m.SetPlanHookForTest([&](int) { w.m.MutableStateForTest().leases[2].expiresDbMs = t + 1; });
             w.clk.script = { t, t + 1, t, t + 1, t, t + 1 };
             const State b = w.m.GetState();
-            auto r = w.m.ReleasePresenceAndLease(au, ReleaseMode::Offline);
+            auto r = w.m.ReleasePresenceAndLease(au, ReleaseMode::Leave);
             w.m.SetPlanHookForTest(nullptr);
             State x = w.m.GetState();
             x.leases[2] = b.leases.at(2);
@@ -1120,7 +1132,7 @@ static void TestTransfer()
     w.clk.now = F;
     w.m.SweepExpiredBindings(A, 64);
     CHECK(w.m.PresenceOf(1)->state == PresenceState::Offline && w.m.PresenceOf(1)->offlineSinceDbMs == F);
-    CHECK(w.m.Leader(p) == 2 && w.m.Generation(p) == g + 1);
+    CHECK(w.m.Leader(p) == 1 && w.m.Generation(p) == g);  // R-39 Phase 0: offline leader keeps leading
     CHECK(w.Inv());
 }
 
@@ -1458,6 +1470,126 @@ static void TestFixtureDeadlineOverflow()
     }
 }
 
+// ---- R-39 Phase 0 leader-grace policy (model only; the DAL side is party_authority_v15_leader_grace_cases.h).
+// Returns the number of failed expectations so the same body can be run against the mutants.
+static int LeaderGraceModel(LeaderGraceMutant mu)
+{
+    int bad = 0;
+    auto E = [&](bool ok) { if (!ok) ++bad; };
+    ModelConfig cfg;
+    cfg.mutantForTest = mu;
+    auto inv = [&](World& w) { std::string why; E(w.m.CheckInvariants(&why)); };
+    auto keep = [&](World& w, int64_t ms, std::vector<CharId> k) {
+        while (ms > 0) { const int64_t st = ms > 10000 ? 10000 : ms; w.clk.now += st; ms -= st; for (CharId c : k) w.m.RenewLease(c, w.s[c].map, w.s[c].epoch); }
+    };
+    {   // offline leader keeps leadership; invites stay; reconnect within grace changes nothing
+        World w(cfg);
+        w.MakeParty({ 1, 2, 3 });
+        E(w.Login(4) && w.Invite(1, 4) == Result::Ok);
+        const uint64_t g = w.G(1);
+        auto r = w.Release(1, ReleaseMode::Offline);
+        E(r.status == Status::Ok && r.value.result == Result::Ok);
+        E(w.m.Leader(w.m.PartyOf(2)) == 1 && !w.m.PendingElection(w.m.PartyOf(2)) && w.G(2) == g && w.m.InviteFor(4));
+        inv(w);
+        w.clk.now += kDefaultGraceMs - 1;
+        E(w.Login(1) && !w.last.graceExpiredLeave && w.m.Leader(w.m.PartyOf(1)) == 1 && w.G(1) == g);
+        inv(w);
+    }
+    {   // dead binding + sweep, and reconnect unbinding: no election
+        World w(cfg);
+        w.MakeParty({ 1, 2 });
+        keep(w, 60000, { 2 });
+        auto rep = w.m.SweepExpiredBindings(A, 64);
+        E(rep.value.markedOffline == 1 && w.m.Leader(w.m.PartyOf(2)) == 1);
+        E(w.Login(1, B) && w.m.Leader(w.m.PartyOf(2)) == 1);
+        inv(w);
+    }
+    {   // expiry: online member first
+        World w(cfg);
+        w.MakeParty({ 1, 2, 3 });
+        w.Release(2, ReleaseMode::Offline);
+        w.Release(1, ReleaseMode::Offline);
+        keep(w, kDefaultGraceMs, { 3 });
+        auto rep = w.m.SweepExpiredBindings(A, 64);
+        E(rep.value.left == 2 && w.m.Leader(w.m.PartyOf(3)) == 3 && !w.m.PendingElection(w.m.PartyOf(3)));
+        inv(w);
+    }
+    {   // expiry: nobody online -> earliest joined ([4,3,1,2] after two delegations -> 1)
+        World w(cfg);
+        w.MakeParty({ 1, 2, 3, 4 });
+        E(w.Delegate(1, 3) == Result::Ok && w.Delegate(3, 4) == Result::Ok);
+        w.Release(4, ReleaseMode::Offline);
+        w.clk.now += 1000;
+        for (CharId c : { 3, 1, 2 }) w.Release(c, ReleaseMode::Offline);
+        w.clk.now += kDefaultGraceMs - 1000;
+        auto rep = w.m.SweepExpiredBindings(A, 64);
+        E(rep.value.left == 1 && w.m.Leader(w.m.PartyOf(1)) == 1 && !w.m.PendingElection(w.m.PartyOf(1)));
+        inv(w);
+        w.clk.now += 1000;
+        rep = w.m.SweepExpiredBindings(A, 64);  // everybody else expires: disband
+        E(rep.value.left == 3 && w.m.GetState().parties.empty());
+        inv(w);
+    }
+    {   // explicit leave keeps the old pending rule
+        World w(cfg);
+        w.MakeParty({ 1, 2 });
+        w.Release(2, ReleaseMode::Offline);
+        E(w.Leave(1) == Result::Ok && w.m.PendingElection(w.m.PartyOf(2)));
+        inv(w);
+    }
+    // seeded random walk with the leader oracle + invariants after every step
+    for (uint64_t seed : { 21ull, 22ull, 23ull }) {
+        World w(cfg);
+        std::mt19937_64 r(seed);
+        auto pick = [&](int n) { return int(r() % uint64_t(n)); };
+        for (int i = 0; i < 3000 && bad == 0; ++i) {
+            const int j = pick(6);
+            w.clk.now += j == 0 ? 280000 + pick(40000) : (j == 1 ? 25000 + pick(20000) : pick(8000));
+            const CharId c = 1 + pick(6), t = 1 + pick(6);
+            const State before = w.m.GetState();
+            bool graceOnly = false;
+            CharId delegator = 0;
+            switch (pick(12)) {
+            case 0: case 1: graceOnly = true; w.Login(c, pick(2) ? A : B); break;
+            case 2: case 3: if (w.s.count(c)) w.m.RenewLease(c, w.s[c].map, w.s[c].epoch); break;
+            case 4: if (w.s.count(c)) w.Create(c); break;
+            case 5: if (w.s.count(c)) w.Invite(c, t); break;
+            case 6: if (w.s.count(c)) w.Accept(c); break;
+            case 7: if (w.s.count(c)) { if (pick(4) == 0) w.Leave(c); else if (w.Delegate(c, t) == Result::Ok) delegator = c; } break;
+            case 8: case 9: if (w.s.count(c)) w.Release(c, pick(6) == 0 ? ReleaseMode::Leave : ReleaseMode::Offline); break;
+            case 10: graceOnly = true; w.m.SweepExpiredBindings(A, 64); break;
+            case 11: if (w.s.count(c) && pick(3) == 0) w.Intent(c); break;
+            }
+            inv(w);
+            const State& after = w.m.GetState();
+            for (auto& kv : before.parties) {
+                if (kv.second.pendingElection) continue;
+                const CharId L = kv.second.party.members.front().id;
+                auto ai = after.parties.find(kv.first);
+                if (ai == after.parties.end()) continue;
+                auto mo = after.memberOf.find(L);
+                if (mo != after.memberOf.end() && mo->second == kv.first && delegator != L)
+                    E(ai->second.party.members.front().id == L && !ai->second.pendingElection);
+                if (graceOnly) E(!ai->second.pendingElection);
+            }
+        }
+    }
+    return bad;
+}
+
+static void TestLeaderGracePolicy()
+{
+    CHECK(LeaderGraceModel(LeaderGraceMutant::None) == 0);
+    const int m1 = LeaderGraceModel(LeaderGraceMutant::HandoffOnOffline);
+    const int m2 = LeaderGraceModel(LeaderGraceMutant::NoExpiryHandoff);
+    const int m3 = LeaderGraceModel(LeaderGraceMutant::ILeadRequiresOnline);
+    std::printf("leader-grace mutants (failed expectations, must be > 0): handoff-on-offline %d, no-expiry-handoff %d, "
+                "ilead-online %d\n", m1, m2, m3);
+    CHECK(m1 > 0);
+    CHECK(m2 > 0);
+    CHECK(m3 > 0);
+}
+
 int main()
 {
     TestBasics();
@@ -1485,6 +1617,7 @@ int main()
     TestFuzz();
     TestFixtureEpochBounds();
     TestFixtureDeadlineOverflow();
+    TestLeaderGracePolicy();
     std::printf("party_authority_v15_model_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -201,20 +201,26 @@ void PartyAuthorityV15Model::W1(LeaseRow& l, int64_t now)
         l.partyEndDbMs = std::min(l.expiresDbMs, now);
 }
 
-bool PartyAuthorityV15Model::ILead(const State& w, PartyId p)
+// I-LEAD (R-39 Phase 0): a non-pending leader is a current member within grace (presence not a tombstone).
+bool PartyAuthorityV15Model::ILead(const State& w, PartyId p, bool requireOnline)
 {
     auto it = w.parties.find(p);
     if (it == w.parties.end()) return true;
     const PartyRow& r = it->second;
     if (r.party.members.empty()) return false;
     if (r.pendingElection) return true;
-    auto pr = w.presence.find(r.party.members.front().id);
-    return pr != w.presence.end() && pr->second.state == PresenceState::Online;
+    const CharId l = r.party.members.front().id;
+    auto m = w.memberOf.find(l);
+    if (m == w.memberOf.end() || m->second != p) return false;
+    auto pr = w.presence.find(l);
+    if (pr == w.presence.end() || pr->second.state == PresenceState::Tombstone) return false;
+    return !requireOnline || pr->second.state == PresenceState::Online;
 }
 
-bool PartyAuthorityV15Model::ILeadAll(const State& w)
+bool PartyAuthorityV15Model::ILeadAll(const State& w) const
 {
-    for (auto& kv : w.parties) if (!ILead(w, kv.first)) return false;
+    const bool online = cfg_.mutantForTest == LeaderGraceMutant::ILeadRequiresOnline;
+    for (auto& kv : w.parties) if (!ILead(w, kv.first, online)) return false;
     return true;
 }
 
@@ -297,12 +303,34 @@ OriginResult PartyAuthorityV15Model::OriginIn(const State& w, CharId c, int64_t 
 }
 
 // §9.5 election; false = Io (entropy failure or 16 rejections).
+namespace {
+void DropPartyInvites(State& w, PartyId p, std::vector<uint64_t>& dropped)
+{
+    for (auto it = w.invites.begin(); it != w.invites.end();) {
+        if (it->second.party == p) { dropped.push_back(it->second.inviteId); it = w.invites.erase(it); } else ++it;
+    }
+}
+}  // namespace
+
 bool PartyAuthorityV15Model::Elect(State& w, PartyId p, CharId departing, int64_t now, Fc& fc,
-                                   std::vector<uint64_t>& dropped)
+                                   std::vector<uint64_t>& dropped, bool graceExpiry)
 {
     PartyRow& pr = w.parties[p];
     std::vector<CharId> e;
     for (const Member& m : pr.party.members) if (m.id != departing && EligibleIn(w, m.id, now)) e.push_back(m.id);
+    if (e.empty() && graceExpiry) {
+        // R-39 Phase 0: nobody online -> the earliest-joined remaining member (smallest membership epoch) leads.
+        // It is not a §9.5 winner: it need not be eligible at now_f (no fc.winners entry).
+        auto t = pr.party.members.end();
+        for (auto it = pr.party.members.begin(); it != pr.party.members.end(); ++it)
+            if (it->id != departing && (t == pr.party.members.end() || it->epoch < t->epoch)) t = it;
+        if (t == pr.party.members.end()) return true;  // unreachable: the caller deletes an empty party
+        std::rotate(pr.party.members.begin(), t, t + 1);
+        pr.pendingElection = false;
+        DropPartyInvites(w, p, dropped);
+        DropBrokenInvites(w, dropped);
+        return true;
+    }
     if (e.empty()) { pr.pendingElection = true; return true; }
     const uint64_t n = e.size();
     const uint64_t rem = (uint64_t(0) - n) % n;  // 2^64 mod n
@@ -316,9 +344,7 @@ bool PartyAuthorityV15Model::Elect(State& w, PartyId p, CharId departing, int64_
         pr.pendingElection = false;
         // Choice: an election ends the previous leadership term; every invite of this party is dropped, even when
         // the winner is the same structural Members[0] (pending re-elect).
-        for (auto it = w.invites.begin(); it != w.invites.end();) {
-            if (it->second.party == p) { dropped.push_back(it->second.inviteId); it = w.invites.erase(it); } else ++it;
-        }
+        DropPartyInvites(w, p, dropped);
         DropBrokenInvites(w, dropped);
         fc.winners.push_back(winner);
         return true;
@@ -326,8 +352,11 @@ bool PartyAuthorityV15Model::Elect(State& w, PartyId p, CharId departing, int64_
     return false;
 }
 
-bool PartyAuthorityV15Model::HandoffIfLeader(State& w, CharId who, int64_t now, Fc& fc, std::vector<uint64_t>& dropped)
+// A member goes offline (R-39 Phase 0): membership and leadership are kept for the grace period. Only the
+// HandoffOnOffline test mutant restores the old "elect a successor when the leader goes offline".
+bool PartyAuthorityV15Model::OnOffline(State& w, CharId who, int64_t now, Fc& fc, std::vector<uint64_t>& dropped)
 {
+    if (cfg_.mutantForTest != LeaderGraceMutant::HandoffOnOffline) return true;
     const PartyId p = PartyOfIn(w, who);
     if (p == 0) return true;
     const PartyRow& pr = w.parties[p];
@@ -336,7 +365,7 @@ bool PartyAuthorityV15Model::HandoffIfLeader(State& w, CharId who, int64_t now, 
 }
 
 bool PartyAuthorityV15Model::LeaveParty(State& w, CharId who, int64_t now, Fc& fc, std::vector<uint64_t>& dropped,
-                                        PartyId* partyOut)
+                                        PartyId* partyOut, bool graceExpiry)
 {
     const PartyId p = PartyOfIn(w, who);
     if (partyOut) *partyOut = p;
@@ -348,8 +377,8 @@ bool PartyAuthorityV15Model::LeaveParty(State& w, CharId who, int64_t now, Fc& f
     w.memberOf.erase(who);
     if (pr.party.members.empty()) {
         w.parties.erase(p);
-    } else if (wasLeader) {
-        if (!Elect(w, p, who, now, fc, dropped)) return false;
+    } else if (wasLeader && !(graceExpiry && cfg_.mutantForTest == LeaderGraceMutant::NoExpiryHandoff)) {
+        if (!Elect(w, p, who, now, fc, dropped, graceExpiry)) return false;
     }
     DropBrokenInvites(w, dropped);
     return true;
@@ -373,7 +402,7 @@ PartyAuthorityV15Model::Flow PartyAuthorityV15Model::Reconnect(State& w, CharId 
         if (o.kind == OriginKind::InFlight) { refusal = kBindingMismatch; return Flow::Rollback; }  // choice
         if (o.kind != OriginKind::Origin) return Flow::Io;  // Live cannot pass P3 on another binding; Integrity
         if (p == 0) { Tombstone(it->second); return Flow::Commit; }
-        if (!HandoffIfLeader(w, who, now, fc, dropped)) return Flow::Io;
+        if (!OnOffline(w, who, now, fc, dropped)) return Flow::Io;
         PresenceRow& P = w.presence[who];
         P.state = PresenceState::Offline;
         P.offlineSinceDbMs = o.origin;
@@ -383,7 +412,7 @@ PartyAuthorityV15Model::Flow PartyAuthorityV15Model::Reconnect(State& w, CharId 
         if (p == 0) { Tombstone(P); return Flow::Commit; }
         const int64_t d = Deadline(P.offlineSinceDbMs);
         if (d <= now) {
-            if (!LeaveParty(w, who, now, fc, dropped, nullptr)) return Flow::Io;
+            if (!LeaveParty(w, who, now, fc, dropped, nullptr, true)) return Flow::Io;
             Tombstone(w.presence[who]);
             graceExpiredLeave = true;
         } else {
@@ -1175,7 +1204,7 @@ PaResult<Outcome> PartyAuthorityV15Model::ReleasePresenceAndLease(const Mutation
             if (!LeaveParty(w, actor, fc.nowD, fc, o.droppedInvites, &p)) return Flow::Io;
             Tombstone(staged);
         } else {
-            if (!HandoffIfLeader(w, actor, fc.nowD, fc, o.droppedInvites)) return Flow::Io;
+            if (!OnOffline(w, actor, fc.nowD, fc, o.droppedInvites)) return Flow::Io;
             staged.state = PresenceState::Offline;  // offline_since filled with now_f below
         }
         if (!ApplyGen(w, s0)) { out = R(Result::IdsExhausted); return Flow::Rollback; }
@@ -1247,7 +1276,7 @@ PaResult<SweepReport> PartyAuthorityV15Model::SweepExpiredBindings(PeerIdentity 
                     Tombstone(P);
                     k = K::Tomb;
                 } else {
-                    if (!HandoffIfLeader(w, c.first, fc.nowD, fc, dropped)) return Flow::Io;
+                    if (!OnOffline(w, c.first, fc.nowD, fc, dropped)) return Flow::Io;
                     PresenceRow& P2 = w.presence[c.first];
                     P2.state = PresenceState::Offline;
                     P2.offlineSinceDbMs = o.origin;  // the durable origin, never now
@@ -1262,7 +1291,7 @@ PaResult<SweepReport> PartyAuthorityV15Model::SweepExpiredBindings(PeerIdentity 
                 } else {
                     const int64_t d = Deadline(P3.offlineSinceDbMs);
                     if (d <= fc.nowD) {
-                        if (!LeaveParty(w, c.first, fc.nowD, fc, dropped, nullptr)) return Flow::Io;
+                        if (!LeaveParty(w, c.first, fc.nowD, fc, dropped, nullptr, true)) return Flow::Io;
                         Tombstone(w.presence[c.first]);
                         k = K::Left;
                     } else if (k == K::Offline) {
@@ -1427,7 +1456,7 @@ bool PartyAuthorityV15Model::CheckInvariants(std::string* why) const
             if (p == s.presence.end() || p->second.state == PresenceState::Tombstone) return fail("I-TOMB");
             if (p->second.state == PresenceState::Online && p->second.logoutIntent) return fail("intent member");
         }
-        if (!ILead(s, kv.first)) return fail("I-LEAD");
+        if (!ILead(s, kv.first, cfg_.mutantForTest == LeaderGraceMutant::ILeadRequiresOnline)) return fail("I-LEAD");
     }
     if (members != s.memberOf.size()) return fail("memberOf size");
     for (auto& kv : s.invites) {
