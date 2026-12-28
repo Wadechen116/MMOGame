@@ -1,0 +1,17 @@
+{
+  "invalid-1x1.mmomap": {
+    "sha256_file": "f5819c25ed8bb16d4a1d98a2366f91e74de54694aa38ba92fa3290b71ff0bcbe",
+    "stored_digest": "0917c4f8c35d1ef84842d5a9b335cb2d205e6e9585d3e37440b9a270648e4378",
+    "valid": false
+  },
+  "boxed-3x3.mmomap": {
+    "sha256_file": "c895be35e49fe390ef750e31cd70fa3ef48d9fddb0dabb2427e1e4e871ddc74b",
+    "stored_digest": "e0588161529f35db868872ebcec490e10713003d2450774788a1feb1116f389c",
+    "valid": true
+  },
+  "boxed-100x100.mmomap": {
+    "sha256_file": "0cfd35558caf9bc38dde804881f31e6eac98809298014b78b0fee95cbd281ecc",
+    "stored_digest": "9761c8db56f38e5af780a8bcfaf4bd7ed0025132bca65abf271c6ea2ed9efab6",
+    "valid": true
+  }
+}

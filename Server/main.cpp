@@ -89,6 +89,9 @@ static bool IsDottedIPv4(const std::string& t)
 //   --party-reward-feedback  opt-in party reward hints (C2S 52 -> S2C 1055; S2C 1054 per fresh committed award).
 //                     Off (default): C2S 52 ignored. Ready (1,17) only with --party-awards (schema 17), else (0,0).
 //   --guild-invite-only      guild invite v1 policy: a non-GM C2S_GuildJoin must consume a matching live invite (default off).
+//   --collision off|shadow  terrain collision (default off). shadow: also evaluate every player move with the Shared
+//                     fixed-point solver; legacy movement stays authoritative; counters only ([COLLISION-SHADOW*]).
+//                     shadow needs --map-size <= 4096 (else exit 2). enforce is not implemented (usage error).
 //   --chat-scope legacy|aoi  legacy C2S_Chat say delivery: legacy = server-wide (default), aoi = sender + AOI
 //                     observers on this map. Any other value: exit 2 (the value is not echoed).
 //   --auto-respawn-ms N  server-side respawn of a dead player after N ms (0..600000, default 0 = off: C2S_Respawn only)
@@ -297,6 +300,7 @@ int main(int argc, char** argv)
     bool partyRewardFeedback = false;  // --party-reward-feedback (C2S 52 / S2C 1054 / S2C 1055; default off)
     bool guildInviteOnly = false;  // --guild-invite-only (guild invite v1 policy; default off = public C2S_GuildJoin)
     GameServer::Options::ChatScope chatScope = GameServer::Options::ChatScope::Legacy;
+    mmo::world::CollisionMode collisionMode = mmo::world::CollisionMode::Off;  // --collision off|shadow
     bool gmCommands = false;
     std::string bindAddress;  // --bind: empty = 0.0.0.0 (unchanged default)
     unsigned long autoRespawnMs = 0, respawnMinDeadMs = 3000;
@@ -380,13 +384,20 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--party-awards")) partyAwards = true;
         else if (!strcmp(argv[i], "--party-reward-feedback")) partyRewardFeedback = true;
         else if (!strcmp(argv[i], "--guild-invite-only")) guildInviteOnly = true;
+        else if (!strcmp(argv[i], "--collision") && hasValue && mmo::world::ParseCollisionMode(argv[i + 1], collisionMode)) i++;
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "legacy")) { chatScope = GameServer::Options::ChatScope::Legacy; i++; }
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "aoi")) { chatScope = GameServer::Options::ChatScope::Aoi; i++; }
         else
         {
-            printf("Usage: %s [--db PATH] [--bind IPv4-only a.b.c.d, default 0.0.0.0] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--fixture-monster-respawn-ms 1000-600000] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--exp-profile legacy|exp16] [--db-instance-id ID] [--party-awards] [--party-reward-feedback] [--guild-invite-only] [--gm-commands] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
+            printf("Usage: %s [--db PATH] [--bind IPv4-only a.b.c.d, default 0.0.0.0] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--fixture-monster-respawn-ms 1000-600000] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--collision off|shadow] [--exp-profile legacy|exp16] [--db-instance-id ID] [--party-awards] [--party-reward-feedback] [--guild-invite-only] [--gm-commands] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
             return 2;
         }
+    }
+    if (collisionMode != mmo::world::CollisionMode::Off && mapSize > TerrainCollision::kMaxDimension)
+    {
+        printf("--collision %s needs --map-size <= %u (got %lu)\n", mmo::world::ToString(collisionMode),
+            (unsigned)TerrainCollision::kMaxDimension, mapSize);
+        return 2;
     }
 
     InstallStopHandlers();
@@ -507,6 +518,7 @@ int main(int argc, char** argv)
     opt.guildInviteOnly = guildInviteOnly;
     opt.partyRewardFeedback = partyRewardFeedback;  // Ready (1,17) only together with --party-awards on schema 17
     opt.chatScope = chatScope;
+    opt.collisionMode = collisionMode;
     opt.gmCommands = gmCommands;
     if (!bindAddress.empty() && !IsDottedIPv4(bindAddress))
     {

@@ -64,6 +64,7 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include <ClientReleaseRules.h>
 #include <tuple>
 #include "TickMetrics.h"
+#include "../World/CollisionShadow.h"  // terrain collision shadow mode (diagnostic only)
 #include "GmCommands.h"
 #include "BenchProfile.h"
 #include "TickTimer.h"
@@ -143,6 +144,11 @@ public:
         uint32_t seed = 0;        // 0 = time-based; otherwise deterministic spawns and AI randomness
         bool verbose = false;     // per-packet logs
         int mapSize = MAP_WIDTH;
+        // Terrain collision (docs/design/terrain-collision.md r2 §8). Off (default): legacy movement code path, untouched.
+        // Shadow: every authoritative player move is also evaluated by the Shared fixed-point solver on copies; legacy
+        // stays authoritative; counters/logs only ([COLLISION-SHADOW]). Enforce: not implemented (main.cpp refuses it).
+        // Shadow refuses to start when mapSize > 4096 (TerrainCollision::kMaxDimension).
+        mmo::world::CollisionMode collisionMode = mmo::world::CollisionMode::Off;
         uint32_t mapId = 1;       // map content this process serves (D9: one MapService process = one map instance)
         std::string instanceId = "1"; // instance/channel of that map, unique per deployment
         bool spawnRandom = false; // load-test fixture: place players at random positions on the whole map  // square world edge in tiles; > LEGACY_TILE_DUMP_MAX tiles: no full tile dump
@@ -277,6 +283,7 @@ public:
         const uint32_t kdfIterations = opt.kdfIterations;
         verbose = opt.verbose;
         world::g_width = world::g_height = opt.mapSize;
+        if (!InitCollisionShadow(opt)) return false;
         spawnRandom = opt.spawnRandom;
         chatScope = opt.chatScope;
         pendingNormalChat.Clear();
@@ -841,6 +848,7 @@ private:
     void SimulationTick(uint64_t now, uint64_t& lastAutosave, uint64_t& lastHeartbeatCheck)
     {
         { MMO_BENCH_SCOPE(Monsters); MonsterManager::GetInstance().Update(); }
+        if (collisionMode != mmo::world::CollisionMode::Off) CollisionShadowMonsters();  // diagnostic only, reads monsters
         DrainHpNotifications();  // monster hits of this tick: self (and observers for public fields), hp == 0 = death
         PumpPendingRespawns(now);
         AutoRespawnDue(now);
@@ -3573,9 +3581,16 @@ private:
         if (!player) return;
         if (IsMotion(session->sessionId)) return;  // Motion v1 session: movement only via C2S_MoveInput
         // Dead: refused (hp 0 to MovementRules = position unchanged); the self PlayerMove correction still goes out.
-        MovementRules::Move(player->movement, player->x, player->y, move->x, move->y,
-            mmo::platform::NowMs(), MoveGateHp(*player), PLAYER_MOVE_SPEED * player->gmSpeed,
-            0.5f, 0.5f, world::W() - 0.5f, world::H() - 0.5f);
+        if (collisionMode == mmo::world::CollisionMode::Off)
+        {
+            MovementRules::Move(player->movement, player->x, player->y, move->x, move->y,
+                mmo::platform::NowMs(), MoveGateHp(*player), PLAYER_MOVE_SPEED * player->gmSpeed,
+                0.5f, 0.5f, world::W() - 0.5f, world::H() - 0.5f);
+        }
+        else
+        {
+            ShadowMove(session->sessionId, *player, move->x, move->y, mmo::platform::NowMs());  // legacy stays authoritative
+        }
 
         // Authoritative position is updated now; observers and the sender get ONE PlayerMove per tick
         // (latest state wins), so a fast mover cannot flood its neighbours.
@@ -3686,11 +3701,97 @@ private:
         FlushOutbox();
     }
 
+    // ---------------- Terrain collision shadow mode (mmo::world, CollisionShadow.h) ----------------
+    // Game thread only. collisionView/grid exist only in Shadow mode. Counters are cumulative for the process.
+    mmo::world::CollisionMode collisionMode = mmo::world::CollisionMode::Off;
+    TerrainCollision::CollisionView collisionView;
+    std::unique_ptr<mmo::world::TerrainPassability> collisionPass;
+    std::unique_ptr<mmo::world::TerrainPathfinder> shadowPathfinder;
+    std::vector<mmo::world::Cell> shadowPath;
+    mmo::world::CollisionShadowStats collisionShadow;
+
+    bool InitCollisionShadow(const Options& opt)
+    {
+        collisionMode = opt.collisionMode;
+        collisionView = {};
+        collisionPass.reset();
+        shadowPathfinder.reset();
+        collisionShadow.Reset();
+        if (collisionMode == mmo::world::CollisionMode::Off) return true;
+        if (opt.mapSize > (int)TerrainCollision::kMaxDimension)
+        {
+            printf("[COLLISION] refused: --collision %s needs --map-size <= %u (got %d)\n", mmo::world::ToString(collisionMode),
+                (unsigned)TerrainCollision::kMaxDimension, opt.mapSize);
+            return false;
+        }
+        collisionView.grid = mmo::world::BuildFormulaGrid(opt.mapId, opt.mapSize, opt.mapSize);
+        if (!collisionView.grid)
+        {
+            printf("[COLLISION] refused: cannot build the collision grid (map %u, %dx%d)\n", opt.mapId, opt.mapSize, opt.mapSize);
+            return false;
+        }
+        collisionPass = std::make_unique<mmo::world::TerrainPassability>(collisionView);
+        shadowPathfinder = std::make_unique<mmo::world::TerrainPathfinder>();
+        shadowPathfinder->ReservePath(shadowPath);
+        printf("[COLLISION] mode=%s grid=formula map=%u %dx%d revision=%u (legacy movement stays authoritative)\n",
+            mmo::world::ToString(collisionMode), opt.mapId, opt.mapSize, opt.mapSize, collisionView.grid->Revision());
+        return true;
+    }
+
+    // Shadow mode, both move entrances: solver verdict on copies, then the UNCHANGED legacy call (same arguments as the
+    // Off path), then the comparison. Returns the legacy result.
+    bool ShadowMove(uint32_t sid, PlayerEntity& player, float rx, float ry, uint64_t now)
+    {
+        const float speed = PLAYER_MOVE_SPEED * player.gmSpeed;
+        const int32_t hp = MoveGateHp(player);
+        const float maxX = world::W() - 0.5f, maxY = world::H() - 0.5f;
+        const float sx = player.x, sy = player.y;
+        const auto verdict = mmo::world::EvaluateShadowMove(collisionView, collisionShadow, player.movement, sx, sy, rx, ry,
+            now, hp, speed, 0.5f, 0.5f, maxX, maxY);
+        const bool ok = MovementRules::Move(player.movement, player.x, player.y, rx, ry, now, hp, speed, 0.5f, 0.5f, maxX, maxY);
+        mmo::world::ClassifyShadowMove(collisionShadow, verdict, sid, ok, player.x, player.y, sx, sy);
+        return ok;
+    }
+
+    // Monster diagnostic (after the unchanged MonsterManager::Update): is each live monster standing on blocked terrain;
+    // for chasing monsters, would the straight legacy line cross blocked cells and what would A* answer. Bounded per
+    // tick by the pathfinder's PathTickBudget (32 searches, 1024 node expansions). Never writes a monster field.
+    void CollisionShadowMonsters()
+    {
+        if (!collisionPass || !shadowPathfinder) return;
+        mmo::world::PathTickBudget budget;
+        auto& players = PlayerManager::GetInstance();
+        for (const MonsterEntity& m : MonsterManager::GetInstance().GetMonsters())
+        {
+            if (!m.isAlive) continue;
+            collisionShadow.monsterChecks++;
+            const mmo::world::Cell mc{ mmo::world::CellOf(m.x), mmo::world::CellOf(m.y) };
+            if (!TerrainCollision::CanStand(collisionView,
+                    { (int64_t)std::llround((double)m.x * TerrainCollision::kScale), (int64_t)std::llround((double)m.y * TerrainCollision::kScale) },
+                    TerrainCollision::kMonster))
+                collisionShadow.monsterInBlocked++;
+            if (m.aggroTarget == 0) continue;
+            const PlayerEntity* p = players.GetPlayer(m.aggroTarget);
+            if (!p) continue;
+            collisionShadow.monsterChaseChecks++;
+            const mmo::world::Cell pc{ mmo::world::CellOf(p->x), mmo::world::CellOf(p->y) };
+            if (mmo::world::DirectLineBlocked(*collisionPass, mc, pc)) collisionShadow.directLineBlocked++;
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto r = shadowPathfinder->FindPath(*collisionPass, mc, pc, budget, shadowPath);
+            const auto ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+            collisionShadow.pathStatus[(size_t)r.status % collisionShadow.pathStatus.size()]++;
+            collisionShadow.pathNodes += (uint64_t)r.expanded;
+            collisionShadow.pathNs += ns;
+            if (ns > collisionShadow.pathNsMax) collisionShadow.pathNsMax = ns;
+        }
+    }
+
     void EmitMetrics(uint64_t now)
     {
         std::string j = metrics.Json(now, tickIndex, TICK_HZ);
         j.insert(1, "\"map_id\":" + std::to_string(mapContext.mapId) + ",\"instance_id\":\"" + mapContext.instanceId + "\",");
         printf("[METRICS] %s\n", j.c_str());
+        if (collisionMode != mmo::world::CollisionMode::Off) printf("[COLLISION-SHADOW-METRICS] %s\n", collisionShadow.Json().c_str());
 #ifdef MMO_ENABLE_BENCH
         printf("[PROFILE] %s\n", mmo::core::bench::Profile::Get().Json(metrics.SimulatedTicks()).c_str());
         mmo::core::bench::Profile::Get().Reset();
@@ -6093,8 +6194,10 @@ private:
                 const C2S_MoveInput in = popped->input;
                 const float rx = in.x, ry = in.y;
                 const uint8_t dir = in.direction;
-                const bool ok = MovementRules::Move(player->movement, player->x, player->y, rx, ry,
-                    now, MoveGateHp(*player), PLAYER_MOVE_SPEED * player->gmSpeed, 0.5f, 0.5f, world::W() - 0.5f, world::H() - 0.5f);  // dead: rejected SelfAck
+                const bool ok = collisionMode == mmo::world::CollisionMode::Off
+                    ? MovementRules::Move(player->movement, player->x, player->y, rx, ry,
+                          now, MoveGateHp(*player), PLAYER_MOVE_SPEED * player->gmSpeed, 0.5f, 0.5f, world::W() - 0.5f, world::H() - 0.5f)  // dead: rejected SelfAck
+                    : ShadowMove(kv.first, *player, rx, ry, now);  // legacy result stays authoritative
                 uint8_t flags = 0;
                 if (!ok) flags |= mmo::motion::SelfAckRejected;
                 else if (player->x != rx || player->y != ry) flags |= mmo::motion::SelfAckClamped;
