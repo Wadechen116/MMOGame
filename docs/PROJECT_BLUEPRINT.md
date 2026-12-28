@@ -694,6 +694,8 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
 | R-34 | PG PERSIST／store 開啟路徑把 capped open 的 LockBusy（SQLSTATE 55P03，S 序列器忙）壓平成 Io；WORLD 路徑則正確顯示 LockBusy（`build-reports/r30-f2/RESULT.md`） | 行為仍 fail-closed，但營運誤判為 I/O 故障、可能誤觸還原流程 | 🟡 在 PersistenceService／StoreFactory 錯誤映射保留 LockBusy 類別並附測試 | Claude | ✅ 2026-12-24 已修：persist::Error::LockBusy 端到端保留（PersistenceService/StoreFactory/ApplyPgSchemaImpl 55P03）；真 PG 持鎖測試 + 4 mutants，`build-reports/r34/RESULT.md` |
 | R-35 | `registry_control_client_integration` 在無 PG 序列執行時卡住一次（60 s 逾時、無任何輸出），其後 18 次皆通過（`build-reports/rc5pre/RESULT.md`）；不用資料庫、與本輪合併無關 | 間歇性卡住，可能掩蓋註冊控制面死鎖 | 🟡 RC5 lane 加每情境 flush 日誌並迴圈重現；定位根因前不關閉 | Claude |
 | R-36 | `pg_gateway_tls_process` 在 PG 全套序列執行時失敗一次（staged Gateway process verification did not complete；bootstrap 與 Map701 已 PASS），單獨重跑 3/3 通過（`build-reports/r34/logs/pg-gwtls-ctest.log`） | 間歇性失敗，可能掩蓋 Gateway TLS 分段驗證的時序問題 | 🟡 追加分段日誌並迴圈重現；定位前不關閉 | Claude |
+| R-37 | 伺服器無地形碰撞（Terrain Collision）：`MovementRules::Move` 只夾地圖外框（Shared/MovementRules.h:19-59），地圖格僅供客戶端顯示（GameServer.h:9160-9172），怪物直線前進（GameData.h:626-636） | 玩家可穿牆／走入水域，伺服器權威不完整 | 🟠 設計稿 `build-reports/design-20261228/terrain-collision.md`；待 Codex 審查與使用者決定 T1–T5 | Claude/Codex |
+| R-38 | 技能距離檢查無延遲容忍（GameServer.h:5384；普攻固定 +1.0 格 5328），伺服器無可信 RTT（MotionCore.cpp:437-440） | 有延遲時邊緣距離技能打移動目標被誤判超距 | 🟠 設計稿 `build-reports/design-20261228/lag-compensation.md`（第一階段動態容忍＋伺服器 Ping/Pong） | Claude/Codex |
 
 ---
 
