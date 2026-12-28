@@ -9,6 +9,7 @@
 #include <future>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 
 using namespace mmo::services;
@@ -102,14 +103,26 @@ void Publish(NodeChannel& channel)
 // the notify wakes the worker. The grace only bounds the fixed build's latency; a residual mutant
 // escape needs the stopper thread, already running, to not finish two non-blocking statements
 // (atomic store + notify_all) within kGrace. See build-reports/r53seam/RESULT.md.
-void StopNeverLosesIdleWorkerWakeup(mmo_test::social_tls::Fixtures& tls)
+//
+// Bootstrap cleanup (Codex finding S1, rc5blockers): the stopper thread only exists after Enter/Close, the inWindow
+// check and std::async all succeeded. Any failure before that unwinds through the daemon destructor (Stop needs the
+// queue mutex the hook holds), so the hook must never wait for the stopper unboundedly:
+//  * the first wait is bounded (kSetup) and also ends on `abortHook`; on either it returns at once (setupFailed), never
+//    throwing from the worker callback; main checks the flag after cleanup;
+//  * a scope guard declared AFTER the daemon (so destroyed BEFORE it) sets `abortHook` and notifies on every exit path.
+// Bootstrap controls (Bootstrap != None): simulate the failure exactly where the stopper would be created.
+enum class Bootstrap { None, FailWithGuard, FailBoundOnly };
+struct BootstrapResult { bool simulatedThrown = false, setupFailed = false; double seconds = 0; };
+void StopNeverLosesIdleWorkerWakeup(mmo_test::social_tls::Fixtures& tls, Bootstrap mode = Bootstrap::None,
+                                    BootstrapResult* out = nullptr)
 {
     using namespace std::chrono;
     constexpr auto kGrace = seconds(2);
+    constexpr auto kSetup = seconds(10);  // stopper creation is microseconds after inWindow; only a failure waits this
     auto state = std::make_shared<State>();
     std::mutex hm; std::condition_variable hcv;
     bool inWindow = false, stopEntered = false, stopReturned = false, fired = false;
-    bool returnedInsideWindow = false, graceExpired = false;
+    bool returnedInsideWindow = false, graceExpired = false, abortHook = false, setupFailed = false;
     auto c = Config(tls,state);
     c.testBeforeIdleWait = [&] {
         // Runs under the daemon queue mutex; uses only its own mutex (never the daemon's).
@@ -117,12 +130,22 @@ void StopNeverLosesIdleWorkerWakeup(mmo_test::social_tls::Fixtures& tls)
         std::unique_lock<std::mutex> l(hm);
         if (fired) return;
         fired = true; inWindow = true; hcv.notify_all();
-        hcv.wait(l,[&] { return stopEntered; }); // stopper thread is waiting on inWindow: never blocks forever
+        // Bounded: the stopper may never exist (setup failure) -> release the queue mutex for cleanup.
+        if (!hcv.wait_for(l,kSetup,[&] { return stopEntered || abortHook; }) || !stopEntered) { setupFailed = true; return; }
         if (hcv.wait_for(l,kGrace,[&] { return stopReturned; })) returnedInsideWindow = true;
         else graceExpired = true;
     };
+    struct HookRelease {  // declared after `daemon`, so destroyed BEFORE it: frees a hook stuck in its first wait
+        std::mutex& m; std::condition_variable& cv; bool& abortHook; bool armed;
+        ~HookRelease() { if (!armed) return; { std::lock_guard<std::mutex> l(m); abortHook = true; } cv.notify_all(); }
+    };
+    struct Report {  // declared before `daemon`, so destroyed AFTER it: records a bootstrap control's outcome
+        BootstrapResult* out; const bool& setupFailed; steady_clock::time_point t0;
+        ~Report() { if (out) { out->setupFailed = setupFailed; out->seconds = duration<double>(steady_clock::now() - t0).count(); } }
+    } report{out, setupFailed, steady_clock::now()};
     std::string error;
     auto daemon = SocialDaemon::Start(c,error);
+    HookRelease release{hm, hcv, abortHook, mode != Bootstrap::FailBoundOnly};
     Check(bool(daemon));
     {
         auto client = NodeChannel::Connect(tls.Tls(2),"127.0.0.1",daemon->BoundPort());
@@ -133,6 +156,10 @@ void StopNeverLosesIdleWorkerWakeup(mmo_test::social_tls::Fixtures& tls)
     {
         std::unique_lock<std::mutex> l(hm);
         Check(hcv.wait_for(l,seconds(5),[&] { return inWindow; }));
+    }
+    if (mode != Bootstrap::None) {  // control: the stopper/watchdog creation fails (e.g. std::async cannot start a thread)
+        if (out) out->simulatedThrown = true;
+        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again), "simulated std::async failure");
     }
     auto stopped = std::async(std::launch::async, [&] {
         { std::lock_guard<std::mutex> l(hm); stopEntered = true; } hcv.notify_all();
@@ -150,8 +177,23 @@ void StopNeverLosesIdleWorkerWakeup(mmo_test::social_tls::Fixtures& tls)
     stopped.get();
     std::lock_guard<std::mutex> l(hm);
     // Fixed build: RequestStop needs the mutex the hook holds, so it can never return inside the window.
-    Check(fired && graceExpired && !returnedInsideWindow);
+    Check(fired && graceExpired && !returnedInsideWindow && !setupFailed);
     ++checks;
+}
+// Bootstrap failure control (S1): the failure must unwind and the test exit in bounded time. With the guard the hook
+// is released at once; without it (bound only) it is released by kSetup. Returns 0 on PASS.
+int BootstrapControl(mmo_test::social_tls::Fixtures& tls, Bootstrap mode, double limitSeconds)
+{
+    BootstrapResult r;
+    bool caught = false;
+    try { StopNeverLosesIdleWorkerWakeup(tls, mode, &r); }
+    catch (const std::system_error&) { caught = true; }
+    const bool ok = caught && r.simulatedThrown && r.setupFailed && r.seconds < limitSeconds;
+    std::printf("bootstrap-control %s: caught=%d simulated=%d hookReleased=%d elapsed=%.2fs (limit %.0fs) -> %s\n",
+                mode == Bootstrap::FailWithGuard ? "guard" : "bound-only", int(caught), int(r.simulatedThrown),
+                int(r.setupFailed), r.seconds, limitSeconds, ok ? "PASS" : "FAIL");
+    std::fflush(stdout);
+    return ok ? 0 : 1;
 }
 void Run()
 {
@@ -213,6 +255,7 @@ void Run()
         Check(state->opened == 0);
     }
     StopNeverLosesIdleWorkerWakeup(tls);
+    Check(BootstrapControl(tls, Bootstrap::FailWithGuard, 5.0) == 0);
 }
 } // namespace
 int main(int argc, char** argv)
@@ -220,6 +263,15 @@ int main(int argc, char** argv)
     if (argc > 1 && std::string(argv[1]) == "--only-stop-wakeup") {
         try { mmo_test::social_tls::Fixtures tls; StopNeverLosesIdleWorkerWakeup(tls); std::puts("stop-wakeup PASS"); return 0; }
         catch (...) { std::puts("FAIL: stop-wakeup"); return 1; }
+    }
+    if (argc > 1 && std::string(argv[1]) == "--bootstrap-failure-control") {
+        try {
+            mmo_test::social_tls::Fixtures tls;
+            const int a = BootstrapControl(tls, Bootstrap::FailWithGuard, 5.0);
+            const int b = BootstrapControl(tls, Bootstrap::FailBoundOnly, 15.0);
+            return a + b == 0 ? 0 : 1;
+        }
+        catch (...) { std::puts("FAIL: bootstrap-failure-control"); return 1; }
     }
     try { Run(); std::printf("social_daemon_tests: %u checks PASS (mock provider, real TLS)\n",checks); return 0; }
     catch (...) { std::puts("FAIL: bounded Social daemon integration"); return 1; }

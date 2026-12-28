@@ -903,7 +903,15 @@ public:
         auto pi = pres.find(c);
         if (pi == pres.end()) return false;
         const PresenceRow& P = pi->second;
-        if (P.state == PresenceState::Online) return !P.logoutIntent;
+        if (P.state == PresenceState::Online) {
+            // model WithinGraceIn (rc5blockers issue 2): an ended binding (expired lease / ended ticket) has the
+            // s9.3 derived origin; its grace runs from there. Live / in flight: no deadline yet.
+            if (P.logoutIntent) return false;
+            const v15::OriginResult o = Origin(c, now);
+            if (o.kind != v15::OriginKind::Origin) return true;
+            d = Deadline(o.origin);
+            return now < d;
+        }
         if (P.state != PresenceState::Offline && P.state != PresenceState::Unbound) return false;
         d = Deadline(P.offlineSinceDbMs);
         return now < d;

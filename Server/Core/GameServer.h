@@ -300,6 +300,7 @@ public:
             parties = mmo::core::party::PartyCore(pc);
             partyOfflineGraceMs = (std::min)((std::max)(opt.partyOfflineGraceMs, (int64_t)1), (int64_t)300000);
             partyGraceUntil.clear();
+            partyLeaseLostAt.clear();
             partyJoinSeq.clear();
             partyJoinCounter = 0;
             mmo::core::partyloot::Config lc;
@@ -795,6 +796,13 @@ public:
     void PartyGraceTickForTest(int64_t nowMs) { PartyGraceTick(nowMs); }
     // Must-fail mutant: the pre-Phase-0 immediate leave on disconnect/logout (tests require it to be caught).
     bool partyImmediateLeaveMutantForTest = false;
+    // rc5blockers: injected party clock (0 = real NowMs) for the reconnect deadline boundary and the lease-loss origin.
+    int64_t partyNowOverrideForTest = 0;
+    int64_t PartyGraceDeadlineForTest(int64_t c) const { auto it = partyGraceUntil.find(c); return it == partyGraceUntil.end() ? 0 : it->second; }
+    // Must-fail mutants: 9b54bce reconnect (keeps an expired grace when entering before the sweep); grace of a
+    // lease-lost character from the disconnect instead of the lease loss.
+    bool partyEnterIgnoresDeadlineMutantForTest = false;
+    bool partyLeaseOriginMutantForTest = false;
 #endif
 
 private:
@@ -902,6 +910,9 @@ private:
     // same leader) but has no alias: snapshots, vitals, chat, loot plans and awards treat it as offline.
     int64_t partyOfflineGraceMs = 300000;
     std::map<int64_t, int64_t> partyGraceUntil;
+    // Lease loss time of a character (crash / expired / taken over): its grace runs from there, not from the later
+    // disconnect (user rule: a crash gets the 5 min grace from the lease loss; model/DAL s9.3 derived origin).
+    std::map<int64_t, int64_t> partyLeaseLostAt;
     std::map<int64_t, uint64_t> partyJoinSeq;  // join order (earliest-joined heir when nobody is online)
     uint64_t partyJoinCounter = 0;
     mmo::core::partyloot::PartyLootCore partyLoot;  // per-party loot mode + Sequential cursor (Basic if untouched)
@@ -1452,11 +1463,19 @@ private:
 #ifdef MMO_GAMESERVER_TEST_SEAM
         if (partyImmediateLeaveMutantForTest) { PartyOffline(c); return; }
 #endif
+        int64_t origin = PartyNowMs();
+        if (auto ll = partyLeaseLostAt.find(c); ll != partyLeaseLostAt.end())
+        {
+#ifdef MMO_GAMESERVER_TEST_SEAM
+            if (!partyLeaseOriginMutantForTest)
+#endif
+            origin = (std::min)(origin, ll->second);  // lease lost earlier (crash / expiry): grace runs from the loss
+            partyLeaseLostAt.erase(ll);
+        }
         if (pid == 0) { PartyOffline(c); return; }
         uint32_t sid = 0;
         if (!FindOnlineCharacter(c, sid)) sid = 0;
-        const int64_t now = (int64_t)mmo::platform::NowMs();
-        partyGraceUntil[c] = now + partyOfflineGraceMs;
+        partyGraceUntil[c] = origin + partyOfflineGraceMs;
         partyVitals.OnLeft(c);
         partyVitalsRecipients.erase(c);
         PartyVitalsPruneRecipients();
@@ -1465,17 +1484,39 @@ private:
     }
     // World entry of a character (select or transfer): back within its grace -> same party, same role. The others get
     // a MembershipChanged snapshot; the client gets its Sync snapshot (and the invite it holds) at its Party handshake.
+    // Entering at or after the deadline (before the next PartyGraceTick: PumpIngress runs before SimulationTick) is
+    // NOT a return within grace: the expiry is applied first (leave, leader handoff or disband, everybody notified)
+    // and the character continues partyless (rc5blockers issue 1).
     void PartyCharacterEntered(int64_t c, uint32_t sid)
     {
+        partyLeaseLostAt.erase(c);  // a new binding: any earlier loss is history
         auto it = partyGraceUntil.find(c);
         if (it == partyGraceUntil.end()) return;
+        const int64_t deadline = it->second;
+        const int64_t now = PartyNowMs();
+        bool expired = now >= deadline;
+#ifdef MMO_GAMESERVER_TEST_SEAM
+        if (partyEnterIgnoresDeadlineMutantForTest) expired = false;
+#endif
+        if (expired)
+        {
+            PartyGraceTick(now);  // c and every other member already due (never hand off to an expired one)
+            printf("[PARTY] character %lld entered after its grace deadline: expired first, now partyless\n", (long long)c);
+            return;
+        }
         partyGraceUntil.erase(it);
         const auto pid = parties.PartyOf(c);
         if (pid == 0) return;
-        const int64_t now = (int64_t)mmo::platform::NowMs();
         partyVitals.OnJoined(c, pid, PartyVitalsOf(c), now);
         printf("[PARTY] character %lld back within grace: party %u kept\n", (long long)c, pid);
         PartyRosterRefresh(pid, sid, c);
+    }
+    int64_t PartyNowMs() const
+    {
+#ifdef MMO_GAMESERVER_TEST_SEAM
+        if (partyNowOverrideForTest != 0) return partyNowOverrideForTest;
+#endif
+        return (int64_t)mmo::platform::NowMs();
     }
     // MembershipChanged snapshot (+ vitals Full due) to every online member of `pid` except `skip`.
     void PartyRosterRefresh(mmo::core::party::PartyId pid, uint32_t subject, int64_t skip)
@@ -1499,18 +1540,22 @@ private:
         std::vector<int64_t> due;
         for (const auto& kv : partyGraceUntil)
             if (nowMs >= kv.second) due.push_back(kv.first);
-        for (const int64_t c : due)
+        for (const int64_t c : due) PartyGraceExpire(c, nowMs);
+    }
+    // One member's grace expiry (sweep or late world entry): it leaves; a leader hands off first (PartyHandoffBeforeLeave).
+    void PartyGraceExpire(int64_t c, int64_t nowMs)
+    {
         {
             partyGraceUntil.erase(c);
             const auto pid = parties.PartyOf(c);
-            if (pid == 0) continue;
+            if (pid == 0) return;
             PartyEffects fx;
             fx.offline = true;
             fx.exclude = c;
             fx.reason = PartySnapshotReason::Left;
             CapturePartyPre(fx, pid);
             CapturePartyInvites(fx);
-            mmo::core::party::Outcome pre = PartyHandoffBeforeLeave(c, true);
+            mmo::core::party::Outcome pre = PartyHandoffBeforeLeave(c, true, nowMs);
             fx.out = parties.OnCharacterOffline(c, nowMs);
             PartyMergeOutcome(pre, fx.out);
             printf("[PARTY] character %lld grace expired: left party %u\n", (long long)c, pid);
@@ -1519,7 +1564,9 @@ private:
     }
     // Leader about to leave a party with others in it: Delegate to the first online member (roster order) unless that
     // is already Members[1]; nobody online -> graceExpiry: earliest joined, else PartyCore's Members[1].
-    mmo::core::party::Outcome PartyHandoffBeforeLeave(int64_t leaving, bool graceExpiry)
+    // graceExpiry fallback: only members whose own grace has not ended at nowMs (an expired, not yet swept member is
+    // never the heir; it leaves in the same sweep) - model WithinGraceIn.
+    mmo::core::party::Outcome PartyHandoffBeforeLeave(int64_t leaving, bool graceExpiry, int64_t nowMs = 0)
     {
         mmo::core::party::Outcome none;
         const auto pid = parties.PartyOf(leaving);
@@ -1534,6 +1581,7 @@ private:
             uint64_t best = UINT64_MAX;
             for (size_t i = 1; i < ms.size(); i++)
             {
+                if (auto g = partyGraceUntil.find(ms[i]); g != partyGraceUntil.end() && nowMs >= g->second) continue;
                 auto j = partyJoinSeq.find(ms[i]);
                 const uint64_t seq = j != partyJoinSeq.end() ? j->second : UINT64_MAX - 1;
                 if (seq < best) { best = seq; heir = ms[i]; }
@@ -2881,6 +2929,7 @@ private:
         uint32_t sid = 0;
         if (PlayerEntity* p = FindOnlineCharacter(characterDbId, sid)) accountId = p->accountDbId;
         printf("[LEASE] LOST character %lld: %s\n", (long long)characterDbId, mmo::persist::ToString(why));
+        partyLeaseLostAt.emplace(characterDbId, PartyNowMs());  // first loss wins: grace origin (R-39 Phase 0)
         EndSocialForCharacter(characterDbId);  // no delivery to / publish from a character this process lost
         saves->OnLeaseLost(characterDbId, accountId);
     }

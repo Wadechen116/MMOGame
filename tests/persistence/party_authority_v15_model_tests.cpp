@@ -1567,6 +1567,29 @@ static int LeaderGraceModel(LeaderGraceMutant mu)
         E(rep.value.left == 1 && x.m.GetState().parties.empty());
         inv(x);
     }
+    // rc5blockers issue 2 (Codex counterexample 2026-12-29): stored-Online 2 whose lease expired at X2 (crash, never
+    // swept) has grace X2 + grace; 1 and 3 go Offline later; at 1's deadline the heir is 3, never the expired 2.
+    // variant 0 reconnect-triggered, 1 sweep-triggered (limit 1), 2 control (2 kept renewing: still in grace -> 2).
+    for (int variant = 0; variant < 3; ++variant) {
+        World w(cfg);
+        w.MakeParty({ 1, 2, 3 });
+        const PartyId pid = w.m.PartyOf(1);
+        const bool control = variant == 2;
+        keep(w, 40000, control ? std::vector<CharId>{ 1, 2, 3 } : std::vector<CharId>{ 1, 3 });
+        w.Release(1, ReleaseMode::Offline);
+        keep(w, 10000, control ? std::vector<CharId>{ 2, 3 } : std::vector<CharId>{ 3 });
+        w.Release(3, ReleaseMode::Offline);
+        const int64_t d1 = w.m.PresenceOf(1)->offlineSinceDbMs + kDefaultGraceMs;
+        const int64_t d3 = w.m.PresenceOf(3)->offlineSinceDbMs + kDefaultGraceMs;
+        const int64_t d2 = w.m.GetState().leases.at(2).expiresDbMs + kDefaultGraceMs;
+        E(w.m.PresenceOf(2)->state == PresenceState::Online);
+        E(control ? d2 > d1 : (d2 < d1 && d1 < d3));
+        w.clk.now = d1;
+        if (variant == 1) E(w.m.SweepExpiredBindings(A, 1).value.left == 1);
+        else E(w.Login(1) && w.last.graceExpiredLeave);
+        E(w.m.PartyOf(1) == 0 && !w.m.PendingElection(pid) && w.m.Leader(pid) == (control ? CharId(2) : CharId(3)));
+        inv(w);
+    }
     {   // explicit leave keeps the old pending rule
         World w(cfg);
         w.MakeParty({ 1, 2 });
@@ -1621,8 +1644,10 @@ static void TestLeaderGracePolicy()
     const int m2 = LeaderGraceModel(LeaderGraceMutant::NoExpiryHandoff);
     const int m3 = LeaderGraceModel(LeaderGraceMutant::ILeadRequiresOnline);
     const int m4 = LeaderGraceModel(LeaderGraceMutant::NoGraceFilterAtExpiry);
+    const int m5 = LeaderGraceModel(LeaderGraceMutant::StaleOnlineNoOrigin);
     std::printf("leader-grace mutants (failed expectations, must be > 0): handoff-on-offline %d, no-expiry-handoff %d, "
-                "ilead-online %d, no-grace-filter %d\n", m1, m2, m3, m4);
+                "ilead-online %d, no-grace-filter %d, stale-online-no-origin %d\n", m1, m2, m3, m4, m5);
+    CHECK(m5 > 0);
     CHECK(m4 > 0);
     CHECK(m1 > 0);
     CHECK(m2 > 0);

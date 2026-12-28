@@ -312,15 +312,25 @@ void DropPartyInvites(State& w, PartyId p, std::vector<uint64_t>& dropped)
 }
 }  // namespace
 
-// R-39 Phase 0 heir filter: Online (not a logout intent) counts as within grace (d = 0: no deadline yet);
-// Offline/Unbound: within grace while origin + grace > now (d = that deadline); Tombstone / no row: not.
+// R-39 Phase 0 heir filter. Online (not a logout intent): a live binding (or a transfer in flight) is within grace
+// with no deadline yet (d = 0); a binding that already ended (lease expired = crash, or a ticket ended) has the
+// §9.3 derived origin, so its grace runs from there: within while origin + grace > now (d = that deadline; rc5blockers
+// issue 2, user rule "a crash gets the 5 min grace from the lease loss"). Offline/Unbound: within grace while
+// offlineSince + grace > now (d = that deadline). Tombstone / no row: not.
 bool PartyAuthorityV15Model::WithinGraceIn(const State& w, CharId c, int64_t now, int64_t& d) const
 {
     d = 0;
     auto pi = w.presence.find(c);
     if (pi == w.presence.end()) return false;
     const PresenceRow& P = pi->second;
-    if (P.state == PresenceState::Online) return !P.logoutIntent;
+    if (P.state == PresenceState::Online) {
+        if (P.logoutIntent) return false;
+        if (cfg_.mutantForTest == LeaderGraceMutant::StaleOnlineNoOrigin) return true;
+        const OriginResult o = OriginIn(w, c, now);
+        if (o.kind != OriginKind::Origin) return true;  // Live / InFlight (Integrity: unchanged, never a deadline)
+        d = Deadline(o.origin);
+        return now < d;
+    }
     if (P.state != PresenceState::Offline && P.state != PresenceState::Unbound) return false;
     d = Deadline(P.offlineSinceDbMs);
     return now < d;

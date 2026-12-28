@@ -436,6 +436,40 @@ inline int LeaderGraceScenarios(const Hooks& h, LeaderGraceMutant mu, bool quiet
         }
         w.Inv(__LINE__);
     }
+    // LG-18..LG-20 (rc5blockers issue 2, Codex counterexample 2026-12-29): a member still stored Online whose binding
+    // lease expired (crash: no logout, never swept) has the s9.3 derived origin = its lease expiry; its grace runs
+    // from there. [1,2,3]: 2 stops renewing right after login (lease expiry X2), 1 releases Offline at ~40 s, 3 at
+    // ~50 s; at origin(1) + grace the leader's grace expires: 2 (X2 + grace already past) must NOT be the heir, 3
+    // leads. variant 0: reconnect-triggered; 1: sweep-triggered (limit 1, only the leader row); 2: control - 2 kept
+    // renewing so X2 + grace > now: the stale-Online 2 is still within grace and (earliest joined) leads.
+    for (int variant = 0; variant < 3; ++variant) {
+        LgWorld w(h, 118 + variant, run, mu);
+        LG_C(w, w.p.Login(1, A) && w.p.Login(2, A) && w.p.Login(3, A));
+        w.p.MakeParty({ 1, 2, 3 });
+        LG_C(w, w.EpochOf(2) < w.EpochOf(3));
+        const PartyId pid = w.P(1);
+        const bool control = variant == 2;
+        w.Advance(40000, control ? std::vector<CharId>{ 1, 2, 3 } : std::vector<CharId>{ 1, 3 });
+        w.Release(1, ReleaseMode::Offline);
+        w.Advance(10000, control ? std::vector<CharId>{ 2, 3 } : std::vector<CharId>{ 3 });
+        w.Release(3, ReleaseMode::Offline);
+        const int64_t d1 = w.p.m.PresenceOf(1)->offlineSinceDbMs + kDefaultGraceMs;
+        const int64_t d3 = w.p.m.PresenceOf(3)->offlineSinceDbMs + kDefaultGraceMs;
+        const auto& L2 = w.p.m.GetState().leases.at(2);
+        const int64_t d2 = L2.expiresDbMs + kDefaultGraceMs;
+        LG_C(w, w.p.m.PresenceOf(2)->state == PresenceState::Online);
+        w.p.mc.now = d1;
+        LG_C(w, control ? d2 > d1 : (d2 < d1 && d1 < d3));
+        if (variant == 1) {
+            const auto rep = w.SweepN(1);
+            LG_C(w, rep.left == 1);
+        } else {
+            LG_C(w, w.p.Login(1, A));
+        }
+        LG_C(w, w.P(1) == 0 && !w.p.m.PendingElection(pid));
+        LG_C(w, w.p.m.Leader(pid) == (control ? CharId(2) : CharId(3)));
+        w.Inv(__LINE__);
+    }
     const int pairFails = diffFails();
     if (quiet) g_fail = f0;  // differential mismatches under a mutant are the expected detection, not suite failures
     return run.fails + pairFails;
@@ -517,7 +551,7 @@ inline void RunLeaderGrace(const Hooks& h, int randomOps)
     std::printf("  leader-grace (R-39 Phase 0) scenarios\n");
     const int f = LeaderGraceScenarios(h, LeaderGraceMutant::None, false);
     CHECK(f == 0);
-    if (f == 0) std::printf("  PASS LG-01..LG-15: offline leader keeps leadership; expiry handoff online > earliest > disband\n");
+    if (f == 0) std::printf("  PASS LG-01..LG-20: offline leader keeps leadership; expiry handoff online > earliest > disband\n");
     for (uint64_t seed : { 11ull, 12ull, 13ull, 14ull }) CHECK(LeaderGraceRandom(h, seed, randomOps, LeaderGraceMutant::None, false) == 0);
     // negative controls: every mutant must be detected (scenarios or random)
     const struct { LeaderGraceMutant m; const char* name; } mutants[] = {
@@ -525,6 +559,7 @@ inline void RunLeaderGrace(const Hooks& h, int randomOps)
         { LeaderGraceMutant::NoExpiryHandoff, "no-handoff-at-grace-expiry" },
         { LeaderGraceMutant::ILeadRequiresOnline, "I-LEAD-requires-Online" },
         { LeaderGraceMutant::NoGraceFilterAtExpiry, "no-grace-filter-at-expiry (f62d2c3 bug)" },
+        { LeaderGraceMutant::StaleOnlineNoOrigin, "stale-online-no-origin (9b54bce bug)" },
     };
     std::printf("  --- mutant runs: any 'FAIL'/'mismatch' lines until '--- mutants done' are the expected detections ---\n");
     for (auto& mu : mutants) {

@@ -258,6 +258,12 @@ struct GameServerTestPeer {
     static void ExpireAllGrace() { gs().PartyGraceTickForTest(INT64_MAX / 2); }
     static int64_t GraceMs() { return gs().partyOfflineGraceMs; }
     static void Mutant(bool on) { gs().partyImmediateLeaveMutantForTest = on; }
+    // rc5blockers seams: party clock, grace deadline, late-entry / lease-origin mutants, lease loss.
+    static void Now(int64_t t) { gs().partyNowOverrideForTest = t; }
+    static int64_t Deadline(int64_t c) { return gs().PartyGraceDeadlineForTest(c); }
+    static void EnterMutant(bool on) { gs().partyEnterIgnoresDeadlineMutantForTest = on; }
+    static void LeaseOriginMutant(bool on) { gs().partyLeaseOriginMutantForTest = on; }
+    static void LeaseLost(int64_t c) { gs().OnCharacterLeaseLost(c, mmo::persist::Error::LeaseExpired); }
     static PartyLootPlan Plan(int64_t killer, uint64_t gold) { return gs().PlanPartyLootForTest(killer, 0, gold, mmo::platform::NowMs()); }
     // The schema17 award freeze (EXP + gold lines) of a kill by `killer` at its own position.
     static bool FreezeAward(uint32_t killerSid, mmo::store::KillPartyRequest& out)
@@ -956,6 +962,139 @@ static void RunOfflineGraceHeirOrder()
     CHECK(P::Parties().PartyCount() == 0);
 }
 
+// rc5blockers issue 1: a reconnect at/after the grace deadline but BEFORE the sweep (PumpIngress runs before
+// SimulationTick's PartyGraceTick; Join only pumps ingress) must apply the expiry first: the leader leaves, the first
+// online member leads, everybody is notified, and the returning character is partyless. D-1 is the in-grace control.
+// Returns the number of policy violations (the mutant run must report > 0).
+static int LateReconnectCase(int64_t delta, int idx, bool mutant)
+{
+    int bad = 0;
+    auto E = [&](bool ok, int line) { if (!ok) { ++bad; if (!mutant) { ++g_fail; std::printf("FAIL late-reconnect delta %lld: line %d\n", (long long)delta, line); } } else if (!mutant) ++g_pass; };
+    char ua[16], ub[16], uc[16], na[16], nb[16], nc[16];
+    std::snprintf(ua, sizeof ua, "lr%d_a", idx); std::snprintf(na, sizeof na, "Lr%dA", idx);
+    std::snprintf(ub, sizeof ub, "lr%d_b", idx); std::snprintf(nb, sizeof nb, "Lr%dB", idx);
+    std::snprintf(uc, sizeof uc, "lr%d_c", idx); std::snprintf(nc, sizeof nc, "Lr%dC", idx);
+    const uint32_t a = Join(ua, na), b = Join(ub, nb), c = Join(uc, nc);
+    for (uint32_t x : { a, b, c }) Hs(x);
+    const int64_t ca = CharOf(a), cb = CharOf(b);
+    CHECK(FormParty(a, b) && FormParty(a, c));
+    const uint32_t pid = PartyOf(a);
+    Disconnect(a);  // leader offline: keeps leadership for the grace
+    const int64_t D = P::Deadline(ca);
+    CHECK(D > 0 && P::Parties().Leader(pid) == ca);
+    P::EnterMutant(mutant);
+    P::Now(D + delta);
+    const size_t mk = g_net.Mark();
+    const uint32_t a2 = Join(ua, na);  // world entry; no SimulationTick / sweep in between
+    const auto ev = g_net.Since(mk);
+    P::EnterMutant(false);
+    if (delta < 0) {
+        E(P::Parties().PartyOf(ca) == pid && P::Parties().Leader(pid) == ca && !P::Offline(ca), __LINE__);
+        const auto sn = SnapOf(Hs(a2), a2);
+        E(sn.partyId == pid && sn.leaderAlias == a2 && sn.memberCount == 3, __LINE__);
+    } else {
+        E(P::Parties().PartyOf(ca) == 0 && !P::Offline(ca), __LINE__);
+        E(P::Parties().Leader(pid) == cb && P::Parties().Members(pid).size() == 2, __LINE__);
+        for (uint32_t x : { b, c }) {
+            const auto r = Of(ev, x, PacketType::S2C_PartySnapshot);
+            bool left = false;
+            for (const auto& e : r) {
+                const auto s = As<S2C_PartySnapshot>(e);
+                if (s.reason == (uint8_t)PartySnapshotReason::Left && s.memberCount == 2 && s.leaderAlias == b) left = true;
+            }
+            E(left, __LINE__);
+        }
+        const auto h = Hs(a2);
+        bool inParty = false;
+        for (const auto& e : Of(h, a2, PacketType::S2C_PartySnapshot)) if (As<S2C_PartySnapshot>(e).partyId != 0) inParty = true;
+        E(!inParty && PartyOf(a2) == 0, __LINE__);  // solo
+        E(Code(Create(a2), a2) == kOk, __LINE__);  // and free to start a new party
+    }
+    P::Now(0);
+    for (uint32_t x : { a2, b, c }) P::net().InjectDisconnect(x);
+    P::Settle();
+    P::ExpireAllGrace();
+    CHECK(P::Parties().PartyCount() == 0);
+    return bad;
+}
+
+static void RunLateReconnect()
+{
+    int idx = 0;
+    for (int64_t delta : { int64_t(-1), int64_t(0), int64_t(1) }) CHECK(LateReconnectCase(delta, idx++, false) == 0);
+    int mutantBad = 0;
+    for (int64_t delta : { int64_t(0), int64_t(1) }) mutantBad += LateReconnectCase(delta, idx++, true);
+    std::printf("mutant enter-ignores-deadline (9b54bce): %d violations (must be > 0)\n", mutantBad);
+    CHECK(mutantBad > 0);
+    // Expired heir is skipped on a late entry: leader A and B offline, A's deadline reached, B's too (not swept):
+    // C (online) leads; B leaves in the same pass.
+    {
+        const uint32_t a = Join("lx_a", "LxA"), b = Join("lx_b", "LxB"), c = Join("lx_c", "LxC");
+        for (uint32_t x : { a, b, c }) Hs(x);
+        const int64_t ca = CharOf(a), cb = CharOf(b), cc = CharOf(c);
+        CHECK(FormParty(a, b) && FormParty(a, c));
+        const uint32_t pid = PartyOf(a);
+        Disconnect(b);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        Disconnect(a);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        Disconnect(c);
+        const int64_t Da = P::Deadline(ca), Db = P::Deadline(cb), Dc = P::Deadline(cc);
+        CHECK(Db < Da && Da < Dc);
+        P::Now(Da);  // A and B expired, C (offline, in grace) is the only heir
+        const uint32_t a2 = Join("lx_a", "LxA");
+        CHECK(P::Parties().PartyOf(ca) == 0 && P::Parties().PartyOf(cb) == 0);
+        CHECK(P::Parties().Leader(pid) == cc && P::Parties().Members(pid).size() == 1 && P::Offline(cc));
+        P::Now(0);
+        P::net().InjectDisconnect(a2);
+        P::Settle();
+        P::ExpireAllGrace();
+        CHECK(P::Parties().PartyCount() == 0);
+    }
+}
+
+// rc5blockers issue 2 (GameServer side): a lease lost at T (crash / expiry) starts the grace at T, not at the later
+// disconnect. Mutant: grace from the disconnect.
+static int LeaseOriginCase(int idx, bool mutant)
+{
+    char ua[16], ub[16], na[16], nb[16];
+    std::snprintf(ua, sizeof ua, "lo%d_a", idx); std::snprintf(na, sizeof na, "Lo%dA", idx);
+    std::snprintf(ub, sizeof ub, "lo%d_b", idx); std::snprintf(nb, sizeof nb, "Lo%dB", idx);
+    const uint32_t a = Join(ua, na), b = Join(ub, nb);
+    Hs(a);
+    Hs(b);
+    const int64_t cb = CharOf(b);
+    CHECK(FormParty(a, b));
+    const int64_t T = (int64_t)mmo::platform::NowMs() + 1000;
+    P::LeaseOriginMutant(mutant);
+    P::Now(T);
+    P::LeaseLost(cb);
+    P::Now(T + 7000);       // the session is dropped later (DisconnectLostLeases in the next ingress pump)
+    P::Settle();
+    const bool stillMember = P::Parties().PartyOf(cb) != 0 && P::Offline(cb);
+    const int64_t d = P::Deadline(cb);
+    P::LeaseOriginMutant(false);
+    P::Now(0);
+    int bad = 0;
+    if (!stillMember) ++bad;
+    if (d != T + P::GraceMs()) ++bad;
+    if (!mutant) { CHECK(stillMember); CHECK(d == T + P::GraceMs()); }
+    P::net().InjectDisconnect(a);
+    P::net().InjectDisconnect(b);
+    P::Settle();
+    P::ExpireAllGrace();
+    CHECK(P::Parties().PartyCount() == 0);
+    return bad;
+}
+
+static void RunLeaseLostOrigin()
+{
+    CHECK(LeaseOriginCase(0, false) == 0);
+    const int m = LeaseOriginCase(1, true);
+    std::printf("mutant lease-origin-at-disconnect: %d violations (must be > 0)\n", m);
+    CHECK(m > 0);
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 2) { std::printf("usage: gameserver_party_wire_tests <scratch dir>\n"); return 2; }
@@ -969,6 +1108,8 @@ int main(int argc, char** argv)
     RunExpiredReplace();
     RunOfflineGrace();
     RunOfflineGraceHeirOrder();
+    RunLateReconnect();
+    RunLeaseLostOrigin();
     P::Shutdown();
     std::printf("gameserver_party_wire_tests: %d checks passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

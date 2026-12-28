@@ -280,6 +280,8 @@ enum class LeaderGraceMutant : uint8_t {
     NoExpiryHandoff,      // grace-expiry leave of the leader: no successor selection (next slot silently leads)
     ILeadRequiresOnline,  // old I-LEAD: the non-pending leader must be Online
     NoGraceFilterAtExpiry,  // f62d2c3 bug: the earliest-joined fallback ignores the heir's own grace deadline
+    StaleOnlineNoOrigin,    // 9b54bce bug: a stored-Online heir whose binding lease expired counts as in grace with no
+                            // deadline (its grace must run from the derived §9.3 origin, i.e. the lease expiry)
 };
 
 struct ModelConfig {
