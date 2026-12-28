@@ -215,7 +215,7 @@ struct GameServerTestPeer {
         o.allowUnpinnedCapsForTest = true;  // suites exercise non-release capability versions
         o.dbPath = db;
         o.kdfIterations = 1000;
-        o.monsters = 10;
+        o.monsters = 11;  // kill 11 (R-36 reach) uses the last monster
         o.seed = 7;
         o.nodeId = 1;
         o.bootId = 0x4c4f;
@@ -239,6 +239,15 @@ struct GameServerTestPeer {
     static void SkewLootGates(uint64_t by) { for (auto& kv : gs().localLootGates) kv.second.openMs -= by; }
     static void ForgetLootGates() { gs().localLootGates.clear(); gs().localLootGateOrder.clear(); }
     static bool OnGround(uint32_t wire) { return gs().groundItems.Find(wire) != nullptr; }
+    static bool DropAt(uint32_t wire, float& x, float& y)
+    {
+        const auto* d = gs().groundItems.Find(wire);
+        if (!d) return false;
+        x = d->x;
+        y = d->y;
+        return true;
+    }
+    static bool PickupPending(uint32_t wire) { return gs().worldLedger && gs().worldLedger->PickupPending(wire); }
     static uint64_t WaitsTotal() { return gs().pickupWaitsTotal; }
     static void SetWaiterCap(size_t n) { gs().pickupWaiterCap = n; }
     static size_t Waiters() { size_t n = 0; for (const auto& kv : gs().pickupWaiters) n += kv.second.size(); return n; }
@@ -618,6 +627,34 @@ static void Run(const std::string& db)
             CHECK(P::Waiters() == 0);
             CHECK(P::OnGround(w));
             CHECK(Of(ev, d, PacketType::S2C_Error).empty() && Of(ev, d, PacketType::S2C_InventoryUpdate).empty());
+        }
+    }
+    {   // Kill 11 (R-36): the drop lands up to 1 tile from where the monster died, so a killer standing on its spawn
+        // point can be beyond ATTACK_RANGE. Such a pickup is ignored (no reply, no in-flight slot, item stays); the
+        // same killer walking within reach then picks it up. pg_gateway_tls_process walks its heroes for this reason.
+        const uint32_t r = Join("lootreach");
+        const uint32_t w = Kill(r, 11);
+        float dx = 0, dy = 0;
+        CHECK(w != 0 && P::DropAt(w, dx, dy));
+        if (w != 0 && P::DropAt(w, dx, dy)) {
+            P::PlaceAt(r, dx + ATTACK_RANGE + 0.2f, dy);
+            const int before = Held(r);
+            const size_t mk = g_net.Mark();
+            C2S_PickupItem pk{};
+            pk.itemEntityId = w;
+            P::net().Inject(r, PacketType::C2S_PickupItem, pk);
+            P::Settle();
+            const auto ev = g_net.Since(mk);
+            std::printf("out of reach: gained %d, errors %zu, pending %d, on ground %d\n", Held(r) - before,
+                Of(ev, r, PacketType::S2C_Error).size(), (int)P::PickupPending(w), (int)P::OnGround(w));
+            CHECK(Held(r) == before);
+            CHECK(Of(ev, r, PacketType::S2C_Error).empty() && Of(ev, r, PacketType::S2C_ItemPickup).empty());
+            CHECK(!P::PickupPending(w) && P::Waiters() == 0);
+            CHECK(P::OnGround(w));
+            const PickResult inReach = Pickup(r, w, dx + ATTACK_RANGE - 0.1f, dy);
+            std::printf("within reach: picked %d\n", (int)inReach.picked);
+            CHECK(inReach.picked);
+            CHECK(!P::OnGround(w));
         }
     }
     {   // Kill 10: shutdown with a refusal chain. C in flight, B (ineligible) and the killer D waiting; the server stops

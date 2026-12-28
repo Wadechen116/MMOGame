@@ -6829,6 +6829,17 @@ private:
         }
     }
 
+    // A pickup the client may legitimately send but that changes nothing is ignored without a reply (protocol:
+    // stale/far item). Log the reason, capped per process so a spamming client cannot flood the log.
+    uint32_t pickupIgnoredLogged = 0;
+    void NotePickupIgnored(uint32_t sid, uint32_t wire, const char* why, float px = 0, float py = 0, float ix = 0, float iy = 0)
+    {
+        if (pickupIgnoredLogged >= 64) return;
+        if (++pickupIgnoredLogged == 64) printf("[WORLD] pickup-ignored log cap reached\n");
+        printf("[WORLD] pickup of wire %u by session %u ignored: %s (player %.2f,%.2f item %.2f,%.2f)\n", wire, sid, why, px,
+            py, ix, iy);
+    }
+
     void TryPickup(const std::shared_ptr<NetworkSession>& session, uint32_t itemWire)
     {
         C2S_PickupItem pickupStorage{};
@@ -6840,16 +6851,23 @@ private:
             return;
         }
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
-        if (!player || player->isInDungeon || !player->characterCreated || player->characterDbId == 0) return;
-        if (Refused(*player, mmo::core::vitals::GatedAction::PickupItem)) return;
+        if (!player || player->isInDungeon || !player->characterCreated || player->characterDbId == 0)
+            return NotePickupIgnored(session->sessionId, itemWire, "no in-world character");
+        if (Refused(*player, mmo::core::vitals::GatedAction::PickupItem))
+            return NotePickupIgnored(session->sessionId, itemWire, "vitals gate");
 
         const auto* drop = groundItems.Find(pickup->itemEntityId);
         ItemData itemData;
-        if (!drop || !ItemDatabase::GetInstance().GetItemData(drop->itemId, itemData)) return;
+        if (!drop || !ItemDatabase::GetInstance().GetItemData(drop->itemId, itemData))
+            return NotePickupIgnored(session->sessionId, itemWire, "no such ground item");
         const auto* meta = worldItems.Find(pickup->itemEntityId);
-        if (!meta || !worldSvc || worldFailStop) return;
+        if (!meta || !worldSvc || worldFailStop)
+            return NotePickupIgnored(session->sessionId, itemWire, "no world authority for item");
         if (!groundItems.InReach(pickup->itemEntityId, player->x, player->y, player->hp, ATTACK_RANGE, mmo::platform::NowMs()))
+        {
+            NotePickupIgnored(session->sessionId, itemWire, "out of reach/expired", player->x, player->y, drop->x, drop->y);
             return;
+        }
         // Loot window first: an ineligible picker is refused here and never occupies the in-flight slot.
         if (LocalLootRefuses(meta->entityId, player->characterDbId, mmo::platform::NowMs()))
         {

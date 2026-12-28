@@ -14,7 +14,9 @@ import argparse
 from contextlib import ExitStack
 import json
 import math
+import os
 import re
+import shutil
 import struct
 import time
 from pathlib import Path
@@ -27,11 +29,23 @@ from pg_multi_process_smoke import (
     events, drops, kills, region, ATTACK, MONSTER_SPAWN, MONSTER_DIE, ITEM_DROP, DIE,
 )
 from persistence_smoke import peer, login, create, logout
-from server_smoke import HEARTBEAT, HEARTBEAT_ACK, MOVED, PLAYER_MOVE, packet
+from server_smoke import HEARTBEAT, HEARTBEAT_ACK, MOVE, MOVED, PLAYER_MOVE, packet
 from registry_bootstrap_smoke import Child, run_checked
 from server_smoke import check, listening
 
 DB_NOW = "(extract(epoch FROM clock_timestamp())*1000)::bigint"
+
+
+ERROR = 1026
+
+
+def report_errors(index, observed):
+    """Print every S2C_Error a test client receives (bounded text; no secrets are carried in errors)."""
+    for opcode, body in observed:
+        if opcode == ERROR and len(body) >= 4:
+            code = struct.unpack_from("<I", body)[0]
+            text = body[4:132].split(b"\0", 1)[0].decode("ascii", "replace")
+            print("INFO client%d S2C_Error %d %s" % (index, code, text), flush=True)
 
 
 def decode_resolve_receipt(encoded):
@@ -311,6 +325,29 @@ def exercise(args, database, work):
             drop_wire = item_packets[0][0][0]
             check(drop_wire != 0 and math.hypot(item_packets[0][0][4] - 61, item_packets[0][0][5] - 50) < 3,
                   "drop fixture is outside pickup range")
+            print("INFO drop wire=%d at (%.2f,%.2f), distance %.2f from both heroes" % (
+                drop_wire, item_packets[0][0][4], item_packets[0][0][5],
+                math.hypot(item_packets[0][0][4] - 61, item_packets[0][0][5] - 50)), flush=True)
+            # The drop lands within +-1 of where the monster died, and the monster
+            # may legitimately patrol/chase before the kill, so the drop can be
+            # outside ATTACK_RANGE (2.0) of the spawn point; the Map then ignores
+            # the pickup (no reply). Walk both heroes onto the drop first, with
+            # ordinary server-validated moves, and walk back after the race so
+            # the replacement phase still restores the fixture position.
+            def walk_to(index, x, y):
+                deadline = time.monotonic() + args.timeout
+                while time.monotonic() < deadline:
+                    clients[index].send(packet(MOVE, struct.pack("<ffB", x, y, 0)))
+                    seen = barrier(clients[index])
+                    packets[index].extend(seen)
+                    own = [PLAYER_MOVE.unpack(body) for opcode, body in seen
+                           if opcode == MOVED and len(body) == PLAYER_MOVE.size and PLAYER_MOVE.unpack(body)[0] == session_ids[index]]
+                    if own and math.hypot(own[-1][1] - x, own[-1][2] - y) < 0.01:
+                        return
+                    time.sleep(0.05)
+                raise TimeoutError("deadline waiting for hero %d to walk to (%.2f,%.2f)" % (index, x, y))
+            for index in range(2):
+                walk_to(index, item_packets[0][0][4], item_packets[0][0][5])
             packets = [[], []]
             # Enqueue both contenders before reading either result. Each goes
             # through its independent Gateway process to the same Map authority.
@@ -319,8 +356,23 @@ def exercise(args, database, work):
             def picked_once():
                 return int(database.scalar("SELECT count(*) FROM world_ground_items WHERE world_id=1 AND map_id=701 "
                     "AND region_id=1 AND taken_by>0")) == 1
-            wait_for(picked_once, args.timeout, "one committed cross-Gateway pickup",
-                     pulse=lambda: [observed.extend(barrier(client)) for client, observed in zip(clients, packets)])
+            # "Busy..." 409s are the Map's documented retryable answer (a save or
+            # world grant of the character is still being made durable, e.g. the
+            # kill reward); a real client retries, so does this one (bounded).
+            # Every other error (e.g. "Not your loot yet") is final.
+            retries = [0, 0]
+            def pickup_pulse():
+                for index, (client, observed) in enumerate(zip(clients, packets)):
+                    fresh = barrier(client)
+                    report_errors(index, fresh)
+                    observed.extend(fresh)
+                    busy = any(opcode == ERROR and len(body) >= 8 and struct.unpack_from("<I", body)[0] == 409 and
+                               body[4:8] == b"Busy" for opcode, body in fresh)
+                    if busy:
+                        check(retries[index] < 100, "pickup stayed Busy for 100 retries")
+                        retries[index] += 1
+                        client.send(packet(10, struct.pack("<I", drop_wire)))
+            wait_for(picked_once, args.timeout, "one committed cross-Gateway pickup", pulse=pickup_pulse)
             for client, observed in zip(clients, packets):
                 observed.extend(barrier(client))
             after_inventory = inventory_counts()
@@ -354,6 +406,8 @@ def exercise(args, database, work):
             check(all((int(row[3]), int(row[4])) == (int(base[3]) + (10 if index == 0 else 0),
                       int(base[4]) + (5 if index == 0 else 0)) for index, (row, base) in enumerate(zip(rewards, baselines))),
                   "cross-Gateway race duplicated or misplaced kill rewards")
+            for index in range(2):
+                walk_to(index, 61.0, 50.0)
             completed["player_race_verified"] = True
             print("PASS shared death/drop and two-Gateway pickup produce exactly one durable inventory recipient", flush=True)
 
@@ -413,6 +467,17 @@ def exercise(args, database, work):
     print("RESULT " + json.dumps(completed), flush=True)
 
 
+def keep_child_logs(directory):
+    """On failure, copy the child process logs to $MMO_GATEWAY_KEEP_LOGS (opt-in; local operator directory)."""
+    target = os.environ.get("MMO_GATEWAY_KEEP_LOGS")
+    if not target:
+        return
+    destination = Path(tempfile.mkdtemp(prefix="gateway_fail_", dir=target))
+    for log in Path(directory).rglob("*.log"):
+        shutil.copy2(log, destination / log.name)
+    print("INFO child logs kept in %s" % destination, flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("spawn", "registry", "gateway", "mmoctl", "fixture"):
@@ -428,14 +493,23 @@ def main():
         for name in ("spawn", "registry", "gateway", "mmoctl", "fixture"):
             setattr(args, name, getattr(args, name).resolve(strict=True))
         with tempfile.TemporaryDirectory(prefix="mmogame_gateway_") as directory:
-            with PostgresFixture(args.db_url, args.psql, prefix="mmogame_gateway", timeout=args.timeout) as database:
-                exercise(args, database, Path(directory))
+            try:
+                with PostgresFixture(args.db_url, args.psql, prefix="mmogame_gateway", timeout=args.timeout) as database:
+                    exercise(args, database, Path(directory))
+            except BaseException:
+                keep_child_logs(Path(directory))
+                raise
         return 0
     except PostgresNotConfigured:
         print("SKIP PostgreSQL gateway fixture is not configured")
         return 77
     except (OSError, RuntimeError, TimeoutError, ValueError, AssertionError, EOFError, struct.error):
         # No raw subprocess/log/conninfo diagnostics; case details are explicit above.
+        error = sys.exc_info()[1]
+        if isinstance(error, (TimeoutError, AssertionError)):
+            print("FAIL reason: %s" % error)
+        else:
+            print("FAIL exception type: %s errno=%s" % (type(error).__name__, getattr(error, "winerror", None) or getattr(error, "errno", None)))
         print("FAIL staged Gateway process verification did not complete")
         return 1
 
