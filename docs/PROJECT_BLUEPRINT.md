@@ -698,6 +698,7 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
 | R-38 | 技能距離檢查無延遲容忍（GameServer.h:5384；普攻固定 +1.0 格 5328），伺服器無可信 RTT（MotionCore.cpp:437-440） | 有延遲時邊緣距離技能打移動目標被誤判超距 | 🟠 設計稿 `build-reports/design-20261228/lag-compensation.md`（第一階段動態容忍＋伺服器 Ping/Pong） | Claude/Codex |
 | R-39 | 斷線立即離隊（GameServer.h:2787、:9110），傳送門也會離隊（:8442），與使用者 2026-12-10 決定「斷線保留 5 分鐘」不一致 | 隊員短暫斷線即失去隊伍與掉落／組隊資格 | 🟠 設計稿 `build-reports/design-20261228/cross-map-party.md`；需先核對 12-10 決定原文後修正 | Claude |
 | R-40 | 副本前置：怪物 entity_id 由 mapId 推導，`world_entities` 主鍵 `(world_id, entity_id)`（Persistence.cpp:268-273），同圖兩實例會撞鍵；`C2S_EnterDungeon` 無伺服器處理器 | 實作副本實例時持久化衝突 | 🟡 設計稿 `dungeon-instances.md`；副本實作前必修 | Claude |
+| R-52 | 怪物 A*（Server/World/TerrainPathfinder）最壞每 tick 32 次×256 節點實測 4.5–6.9 ms（33.3 ms tick 的 14–21%），設計估約 1.3 ms（`build-reports/pathfinder/RESULT.md`；R-41..R-51 已保留給設計稿提案） | 接線後高怪物密度時 tick 超時、延遲上升 | 🟠 接線前改為每 tick 約 8 次或 1 ms 時間預算／31×31 本地快取，並以 256/1000 bot 實測 | Claude |
 
 ---
 
