@@ -32,6 +32,8 @@ struct SocialDaemonConfig {
     uint32_t maxRequests = 64; // 1..4096 per connection, INCLUDING the prefetched Hello
     // Test seam only (R-53): if set, an idle worker calls it while holding the queue mutex, after its
     // wait condition was found false and immediately before it blocks. Production leaves it empty.
+    // Contract: must not touch the daemon (it holds the queue mutex); it may block on its own sync
+    // only with a bound, since a concurrent RequestStop() cannot complete until it returns.
     std::function<void()> testBeforeIdleWait;
 };
 

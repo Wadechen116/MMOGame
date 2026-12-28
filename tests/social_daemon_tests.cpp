@@ -3,9 +3,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <future>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -80,36 +82,75 @@ void Publish(NodeChannel& channel)
 }
 // R-53 (same root cause as R-35): SocialDaemon::RequestStop() stored `stop` and notified queuedCv
 // without the queue mutex, so a worker between its predicate check and its untimed wait lost the
-// wakeup and Stop() joined it forever. The seam parks the worker in exactly that window while Stop()
-// runs. Fixed: 1 pass. Mutant (notify without the mutex): hang -> _Exit(3) after the 5 s watchdog.
+// wakeup and Stop() joined it forever.
+//
+// Handshake seam (no fixed sleep on the mutant path):
+//  1. The hook is armed from the start but fires only once the backend for the real Hello exists
+//     (state->opened > 0), i.e. on an idle wait AFTER the intended connection was served; earlier idle
+//     waits (first loop after Start) pass through without consuming it.
+//  2. In the window (predicate false, queue mutex held, not yet waiting) it signals `inWindow`, then
+//     blocks until the stopper thread reports that RequestStop() has RETURNED.
+//  3. The stopper thread waits for `inWindow`, signals `stopEntered`, calls RequestStop(), signals
+//     `stopReturned`, then Stop() (join).
+// Mutant (no mutex): RequestStop never touches the mutex, so it returns while the worker is provably
+// still in the window; the notify is lost before the worker waits -> join hangs -> watchdog _Exit(3).
+// This ordering is enforced by the handshake, not by scheduling luck.
+// Fixed: RequestStop blocks on the mutex the hook holds, so it can NEVER return inside the window. The
+// hook therefore cannot wait for `stopReturned` unconditionally (that would deadlock). After
+// `stopEntered` it waits a bounded kGrace for `stopReturned`; expiry is the fixed build's expected
+// path, then the worker waits (atomically releasing the mutex), RequestStop takes it, publishes stop and
+// the notify wakes the worker. The grace only bounds the fixed build's latency; a residual mutant
+// escape needs the stopper thread, already running, to not finish two non-blocking statements
+// (atomic store + notify_all) within kGrace. See build-reports/r53seam/RESULT.md.
 void StopNeverLosesIdleWorkerWakeup(mmo_test::social_tls::Fixtures& tls)
 {
+    using namespace std::chrono;
+    constexpr auto kGrace = seconds(2);
     auto state = std::make_shared<State>();
-    std::promise<void> inWindow; std::atomic<bool> armed{false};
+    std::mutex hm; std::condition_variable hcv;
+    bool inWindow = false, stopEntered = false, stopReturned = false, fired = false;
+    bool returnedInsideWindow = false, graceExpired = false;
     auto c = Config(tls,state);
     c.testBeforeIdleWait = [&] {
-        if (!armed.exchange(false)) return;
-        inWindow.set_value();
-        std::this_thread::sleep_for(std::chrono::milliseconds(300)); // Stop() is requested meanwhile
+        // Runs under the daemon queue mutex; uses only its own mutex (never the daemon's).
+        if (state->opened.load() == 0) return; // not yet the intended post-Hello idle wait
+        std::unique_lock<std::mutex> l(hm);
+        if (fired) return;
+        fired = true; inWindow = true; hcv.notify_all();
+        hcv.wait(l,[&] { return stopEntered; }); // stopper thread is waiting on inWindow: never blocks forever
+        if (hcv.wait_for(l,kGrace,[&] { return stopReturned; })) returnedInsideWindow = true;
+        else graceExpired = true;
     };
     std::string error;
     auto daemon = SocialDaemon::Start(c,error);
     Check(bool(daemon));
-    armed = true; // the first idle wait already happened inside Start()
     {
         auto client = NodeChannel::Connect(tls.Tls(2),"127.0.0.1",daemon->BoundPort());
         Check(bool(client));
         Enter(*client);
         client->Close();
     }
-    Check(inWindow.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
-    auto stopped = std::async(std::launch::async, [&] { daemon->Stop(); });
-    if (stopped.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-        std::fprintf(stderr,"social_daemon_tests: R-53 SocialDaemon::Stop() hung > 5 s (lost idle-worker wakeup)\n");
+    {
+        std::unique_lock<std::mutex> l(hm);
+        Check(hcv.wait_for(l,seconds(5),[&] { return inWindow; }));
+    }
+    auto stopped = std::async(std::launch::async, [&] {
+        { std::lock_guard<std::mutex> l(hm); stopEntered = true; } hcv.notify_all();
+        daemon->RequestStop();
+        { std::lock_guard<std::mutex> l(hm); stopReturned = true; } hcv.notify_all();
+        daemon->Stop();
+    });
+    if (stopped.wait_for(kGrace + seconds(5)) != std::future_status::ready) {
+        std::lock_guard<std::mutex> l(hm);
+        std::fprintf(stderr,"social_daemon_tests: R-53 SocialDaemon::Stop() hung > 7 s (lost idle-worker wakeup; "
+                     "RequestStop returned inside window=%d)\n", int(returnedInsideWindow));
         std::fflush(stderr);
         std::_Exit(3); // the stuck worker can never be joined
     }
     stopped.get();
+    std::lock_guard<std::mutex> l(hm);
+    // Fixed build: RequestStop needs the mutex the hook holds, so it can never return inside the window.
+    Check(fired && graceExpired && !returnedInsideWindow);
     ++checks;
 }
 void Run()
