@@ -394,48 +394,73 @@ void RegistrationOriginStartsOnlyWhenItCouldHaveBeenSent(Fixtures& fixtures)
 void RealHeartbeatWorkerDoesNotRefreshHealthFromDelayedReplay(Fixtures& fixtures)
 {
     auto tls = fixtures.Tls(1); tls.expectedPeerNode = 2;
-    NodeListener listener(tls); CHECK(listener.Listen()); const auto port = listener.BoundPort();
-    std::promise<void> replaySent;
-    auto replayReady = replaySent.get_future();
-    Frame firstHeartbeat,replayedHeartbeat;
-    auto server = std::async(std::launch::async,[&] {
+    // R-54: the 200 ms health budget is the property under test and is kept. It starts at the Register
+    // origin, so the worker must also reconnect and resend the lost counter inside it before the delayed
+    // replay can be exercised. If scheduling jitter (TLS handshakes, thread wakeups) eats the budget first,
+    // the worker correctly fail-stops before any replay exists: that attempt proves nothing about the
+    // replay and is repeated with a fresh client. Any attempt whose replay WAS sent is fully checked.
+    for (unsigned attempt = 1;; ++attempt)
+    {
+        CHECK(attempt <= 10);
+        // A fresh listener per attempt: a late connect from an abandoned attempt must not sit in the
+        // backlog and be accepted as the next attempt's first connection.
+        NodeListener listener(tls); CHECK(listener.Listen()); const auto port = listener.BoundPort();
+        std::promise<void> replaySent;
+        auto replayReady = replaySent.get_future();
+        Frame firstHeartbeat,replayedHeartbeat;
+        // The server never throws: any server-side failure means no replay was sent, and the main thread
+        // then accepts the attempt as inconclusive ONLY if the worker has really fail-stopped.
+        auto server = std::async(std::launch::async,[&] { try {
+            {
+                auto channel = listener.Accept(); CHECK(channel); Handshake(*channel);
+                firstHeartbeat = Read(*channel,ControlType::Heartbeat);
+                channel->Close(); // the first counter may have committed, but its response is lost
+            }
+            auto channel = listener.Accept();
+            if (!channel) return; // inconclusive: the worker fail-stopped before it reconnected
+            Handshake(*channel);
+            replayedHeartbeat = Read(*channel,ControlType::Heartbeat);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            CHECK(Reply(*channel,replayedHeartbeat,HeartbeatResult{WireStatus::Ok}));
+            replaySent.set_value();
+            // A newly issued counter must not be acknowledged: only the OLD counter
+            // has an Ok. Receipt-time freshness would incorrectly extend health.
+            std::this_thread::sleep_for(std::chrono::milliseconds(350));
+            channel->Close();
+        } catch (...) {} });
+        auto config = Config(fixtures,port,405); config.rpcTimeoutMs = 600;
+        auto client = std::make_shared<RegistryControlClient>(config);
+        const auto registered = client->Register(2,200,{"127.0.0.1",9002},100);
+        CHECK(registered.status == mmo::core::RegStatus::Ok && registered.freshnessReferenceMs);
+        mmo::core::RegistrationHeartbeat::Config heartbeatConfig;
+        heartbeatConfig.registrar = client;
+        heartbeatConfig.intervalMs = 20;
+        heartbeatConfig.failAfterMs = 200;
+        heartbeatConfig.initialReferenceMs = registered.freshnessReferenceMs;
+        auto worker = mmo::core::RegistrationHeartbeat::Start(heartbeatConfig); CHECK(worker);
+        if (replayReady.wait_for(std::chrono::seconds(2)) != std::future_status::ready)
         {
-            auto channel = listener.Accept(); CHECK(channel); Handshake(*channel);
-            firstHeartbeat = Read(*channel,ControlType::Heartbeat);
-            channel->Close(); // the first counter may have committed, but its response is lost
+            std::string early; const bool stopped = worker->ShouldFailStop(early);
+            std::printf("delayed-replay: attempt %u inconclusive, no replay in 2 s (worker fail-stopped=%d: %s)\n",
+                        attempt, stopped ? 1 : 0, early.c_str());
+            CHECK(stopped); // without a fail-stop the missing replay would be a real defect
+            worker->Stop(); client->Close(); server.get();
+            continue;
         }
-        auto channel = listener.Accept(); CHECK(channel); Handshake(*channel);
-        replayedHeartbeat = Read(*channel,ControlType::Heartbeat);
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        CHECK(Reply(*channel,replayedHeartbeat,HeartbeatResult{WireStatus::Ok}));
-        replaySent.set_value();
-        // A newly issued counter must not be acknowledged: only the OLD counter
-        // has an Ok. Receipt-time freshness would incorrectly extend health.
-        std::this_thread::sleep_for(std::chrono::milliseconds(350));
-        channel->Close();
-    });
-    auto config = Config(fixtures,port,405); config.rpcTimeoutMs = 600;
-    auto client = std::make_shared<RegistryControlClient>(config);
-    const auto registered = client->Register(2,200,{"127.0.0.1",9002},100);
-    CHECK(registered.status == mmo::core::RegStatus::Ok && registered.freshnessReferenceMs);
-    mmo::core::RegistrationHeartbeat::Config heartbeatConfig;
-    heartbeatConfig.registrar = client;
-    heartbeatConfig.intervalMs = 20;
-    heartbeatConfig.failAfterMs = 200;
-    heartbeatConfig.initialReferenceMs = registered.freshnessReferenceMs;
-    auto worker = mmo::core::RegistrationHeartbeat::Start(heartbeatConfig); CHECK(worker);
-    CHECK(replayReady.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
-    replayReady.get();
-    std::this_thread::sleep_for(std::chrono::milliseconds(130));
-    std::string reason;
-    CHECK(worker->ShouldFailStop(reason) && !reason.empty());
-    worker->Stop(); server.get();
-    CHECK(worker->ShouldFailStop(reason)); // a late completion cannot revive a fail-stopped worker
-    CHECK(firstHeartbeat.requestHi == replayedHeartbeat.requestHi && firstHeartbeat.requestLo == replayedHeartbeat.requestLo);
-    CHECK(firstHeartbeat.payload == replayedHeartbeat.payload);
-    client->Close(); ++checks;
+        replayReady.get();
+        std::this_thread::sleep_for(std::chrono::milliseconds(130));
+        std::string reason;
+        CHECK(worker->ShouldFailStop(reason) && !reason.empty());
+        worker->Stop(); server.get();
+        CHECK(worker->ShouldFailStop(reason)); // a late completion cannot revive a fail-stopped worker
+        CHECK(firstHeartbeat.requestHi == replayedHeartbeat.requestHi && firstHeartbeat.requestLo == replayedHeartbeat.requestLo);
+        CHECK(firstHeartbeat.payload == replayedHeartbeat.payload);
+        client->Close(); ++checks;
+        return;
+    }
 }
 
+bool printIdleTimeline = false; // --only-idle-retry prints the timeline of passing runs too
 void RealDaemonIdleClosureUsesFastHeartbeatRetry(Fixtures& fixtures)
 {
     auto state = std::make_shared<State>();
@@ -447,26 +472,43 @@ void RealDaemonIdleClosureUsesFastHeartbeatRetry(Fixtures& fixtures)
     CHECK(registered.status == mmo::core::RegStatus::Ok && registered.freshnessReferenceMs);
     mmo::core::RegistrationHeartbeat::Config config;
     config.registrar = client;
-    config.intervalMs = 1000;
+    // R-54: timings scaled x2 (was 1000/100/4000 with a 3 s deadline) so the pass/fail gap is in seconds,
+    // not ~0.7 s. Fixed retry: counter2 at ~4.3 s; slow retry (retry == interval, the bug):
+    // counter1 ~4.1 s, counter2 ~8.1 s. A 6 s deadline separates them by >= 1.7 s on both sides.
+    config.intervalMs = 2000;
     config.retryIntervalMs = 100;
-    config.failAfterMs = 4000;
+    config.failAfterMs = 8000;
     config.initialReferenceMs = registered.freshnessReferenceMs;
     auto worker = mmo::core::RegistrationHeartbeat::Start(config); CHECK(worker);
-    const auto deadline = Clock::now() + std::chrono::milliseconds(3000);
+    const auto deadline = Clock::now() + std::chrono::milliseconds(6000);
     bool observedIdleBeforeHeartbeat = false;
     std::string reason;
+    // R-54 diagnostics: a timeline of every observable change, printed if the deadline is missed.
+    const auto started = Clock::now();
+    std::string timeline; size_t lastHb = 0, lastReg = 0; uint64_t lastAcc = 0, lastFin = 0;
     for (;;)
     {
         CHECK(!worker->ShouldFailStop(reason));
         const auto heartbeats = Calls(state,ControlType::Heartbeat);
-        if (heartbeats.empty() && daemon->Stats().finished >= 1) observedIdleBeforeHeartbeat = true;
+        const auto regs = Calls(state,ControlType::RegisterNode).size();
+        const auto stats = daemon->Stats();
+        if (heartbeats.size() != lastHb || regs != lastReg || stats.accepted != lastAcc || stats.finished != lastFin)
+        {
+            lastHb = heartbeats.size(); lastReg = regs; lastAcc = stats.accepted; lastFin = stats.finished;
+            timeline += " [" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count()) +
+                "ms hb=" + std::to_string(lastHb) + " reg=" + std::to_string(lastReg) + " acc=" + std::to_string(lastAcc) +
+                " fin=" + std::to_string(lastFin) + "]";
+        }
+        if (heartbeats.empty() && stats.finished >= 1) observedIdleBeforeHeartbeat = true;
         if (heartbeats.size() >= 2) break;
+        if (Clock::now() >= deadline) { std::fprintf(stderr,"idle-retry timeline:%s\n",timeline.c_str()); std::fflush(stderr); }
         CHECK(Clock::now() < deadline);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    // Fast retry yields counter1 at ~1.1s and counter2 at ~2.2s. Waiting the
+    if (printIdleTimeline) std::printf("idle-retry timeline:%s\n",timeline.c_str());
+    // Fast retry yields counter1 at ~2.1s and counter2 at ~4.3s. Waiting the
     // full normal interval after each closed socket would not yield counter2
-    // until ~4s, even though the larger health budget alone could hide the bug.
+    // until ~8s, even though the larger health budget alone could hide the bug.
     CHECK(observedIdleBeforeHeartbeat);
     CHECK(daemon->Stats().accepted >= 3);
     const auto registrations = Calls(state,ControlType::RegisterNode);
@@ -534,23 +576,45 @@ void CorrelationAndMalformedProviderReplies(Fixtures& fixtures)
 void WholeRpcDeadlineAndInvalidConfiguration(Fixtures& fixtures)
 {
     auto tls = fixtures.Tls(1); tls.expectedPeerNode = 2;
-    NodeListener listener(tls); CHECK(listener.Listen()); const auto port = listener.BoundPort();
-    std::atomic<unsigned> phases{0};
-    auto server = std::async(std::launch::async,[&] {
-        auto channel = listener.Accept(); CHECK(channel);
-        const auto hello = Read(*channel,ControlType::NodeHello); phases.store(1);
-        std::this_thread::sleep_for(std::chrono::milliseconds(80));
-        CHECK(Reply(*channel,hello,NodeHelloResult{WireStatus::Ok}));
-        const auto registration = Read(*channel,ControlType::RegisterNode); phases.store(2);
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        static_cast<void>(Reply(*channel,registration,RegisterNodeResult{WireStatus::Ok,17}));
-    });
-    RegistryControlClient client(Config(fixtures,port,601));
-    const auto began = Clock::now();
-    CHECK(client.RegisterWithBudget(2,200,{"127.0.0.1",9002},100,160).status == mmo::core::RegStatus::RetryLater);
-    const auto elapsed = Clock::now() - began;
-    CHECK(elapsed >= std::chrono::milliseconds(120) && elapsed < std::chrono::milliseconds(350));
-    CHECK(!client.IsConnected() && !client.IsRefused()); server.get(); CHECK(phases.load() == 2);
+    // R-54: the property is that the whole-RPC budget also bounds the RegisterNode phase that starts
+    // after an 80 ms Hello delay, and that the call returns RetryLater no earlier than budget-40 ms and no
+    // later than budget+190 ms (same slack as before). The budget was 160 ms, which caps the client's TLS
+    // handshake at 80 ms (half the remainder): under 16-core load the handshake alone exceeded that in
+    // most attempts (logs/superseded/loaded-v1: 16 of 24 runs never reached RegisterNode in 10 tries), so
+    // the post-Hello phase was never exercised. 600 ms leaves the handshake 300 ms; the server holds the
+    // Register reply for 1500 ms, far past the budget. An attempt whose handshake still runs out of budget
+    // is inconclusive (it never reaches RegisterNode) and is repeated with a fresh listener and client.
+    constexpr uint32_t budgetMs = 600;
+    unsigned attempts = 0;
+    for (bool reachedRegister = false; !reachedRegister;)
+    {
+        CHECK(++attempts <= 10);
+        NodeListener listener(tls); CHECK(listener.Listen()); const auto port = listener.BoundPort();
+        std::atomic<unsigned> phases{0};
+        auto server = std::async(std::launch::async,[&] {
+            auto channel = listener.Accept(); if (!channel) return;
+            Frame hello;
+            if (!channel->ReceiveFrame(hello) || hello.type != static_cast<uint16_t>(ControlType::NodeHello)) return;
+            phases.store(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            if (!Reply(*channel,hello,NodeHelloResult{WireStatus::Ok})) return;
+            Frame registration;
+            if (!channel->ReceiveFrame(registration) || registration.type != static_cast<uint16_t>(ControlType::RegisterNode)) return;
+            phases.store(2);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+            static_cast<void>(Reply(*channel,registration,RegisterNodeResult{WireStatus::Ok,17}));
+        });
+        RegistryControlClient client(Config(fixtures,port,601));
+        const auto began = Clock::now();
+        CHECK(client.RegisterWithBudget(2,200,{"127.0.0.1",9002},100,budgetMs).status == mmo::core::RegStatus::RetryLater);
+        const auto elapsed = Clock::now() - began;
+        CHECK(elapsed < std::chrono::milliseconds(budgetMs + 190));
+        CHECK(!client.IsConnected() && !client.IsRefused()); server.get();
+        reachedRegister = phases.load() == 2;
+        if (reachedRegister) CHECK(elapsed >= std::chrono::milliseconds(budgetMs - 40)); // the budget, not an early error, ended it
+        else std::printf("whole-rpc: attempt %u inconclusive (client budget expired before RegisterNode, phase %u)\n",
+                         attempts, phases.load());
+    }
     auto state = std::make_shared<State>(); auto daemon = Daemon(fixtures,state);
     RegistryControlClient expired(Config(fixtures,daemon->BoundPort(),602));
     CHECK(expired.Register(Clock::now() - std::chrono::milliseconds(1)).status == WireStatus::RetryLater);
@@ -712,6 +776,22 @@ int main(int argc, char** argv)
             // Must fail fast with a message (exit 1, well under 15 s). Mutant (no ReleaseOnExit) parks ~70 s / 15 s silently.
             RunScenario("StopIsBoundedWhileHeartbeatIsStalled(injected)", [&] { StopIsBoundedWhileHeartbeatIsStalled(fixtures, true); });
             return 2; // unreachable unless the injection is broken
+        }
+        if (argc > 1 && std::string(argv[1]) == "--only-idle-retry")
+        {
+            printIdleTimeline = true;
+            RunScenario("RealDaemonIdleClosureUsesFastHeartbeatRetry", [&] { RealDaemonIdleClosureUsesFastHeartbeatRetry(fixtures); });
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--only-whole-rpc")
+        {
+            RunScenario("WholeRpcDeadlineAndInvalidConfiguration", [&] { WholeRpcDeadlineAndInvalidConfiguration(fixtures); });
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--only-delayed-replay")
+        {
+            RunScenario("RealHeartbeatWorkerDoesNotRefreshHealthFromDelayedReplay", [&] { RealHeartbeatWorkerDoesNotRefreshHealthFromDelayedReplay(fixtures); });
+            return 0;
         }
         if (argc > 1 && std::string(argv[1]) == "--only-stop-bound")
         {

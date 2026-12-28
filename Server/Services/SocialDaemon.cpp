@@ -47,7 +47,12 @@ struct SocialDaemon::Impl {
 
     void RequestStop()
     {
-        stop.store(true);
+        {
+            // R-53 (same as R-35): publish stop under the queue mutex. Without it a worker that has just
+            // found (stop == false, queue empty) but not yet blocked misses this notify and Stop() joins forever.
+            std::lock_guard<std::mutex> lock(mutex);
+            stop.store(true);
+        }
         queuedCv.notify_all();
     }
     void Listener()
@@ -171,7 +176,10 @@ struct SocialDaemon::Impl {
             std::unique_ptr<NodeChannel> channel;
             {
                 std::unique_lock<std::mutex> lock(mutex);
-                queuedCv.wait(lock, [&] { return stop.load() || !queue.empty(); });
+                while (!stop.load() && queue.empty()) {
+                    if (config.testBeforeIdleWait) config.testBeforeIdleWait();
+                    queuedCv.wait(lock);
+                }
                 if (stop.load()) return;
                 channel = std::move(queue.front()); queue.pop_front();
                 stats.queued = static_cast<uint32_t>(queue.size());

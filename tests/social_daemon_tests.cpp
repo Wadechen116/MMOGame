@@ -4,6 +4,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <future>
+#include <string>
 #include <thread>
 
 using namespace mmo::services;
@@ -75,6 +78,40 @@ void Publish(NodeChannel& channel)
     const SocialMessage publication = SocialPublish{1,2,3,{3,1},ChatScope::Whisper,6,"fixture"};
     Check(bool(channel.SendFrame({SocialTypeOf(publication),1,2,2,200,EncodeSocial(publication)})));
 }
+// R-53 (same root cause as R-35): SocialDaemon::RequestStop() stored `stop` and notified queuedCv
+// without the queue mutex, so a worker between its predicate check and its untimed wait lost the
+// wakeup and Stop() joined it forever. The seam parks the worker in exactly that window while Stop()
+// runs. Fixed: 1 pass. Mutant (notify without the mutex): hang -> _Exit(3) after the 5 s watchdog.
+void StopNeverLosesIdleWorkerWakeup(mmo_test::social_tls::Fixtures& tls)
+{
+    auto state = std::make_shared<State>();
+    std::promise<void> inWindow; std::atomic<bool> armed{false};
+    auto c = Config(tls,state);
+    c.testBeforeIdleWait = [&] {
+        if (!armed.exchange(false)) return;
+        inWindow.set_value();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300)); // Stop() is requested meanwhile
+    };
+    std::string error;
+    auto daemon = SocialDaemon::Start(c,error);
+    Check(bool(daemon));
+    armed = true; // the first idle wait already happened inside Start()
+    {
+        auto client = NodeChannel::Connect(tls.Tls(2),"127.0.0.1",daemon->BoundPort());
+        Check(bool(client));
+        Enter(*client);
+        client->Close();
+    }
+    Check(inWindow.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    auto stopped = std::async(std::launch::async, [&] { daemon->Stop(); });
+    if (stopped.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        std::fprintf(stderr,"social_daemon_tests: R-53 SocialDaemon::Stop() hung > 5 s (lost idle-worker wakeup)\n");
+        std::fflush(stderr);
+        std::_Exit(3); // the stuck worker can never be joined
+    }
+    stopped.get();
+    ++checks;
+}
 void Run()
 {
     mmo_test::social_tls::Fixtures tls;
@@ -134,10 +171,15 @@ void Run()
         daemon->Stop();
         Check(state->opened == 0);
     }
+    StopNeverLosesIdleWorkerWakeup(tls);
 }
 } // namespace
-int main()
+int main(int argc, char** argv)
 {
+    if (argc > 1 && std::string(argv[1]) == "--only-stop-wakeup") {
+        try { mmo_test::social_tls::Fixtures tls; StopNeverLosesIdleWorkerWakeup(tls); std::puts("stop-wakeup PASS"); return 0; }
+        catch (...) { std::puts("FAIL: stop-wakeup"); return 1; }
+    }
     try { Run(); std::printf("social_daemon_tests: %u checks PASS (mock provider, real TLS)\n",checks); return 0; }
     catch (...) { std::puts("FAIL: bounded Social daemon integration"); return 1; }
 }

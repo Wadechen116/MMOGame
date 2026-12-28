@@ -30,6 +30,9 @@ struct SocialDaemonConfig {
     uint32_t maxWorkers = 4; // 1..16
     uint32_t maxQueued = 16; // 1..256 accepted TLS channels, excluding active workers
     uint32_t maxRequests = 64; // 1..4096 per connection, INCLUDING the prefetched Hello
+    // Test seam only (R-53): if set, an idle worker calls it while holding the queue mutex, after its
+    // wait condition was found false and immediately before it blocks. Production leaves it empty.
+    std::function<void()> testBeforeIdleWait;
 };
 
 struct SocialDaemonStats {

@@ -70,7 +70,13 @@ struct GatewayControlSource::Impl {
     }
     ~Impl() { Stop(); }
 
-    void RequestStop() { stopping.store(true); changed.notify_all(); }
+    void RequestStop()
+    {
+        // R-53 audit: publish under the mutex like Terminal(); otherwise the worker can miss this notify
+        // and sleep until its wait_until deadline (delay only, never a hang).
+        { std::lock_guard<std::mutex> lock(mutex); stopping.store(true); }
+        changed.notify_all();
+    }
     void Stop()
     {
         RequestStop();
