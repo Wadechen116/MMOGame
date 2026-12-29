@@ -65,6 +65,8 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include <tuple>
 #include "TickMetrics.h"
 #include "../World/CollisionShadow.h"  // terrain collision shadow mode (diagnostic only)
+#include "../Net/LagCompWiring.h"
+#include <ClientFeatureCapabilities.h>  // C2S 55 body codec (Codex-owned; accepted only with the paired release profile)      // --lag-comp off|probe|on (RTT probe; off = not constructed)
 #include "GmCommands.h"
 #include "BenchProfile.h"
 #include "TickTimer.h"
@@ -186,6 +188,11 @@ public:
         // Motion v1 WorldSnapshot interval in ticks (--motion-snapshot-interval 1..4). MotionReady.tickHz stays the
         // simulation rate; SelfAck stays per tick. See mmo::motion::IsSnapshotTick for the per-observer phase.
         uint32_t motionSnapshotInterval = 1;
+        // Lag compensation (docs/design/lag-compensation.md r2). Off (default): LagCompManager is not constructed,
+        // no probe is sent, C2S 59 is not dispatched, range checks untouched. Probe: RTT collection only. On: adds
+        // RttProbeState::CompensationTiles to player->monster basic attack / skill range checks only. main.cpp:
+        // --lag-comp off|probe|on. Wire opcodes are not in the release Protocol yet: the ping sink is a stub.
+        RttProbe::LagCompMode lagCompMode = RttProbe::LagCompMode::Off;
         // Legacy C2S_Chat (channel Normal = say) delivery. Legacy (default): server-wide broadcast, as before.
         // Aoi: say goes to the sender + its AOI observers on this map only. Other channels keep the legacy path
         // (whisper/guild/world are the social lane). main.cpp: --chat-scope legacy|aoi.
@@ -332,6 +339,7 @@ public:
             partyVitalsStats = PartyVitalsStats{};
         }
         motionSnapshotInterval = (std::min)((std::max)(opt.motionSnapshotInterval, 1u), mmo::motion::MaxSnapshotInterval);
+        InitLagComp(opt.lagCompMode);
         SetSocialBridge(opt.socialBridge, opt.socialWorld);
         mapContext.mapId = opt.mapId;
         mapContext.instanceId = opt.instanceId;
@@ -856,6 +864,7 @@ private:
     {
         { MMO_BENCH_SCOPE(Monsters); MonsterManager::GetInstance().Update(); }
         if (collisionMode != mmo::world::CollisionMode::Off) CollisionShadowMonsters();  // diagnostic only, reads monsters
+        if (lagComp) LagCompTick();  // --lag-comp probe|on only: monster speed rings + probe pings (stub sink)
         DrainHpNotifications();  // monster hits of this tick: self (and observers for public fields), hp == 0 = death
         PumpPendingRespawns(now);
         AutoRespawnDue(now);
@@ -3820,7 +3829,131 @@ private:
         printf("[PROFILE] %s\n", mmo::core::bench::Profile::Get().Json(metrics.SimulatedTicks()).c_str());
         mmo::core::bench::Profile::Get().Reset();
 #endif
+        if (lagComp)
+        {
+            printf("[LAGCOMP-METRICS] %s\n", lagComp->Counters().Json(lagComp->Mode(), lagComp->Sessions()).c_str());
+            printf("[LAGCOMP-CAPS] {\"accept_c2s55\":%s,\"declared\":%llu,\"duplicates\":%llu,\"conflicts\":%llu}\n",
+                kAcceptFeatureCaps55 ? "true" : "false", (unsigned long long)lagCompCapsStats.declared,
+                (unsigned long long)lagCompCapsStats.duplicates, (unsigned long long)lagCompCapsStats.conflicts);
+            lagComp->Counters().Reset();
+        }
         metrics.Reset(now);
+    }
+
+    // ---------------- Lag compensation wiring (Server/Net/LagCompWiring.h) ----------------
+    // Game thread only. lagComp == nullptr <=> --lag-comp off: every hook below is skipped.
+    static constexpr double kLagCompInterpMs = 100.0;  // I_server (design §3.1), server constant, never client-reported
+    std::unique_ptr<RttProbe::LagCompManager> lagComp;
+    std::unordered_map<uint32_t, RttProbe::SpeedRing> lagCompMonsterSpeed;  // monster id -> 16-tick path ring
+    // Outbox hook for S2C ping frames: must return true only on a successful synchronous enqueue. Empty (stub) in
+    // production because S2C 1060 / C2S 59 are not in the release Protocol.h (kProbeOpcodesInReleaseProtocol).
+    RttProbe::LagCompManager::PingSink lagCompPingSink;
+    // Client capability gate: C2S 55 ClientFeatureCapabilities (Shared/ClientFeatureCapabilities.h, Codex-owned, 5 B
+    // {u8 version=1, u32 LE features}). Ping / compensate only when the session declared it (declSeen) AND the
+    // ServerProbeRtt bit. mask 0 = declared, supports nothing (distinct from undeclared). Identical repeat: idempotent,
+    // probe + filter untouched. Changed mask/version or undecodable body: protocol conflict -> unsupported for the
+    // rest of the session (counted; probe state dropped). Accepting C2S 55 at all needs the paired release profile:
+    // kAcceptFeatureCaps55 stays false, so the dispatcher never calls LagCompOnFeatureCaps (tests call it directly).
+    static constexpr bool kAcceptFeatureCaps55 = false;
+    struct LagCompFeatureDecl { bool seen = false; bool conflict = false; ClientFeatureCapabilities::Body body{}; ClientFeatureCapabilities::Declaration decl{}; };
+    std::unordered_map<uint32_t, LagCompFeatureDecl> lagCompFeatureDecl;
+    struct LagCompCapsStats { uint64_t declared = 0, duplicates = 0, conflicts = 0; } lagCompCapsStats;
+    bool LagCompCapable(uint32_t sid) const
+    {
+        auto it = lagCompFeatureDecl.find(sid);
+        return it != lagCompFeatureDecl.end() && it->second.seen && !it->second.conflict &&
+               ClientFeatureCapabilities::KnownHasFeature(it->second.decl, ClientFeatureCapabilities::ServerProbeRtt);
+    }
+    // Returns false on a protocol conflict / malformed body (caller policy: the paired release decides close vs ignore).
+    bool LagCompOnFeatureCaps(uint32_t sid, const void* body, size_t size)
+    {
+        if (!lagComp) return true;  // off: never reached in production; state untouched
+        LagCompFeatureDecl& d = lagCompFeatureDecl[sid];
+        if (d.conflict) return false;
+        ClientFeatureCapabilities::Declaration decl;
+        const bool ok = ClientFeatureCapabilities::Decode(body, size, decl);  // false must be honoured
+        if (ok && d.seen && size == d.body.size() && std::memcmp(body, d.body.data(), d.body.size()) == 0)
+        {
+            lagCompCapsStats.duplicates++;  // idempotent: probe + filter untouched
+            return true;
+        }
+        if (!ok || d.seen)
+        {
+            d.conflict = true;  // malformed, or a changed mask/version: never merge masks
+            lagCompCapsStats.conflicts++;
+            lagComp->Forget(sid);
+            return false;
+        }
+        d.seen = true;
+        d.decl = decl;
+        std::memcpy(d.body.data(), body, d.body.size());
+        lagCompCapsStats.declared++;
+        return true;
+    }
+
+    void InitLagComp(RttProbe::LagCompMode mode)
+    {
+        lagComp.reset();
+        lagCompMonsterSpeed.clear();
+        lagCompFeatureDecl.clear();
+        lagCompCapsStats = LagCompCapsStats{};
+        if (mode == RttProbe::LagCompMode::Off) return;
+        auto clock = [] { return (std::uint64_t)mmo::platform::NowMs(); };
+        auto rng = [] {
+            std::random_device rd;  // MSVC: rand_s (CSPRNG); bounded draws in TryIssuePing
+            return ((std::uint64_t)rd() << 32) ^ (std::uint64_t)rd();
+        };
+        lagComp = std::make_unique<RttProbe::LagCompManager>(mode, clock, rng);
+        printf("[LAGCOMP] mode=%s wire=%s\n", RttProbe::ToString(mode),
+            RttProbe::kProbeOpcodesInReleaseProtocol ? "release" : "stubbed(1060/59 not in Protocol.h)");
+    }
+
+    void LagCompTick()
+    {
+        if (!lagComp) return;  // off: never constructed (SimulationTick also guards)
+        const float maxStep = MonsterManager::MONSTER_CHASE_SPEED / (float)TICK_HZ * 2.0f;  // longer = teleport
+        for (const MonsterEntity& m : MonsterManager::GetInstance().GetMonsters())
+            lagCompMonsterSpeed[m.id].Observe(m.isAlive, m.x, m.y, maxStep);
+        uint64_t unsupported = 0;
+        for (const auto& [sid, gen] : sessionGenerations)
+        {
+            if (!PlayerManager::GetInstance().GetPlayer(sid)) continue;
+            if (!LagCompCapable(sid)) { unsupported++; continue; }  // silence from such a client is never "lag"
+            if (lagCompPingSink) lagComp->MaybePing(sid, gen, lagCompPingSink);  // stub sink: TryIssuePing not called
+        }
+        lagComp->Counters().unsupportedSessions = unsupported;
+    }
+
+    double LagCompMonsterSpeed(uint32_t monsterId) const
+    {
+        auto it = lagCompMonsterSpeed.find(monsterId);
+        return it == lagCompMonsterSpeed.end() ? 0.0
+            : it->second.TilesPerSec(TICK_HZ, (double)MonsterManager::MONSTER_CHASE_SPEED);
+    }
+
+    // On mode: extra tiles for a player->monster range check; 0 otherwise (unknown session generation included).
+    double LagCompExtra(uint32_t sid, RttProbe::AttackKind kind, uint32_t monsterId)
+    {
+        if (!lagComp) return 0.0;
+        auto it = sessionGenerations.find(sid);
+        if (it == sessionGenerations.end()) return 0.0;
+        if (!LagCompCapable(sid))
+        {
+            if (lagComp->Mode() == RttProbe::LagCompMode::On) lagComp->Counters().compUnsupported++;
+            return 0.0;
+        }
+        return lagComp->Compensation(sid, it->second, kind, LagCompMonsterSpeed(monsterId), motionSnapshotInterval,
+                                     kLagCompInterpMs);
+    }
+
+    // C2S 59 body handler. NOT reachable from the packet dispatcher while kProbeOpcodesInReleaseProtocol is false
+    // (59 stays an unknown opcode); tests call it directly.
+    RttProbe::PongResult LagCompOnPong(uint32_t sid, const void* body, size_t size)
+    {
+        if (!lagComp) return RttProbe::PongResult::NoPending;
+        auto it = sessionGenerations.find(sid);
+        if (it == sessionGenerations.end()) return RttProbe::PongResult::NoPending;
+        return lagComp->OnPongBody(sid, it->second, body, size);
     }
 
     // ---------------- Shared-world authority (WorldService worker + WorldAuthority decisions) ----------------
@@ -5716,7 +5849,16 @@ private:
         if (!c.monster || !c.monster->isAlive) { c.monster = nullptr; c.code = ActionCode::Target; return c; }
         const float dx = c.monster->x - player.x;
         const float dy = c.monster->y - player.y;
-        if (sqrt(dx * dx + dy * dy) > ATTACK_RANGE + 1.0f) { c.code = ActionCode::Range; return c; }
+        if (!lagComp)
+        {
+            if (sqrt(dx * dx + dy * dy) > ATTACK_RANGE + 1.0f) { c.code = ActionCode::Range; return c; }
+        }
+        else if (sqrt(dx * dx + dy * dy) > ATTACK_RANGE + 1.0f +
+                 (float)LagCompExtra(player.sessionId, RttProbe::AttackKind::BasicAttack, c.monster->id))
+        {
+            c.code = ActionCode::Range;
+            return c;
+        }
         c.cooldownRemainMs = (uint32_t)PLAYER_ATTACK_COOLDOWN_MS;
         return c;
     }
@@ -5772,7 +5914,16 @@ private:
             if (!c.monster || !c.monster->isAlive) { c.monster = nullptr; c.code = ActionCode::Target; return c; }
             const float dx = c.monster->x - player.x;
             const float dy = c.monster->y - player.y;
-            if (sqrt(dx * dx + dy * dy) > c.data.range) { c.code = ActionCode::Range; return c; }
+            if (!lagComp)
+            {
+                if (sqrt(dx * dx + dy * dy) > c.data.range) { c.code = ActionCode::Range; return c; }
+            }
+            else if (sqrt(dx * dx + dy * dy) > c.data.range +
+                     (float)LagCompExtra(player.sessionId, RttProbe::AttackKind::Skill, c.monster->id))
+            {
+                c.code = ActionCode::Range;
+                return c;
+            }
         }
         c.cooldownRemainMs = c.data.cooldown;
         return c;
@@ -9119,6 +9270,8 @@ private:
         portalClosing.erase(sid);
         DetachTransferSlot(sid);
         sessionGenerations.erase(sid);
+        lagCompFeatureDecl.erase(sid);
+        if (lagComp) lagComp->Forget(sid);  // session end: pending probe + filter gone with the generation
     }
 
     // ---------------- Map transfer admission (target side; docs/design/map-transfer.md) ----------------

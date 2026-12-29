@@ -52,6 +52,10 @@ public:
     PongResult OnPong(std::uint64_t sessionId, std::uint32_t generation,
                       const ServerProbeWire::Pong& pong);
 
+    // The issued ping could not be encoded or enqueued (codec cleared its output, or the
+    // outbox refused): drop the pending probe so it is never treated as outstanding.
+    void CancelPending() { m_pending = false; }
+
     // Reconnect / world-generation change: samples and pending probe are discarded.
     void ResetGeneration(std::uint32_t generation);
 

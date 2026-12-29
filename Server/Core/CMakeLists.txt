@@ -9,6 +9,12 @@ if(NOT TARGET mmo_persistence)
   add_subdirectory(${MMO_ROOT}/Server/Persistence ${CMAKE_CURRENT_BINARY_DIR}/persistence)
 endif()
 
+# RTT probe state (Server/Net). Separate library so the GameServer mutant test can compile its own RttProbeState.cpp
+# (RTT_PROBE_MUTANT_NO_CAP): objects of an executable win over members of a static library that are never pulled.
+add_library(mmo_rtt_probe STATIC ${MMO_ROOT}/Server/Net/RttProbeState.cpp)
+target_compile_features(mmo_rtt_probe PUBLIC cxx_std_17)
+target_include_directories(mmo_rtt_probe PUBLIC ${MMO_ROOT}/Server/Net)
+
 add_library(mmo_core STATIC
   SaveCoordinator.cpp
   GuildReconcile.cpp
@@ -29,7 +35,7 @@ add_library(mmo_core STATIC
 )
 target_compile_features(mmo_core PUBLIC cxx_std_17)
 target_include_directories(mmo_core PUBLIC ${CMAKE_CURRENT_LIST_DIR} ${MMO_ROOT}/Server/Platform)
-target_link_libraries(mmo_core PUBLIC mmo_persistence mmo_store_factory)
+target_link_libraries(mmo_core PUBLIC mmo_persistence mmo_store_factory mmo_rtt_probe)
 # Bench builds: scoped per-phase tick timing ([PROFILE] lines, BenchProfile.h). No effect on normal builds.
 if(MMO_ENABLE_BENCH)
   target_compile_definitions(mmo_core PUBLIC MMO_ENABLE_BENCH=1)
@@ -93,6 +99,30 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   endif()
   add_test(NAME gameserver_collision_shadow_tests COMMAND gameserver_collision_shadow_tests ${CMAKE_CURRENT_BINARY_DIR})
   set_tests_properties(gameserver_collision_shadow_tests PROPERTIES TIMEOUT 180)
+
+  # --lag-comp wiring (Server/Net/LagCompWiring.h): off byte-identical, probe RTT matching, on caps. The NO_CAP mutant
+  # compiles its own RttProbeState.cpp with the cap removed and must fail (WILL_FAIL).
+  foreach(_lc_variant IN ITEMS "" "NO_CAP")
+    if(_lc_variant STREQUAL "")
+      set(_lc_target gameserver_lag_comp_tests)
+      add_executable(${_lc_target} ${MMO_ROOT}/tests/persistence/gameserver_lag_comp_tests.cpp)
+    else()
+      set(_lc_target gameserver_lag_comp_mutant_no_cap_tests)
+      add_executable(${_lc_target} ${MMO_ROOT}/tests/persistence/gameserver_lag_comp_tests.cpp ${MMO_ROOT}/Server/Net/RttProbeState.cpp)
+      target_compile_definitions(${_lc_target} PRIVATE RTT_PROBE_MUTANT_NO_CAP)
+    endif()
+    target_include_directories(${_lc_target} PRIVATE ${MMO_ROOT}/Shared)
+    target_compile_definitions(${_lc_target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(${_lc_target} PRIVATE mmo_core mmo_sqlite)
+    if(MSVC)
+      target_compile_options(${_lc_target} PRIVATE /utf-8 /bigobj)
+    endif()
+    add_test(NAME ${_lc_target} COMMAND ${_lc_target} ${CMAKE_CURRENT_BINARY_DIR})
+    set_tests_properties(${_lc_target} PROPERTIES TIMEOUT 180)
+    if(NOT _lc_variant STREQUAL "")
+      set_tests_properties(${_lc_target} PROPERTIES WILL_FAIL TRUE)
+    endif()
+  endforeach()
   add_executable(bot_delay_queue_tests ${MMO_ROOT}/tests/persistence/bot_delay_queue_tests.cpp)
   if(MSVC)
     target_compile_options(bot_delay_queue_tests PRIVATE /W4 /WX /utf-8)
@@ -607,7 +637,7 @@ if(BUILD_TESTING AND NOT PROJECT_IS_TOP_LEVEL)
   cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL mmo_core_register_net_bind_test)
 endif()
 
-# Server RTT probe state (lag-compensation r2 §3.2/§3.3): pure module in Server/Net, not wired into GameServer yet.
+# Server RTT probe state (lag-compensation r2 §3.2/§3.3): pure module in Server/Net (wired via LagCompWiring.h, --lag-comp).
 # Mutant builds must fail their own tests (WILL_FAIL) to prove the cap and generation checks are load-bearing.
 if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   foreach(_rtt_variant IN ITEMS "" "NO_CAP" "ACCEPT_STALE_GENERATION")
