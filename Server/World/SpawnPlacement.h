@@ -85,7 +85,8 @@ Result Resolve(const TerrainCollision::CollisionGrid* g, float x, float y, std::
     for (int ring = 0; ring <= maxRadius; ++ring) {
         // Every centre in ring `ring` is at least (ring - 0.5) from any point of the start cell (and further when the
         // point was clamped): once that bound reaches the best distance no later ring can win.
-        if (found && (double)ring - 0.5 >= std::sqrt(best)) break;
+        // Strict >: a centre at exactly the bound may tie the best and still win the (y, x) tie-break (review SPAWN-TIE-2).
+        if (found && (double)ring - 0.5 > std::sqrt(best)) break;
         for (std::int64_t yy = cy - ring; yy <= cy + ring; ++yy) {
             if (yy < 0 || yy >= H) continue;
             const bool edgeRow = yy == cy - ring || yy == cy + ring;
@@ -127,6 +128,7 @@ struct Stats {
     std::uint64_t failed = 0;        // no standable cell within the bound (point kept / fallback used)
     std::uint64_t stepRefused = 0;   // monster step refused because its end point is not standable
     std::uint64_t stepSlid = 0;      // monster step replaced by its x-only or y-only part
+    std::uint64_t inPortal = 0;      // a player placement whose final point lies in a portal source rect (must stay 0)
 };
 inline Stats g_stats;
 
@@ -141,13 +143,28 @@ struct NamedPoint {
 struct RectReq {  // a portal source rect on this map: must contain a standable cell of the main region
     std::string name;
     float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    // Same half-open test as PortalDef::Contains (PortalTable TargetInPortal / trigger lookup).
+    bool Contains(float x, float y) const { return x >= x0 && x < x1 && y >= y0 && y < y1; }
 };
+
+inline bool InAnyRect(const std::vector<RectReq>& rects, float x, float y)
+{
+    for (const auto& r : rects)
+        if (r.Contains(x, y)) return true;
+    return false;
+}
+
+// Portal source rects of THIS map (set once by GameServer::LoadPortals, game thread, read-only afterwards). A player
+// placement that has to move a point never picks a centre inside one (review SPAWN-PORTAL-1: a moved portal arrival
+// must still satisfy TargetInPortal, else the arrival can chain into the next portal).
+inline std::vector<RectReq> g_portalSourceRects;
 
 struct ValidationReport {
     std::uint32_t points = 0, standable = 0, resolved = 0, unresolvable = 0;
     std::uint32_t components = 0;          // 4-connected walkable regions (monster mask)
     std::uint64_t walkableCells = 0, mainRegionCells = 0;
     std::uint32_t leashChecked = 0, leashViolations = 0, regionViolations = 0, rectViolations = 0;
+    std::uint32_t portalTargetViolations = 0;  // a player point (configured or resolved) inside a portal source rect
     double minLeashReach = 1.0;
     std::vector<std::string> violations;   // human readable, bounded by the caller's input size
     bool skipped = false;                  // no grid
@@ -223,12 +240,24 @@ inline ValidationReport ValidateMap(const TerrainCollision::CollisionGrid* g, co
     std::uint32_t mainLabel = 0;
     auto check = [&](const NamedPoint& p, bool isAnchor) -> Result {
         rep.points++;
-        const Result r = Resolve(g, p.x, p.y, p.mask, cfg.maxRadius);
+        // Player points (respawn, start, portal arrivals) are re-checked against every portal source rect of this map:
+        // replacement centres inside one are skipped, and the final point must lie outside all of them.
+        const bool player = (p.mask & TerrainCollision::kPlayer) != 0;
+        const Result r = player
+            ? Resolve(g, p.x, p.y, p.mask, cfg.maxRadius, [&](float cx, float cy) { return !InAnyRect(rects, cx, cy); })
+            : Resolve(g, p.x, p.y, p.mask, cfg.maxRadius);
         if (!r.ok) {
             rep.unresolvable++;
-            std::snprintf(b, sizeof b, "%s (%.2f,%.2f): no standable cell within %d", p.name.c_str(), p.x, p.y, cfg.maxRadius);
+            std::snprintf(b, sizeof b, "%s (%.2f,%.2f): no standable cell outside portals within %d", p.name.c_str(), p.x, p.y,
+                cfg.maxRadius);
             add(b);
             return r;
+        }
+        if (player && InAnyRect(rects, r.x, r.y)) {
+            rep.portalTargetViolations++;
+            std::snprintf(b, sizeof b, "%s (%.2f,%.2f) -> (%.2f,%.2f): inside a portal source rect", p.name.c_str(), p.x, p.y,
+                r.x, r.y);
+            add(b);
         }
         if (r.moved) rep.resolved++; else rep.standable++;
         if (isAnchor) mainLabel = cellLabel(r.x, r.y);

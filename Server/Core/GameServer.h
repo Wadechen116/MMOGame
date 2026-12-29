@@ -3821,9 +3821,9 @@ private:
         {
             printf("[COLLISION-SHADOW-METRICS] %s\n", collisionShadow.Json().c_str());
             const auto& ps = mmo::world::placement::g_stats;
-            printf("[PLACEMENT-METRICS] {\"resolved\":%llu,\"failed\":%llu,\"step_refused\":%llu,\"step_slid\":%llu}\n",
+            printf("[PLACEMENT-METRICS] {\"resolved\":%llu,\"failed\":%llu,\"step_refused\":%llu,\"step_slid\":%llu,\"in_portal\":%llu}\n",
                 (unsigned long long)ps.resolved, (unsigned long long)ps.failed, (unsigned long long)ps.stepRefused,
-                (unsigned long long)ps.stepSlid);
+                (unsigned long long)ps.stepSlid, (unsigned long long)ps.inPortal);
         }
 #ifdef MMO_ENABLE_BENCH
         printf("[PROFILE] %s\n", mmo::core::bench::Profile::Get().Json(metrics.SimulatedTicks()).c_str());
@@ -6136,6 +6136,7 @@ private:
         mapValidate = opt.mapValidate;
         mmo::world::g_placementGrid.reset();
         mmo::world::placement::g_stats = {};
+        mmo::world::placement::g_portalSourceRects.clear();
         ConfiguredRespawnPoint(respawnPointX, respawnPointY);
         if (mapValidate == Options::MapValidate::Off)
         {
@@ -6174,11 +6175,18 @@ private:
     {
         if (!mmo::world::g_placementGrid) return;
         const float ox = p.x, oy = p.y;
-        const auto pl = mmo::world::PlaceOrKeep(p.x, p.y, TerrainCollision::kPlayer);
+        const auto& portalRects = mmo::world::placement::g_portalSourceRects;
+        const auto pl = mmo::world::PlaceOrKeep(p.x, p.y, TerrainCollision::kPlayer,
+            [&](float cx, float cy) { return !mmo::world::placement::InAnyRect(portalRects, cx, cy); });
         if (pl.ok) { p.x = pl.x; p.y = pl.y; }
         else { p.x = respawnPointX; p.y = respawnPointY; }
         if (pl.moved || !pl.ok)
             printf("[PLACEMENT] player (%.2f,%.2f) on blocked terrain -> (%.2f,%.2f)%s\n", ox, oy, p.x, p.y, pl.ok ? "" : " (respawn point)");
+        if ((pl.moved || !pl.ok) && mmo::world::placement::InAnyRect(portalRects, p.x, p.y))
+        {
+            mmo::world::placement::g_stats.inPortal++;  // only reachable via an unvalidated (warn) respawn fallback
+            printf("[PLACEMENT] player placement (%.2f,%.2f) lies inside a portal source rect\n", p.x, p.y);
+        }
     }
 
     // Startup validation: respawn/start point, every portal arrival on this map and source rect, every monster spawn
@@ -6210,11 +6218,11 @@ private:
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         printf("[MAP-VALIDATE] mode=%s map=%u %dx%d points=%u standable=%u resolved=%u unresolvable=%u monster_spawns_moved=%llu"
                " regions=%u walkable=%llu respawn_region=%llu leash_checked=%u leash_violations=%u min_leash_reach=%.2f"
-               " region_violations=%u portal_rect_violations=%u violations=%zu %.1f ms -> %s\n",
+               " region_violations=%u portal_rect_violations=%u portal_target_violations=%u violations=%zu %.1f ms -> %s\n",
             mapValidate == Options::MapValidate::Strict ? "strict" : "warn", opt.mapId, opt.mapSize, opt.mapSize, rep.points,
             rep.standable, rep.resolved, rep.unresolvable, (unsigned long long)pl::g_stats.resolved, rep.components,
             (unsigned long long)rep.walkableCells, (unsigned long long)rep.mainRegionCells, rep.leashChecked, rep.leashViolations,
-            rep.minLeashReach, rep.regionViolations, rep.rectViolations, rep.violations.size(), ms, rep.Ok() ? "OK" : "VIOLATIONS");
+            rep.minLeashReach, rep.regionViolations, rep.rectViolations, rep.portalTargetViolations, rep.violations.size(), ms, rep.Ok() ? "OK" : "VIOLATIONS");
         size_t shown = 0;
         for (const auto& v : rep.violations)
         {
@@ -8923,6 +8931,9 @@ private:
             printf("[PORTAL] portal table rejected: %s\n", res.Describe().c_str());  // never echoes file contents
             return false;
         }
+        for (const auto& d : portals.All())
+            if (d.srcMap == opt.mapId)
+                mmo::world::placement::g_portalSourceRects.push_back({ "portal " + std::to_string(d.id) + " source", d.x0, d.y0, d.x1, d.y1 });
         portalsEnabled = opt.portalsEnabled;
         printf("[PORTAL] table loaded: %zu portal(s), enabled=%d (trigger requires FrontendTlsAttested ingress)\n",
             portals.Size(), (int)portalsEnabled);

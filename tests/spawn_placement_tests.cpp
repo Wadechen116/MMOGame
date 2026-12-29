@@ -183,6 +183,78 @@ static void Validation()
     CHECK(rep.skipped && rep.Ok());
 }
 
+// Codex review of cb58dc1 (build-reports/continuous-20261229/spawn-review), exact counterexamples.
+static void ReviewRegressions()
+{
+    // SPAWN-TIE-2: map blocked-12, free cells (6,5) and (3,5); both centres are 1.5 from (5,5.5), (3,5) is in a later
+    // ring but wins the y-then-x tie-break.
+    {
+        std::vector<std::uint8_t> cells(12 * 12, (std::uint8_t)(tc::kPlayer | tc::kMonster));
+        cells[5 * 12 + 6] = 0;
+        cells[5 * 12 + 3] = 0;
+        auto g = tc::CollisionGrid::Create(1, 1, 12, 12, cells);
+        CHECK(g != nullptr);
+        auto r = pl::Resolve(g.get(), 5.f, 5.5f, tc::kPlayer, 2);
+        CHECK(r.ok && r.moved && r.x == 3.5f && r.y == 5.5f && r.ring == 2);
+        r = pl::Resolve(g.get(), 5.f, 5.5f, tc::kPlayer);
+        CHECK(r.ok && r.moved && r.x == 3.5f && r.y == 5.5f);
+    }
+    // SPAWN-PORTAL-1: formula map 100, incoming target (17.5,4.5) resolves to (17.5,3.5), which is inside the outgoing
+    // portal source rect [17.4,17.6)x[3.4,3.6).
+    {
+        auto g = BuildFormulaGrid(1, 100, 100);
+        CHECK(g != nullptr);
+        const auto plain = pl::Resolve(g.get(), 17.5f, 4.5f, tc::kPlayer);
+        CHECK(plain.ok && plain.moved && plain.x == 17.5f && plain.y == 3.5f);  // the counterexample still exists
+        const std::vector<pl::RectReq> rects = { { "portal 2 source", 17.4f, 3.4f, 17.6f, 3.6f } };
+        CHECK(pl::InAnyRect(rects, plain.x, plain.y));
+        CHECK(!pl::InAnyRect(rects, 17.6f, 3.5f) && pl::InAnyRect(rects, 17.4f, 3.4f));  // half-open like PortalDef
+        // runtime path (GameServer::PlacePlayer): g_portalSourceRects + PlaceOrKeep with the same filter
+        const auto savedGrid = g_placementGrid;
+        const auto savedRects = pl::g_portalSourceRects;
+        const auto savedStats = pl::g_stats;
+        g_placementGrid = g;
+        pl::g_portalSourceRects = rects;
+        const auto rt = PlaceOrKeep(17.5f, 4.5f, tc::kPlayer,
+            [&](float cx, float cy) { return !pl::InAnyRect(pl::g_portalSourceRects, cx, cy); });
+        CHECK(rt.ok && rt.moved && !pl::InAnyRect(rects, rt.x, rt.y) && pl::Standable(g.get(), rt.x, rt.y, tc::kPlayer));
+        CHECK(!(rt.x == 17.5f && rt.y == 3.5f));
+        g_placementGrid = savedGrid;
+        pl::g_portalSourceRects = savedRects;
+        pl::g_stats = savedStats;
+        // validation: the arrival resolves to the next candidate outside every portal rect, no violation
+        const pl::NamedPoint anchor{ "respawn point", 50.f, 50.f, tc::kPlayer, false };
+        std::vector<pl::NamedPoint> pts = { { "portal 1 arrival", 17.5f, 4.5f, tc::kPlayer, true } };
+        auto rep = pl::ValidateMap(g.get(), anchor, pts, {}, rects);
+        CHECK(rep.Ok() && rep.portalTargetViolations == 0 && rep.resolved == 1 && rep.unresolvable == 0);
+        // a configured player point inside a portal rect is a violation (strict refuses)
+        std::vector<pl::NamedPoint> inside = { { "portal 1 arrival", 17.5f, 3.5f, tc::kPlayer, true } };
+        rep = pl::ValidateMap(g.get(), anchor, inside, {}, rects);
+        CHECK(!rep.Ok() && rep.portalTargetViolations == 1);
+        // monster spawns are not portal-filtered
+        std::vector<pl::NamedPoint> mon = { { "monster 1 spawn", 17.5f, 4.5f, tc::kMonster, false } };
+        rep = pl::ValidateMap(g.get(), anchor, {}, mon, rects);
+        CHECK(rep.portalTargetViolations == 0 && rep.unresolvable == 0);
+    }
+    // No standable candidate outside every portal rect within the bound -> unresolvable (strict fails), never a point
+    // inside the portal.
+    {
+        Builder b(20, 20);
+        b.Box(1, 1, 18, 18, kWater);
+        b.Set(10, 10, kGrass);  // the only standable cell, covered by a portal source rect
+        auto g = b.Make();
+        const std::vector<pl::RectReq> rects = { { "portal 5 source", 10.f, 10.f, 11.f, 11.f } };
+        auto r = pl::Resolve(g.get(), 12.5f, 10.5f, tc::kPlayer, 4,
+            [&](float cx, float cy) { return !pl::InAnyRect(rects, cx, cy); });
+        CHECK(!r.ok && !r.moved);
+        pl::ValidationConfig cfg;
+        cfg.maxRadius = 4;
+        std::vector<pl::NamedPoint> pts = { { "portal 1 arrival", 12.5f, 10.5f, tc::kPlayer, true } };
+        auto rep = pl::ValidateMap(g.get(), { "respawn point", 10.5f, 10.5f, tc::kPlayer, false }, pts, {}, rects, cfg);
+        CHECK(!rep.Ok() && rep.unresolvable >= 1);
+    }
+}
+
 int main()
 {
     StandableAndNoMove();
@@ -190,6 +262,7 @@ int main()
     EdgeAndFullyBlocked();
     FormulaMap();
     Validation();
+    ReviewRegressions();
     std::printf("spawn_placement_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
