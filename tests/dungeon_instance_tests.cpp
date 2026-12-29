@@ -1,14 +1,60 @@
 // Tests for Server/World/DungeonInstance (pure, unwired). Built normally and as must-fail mutants
-// (DUNGEON_MUTANT_SEQ_REUSE, DUNGEON_MUTANT_REPLAY_READMITS, DUNGEON_MUTANT_IGNORE_GRACE) registered WILL_FAIL.
+// (DUNGEON_MUTANT_SEQ_REUSE, DUNGEON_MUTANT_REPLAY_READMITS, DUNGEON_MUTANT_IGNORE_GRACE, DUNGEON_MUTANT_PRE_REJECT_WRITE) registered WILL_FAIL.
 #include "DungeonInstance.h"
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <set>
 #include <vector>
 
 using namespace mmo::world::dungeon;
+
+
+// Q4: field-by-field byte snapshot of every piece of model state (no struct padding involved).
+namespace mmo::world::dungeon {
+struct InstanceManagerTestPeer {
+    using Bytes = std::vector<unsigned char>;
+    template <class T> static void Put(Bytes& b, const T& v) {
+        unsigned char raw[sizeof(T)]; std::memcpy(raw, &v, sizeof(T)); b.insert(b.end(), raw, raw + sizeof(T));
+    }
+    static Bytes Snapshot(const InstanceManager& m) {
+        Bytes b;
+        Put(b, m.nextSeq_); Put(b, m.createLogCount_);
+        for (const auto& l : m.createLog_) { Put(b, l.accountId); Put(b, l.at); }
+        for (const auto& l : m.lockouts_) {
+            Put(b, l.characterId); Put(b, l.templateMap); Put(b, l.difficulty); Put(b, l.periodStart);
+            Put(b, l.entries); Put(b, l.boundSeq); Put(b, l.used);
+        }
+        for (std::size_t i = 0; i < m.slots_.size(); ++i) {
+            Put(b, m.used_[i]);
+            const DungeonInstance& d = m.slots_[i];
+            Put(b, d.seq); Put(b, d.templateMap); Put(b, d.difficulty); Put(b, d.creatorId); Put(b, d.partyId);
+            Put(b, d.partyGeneration); Put(b, d.assignmentGen); Put(b, d.state); Put(b, d.closeReason);
+            Put(b, d.createdAt); Put(b, d.allocDeadline); Put(b, d.openedAt); Put(b, d.clearedAt);
+            Put(b, d.lastOccupiedAt); Put(b, d.emptySince);
+            Put(b, d.memberCount); Put(b, d.ticketCount); Put(b, d.ledgerCount);
+            for (const auto& x : d.members) {
+                Put(b, x.characterId); Put(b, x.online); Put(b, x.offlineSince); Put(b, x.returning); Put(b, x.evictAt);
+            }
+            for (const auto& x : d.tickets) { Put(b, x.ticketId); Put(b, x.characterId); Put(b, x.expiresAt); }
+            for (const auto& x : d.ledger) { Put(b, x.ticketId); Put(b, x.attempt); Put(b, x.characterId); Put(b, x.result); }
+        }
+        return b;
+    }
+    static int Rows(const InstanceManager& m, std::uint64_t c) {
+        int n = 0;
+        for (const auto& l : m.lockouts_) n += (l.used && l.characterId == c) ? 1 : 0;
+        return n;
+    }
+    static Ms RowPeriod(const InstanceManager& m, std::uint64_t c) {
+        for (const auto& l : m.lockouts_) if (l.used && l.characterId == c) return l.periodStart;
+        return -1;
+    }
+};
+}  // namespace mmo::world::dungeon
+using Peer = mmo::world::dungeon::InstanceManagerTestPeer;
 
 static int g_checks = 0, g_fail = 0;
 #define CHECK(c) do { ++g_checks; if (!(c)) { ++g_fail; std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -373,6 +419,125 @@ static void TestRandomized() {
     }
 }
 
+// Q4: a rejected Enter writes nothing. Snapshot before/after each rejection code must be byte-identical.
+static void ExpectRejectNoWrite(InstanceManager& m, std::uint32_t seq, std::uint64_t tk, std::uint32_t att,
+                                std::uint64_t c, Status want) {
+    const auto before = Peer::Snapshot(m);
+    const Status got = m.Enter(seq, tk, att, c);
+    CHECK(got == want);
+    if (got != want) std::printf("  got %d want %d\n", static_cast<int>(got), static_cast<int>(want));
+    CHECK(Peer::Snapshot(m) == before);
+}
+
+static void TestRejectAfterDayChangeWritesNothing() {
+    Config c; c.enabledDifficultyMask = 0x0F;
+    Env e; auto m = e.Make(c);
+    CreateRequest r = PartyReq(); r.difficulty = Difficulty::Hard;
+    auto x = m.Create(r); CHECK(m.MarkReady(x.instanceSeq, 9) == Status::Ok);
+    const std::uint32_t s = x.instanceSeq;
+    CHECK(Admit(m, s, 2, 10) == Status::Ok);  // day 1: char 2 has a row, 1 entry used
+    const Ms day1 = Peer::RowPeriod(m, 2);
+    CHECK(day1 >= 0);
+    e.now = (e.now / kDay + 1) * kDay + 5;   // day 2
+    // char 3 (no row) and a fresh char-2-like case: both rejected NotMember after the period changed.
+    CHECK(m.IssueTicket(s, 3, 11) == Status::Ok);
+    e.party.members.erase(3);
+    ExpectRejectNoWrite(m, s, 11, 1, 3, Status::NotMember);
+    CHECK(Peer::Rows(m, 3) == 0);             // no lockout row inserted
+    CHECK(m.Leave(s, 2) == Status::Ok && m.ReturnCompleted(s, 2) == Status::Ok);
+    // char 2 must be a non-member for a new instance to reach a rejection with its old-day row present.
+    ++e.party.gen;  // one instance per party generation (PartyHasInstance)
+    auto z = m.Create([&] { CreateRequest q = PartyReq(102); q.difficulty = Difficulty::Hard;
+                            q.partyGeneration = e.party.gen; return q; }());
+    CHECK(m.MarkReady(z.instanceSeq, 9) == Status::Ok);
+    CHECK(m.IssueTicket(z.instanceSeq, 2, 12) == Status::Ok);
+    e.party.members.erase(2);
+    ExpectRejectNoWrite(m, z.instanceSeq, 12, 1, 2, Status::NotMember);
+    CHECK(Peer::RowPeriod(m, 2) == day1);     // old-day row not reset
+    e.party.members.insert(2);
+    // Accepted path unchanged: first accepted entry of the new day rolls the period over (3 -> 2 left).
+    CHECK(m.Enter(z.instanceSeq, 12, 2, 2) == Status::Ok);
+    CHECK(Peer::RowPeriod(m, 2) == (e.now / kDay) * kDay);
+    CHECK(m.EntriesLeft(2, 1066, Difficulty::Hard) == 2);
+    CHECK(m.CheckInvariants());
+}
+
+static void TestEveryRejectCodeWritesNothing() {
+    Config c; c.enabledDifficultyMask = 0x0F;
+    Env e; auto m = e.Make(c);
+    auto hard = [&](std::uint64_t acct) {
+        ++e.party.gen;  // one instance per party generation; older instances' members turn NotMember
+        CreateRequest r = PartyReq(acct); r.difficulty = Difficulty::Hard; r.partyGeneration = e.party.gen;
+        auto x = m.Create(r); CHECK(x.status == Status::Ok); CHECK(m.MarkReady(x.instanceSeq, 9) == Status::Ok);
+        return x.instanceSeq;
+    };
+    const std::uint32_t s = hard(1);
+    ExpectRejectNoWrite(m, 0xFFFFFF, 1, 1, 1, Status::NoSuchInstance);
+    ExpectRejectNoWrite(m, s, 999, 1, 1, Status::WrongDestination);       // no ticket
+    CHECK(m.IssueTicket(s, 1, 20) == Status::Ok);
+    ExpectRejectNoWrite(m, s, 20, 1, 2, Status::WrongDestination);        // someone else's ticket
+    CHECK(m.Enter(s, 20, 1, 1) == Status::Ok);
+    ExpectRejectNoWrite(m, s, 20, 1, 2, Status::WrongDestination);        // ledger replay, other character
+    CHECK(m.IssueTicket(s, 1, 21) == Status::Ok);
+    ExpectRejectNoWrite(m, s, 21, 1, 1, Status::AlreadyInside);
+    e.party.members.insert(99);
+    CHECK(m.IssueTicket(s, 99, 22) == Status::Ok);
+    e.party.members.erase(99);
+    ExpectRejectNoWrite(m, s, 22, 1, 99, Status::NotMember);
+    for (std::uint64_t ch = 2; ch <= 7; ++ch) CHECK(Admit(m, s, ch, 30 + ch) == Status::Ok);
+    CHECK(m.IssueTicket(s, 8, 40) == Status::Ok);
+    ExpectRejectNoWrite(m, s, 40, 1, 8, Status::Full);
+    // DailyLimit: char 8 spends 3 Hard entries on 3 instances, the 4th is refused.
+    std::uint64_t tk = 100;
+    for (int i = 0; i < 3; ++i) {
+        const std::uint32_t si = hard(10 + i);
+        CHECK(Admit(m, si, 8, tk++) == Status::Ok);
+        CHECK(m.Leave(si, 8) == Status::Ok && m.ReturnCompleted(si, 8) == Status::Ok);
+    }
+    const std::uint32_t s4 = hard(20);
+    CHECK(m.IssueTicket(s4, 8, tk) == Status::Ok);
+    ExpectRejectNoWrite(m, s4, tk++, 1, 8, Status::DailyLimit);
+    // LockedToOtherInstance: s is cleared -> its members are bound to s.
+    CHECK(m.BossKilled(s) == Status::Ok);
+    CHECK(m.Leave(s, 1) == Status::Ok && m.ReturnCompleted(s, 1) == Status::Ok);
+    CHECK(m.IssueTicket(s4, 1, tk) == Status::Ok);
+    ExpectRejectNoWrite(m, s4, tk++, 1, 1, Status::LockedToOtherInstance);
+    // WrongState is not reachable through Enter: tickets are only issued while Open and BeginClosing drops them,
+    // so a Closing instance answers WrongDestination first. Check that path writes nothing too.
+    CHECK(m.IssueTicket(s4, 2, tk) == Status::Ok);
+    e.now += 30'000;
+    CHECK(m.Reset(s4, 1) == Status::Ok);
+    ExpectRejectNoWrite(m, s4, tk++, 1, 2, Status::WrongDestination);
+    // TableFull (ledger) and TableFull (lockout table): fill the 256-row lockout table with fresh characters.
+    int rows = 0;
+    for (const auto& id : {1, 2, 3, 4, 5, 6, 7, 8}) rows += Peer::Rows(m, static_cast<std::uint64_t>(id));
+    std::uint64_t ch = 1000;
+    std::uint32_t last = 0;
+    for (std::uint64_t acct = 300; rows < Limits::kMaxLockouts && acct < 310; ++acct) {  // bounded for mutants
+        last = hard(acct);
+        for (int k = 0; k < Limits::kMaxLedger && rows < Limits::kMaxLockouts; ++k, ++ch) {
+            e.party.members.insert(ch);
+            CHECK(Admit(m, last, ch, tk++) == Status::Ok);
+            CHECK(m.Leave(last, ch) == Status::Ok && m.ReturnCompleted(last, ch) == Status::Ok);
+            ++rows;
+        }
+    }
+    e.party.members.insert(ch);
+    CHECK(m.IssueTicket(last, ch, tk) == Status::Ok);
+    ExpectRejectNoWrite(m, last, tk++, 1, ch, Status::TableFull);         // lockout table full
+    CHECK(Peer::Rows(m, ch) == 0);
+    // Ledger full: top up `last` with characters that already own a lockout row (no new row needed).
+    for (std::uint64_t k = 1000; k < 1000 + Limits::kMaxLedger && m.Find(last) &&
+                                 m.Find(last)->ledgerCount < Limits::kMaxLedger; ++k) {  // bounded for mutants
+        CHECK(Admit(m, last, k, tk++) == Status::Ok);
+        CHECK(m.Leave(last, k) == Status::Ok && m.ReturnCompleted(last, k) == Status::Ok);
+    }
+    CHECK(m.Find(last) && m.Find(last)->ledgerCount == Limits::kMaxLedger);
+    CHECK(m.IssueTicket(last, 1, tk) == Status::Ok);
+    ExpectRejectNoWrite(m, last, tk++, 1, 1, Status::TableFull);           // ledger full
+    CHECK(m.CheckInvariants());
+}
+
 int main() {
     TestIdsAndCreate();
     TestAllocDeadline();
@@ -382,6 +547,8 @@ int main() {
     TestLifetime();
     TestResetAndPartyRules();
     TestLockout();
+    TestRejectAfterDayChangeWritesNothing();
+    TestEveryRejectCodeWritesNothing();
     TestRandomized();
     std::printf("dungeon_instance_tests: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;

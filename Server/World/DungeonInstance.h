@@ -180,6 +180,7 @@ public:
     bool CheckInvariants() const;
 
 private:
+    friend struct InstanceManagerTestPeer;  // tests: byte snapshot of all model state
     struct Lockout {
         std::uint64_t characterId = 0; std::uint32_t templateMap = 0; Difficulty difficulty = Difficulty::Normal;
         Ms periodStart = 0; std::uint8_t entries = 0; std::uint32_t boundSeq = 0; bool used = false;
@@ -190,6 +191,7 @@ private:
     Lockout* FindLockout(std::uint64_t c, std::uint32_t t, Difficulty d);
     const Lockout* FindLockout(std::uint64_t c, std::uint32_t t, Difficulty d) const;
     Lockout* GetOrAddLockout(std::uint64_t c, std::uint32_t t, Difficulty d);
+    Lockout* FindFreeLockoutSlot(Ms now);
     Ms PeriodStart(Ms now) const { return now - (now % cfg_.lockoutPeriodMs); }
     void BeginClosing(DungeonInstance& in, CloseReason why, Ms now);
     void RefreshEmpty(DungeonInstance& in, Ms now);

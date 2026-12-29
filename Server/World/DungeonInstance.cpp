@@ -142,14 +142,16 @@ const InstanceManager::Lockout* InstanceManager::FindLockout(std::uint64_t c, st
 }
 InstanceManager::Lockout* InstanceManager::GetOrAddLockout(std::uint64_t c, std::uint32_t t, Difficulty d) {
     if (Lockout* l = FindLockout(c, t, d)) return l;
-    const Ms ps = PeriodStart(clock_());
-    for (auto& l : lockouts_) {
-        // A row from a past period with no binding carries no information -> reusable.
-        if (!l.used || (l.periodStart < ps && l.boundSeq == 0)) {
-            l = Lockout{c, t, d, ps, 0, 0, true};
-            return &l;
-        }
-    }
+    const Ms now = clock_();
+    Lockout* l = FindFreeLockoutSlot(now);
+    if (l) *l = Lockout{c, t, d, PeriodStart(now), 0, 0, true};
+    return l;
+}
+// Read-only: the slot a new row would take. A row from a past period with no binding carries no information.
+InstanceManager::Lockout* InstanceManager::FindFreeLockoutSlot(Ms now) {
+    const Ms ps = PeriodStart(now);
+    for (auto& l : lockouts_)
+        if (!l.used || (l.periodStart < ps && l.boundSeq == 0)) return &l;
     return nullptr;
 }
 
@@ -185,6 +187,10 @@ Status InstanceManager::Enter(std::uint32_t seq, std::uint64_t ticketId, std::ui
     if (ti >= 0 && (in->tickets[ti].characterId != c || now >= in->tickets[ti].expiresAt)) return Status::WrongDestination;
 #endif
     if (in->state != State::Open) return Status::WrongState;
+#ifdef DUNGEON_MUTANT_PRE_REJECT_WRITE
+    if (Lockout* mw = GetOrAddLockout(c, in->templateMap, in->difficulty))  // Q4 regression: write before reject
+        if (mw->periodStart != PeriodStart(now)) { mw->periodStart = PeriodStart(now); mw->entries = 0; }
+#endif
     if (in->partyId > 0) {
         if (!party_.IsMember(in->partyId, in->partyGeneration, c)) return Status::NotMember;
     } else if (c != in->creatorId) {
@@ -202,15 +208,23 @@ Status InstanceManager::Enter(std::uint32_t seq, std::uint64_t ticketId, std::ui
     for (int i = 0; i < in->ledgerCount; ++i)
         if (in->ledger[i].characterId == c) admittedBefore = true;
     const std::uint8_t limit = cfg_.dailyEntries[static_cast<unsigned>(in->difficulty)];
+    // Q4: decide on a read-only view of the lockout row; nothing is written until every check has passed.
+    Lockout* slot = nullptr;
+    std::uint8_t newEntries = 0;
+    const Ms ps = PeriodStart(now);
     if (limit > 0 && !admittedBefore) {
-        lk = GetOrAddLockout(c, in->templateMap, in->difficulty);
-        if (!lk) return Status::TableFull;
-        const Ms ps = PeriodStart(now);
-        if (lk->periodStart != ps) { lk->periodStart = ps; lk->entries = 0; }
-        if (lk->entries >= limit) return Status::DailyLimit;
-        ++lk->entries;
+        slot = lk ? lk : FindFreeLockoutSlot(now);
+        if (!slot) return Status::TableFull;
+        const std::uint8_t used = (lk && lk->periodStart == ps) ? lk->entries : 0;  // new period counts from 0
+        if (used >= limit) return Status::DailyLimit;
+        newEntries = static_cast<std::uint8_t>(used + 1);
     }
-    // Step 7 write: consume ticket, ledger row, occupancy.
+    // Step 7 write: lockout charge, consume ticket, ledger row, occupancy.
+    if (slot) {
+        if (slot != lk) *slot = Lockout{c, in->templateMap, in->difficulty, ps, 0, 0, true};
+        slot->periodStart = ps;
+        slot->entries = newEntries;
+    }
     if (ti >= 0) {
         in->tickets[ti] = in->tickets[in->ticketCount - 1];
         --in->ticketCount;
