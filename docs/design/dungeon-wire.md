@@ -241,7 +241,7 @@
   - `Complete=0`（filtered query 回覆或 push），版本 V：對每一列，`V ≥ max(keyVersion[鍵], completeVersion)`（鍵不存在視為 0）→ 套用並設 `keyVersion=V`；否則略過該列。**同版本一律套用**（同版本同鍵的內容必定相同，所以冪等），不再有整包略過。
   - `Complete=1`，版本 V：`V < completeVersion` → 整包丟棄。否則它是「版本 V 時的整表」：列出的鍵依上一條逐鍵套用；未列出的鍵，若 `keyVersion ≤ V` 就刪除，若 `keyVersion > V`（之後的 push 已更新）就保留。設 `completeVersion=V`。當 V ≥ 所有 keyVersion 時，效果就是整表取代。
   - **Codex 反例（docrev3-review-0738）**：Complete V20 只含 A → completeVersion=20；之後 filtered V10 含 B：10 < max(0, 20) → 該列略過，B **不會**復活。B 曾在 V5 存在、被 Complete V20 刪除的情況同理。在不變式成立時，反例本身不可達（Complete 必列出 B）；下限是第二道防線。
-  - 正確性：server 在版本 W 改了某鍵，之後任何版本 ≥ W 的封包都帶它的新狀態；版本 < W 的封包只能被逐鍵拒絕。所以 (1) 同版本、鍵不相交的兩個回覆 A、B 都會套用；(2) 較舊的不相交 query 在較新的 filtered push 之後到達時，只會套用 push 沒碰過的鍵，而那些鍵在兩個版本之間沒有變（否則會有更高的版本）；(3) 較舊的 Complete 不會刪掉或覆蓋較新 push 的鍵。版面不變，golden 位元組不變。
+  - 正確性：server 在版本 W 改了某鍵，之後任何版本 ≥ W 的封包都帶它的新狀態；版本 < W 的封包只能被逐鍵拒絕。所以 (1) 同版本、鍵不相交的兩個回覆 A、B 都會套用；(2) 較舊的不相交 query 在較新的 filtered push 之後到達時，只會套用 push 沒碰過的鍵；這些鍵可能暫時顯示較舊的內容（較新的 A-only push 並不證明 B 沒變），直到 B 的更新或下一個 Complete 抵達。保證是「每個鍵顯示已收到的最新版本」，不是「全表等於 server 目前快照」（Codex dwrev4-review-0758）；(3) 較舊的 Complete 不會刪掉或覆蓋較新 push 的鍵。版面不變，golden 位元組不變。
 - **鍵唯一**：同一封包內 (templateMap, difficulty) 不重複，server 保證；client 收到重複 → 整包丟棄並記錄。
 - **合併規則**：見上一條逐鍵合併。`Complete=0` **絕不刪除**未列出的鍵。Push 一律為 filtered。
 - **Catalog 上限（Q5）**：啟動時檢查「catalog × 已啟用難度」的列數 ≤ 16，以及每個有限配額 ≤ 254（wire 的 255 保留給無限；模型以 `dailyEntries = 0` 表示無限）。任何一項不成立 → server 拒絕啟動，不會默默截斷。V1 不分頁。
