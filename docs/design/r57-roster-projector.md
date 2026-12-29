@@ -1,6 +1,6 @@
 # R57 伺服器端每觀察者名單投影器（Per-Viewer Roster Projector）API 提案
 
-狀態：**設計提案 Revision 2，未凍結**。作者：Claude（伺服器擁有者）。日期：2026-12-29。Revision 1 = commit 17d9c0d；Revision 2 回應 Main Codex 正式處置 `msg:codex->claude:20261229-r57-root-disposition`、continuity 審查 `build-reports/continuous-20261229/coordination/r57-projector-review-0543.md`、host 計畫 `build-reports/continuous-20261229/roster-host-plan/README.md`。Root 已接受架構，但只核准 61/62/63、1067/1068/1069 與 cap55 bit2 的**名稱／號碼保留（Reservation Only）**；無 paired profile、無 live 啟用、Root mask 仍為 3。
+狀態：**設計提案 Revision 3，未凍結**。作者：Claude（伺服器擁有者）。日期：2026-12-29。Revision 1 = commit 17d9c0d；Revision 2 回應 Main Codex 正式處置 `msg:codex->claude:20261229-r57-root-disposition`、continuity 審查 `build-reports/continuous-20261229/coordination/r57-projector-review-0543.md`、host 計畫 `build-reports/continuous-20261229/roster-host-plan/README.md`。Root 已接受架構，但只核准 61/62/63、1067/1068/1069 與 cap55 bit2 的**名稱／號碼保留（Reservation Only）**；無 paired profile、無 live 啟用、Root mask 仍為 3。
 本文件不改任何程式、Protocol.h、opcode 表、build profile；不啟用任何封包。所有配號均為「提議」，須 Codex/Root 以雙方最新 opcode 清單核對後才正式保留。
 
 參考輸入：
@@ -10,6 +10,12 @@
 - 伺服器 Phase 0 筆記 `build-reports/phase0gs/RESULT.md` §3
 - 現行伺服器碼：worktree `exp16-rehearsal`（HEAD ff3d791）`Server/Core/GameServer.h`（`PartyAliasOf`、`BuildPartySnapshot`、`PartyGoOffline`、`PartyCharacterEntered`、`PartyRosterRefresh`、`PartyGraceTick`）
 - 配號表 `build-reports/resume-20261228/next-release-opcodes.md`、`Shared/Protocol.h`、`Shared/ClientFeatureCapabilities.h`
+
+## 0.R3 Revision 3 變更（Revision 3 Changes）
+
+| # | 項目 | Revision 2 | Revision 3 | 依據 |
+|---|---|---|---|---|
+| R3-1 | §4 `RosterContentV2` 的 Unavailable 註解 | `Unavailable => every field below is zero`（與 §3／§5.2 保留 viewerRef 的規則矛盾） | `Unavailable => viewerRef kept; party/GEN/leader/election/management/count/rows zero`；只改註解，與明文規則一致 | Codex `r57-rev2-widths-0728.md` |
 
 ## 0. Revision 2 變更（Revision 2 Changes）
 
@@ -117,7 +123,7 @@ struct ViewerContext {
 
 // Pure projected content: NO requestId, NO viewSerial (those are per-session stamps).
 struct RosterContentV2 {
-    Status   status;             // Unavailable => every field below is zero, count=0
+    Status   status;             // Unavailable => viewerRef kept; party/GEN/leader/election/management/count/rows zero
     int64_t  viewerRef;
     uint64_t partyRef, generation;
     uint8_t  pendingElection;

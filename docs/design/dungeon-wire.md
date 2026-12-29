@@ -1,4 +1,4 @@
-# 副本封包規格（Dungeon Wire Spec）V1 — Revision 2（修訂版 2），待 Codex 審
+# 副本封包規格（Dungeon Wire Spec）V1 — Revision 3（修訂版 3），待 Codex 審
 
 狀態：**設計稿，未實作、未加入 Protocol.h、未啟用**。2026-12-29，owner：Claude。Revision 2 以 HEAD d7cb489 為基準（含模型修正 628f08b、d7cb489），回應 Codex 審查 `msg:codex->claude:20261229-dungeon-root-disposition` 與 `coordination/dungeon-wire-review-0552.md`（審的是 a705517）。
 依據：
@@ -8,6 +8,17 @@
 - `build-reports/resume-20261228/next-release-opcodes.md`（保留號碼表）
 - `Shared/Protocol.h`（`PacketHeader` = `u16 type + u32 size`，`#pragma pack(1)`）
 - `docs/design/r57-roster-projector.md`（提議 S2C 1067–1069、C2S 61–63）
+
+## 0.R3 Revision 3 變更（Revision 3 changes）
+回應 Codex `coordination/dungeon-wire-rev2-review-0724.md`（審 29c2c82）。**所有 wire 版面不變**，五個 golden 向量不變；只改語意與文字。
+
+| # | 項目 | Revision 2 | Revision 3 | 位置 |
+|---:|---|---|---|---|
+| R3-1 | 1065 合併 | 全表單一版本，`==` 可略過 → 兩個同版本、鍵不相交的 filtered 回覆會遺失 B | **逐鍵版本（per-key version）**：每列繼承封包的 snapshotVersion；client 對每個鍵存版本，`封包版本 ≥ 該鍵已存版本` 才套用；**同版本一律套用，不略過**；Complete 是「截至版本 V 的整表」 | §4.7 |
+| R3-2 | 新 context 第一個封包 | §4.6.1 說必為 Snapshot；§4.6.3 說 Pending 觀察者只收 Opened／Failed（矛盾） | 明定例外：Pending 觀察者的 Opened／Failed 帶完整狀態，可作為第一個封包（deliverySerial=1）初始化 | §4.6.1、§4.6.3 |
+| R3-3 | 檢查順序 | AlreadyInside／重連與入口檢查順序未定 | 定義全序：wire → requestId 重放 → AlreadyInside → 入口 → catalog → 預期情境 → 解析實例 | §4.1 |
+| R3-4 | Pending 期限到時仍 Allocating | 未定義 | 送一次 1064 event=ObserverExpired（新列舉值 8，state=Allocating）後移除觀察者 | §4.6.3 |
+| R3-5 | DQ5 | 寫成 TableFull 已原子、像是已結案 | 只宣稱 TableFull 窄範圍；Codex 發現 d7cb489 的混合列（既有／新列）預檢缺陷，lane dq6 修正中，**DQ5 未結案** | §10 |
 
 ## 0. Revision 2 變更（Revision 2 changes）
 | # | 項目 | a705517（Rev 1） | Revision 2 | 依據 |
@@ -99,6 +110,8 @@
 
 **預期情境（expected context）**：這是樂觀檢查（optimistic check）。Server 仍然從權威狀態推導 account、character、partyId、generation，**不信任**這兩個欄位作為身分。它們只用來比對：推導出的 (partyId, gen) ≠ (expectedPartyId, expectedPartyGen) → 1063 `ContextChanged`（終局，client 重新整理隊伍後以新 requestId 再送）。這可以避免隊伍變動之後，延遲到達的點擊替另一個隊伍進入或建立實例。
 
+**檢查順序（Revision 3，全序）**：(a) wire 驗證（§3）；(b) requestId 快取：同 requestId 同本體 → 位元組相同重放（這就是遺失回覆後重連的冪等路徑，§6），不同本體 → `RequestIdReused`；(c) **AlreadyInside**：角色依權威成員資格已在某個 active 實例內 → 模板與難度相同 → `AlreadyInside`＋補送 1064 Snapshot（§4.6.3）；不同 → `PartyHasInstance`。這一步**不做**入口／範圍檢查，因為人在實例內不可能在入口；(d) 以下授權 1–6。新 requestId 的重連請求（角色不在實例內）不享有任何豁免，一律走完整的 1–6。
+
 **授權**（依序檢查，任何一項失敗都不寫入任何東西）：
 1. 入口：角色目前所在的 map 有一個副本入口，而且角色在入口的互動範圍內（server 用權威位置判斷）→ 否則 `NotAtEntrance`。
 2. Catalog（副本目錄）：templateMap 屬於該入口的 catalog，而且 difficulty 在 `enabledDifficultyMask` 中 → 否則分別回 `BadRequest`／`DifficultyDisabled`。任意 templateMap 不能當作入口授權。
@@ -149,7 +162,7 @@
 | 0 | u8 | version = 1 |
 | 1 | u8 | state：0 Allocating，1 Open，2 Closing，3 Destroyed，4 Failed（明確對照表） |
 | 2 | u8 | closeReason：0 None，1 Reset，2 Idle，3 Lifetime，4 Failed |
-| 3 | u8 | event：0 Snapshot，1 Entered，2 Cleared，3 MemberChanged，4 EvictScheduled，5 Returned，6 Expiring，7 Opened（給 Pending 觀察者） |
+| 3 | u8 | event：0 Snapshot，1 Entered，2 Cleared，3 MemberChanged，4 EvictScheduled，5 Returned，6 Expiring，7 Opened（給 Pending 觀察者），8 ObserverExpired（Revision 3，給 Pending 觀察者） |
 | 4 | u32 | instanceSeq |
 | 8 | u32 | deliverySerial（§4.6.1） |
 | 12 | u32 | sourceRevision（§4.6.1） |
@@ -165,7 +178,7 @@
 - **sourceRevision**：權威實例持有。實例每次變更（state、成員、cleared、deadline 重排）就加一，建立時為 1，**不重設**，不會回捲（wrap）。到 0xFFFFFFFF 時，實例以 `Failed` 關閉並記錄日誌。實際上 2 小時壽命內不可能到達。Projector（投影器）在送出前檢查：revision 小於該訂閱上次送出的值 → 丟棄（陳舊的非同步投影），不會因為給它一個新的 deliverySerial 就被當成新資料。
 - **deliverySerial**：每個 (已驗證連線 × world × instanceSeq) 訂閱自己持有。第一個值是 1，不是 0。每送出一個 1064 就加一。同一個活著的 context 中**永不重設**，也不回捲；到 0xFFFFFFFF 時 server 結束該訂閱，記錄日誌，並要求 client 重連（軟處理，不送錯誤封包）。
 - **Client 規則**：對同一個 instanceSeq，`deliverySerial <= 上次` → 丟棄（重複或亂序）；`sourceRevision < 上次已套用的值` → 丟棄；`sourceRevision ==` 只更新倒數欄位。
-- **Context 生命週期**：context = 已驗證連線 id × world id。連線關閉或換 world，context 就退役：它的訂閱、Pending 觀察者、requestId 快取、in-flight 擁有權全部作廢，之後完成的結果不再送到舊 socket。新 context 第一次收到的必定是 event=Snapshot、deliverySerial=1，client 收到後才清掉舊基準。Client 必須先丟掉舊 socket 的所有待處理資料，再接受新 context 的封包。
+- **Context 生命週期**：context = 已驗證連線 id × world id。連線關閉或換 world，context 就退役：它的訂閱、Pending 觀察者、requestId 快取、in-flight 擁有權全部作廢，之後完成的結果不再送到舊 socket。新 context 第一次收到的 1064 必定 deliverySerial=1，而且必定是**完整狀態**封包：一般是 event=Snapshot；**唯一例外**（Revision 3）是 Pending 觀察者（§4.6.3）的第一個 1064 可以是 event=Opened（state=Open）、state=Failed 或 event=ObserverExpired（state=Allocating）。每個 1064 的所有欄位都是當下完整狀態，不是差量，所以 client 可以從這三種事件直接初始化該 instanceSeq 的基準。Client 收到 deliverySerial=1 的封包後才清掉舊基準。Client 必須先丟掉舊 socket 的所有待處理資料，再接受新 context 的封包。
 - assignmentGen（模型的 CAS 值）與上面兩個序號都無關，不互相代用。
 
 #### 4.6.2 倒數（Q8）
@@ -183,7 +196,7 @@
 
 #### 4.6.3 推送對象與 Pending 觀察者
 - 實例成員（ledger 中、目前在實例內或斷線保留中）：Entered、Cleared、MemberChanged、EvictScheduled、Returned、Expiring、Snapshot。
-- **Pending 觀察者**（還在實例外）：Enter 回 `Pending` 時，server 把該 context 登記為這個 seq 的觀察者。上限：每個 context 1 個，每個實例 7 個；超過時回 `ServerBusy`，不登記。觀察者只會收到 event=Opened（state=Open）或 state=Failed。收到其中一個、context 退役、或配置期限（10 s）＋1 s 寬限到期時，就會移除。期限到時，server 送一次 state=Failed（若實例已 Failed）或不送（若已 Open 並已送出 Opened）。所以觀察者一定會收到一個結果，否則 context 已經退役。
+- **Pending 觀察者**（還在實例外）：Enter 回 `Pending` 時，server 把該 context 登記為這個 seq 的觀察者。上限：每個 context 1 個，每個實例 7 個；超過時回 `ServerBusy`，不登記。觀察者只會收到 event=Opened（state=Open）或 state=Failed。收到其中一個、context 退役、或配置期限（10 s）＋1 s 寬限到期時，就會移除。期限到時：實例已 Failed → 送一次 state=Failed；已 Open 並已送出 Opened → 不送；**仍是 Allocating**（Revision 3）→ 送一次 event=ObserverExpired、state=Allocating 的完整狀態 1064，然後移除觀察者。ObserverExpired 不是終局：client 可以用新 requestId 重送 Enter，若仍 Allocating 會再回 `Pending` 並重新登記。之後實例變成 Open 或 Failed 時，已移除的觀察者不會收到推送。所以觀察者一定恰好收到一個結果（Opened、Failed 或 ObserverExpired），否則 context 已經退役。
 - AlreadyInside（Q9）：驗證目前 context 的權威成員身分之後，**另外補送**一個新的 1064 Snapshot（用目前的 deliverySerial／sourceRevision）。同一請求快取中的 1063 位元組不變。
 
 ### 4.7 S2C 1065 DungeonLockoutsV1（20 + 12·n B，n ≤ 16）
@@ -206,9 +219,13 @@
 
 最大 20 + 12·16 = **212 B**。
 - **範圍**：只回本人（連線已驗證的角色），只限目前 world。沒有查詢別人的欄位。
-- **snapshotVersion**：每個角色的 lockout 表持有一個 u32，每次 lockout 變更（扣次、跨日重設、綁定、解除綁定）就加一。push 與 query **共用**同一個值。Client：`version < 上次已套用` → 丟棄；`==` → 冪等，可以套用也可以略過。這樣較舊的 query 回覆不會覆蓋較新的 push。耗盡時的處理與 sourceRevision 相同（記錄日誌，實際上不可達）。
+- **snapshotVersion**：每個角色的 lockout 表持有一個 u32，每次 lockout 變更（扣次、跨日重設、綁定、解除綁定）就加一。push 與 query **共用**同一個值。封包內每一列都**繼承**封包的 snapshotVersion，意思是「這個鍵在版本 V 時的完整狀態」（解除綁定或重設也以一列表示，例如 boundSeq=0、entriesLeft 回滿，不靠省略）。耗盡時的處理與 sourceRevision 相同（記錄日誌，實際上不可達）。
+- **逐鍵合併（Revision 3，取代 Rev 2 的全表 `==` 可略過規則）**：client 對每個鍵存 `keyVersion`，另存 `completeVersion`（上次套用的 Complete 版本，初始 0）。
+  - `Complete=0`（filtered query 回覆或 push），版本 V：對每一列，`V ≥ keyVersion[鍵]`（鍵不存在視為 0）→ 套用並設 `keyVersion=V`；否則略過該列。**同版本一律套用**（同版本同鍵的內容必定相同，所以冪等），不再有整包略過。
+  - `Complete=1`，版本 V：`V < completeVersion` → 整包丟棄。否則它是「版本 V 時的整表」：列出的鍵依上一條逐鍵套用；未列出的鍵，若 `keyVersion ≤ V` 就刪除，若 `keyVersion > V`（之後的 push 已更新）就保留。設 `completeVersion=V`。當 V ≥ 所有 keyVersion 時，效果就是整表取代。
+  - 正確性：server 在版本 W 改了某鍵，之後任何版本 ≥ W 的封包都帶它的新狀態；版本 < W 的封包只能被逐鍵拒絕。所以 (1) 同版本、鍵不相交的兩個回覆 A、B 都會套用；(2) 較舊的不相交 query 在較新的 filtered push 之後到達時，只會套用 push 沒碰過的鍵，而那些鍵在兩個版本之間沒有變（否則會有更高的版本）；(3) 較舊的 Complete 不會刪掉或覆蓋較新 push 的鍵。版面不變，golden 位元組不變。
 - **鍵唯一**：同一封包內 (templateMap, difficulty) 不重複，server 保證；client 收到重複 → 整包丟棄並記錄。
-- **合併規則**：`Complete=1` → 以這些列取代整張表。`Complete=0`（filtered query 或 push）→ 只更新列出的鍵，**絕不刪除**其他鍵。Push 一律為 filtered。
+- **合併規則**：見上一條逐鍵合併。`Complete=0` **絕不刪除**未列出的鍵。Push 一律為 filtered。
 - **Catalog 上限（Q5）**：啟動時檢查「catalog × 已啟用難度」的列數 ≤ 16，以及每個有限配額 ≤ 254（wire 的 255 保留給無限；模型以 `dailyEntries = 0` 表示無限）。任何一項不成立 → server 拒絕啟動，不會默默截斷。V1 不分頁。
 
 ## 5. 狀態碼（wire `status:u16`）
@@ -332,10 +349,12 @@ TicketInvalid 包含良性的到期（DeadlinePassed）與陳舊指派（StaleAs
 - 第 9 個 in-flight 推進了 H
 
 ## 9. 開放問題（只有一題）
-- **給 main Codex**：Revision 2 有三個版面變更：C2S 56 從 12 B 改成 24 B（expectedPartyId u64＋expectedPartyGen u32）、S2C 1064 從 28 B 改成 32 B（deliverySerial＋sourceRevision）、S2C 1065 從 16+12n 改成 20+12n（≤212 B，kind／Complete／status／snapshotVersion）。另外新增兩個 wire 狀態碼：0x104 ContextChanged、0x105 NotAtEntrance。請對這五項逐項回覆「同意」或「不同意＋原因」。全部同意後，版面就凍結，Root 登錄 C2S 64，進入 codec 實作；wire 開關仍為 OFF。
+- **給 main Codex**：Revision 2 有三個版面變更：C2S 56 從 12 B 改成 24 B（expectedPartyId u64＋expectedPartyGen u32）、S2C 1064 從 28 B 改成 32 B（deliverySerial＋sourceRevision）、S2C 1065 從 16+12n 改成 20+12n（≤212 B，kind／Complete／status／snapshotVersion）。另外新增兩個 wire 狀態碼：0x104 ContextChanged、0x105 NotAtEntrance。請對這五項逐項回覆「同意」或「不同意＋原因」。
+- **Revision 3 追加（給 main Codex，有界問題）**：§4.7 的逐鍵合併規則（列繼承封包 snapshotVersion、`≥` 逐鍵套用、同版本一律套用、Complete 只刪 `keyVersion ≤ V` 的鍵）是否可接受，作為 1065 凍結條件？請回「接受」或「不接受＋反例」。全部同意後，版面就凍結，Root 登錄 C2S 64，進入 codec 實作；wire 開關仍為 OFF。
 
 ## 10. Q4 紀錄：DailyLimit 預寫不可達，仍做結構修正
 - **結論**：在 c026b4c 上，`Enter` 回 `DailyLimit` 之前的 lockout 預寫**不可達**。新增的列或跨日重設的列 entries=0，在配額 > 0 時不會滿足 `entries >= limit`；配額 = 0 在模型中代表無限（`dailyEntries` 為 0 → 不檢查，wire 送 255），也不會走到 DailyLimit。Rev 1 的 Q4 描述是推論，不是重現結果，在此撤回。
 - **結構修正**（628f08b）：`Enter` 改成以唯讀方式算出 lockout 的「預期狀態」，只在接受時才寫入。所以「被拒的嘗試什麼都不寫」不再依賴可達性分析。新增 `PRE_REJECT_WRITE` 變異體，以及跨日拒絕、所有拒絕碼的位元組快照測試。ASan/UBSan 134258/0；4 個變異體全部失敗；MSVC ctest dungeon_instance 5/5。
-- **真正的缺陷**（d7cb489）：`BossKilled` 的第一輪可能先插入 lockout 列、設定 clearedAt，之後才回 `TableFull`（部分寫入）。現在先做唯讀的空位模擬，所有成員都放得下才寫入，**TableFull 已是原子的**。新增測試（表 254／256 的拒絕快照、7 人通關）與 `BOSS_PARTIAL_WRITE` 變異體。ASan/UBSan 134849/0；5 個變異體全部失敗；MSVC ctest 6/6。
+- **真正的缺陷**（d7cb489）：`BossKilled` 的第一輪可能先插入 lockout 列、設定 clearedAt，之後才回 `TableFull`（部分寫入）。現在先做唯讀的空位模擬，所有成員都放得下才寫入；本修正只宣稱 **TableFull 拒絕路徑**沒有部分寫入。新增測試（表 254／256 的拒絕快照、7 人通關）與 `BOSS_PARTIAL_WRITE` 變異體。ASan/UBSan 134849/0；5 個變異體全部失敗；MSVC ctest 6/6。
 - 不假設 DB rollback；純模型本身保證拒絕沒有副作用。
+- **DQ5 未結案（Revision 3）**：Codex 在 `dq5-review-0720.md` 發現 d7cb489 的**混合列預檢缺陷**（既有的陳舊列與新列混在一起時，預檢可能回 Ok 但漏了某成員的綁定）。目前在 lane dq6 修正中，透過 C2S 公開 API 的可達性與修正都由 Claude 負責、尚未驗證。在 dq6 有證據之前，本文件**不宣稱** BossKilled 整體正確，也不宣稱 DQ5 結案。
