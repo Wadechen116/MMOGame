@@ -670,7 +670,8 @@ endif()
 # --- dungeon-model lane (2026-12-29): pure dungeon instance model tests + must-fail mutants (WILL_FAIL). ---
 # Self-contained block; no dependency on other targets in this file.
 if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
-  foreach(_dg_variant IN ITEMS "" "SEQ_REUSE" "REPLAY_READMITS" "IGNORE_GRACE" "PRE_REJECT_WRITE" "BOSS_PARTIAL_WRITE")
+  foreach(_dg_variant IN ITEMS "" "SEQ_REUSE" "REPLAY_READMITS" "IGNORE_GRACE" "PRE_REJECT_WRITE" "BOSS_PARTIAL_WRITE"
+                                  "BOSS_PREFLIGHT_NO_RESERVE")
     if(_dg_variant STREQUAL "")
       set(_dg_target dungeon_instance_tests)
     else()

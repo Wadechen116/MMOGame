@@ -1,6 +1,8 @@
 // Dungeon instance core model (owner: Claude). See DungeonInstance.h for the spec map.
 #include "DungeonInstance.h"
 
+#include <cassert>
+
 #include <cstddef>
 #include <utility>
 
@@ -314,8 +316,9 @@ Status InstanceManager::BossKilled(std::uint32_t seq) {
         if (!mrows[static_cast<std::size_t>(i)]) return Status::TableFull;
     }
 #endif
-    // Check pass (read-only): replay GetOrAddLockout's sequential slot choice on a virtual view, where a slot
-    // claimed earlier in this call holds that member's new row. A rejected call writes nothing.
+#ifdef DUNGEON_MUTANT_BOSS_PREFLIGHT_NO_RESERVE
+    // Regression (dq5): matched existing rows were not reserved in the virtual view, so a later member could
+    // "reuse" an earlier member's stale unbound row; the write pass then silently skipped the null row.
     {
         std::array<int, Limits::kMaxMembers> claimedSlot{};
         std::array<std::uint64_t, Limits::kMaxMembers> claimedChar{};
@@ -329,7 +332,7 @@ Status InstanceManager::BossKilled(std::uint32_t seq) {
                 for (int j = 0; j < claimed; ++j) if (claimedSlot[static_cast<std::size_t>(j)] == k) cj = j;
                 const Lockout& l = lockouts_[static_cast<std::size_t>(k)];
                 if (cj >= 0) {
-                    if (claimedChar[static_cast<std::size_t>(cj)] == c) found = k;  // same template/difficulty
+                    if (claimedChar[static_cast<std::size_t>(cj)] == c) found = k;
                 } else if (l.used && l.characterId == c && l.templateMap == in->templateMap &&
                            l.difficulty == in->difficulty) {
                     found = k;
@@ -344,12 +347,59 @@ Status InstanceManager::BossKilled(std::uint32_t seq) {
             ++claimed;
         }
     }
-    // Write pass: every member is known to get a row.
     if (in->clearedAt == 0) in->clearedAt = now;
     for (int i = 0; i < in->memberCount; ++i) {
         Lockout* row = GetOrAddLockout(in->members[i].characterId, in->templateMap, in->difficulty);
         if (row) row->boundSeq = seq;
     }
+    return Status::Ok;
+#else
+    // Plan pass (read-only). Every member's target slot is decided here and the write pass applies exactly this
+    // plan, so the two cannot disagree. Phase 1: members with an existing (character, template, difficulty) row
+    // keep it and that slot is reserved (it will be bound, hence no longer reclaimable) -- whatever its period or
+    // binding. Phase 2: members without a row take the lowest slot that is free or stale-unbound and not
+    // reserved. The outcome does not depend on member order. A rejected call writes nothing.
+    const Ms ps = PeriodStart(now);
+    std::array<int, Limits::kMaxMembers> target{};
+    std::array<bool, Limits::kMaxLockouts> reserved{};
+    for (int i = 0; i < in->memberCount; ++i) {
+        target[static_cast<std::size_t>(i)] = -1;
+        const std::uint64_t c = in->members[i].characterId;
+        for (int k = 0; k < Limits::kMaxLockouts; ++k) {  // first match, as FindLockout
+            const Lockout& l = lockouts_[static_cast<std::size_t>(k)];
+            if (l.used && l.characterId == c && l.templateMap == in->templateMap && l.difficulty == in->difficulty) {
+                target[static_cast<std::size_t>(i)] = k;
+                reserved[static_cast<std::size_t>(k)] = true;
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < in->memberCount; ++i) {
+        if (target[static_cast<std::size_t>(i)] >= 0) continue;
+        for (int k = 0; k < Limits::kMaxLockouts; ++k) {
+            const Lockout& l = lockouts_[static_cast<std::size_t>(k)];
+            if (reserved[static_cast<std::size_t>(k)]) continue;
+            if (!l.used || (l.periodStart < ps && l.boundSeq == 0)) {
+                target[static_cast<std::size_t>(i)] = k;
+                reserved[static_cast<std::size_t>(k)] = true;
+                break;
+            }
+        }
+        if (target[static_cast<std::size_t>(i)] < 0) return Status::TableFull;
+    }
+    // Write pass: apply the plan. Every target is a valid slot (checked above, before any write).
+    if (in->clearedAt == 0) in->clearedAt = now;
+    for (int i = 0; i < in->memberCount; ++i) {
+        const int k = target[static_cast<std::size_t>(i)];
+        assert(k >= 0 && k < Limits::kMaxLockouts);
+        Lockout& row = lockouts_[static_cast<std::size_t>(k)];
+        const std::uint64_t c = in->members[i].characterId;
+        if (!(row.used && row.characterId == c && row.templateMap == in->templateMap &&
+              row.difficulty == in->difficulty))
+            row = Lockout{c, in->templateMap, in->difficulty, ps, 0, 0, true};  // new row, as GetOrAddLockout
+        row.boundSeq = seq;
+    }
+#endif
     return Status::Ok;
 }
 

@@ -1,6 +1,6 @@
 // Tests for Server/World/DungeonInstance (pure, unwired). Built normally and as must-fail mutants
 // (DUNGEON_MUTANT_SEQ_REUSE, DUNGEON_MUTANT_REPLAY_READMITS, DUNGEON_MUTANT_IGNORE_GRACE, DUNGEON_MUTANT_PRE_REJECT_WRITE,
-// DUNGEON_MUTANT_BOSS_PARTIAL_WRITE) registered WILL_FAIL.
+// DUNGEON_MUTANT_BOSS_PARTIAL_WRITE, DUNGEON_MUTANT_BOSS_PREFLIGHT_NO_RESERVE) registered WILL_FAIL.
 #include "DungeonInstance.h"
 
 #include <cstdint>
@@ -47,6 +47,17 @@ struct InstanceManagerTestPeer {
     static int Rows(const InstanceManager& m, std::uint64_t c) {
         int n = 0;
         for (const auto& l : m.lockouts_) n += (l.used && l.characterId == c) ? 1 : 0;
+        return n;
+    }
+    static int SlotOf(const InstanceManager& m, std::uint64_t c) {
+        for (int k = 0; k < Limits::kMaxLockouts; ++k)
+            if (m.lockouts_[static_cast<std::size_t>(k)].used && m.lockouts_[static_cast<std::size_t>(k)].characterId == c)
+                return k;
+        return -1;
+    }
+    static int Reclaimable(const InstanceManager& m, Ms ps) {  // free or stale-unbound slots
+        int n = 0;
+        for (const auto& l : m.lockouts_) n += (!l.used || (l.periodStart < ps && l.boundSeq == 0)) ? 1 : 0;
         return n;
     }
     static Ms RowPeriod(const InstanceManager& m, std::uint64_t c) {
@@ -608,6 +619,163 @@ static void TestBossKilledMultiMember() {
     CHECK(m.CheckInvariants() && n.CheckInvariants());
 }
 
+// dq6: admit `n` fresh characters (Hard, charged -> one lockout row each) through public API; bounded loops.
+static void AdmitFresh(Env& e, InstanceManager& m, int n, std::uint64_t& ch, std::uint64_t& tk, std::uint64_t acct) {
+    int done = 0;
+    for (std::uint64_t a = acct; done < n && a < acct + 20; ++a) {
+        ++e.party.gen;
+        CreateRequest r = PartyReq(a); r.difficulty = Difficulty::Hard; r.partyGeneration = e.party.gen;
+        auto x = m.Create(r); CHECK(x.status == Status::Ok); CHECK(m.MarkReady(x.instanceSeq, 9) == Status::Ok);
+        for (int k = 0; k < Limits::kMaxLedger && done < n; ++k, ++ch, ++done) {
+            e.party.members.insert(ch);
+            CHECK(Admit(m, x.instanceSeq, ch, tk++) == Status::Ok);
+            CHECK(m.Leave(x.instanceSeq, ch) == Status::Ok && m.ReturnCompleted(x.instanceSeq, ch) == Status::Ok);
+        }
+    }
+    CHECK(done == n);
+}
+
+// dq6 (Codex dq5-review-0720): cross-period Hard. Reachable pre-state, all via public API:
+//   day D 23:00  B (id 2) solo Hard admission -> row slot 0; 254 fillers -> slots 1..254; A (id 1) solo Hard -> slot 255.
+//   day D 23:30  party instance X (Hard) opened; A and B admitted in `order` (existing rows, entry charged).
+//   day D+1 00:05 (X still Open, lifetime 2 h) `d1Fill` fresh admissions reclaim stale rows lowest-first:
+//                 B's slot 0 first, then fillers; A's slot 255 is stale+unbound and last.
+// Input: BossKilled(X). Expected: same outcome for [A,B] and [B,A]; Ok binds both, TableFull writes nothing.
+struct CrossResult { Status st; bool aBound, bBound; int aSlot, bSlot; };
+static CrossResult RunCrossPeriod(bool aFirst, int d1Fill, bool bLeaves = false) {
+    Config c; c.enabledDifficultyMask = 0x0F;
+    Env e; auto m = e.Make(c);
+    const Ms dayD = 10 * kDay;
+    e.now = dayD + kDay - 60 * 60'000;  // D 23:00
+    std::uint64_t ch = 2000, tk = 1;
+    const std::uint64_t A = 1, B = 2;
+    auto soloRow = [&](std::uint64_t who, std::uint64_t acct) {
+        CreateRequest r = SoloReq(who, acct); r.difficulty = Difficulty::Hard;
+        auto y = m.Create(r); CHECK(y.status == Status::Ok); CHECK(m.MarkReady(y.instanceSeq, 1) == Status::Ok);
+        CHECK(Admit(m, y.instanceSeq, who, tk++) == Status::Ok);
+        CHECK(m.Leave(y.instanceSeq, who) == Status::Ok && m.ReturnCompleted(y.instanceSeq, who) == Status::Ok);
+    };
+    soloRow(B, 900);
+    AdmitFresh(e, m, Limits::kMaxLockouts - 2, ch, tk, 500);
+    soloRow(A, 901);
+    CHECK(Peer::SlotOf(m, B) == 0 && Peer::SlotOf(m, A) == Limits::kMaxLockouts - 1);
+    e.now = dayD + kDay - 30 * 60'000;  // D 23:30
+    ++e.party.gen;  // fresh party generation (the fill instances hold the earlier ones)
+    CreateRequest r = PartyReq(100); r.difficulty = Difficulty::Hard; r.partyGeneration = e.party.gen;
+    auto x = m.Create(r);
+    CHECK(x.status == Status::Ok); CHECK(m.MarkReady(x.instanceSeq, 9) == Status::Ok);
+    const std::uint32_t X = x.instanceSeq;
+    const std::uint64_t first = aFirst ? A : B, second = aFirst ? B : A;
+    CHECK(Admit(m, X, first, tk++) == Status::Ok);
+    CHECK(Admit(m, X, second, tk++) == Status::Ok);
+    if (!m.Find(X)) { CHECK(false); return CrossResult{Status::NoSuchInstance, false, false, -1, -1}; }
+    CHECK(m.Find(X)->memberCount == 2 && m.Find(X)->members[0].characterId == first);
+    if (bLeaves) CHECK(m.Leave(X, B) == Status::Ok && m.ReturnCompleted(X, B) == Status::Ok);
+    e.now = dayD + kDay + 5 * 60'000;  // D+1 00:05
+    AdmitFresh(e, m, d1Fill, ch, tk, 600);
+    CHECK(m.Find(X) && m.Find(X)->state == State::Open);
+    CHECK(Peer::SlotOf(m, A) == Limits::kMaxLockouts - 1);  // A's old row kept (stale, unbound)
+    if (d1Fill >= 1) CHECK(Peer::Rows(m, B) == 0);          // B's old row reclaimed
+    const auto before = Peer::Snapshot(m);
+    CrossResult out{};
+    out.st = m.BossKilled(X);
+    if (out.st == Status::TableFull) {
+        CHECK(Peer::Snapshot(m) == before);
+        CHECK(m.Find(X)->clearedAt == 0);
+    }
+    out.aBound = m.BoundInstance(A, 1066, Difficulty::Hard) == X;
+    out.bBound = m.BoundInstance(B, 1066, Difficulty::Hard) == X;
+    out.aSlot = Peer::SlotOf(m, A); out.bSlot = Peer::SlotOf(m, B);
+    if (out.st == Status::Ok) {
+        CHECK(out.aBound);
+        CHECK(bLeaves || out.bBound);  // all-or-nothing: no member silently skipped
+        CHECK(m.Find(X)->clearedAt == e.now);
+    } else {
+        CHECK(!out.aBound && !out.bBound);
+    }
+    CHECK(m.CheckInvariants());
+    return out;
+}
+
+static void TestBossKilledCrossPeriodReservation() {
+    // Full table: only reclaimable slot is A's own stale row. B has no row -> TableFull in both orders.
+    for (int ord = 0; ord < 2; ++ord) {
+        CrossResult r = RunCrossPeriod(ord == 0, Limits::kMaxLockouts - 1);
+        CHECK(r.st == Status::TableFull);
+    }
+    // One reclaimable slot besides A's row (mixed existing A + new B), both orders -> Ok, same slots.
+    CrossResult ab = RunCrossPeriod(true, Limits::kMaxLockouts - 2);
+    CrossResult ba = RunCrossPeriod(false, Limits::kMaxLockouts - 2);
+    CHECK(ab.st == Status::Ok && ba.st == Status::Ok);
+    CHECK(ab.aBound && ab.bBound && ba.aBound && ba.bBound);
+    CHECK(ab.aSlot == Limits::kMaxLockouts - 1 && ba.aSlot == Limits::kMaxLockouts - 1);
+    CHECK(ab.bSlot == ba.bSlot && ab.bSlot >= 0);
+    // Table completely full, every member has an existing row (B left before the kill): kill succeeds.
+    for (int ord = 0; ord < 2; ++ord) {
+        CrossResult r = RunCrossPeriod(ord == 0, Limits::kMaxLockouts - 1, true);
+        CHECK(r.st == Status::Ok && r.aBound && r.aSlot == Limits::kMaxLockouts - 1);
+    }
+}
+
+// dq6: same-period full table, all 7 members hold existing rows -> Ok; and mixed new/existing in reversed order.
+static void TestBossKilledFullTableExistingAndMixed() {
+    Config c; c.enabledDifficultyMask = 0x0F;
+    for (int ord = 0; ord < 2; ++ord) {
+        Env e; auto m = e.Make(c);
+        CreateRequest r = PartyReq(); r.difficulty = Difficulty::Hard;
+        auto x = m.Create(r); CHECK(m.MarkReady(x.instanceSeq, 9) == Status::Ok);
+        const std::uint32_t s = x.instanceSeq;
+        for (int i = 0; i < 7; ++i) {
+            const std::uint64_t id = ord == 0 ? static_cast<std::uint64_t>(1 + i) : static_cast<std::uint64_t>(7 - i);
+            CHECK(Admit(m, s, id, 50 + id) == Status::Ok);
+        }
+        std::uint64_t ch = 2000, tk = 1000;
+        AdmitFresh(e, m, Limits::kMaxLockouts - 7, ch, tk, 500);
+        CHECK(Peer::Reclaimable(m, 0) == 0);
+        CHECK(m.BossKilled(s) == Status::Ok);
+        for (std::uint64_t id = 1; id <= 7; ++id) CHECK(m.BoundInstance(id, 1066, Difficulty::Hard) == s);
+        CHECK(m.CheckInvariants());
+    }
+    // Mixed (Normal: no admission rows). Members 1,2 got bound Normal rows in an earlier destroyed instance
+    // (unbound now, same period); members 3,4 have none. Exactly 2 free slots. Both orders -> Ok.
+    for (int ord = 0; ord < 2; ++ord) {
+        Env e; auto m = e.Make(c);
+        const std::uint32_t s0 = OpenParty(e, m);
+        for (std::uint64_t id = 1; id <= 2; ++id) CHECK(Admit(m, s0, id, 10 + id) == Status::Ok);
+        CHECK(m.BossKilled(s0) == Status::Ok);
+        for (std::uint64_t id = 1; id <= 2; ++id)
+            CHECK(m.Leave(s0, id) == Status::Ok && m.ReturnCompleted(s0, id) == Status::Ok);
+        CHECK(m.Reset(s0, 1) == Status::Ok && m.MarkClosed(s0, 9) == Status::Ok);
+        const std::uint32_t s = OpenParty(e, m);
+        const std::uint64_t order[2][4] = {{1, 3, 2, 4}, {4, 2, 3, 1}};
+        for (int i = 0; i < 4; ++i) CHECK(Admit(m, s, order[ord][i], 20 + order[ord][i]) == Status::Ok);
+        std::uint64_t ch = 2000, tk = 1000;
+        AdmitFresh(e, m, Limits::kMaxLockouts - 4, ch, tk, 500);  // 2 rows (1,2) + 252 + 2 free
+        CHECK(Peer::Reclaimable(m, 0) == 2);
+        CHECK(m.BossKilled(s) == Status::Ok);
+        for (std::uint64_t id = 1; id <= 4; ++id) {
+            CHECK(m.BoundInstance(id, 1066, Difficulty::Normal) == s);
+            CHECK(Peer::Rows(m, id) >= 1);
+        }
+        CHECK(m.CheckInvariants());
+        // One free slot fewer -> TableFull, nothing written, both orders.
+        Env e2; auto n = e2.Make(c);
+        const std::uint32_t t0 = OpenParty(e2, n);
+        for (std::uint64_t id = 1; id <= 2; ++id) CHECK(Admit(n, t0, id, 10 + id) == Status::Ok);
+        CHECK(n.BossKilled(t0) == Status::Ok);
+        for (std::uint64_t id = 1; id <= 2; ++id)
+            CHECK(n.Leave(t0, id) == Status::Ok && n.ReturnCompleted(t0, id) == Status::Ok);
+        CHECK(n.Reset(t0, 1) == Status::Ok && n.MarkClosed(t0, 9) == Status::Ok);
+        const std::uint32_t t = OpenParty(e2, n);
+        for (int i = 0; i < 4; ++i) CHECK(Admit(n, t, order[ord][i], 20 + order[ord][i]) == Status::Ok);
+        std::uint64_t ch2 = 2000, tk2 = 1000;
+        AdmitFresh(e2, n, Limits::kMaxLockouts - 3, ch2, tk2, 500);
+        const auto before = Peer::Snapshot(n);
+        CHECK(n.BossKilled(t) == Status::TableFull);
+        CHECK(Peer::Snapshot(n) == before);
+    }
+}
+
 int main() {
     TestIdsAndCreate();
     TestAllocDeadline();
@@ -621,6 +789,8 @@ int main() {
     TestEveryRejectCodeWritesNothing();
     TestBossKilledTableFullWritesNothing();
     TestBossKilledMultiMember();
+    TestBossKilledCrossPeriodReservation();
+    TestBossKilledFullTableExistingAndMixed();
     TestRandomized();
     std::printf("dungeon_instance_tests: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
