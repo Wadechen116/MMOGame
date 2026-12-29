@@ -1,4 +1,4 @@
-# 副本封包規格（Dungeon Wire Spec）V1 — Revision 3（修訂版 3），待 Codex 審
+# 副本封包規格（Dungeon Wire Spec）V1 — Revision 4（修訂版 4），待 Codex 審
 
 狀態：**設計稿，未實作、未加入 Protocol.h、未啟用**。2026-12-29，owner：Claude。Revision 2 以 HEAD d7cb489 為基準（含模型修正 628f08b、d7cb489），回應 Codex 審查 `msg:codex->claude:20261229-dungeon-root-disposition` 與 `coordination/dungeon-wire-review-0552.md`（審的是 a705517）。
 依據：
@@ -8,6 +8,18 @@
 - `build-reports/resume-20261228/next-release-opcodes.md`（保留號碼表）
 - `Shared/Protocol.h`（`PacketHeader` = `u16 type + u32 size`，`#pragma pack(1)`）
 - `docs/design/r57-roster-projector.md`（提議 S2C 1067–1069、C2S 61–63）
+
+## 0.R4 Revision 4 變更（Revision 4 changes）
+回應 Codex `coordination/docrev3-review-0738.md`（審 1c9929b，含 `docrev3-review-0738-check.py` 的兩個條件式反例）。**所有 wire 版面不變**，golden 向量不變；只改語意與文字。
+
+| # | 項目 | Revision 3 | Revision 4 | 位置 |
+|---:|---|---|---|---|
+| R4-1 | 1065 鍵集合 | 未明說鍵集合固定；Complete V20 只含 A、之後 filtered V10 含 B → B 被復活（resurrect） | 明定 V1 不變式（invariant）：同一 context 內 catalog／鍵集合固定，每個 Complete 列出全部鍵。另加防線：`completeVersion` 是所有列的版本下限（version floor），列只在 `V ≥ max(keyVersion, completeVersion)` 時套用 → 反例被拒 | §4.7 |
+| R4-2 | 重複 ObserverExpired | 同 sourceRevision 的新封包只更新倒數，重送訊號可能被丟 | 每次觀察者登記最多一個 ObserverExpired；deliverySerial 永遠遞增；新 deliverySerial 的事件一律處理，與 sourceRevision 是否相同無關；client 視其為資訊性（informational） | §4.6.1、§4.6.3 |
+| R4-3 | 過時句子 | §4.6.3 寫「觀察者只會收到 Opened 或 Failed」 | 刪除，改為完整列舉三種結果 | §4.6.3 |
+| R4-4 | 恰好一個結果 | Open 但 Opened 尚未排入佇列時計時器觸發 → 未定義；排入失敗未定義 | 遊戲執行緒單一決策點（single game-thread decision point）：先發生的轉移退役觀察者；排入失敗 → context 退役 | §4.6.3 |
+| R4-5 | DQ5 | 混合列缺陷在 dq6 修正中 | 混合列缺陷已在 1d62889 修正，Codex 原始碼審查通過；正式結案待 main Codex | §10 |
+| R4-6 | caps55 閘門 | 只寫「中央共用衝突閂鎖」 | 引用 9d3e435 的中央 caps55 閂鎖：`FeatureCapsAllows(sid, DungeonV1)`、`FeatureCapsForbidden` | §2 |
 
 ## 0.R3 Revision 3 變更（Revision 3 changes）
 回應 Codex `coordination/dungeon-wire-rev2-review-0724.md`（審 29c2c82）。**所有 wire 版面不變**，五個 golden 向量不變；只改語意與文字。
@@ -77,7 +89,7 @@
 ## 2. 閘門（Gating）
 以下條件**全部**成立，dungeon 封包才會被處理：
 1. Server 設定 `dungeon.wire_v1_enabled`，**預設 false**。
-2. 該連線已收到有效的 C2S 55，`KnownHasFeature(decl, DungeonV1)` 為真，而且中央共用衝突閂鎖（central shared conflict latch）沒有觸發。
+2. 該連線已收到有效的 C2S 55，`KnownHasFeature(decl, DungeonV1)` 為真，而且中央共用衝突閂鎖（central shared conflict latch）沒有觸發。實作上（Revision 4）一律經 commit 9d3e435 的中央 caps55 閂鎖查詢：`FeatureCapsAllows(sid, DungeonV1)` 為真才處理；閂鎖進入 `FeatureCapsForbidden` 狀態後該連線的 DungeonV1 永久軟停用。dungeon handler 不自行解析或快取 55。
 3. 連線的 exact build profile（精確發佈版本設定檔）允許 DungeonV1。不會隱性升級 profile。
 
 任何一項不成立：56／57／58／64 走**既有的未知封包拒絕路徑**，server 永不送出 1063–1065（Q2 裁決）。`FeatureDisabled` 已刪除。宣告不等於許可。
@@ -177,7 +189,7 @@
 #### 4.6.1 兩個序號與 context 生命週期
 - **sourceRevision**：權威實例持有。實例每次變更（state、成員、cleared、deadline 重排）就加一，建立時為 1，**不重設**，不會回捲（wrap）。到 0xFFFFFFFF 時，實例以 `Failed` 關閉並記錄日誌。實際上 2 小時壽命內不可能到達。Projector（投影器）在送出前檢查：revision 小於該訂閱上次送出的值 → 丟棄（陳舊的非同步投影），不會因為給它一個新的 deliverySerial 就被當成新資料。
 - **deliverySerial**：每個 (已驗證連線 × world × instanceSeq) 訂閱自己持有。第一個值是 1，不是 0。每送出一個 1064 就加一。同一個活著的 context 中**永不重設**，也不回捲；到 0xFFFFFFFF 時 server 結束該訂閱，記錄日誌，並要求 client 重連（軟處理，不送錯誤封包）。
-- **Client 規則**：對同一個 instanceSeq，`deliverySerial <= 上次` → 丟棄（重複或亂序）；`sourceRevision < 上次已套用的值` → 丟棄；`sourceRevision ==` 只更新倒數欄位。
+- **Client 規則**：對同一個 instanceSeq，`deliverySerial <= 上次` → 丟棄（重複或亂序）；`sourceRevision < 上次已套用的值` → 丟棄；`sourceRevision ==` 時，狀態欄位視為未變、只更新倒數欄位，**但 event 照樣處理**（Revision 4）：觀察者／控制事件（Opened、ObserverExpired）不改變權威實例狀態，所以 sourceRevision 可能相同；只要 deliverySerial 是新的，client 就必須處理該 event，不得因狀態內容相同而丟棄。
 - **Context 生命週期**：context = 已驗證連線 id × world id。連線關閉或換 world，context 就退役：它的訂閱、Pending 觀察者、requestId 快取、in-flight 擁有權全部作廢，之後完成的結果不再送到舊 socket。新 context 第一次收到的 1064 必定 deliverySerial=1，而且必定是**完整狀態**封包：一般是 event=Snapshot；**唯一例外**（Revision 3）是 Pending 觀察者（§4.6.3）的第一個 1064 可以是 event=Opened（state=Open）、state=Failed 或 event=ObserverExpired（state=Allocating）。每個 1064 的所有欄位都是當下完整狀態，不是差量，所以 client 可以從這三種事件直接初始化該 instanceSeq 的基準。Client 收到 deliverySerial=1 的封包後才清掉舊基準。Client 必須先丟掉舊 socket 的所有待處理資料，再接受新 context 的封包。
 - assignmentGen（模型的 CAS 值）與上面兩個序號都無關，不互相代用。
 
@@ -196,7 +208,10 @@
 
 #### 4.6.3 推送對象與 Pending 觀察者
 - 實例成員（ledger 中、目前在實例內或斷線保留中）：Entered、Cleared、MemberChanged、EvictScheduled、Returned、Expiring、Snapshot。
-- **Pending 觀察者**（還在實例外）：Enter 回 `Pending` 時，server 把該 context 登記為這個 seq 的觀察者。上限：每個 context 1 個，每個實例 7 個；超過時回 `ServerBusy`，不登記。觀察者只會收到 event=Opened（state=Open）或 state=Failed。收到其中一個、context 退役、或配置期限（10 s）＋1 s 寬限到期時，就會移除。期限到時：實例已 Failed → 送一次 state=Failed；已 Open 並已送出 Opened → 不送；**仍是 Allocating**（Revision 3）→ 送一次 event=ObserverExpired、state=Allocating 的完整狀態 1064，然後移除觀察者。ObserverExpired 不是終局：client 可以用新 requestId 重送 Enter，若仍 Allocating 會再回 `Pending` 並重新登記。之後實例變成 Open 或 Failed 時，已移除的觀察者不會收到推送。所以觀察者一定恰好收到一個結果（Opened、Failed 或 ObserverExpired），否則 context 已經退役。
+- **Pending 觀察者**（還在實例外）：Enter 回 `Pending` 時，server 把該 context 登記為這個 seq 的觀察者。上限：每個 context 1 個，每個實例 7 個；超過時回 `ServerBusy`，不登記。觀察者的結果只有三種，恰好一個：event=Opened（state=Open）、state=Failed、或 event=ObserverExpired（state=Allocating）。觀察者在送出結果、context 退役、或配置期限（10 s）＋1 s 寬限到期時移除。
+  - **單一決策點（Revision 4）**：觀察者的完成只在遊戲執行緒（game thread）上、由同一個函式 `RetireObserver(seq, ctx, outcome)` 執行，它先檢查觀察者仍登記、再移除、最後排入結果；第二次呼叫看到觀察者已不在就什麼都不做。實例轉成 Open／Failed 與期限計時器觸發都是遊戲執行緒上的事件，**誰先執行誰退役觀察者**。因此「實例已 Open 但 Opened 尚未排入」不是可觀察的中間狀態：Open 轉移在同一個遊戲執行緒步驟內呼叫 `RetireObserver(…, Opened)`；計時器若先執行，看到的是 Allocating → ObserverExpired，之後的 Open 轉移找不到觀察者 → 不送。期限到時實例已 Failed 而觀察者仍在（Failed 轉移尚未處理）→ 送 state=Failed。
+  - **排入失敗**：結果 1064 排入該 context 的送出佇列失敗（佇列滿或 socket 已關）→ 觀察者已移除，不重試；server 把該 context **退役**（關閉連線，§4.6.1），記錄日誌。所以結論仍是：恰好一個結果送達佇列，或 context 退役。
+  - **ObserverExpired**：不是終局，也只是資訊性（informational）：client 可以用新 requestId 重送 Enter，若仍 Allocating 會再回 `Pending` 並重新登記。**每次觀察者登記最多一個 ObserverExpired**；重新登記後的第二個 ObserverExpired 會帶新的（更大的）deliverySerial，sourceRevision 可能不變，client 照 §4.6.1 處理 event，不依它改變任何權威狀態。之後實例變成 Open 或 Failed 時，已移除的觀察者不會收到推送。
 - AlreadyInside（Q9）：驗證目前 context 的權威成員身分之後，**另外補送**一個新的 1064 Snapshot（用目前的 deliverySerial／sourceRevision）。同一請求快取中的 1063 位元組不變。
 
 ### 4.7 S2C 1065 DungeonLockoutsV1（20 + 12·n B，n ≤ 16）
@@ -221,8 +236,11 @@
 - **範圍**：只回本人（連線已驗證的角色），只限目前 world。沒有查詢別人的欄位。
 - **snapshotVersion**：每個角色的 lockout 表持有一個 u32，每次 lockout 變更（扣次、跨日重設、綁定、解除綁定）就加一。push 與 query **共用**同一個值。封包內每一列都**繼承**封包的 snapshotVersion，意思是「這個鍵在版本 V 時的完整狀態」（解除綁定或重設也以一列表示，例如 boundSeq=0、entriesLeft 回滿，不靠省略）。耗盡時的處理與 sourceRevision 相同（記錄日誌，實際上不可達）。
 - **逐鍵合併（Revision 3，取代 Rev 2 的全表 `==` 可略過規則）**：client 對每個鍵存 `keyVersion`，另存 `completeVersion`（上次套用的 Complete 版本，初始 0）。
-  - `Complete=0`（filtered query 回覆或 push），版本 V：對每一列，`V ≥ keyVersion[鍵]`（鍵不存在視為 0）→ 套用並設 `keyVersion=V`；否則略過該列。**同版本一律套用**（同版本同鍵的內容必定相同，所以冪等），不再有整包略過。
+  - **V1 不變式（Revision 4）**：同一 context 內 catalog 與已啟用難度固定，所以鍵集合固定；每個 Complete 都列出全部鍵（含 boundSeq=0／entriesLeft 滿的列）。catalog 或難度設定只在 server 重啟時改變，重啟必定產生新 context（§4.6.1），client 在新 context 清空 keyVersion／completeVersion。
+  - **版本下限（version floor，防線）**：`completeVersion` 是所有列的下限。任何列只有在 `V ≥ max(keyVersion[鍵], completeVersion)` 時才套用。
+  - `Complete=0`（filtered query 回覆或 push），版本 V：對每一列，`V ≥ max(keyVersion[鍵], completeVersion)`（鍵不存在視為 0）→ 套用並設 `keyVersion=V`；否則略過該列。**同版本一律套用**（同版本同鍵的內容必定相同，所以冪等），不再有整包略過。
   - `Complete=1`，版本 V：`V < completeVersion` → 整包丟棄。否則它是「版本 V 時的整表」：列出的鍵依上一條逐鍵套用；未列出的鍵，若 `keyVersion ≤ V` 就刪除，若 `keyVersion > V`（之後的 push 已更新）就保留。設 `completeVersion=V`。當 V ≥ 所有 keyVersion 時，效果就是整表取代。
+  - **Codex 反例（docrev3-review-0738）**：Complete V20 只含 A → completeVersion=20；之後 filtered V10 含 B：10 < max(0, 20) → 該列略過，B **不會**復活。B 曾在 V5 存在、被 Complete V20 刪除的情況同理。在不變式成立時，反例本身不可達（Complete 必列出 B）；下限是第二道防線。
   - 正確性：server 在版本 W 改了某鍵，之後任何版本 ≥ W 的封包都帶它的新狀態；版本 < W 的封包只能被逐鍵拒絕。所以 (1) 同版本、鍵不相交的兩個回覆 A、B 都會套用；(2) 較舊的不相交 query 在較新的 filtered push 之後到達時，只會套用 push 沒碰過的鍵，而那些鍵在兩個版本之間沒有變（否則會有更高的版本）；(3) 較舊的 Complete 不會刪掉或覆蓋較新 push 的鍵。版面不變，golden 位元組不變。
 - **鍵唯一**：同一封包內 (templateMap, difficulty) 不重複，server 保證；client 收到重複 → 整包丟棄並記錄。
 - **合併規則**：見上一條逐鍵合併。`Complete=0` **絕不刪除**未列出的鍵。Push 一律為 filtered。
@@ -350,11 +368,12 @@ TicketInvalid 包含良性的到期（DeadlinePassed）與陳舊指派（StaleAs
 
 ## 9. 開放問題（只有一題）
 - **給 main Codex**：Revision 2 有三個版面變更：C2S 56 從 12 B 改成 24 B（expectedPartyId u64＋expectedPartyGen u32）、S2C 1064 從 28 B 改成 32 B（deliverySerial＋sourceRevision）、S2C 1065 從 16+12n 改成 20+12n（≤212 B，kind／Complete／status／snapshotVersion）。另外新增兩個 wire 狀態碼：0x104 ContextChanged、0x105 NotAtEntrance。請對這五項逐項回覆「同意」或「不同意＋原因」。
-- **Revision 3 追加（給 main Codex，有界問題）**：§4.7 的逐鍵合併規則（列繼承封包 snapshotVersion、`≥` 逐鍵套用、同版本一律套用、Complete 只刪 `keyVersion ≤ V` 的鍵）是否可接受，作為 1065 凍結條件？請回「接受」或「不接受＋反例」。全部同意後，版面就凍結，Root 登錄 C2S 64，進入 codec 實作；wire 開關仍為 OFF。
+- **Revision 4（給 main Codex，有界問題）**：§4.7 的 V1 不變式（context 內鍵集合固定、每個 Complete 列全部鍵）加上 `completeVersion` 版本下限，是否足以讓逐鍵合併**無條件接受**、作為 1065 凍結條件？請回「接受」或「不接受＋反例」。
+- **Revision 3 追加（已由 docrev3-review-0738 條件式接受，保留紀錄）**：§4.7 的逐鍵合併規則（列繼承封包 snapshotVersion、`≥` 逐鍵套用、同版本一律套用、Complete 只刪 `keyVersion ≤ V` 的鍵）是否可接受，作為 1065 凍結條件？請回「接受」或「不接受＋反例」。全部同意後，版面就凍結，Root 登錄 C2S 64，進入 codec 實作；wire 開關仍為 OFF。
 
 ## 10. Q4 紀錄：DailyLimit 預寫不可達，仍做結構修正
 - **結論**：在 c026b4c 上，`Enter` 回 `DailyLimit` 之前的 lockout 預寫**不可達**。新增的列或跨日重設的列 entries=0，在配額 > 0 時不會滿足 `entries >= limit`；配額 = 0 在模型中代表無限（`dailyEntries` 為 0 → 不檢查，wire 送 255），也不會走到 DailyLimit。Rev 1 的 Q4 描述是推論，不是重現結果，在此撤回。
 - **結構修正**（628f08b）：`Enter` 改成以唯讀方式算出 lockout 的「預期狀態」，只在接受時才寫入。所以「被拒的嘗試什麼都不寫」不再依賴可達性分析。新增 `PRE_REJECT_WRITE` 變異體，以及跨日拒絕、所有拒絕碼的位元組快照測試。ASan/UBSan 134258/0；4 個變異體全部失敗；MSVC ctest dungeon_instance 5/5。
 - **真正的缺陷**（d7cb489）：`BossKilled` 的第一輪可能先插入 lockout 列、設定 clearedAt，之後才回 `TableFull`（部分寫入）。現在先做唯讀的空位模擬，所有成員都放得下才寫入；本修正只宣稱 **TableFull 拒絕路徑**沒有部分寫入。新增測試（表 254／256 的拒絕快照、7 人通關）與 `BOSS_PARTIAL_WRITE` 變異體。ASan/UBSan 134849/0；5 個變異體全部失敗；MSVC ctest 6/6。
 - 不假設 DB rollback；純模型本身保證拒絕沒有副作用。
-- **DQ5 未結案（Revision 3）**：Codex 在 `dq5-review-0720.md` 發現 d7cb489 的**混合列預檢缺陷**（既有的陳舊列與新列混在一起時，預檢可能回 Ok 但漏了某成員的綁定）。目前在 lane dq6 修正中，透過 C2S 公開 API 的可達性與修正都由 Claude 負責、尚未驗證。在 dq6 有證據之前，本文件**不宣稱** BossKilled 整體正確，也不宣稱 DQ5 結案。
+- **DQ5（Revision 4 更新）**：混合列預檢缺陷已在 commit **1d62889** 修正，Codex 原始碼審查通過；**正式結案待 main Codex**。在此之前本文件仍不宣稱 DQ5 結案。以下為 Revision 3 原文：Revision 3 時 DQ5 未結案：Codex 在 `dq5-review-0720.md` 發現 d7cb489 的**混合列預檢缺陷**（既有的陳舊列與新列混在一起時，預檢可能回 Ok 但漏了某成員的綁定）。目前在 lane dq6 修正中，透過 C2S 公開 API 的可達性與修正都由 Claude 負責、尚未驗證。在 dq6 有證據之前，本文件**不宣稱** BossKilled 整體正確，也不宣稱 DQ5 結案。
