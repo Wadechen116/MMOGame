@@ -108,7 +108,7 @@ v1：預先啟動的 worker 程序，一程序一實例，**單次使用**：實
 4. 角色 lease 新鮮、fence 相符（既有 `FinalizeTransferClaim`）。
 5. 成員資格：從 `party_auth_parties/members`（同 DB）確認 `(partyId, generation 或 membershipEpoch)` 屬於綁定隊伍；單人實例只允許建立者。不接受裸 partyId 或 caller 名單。
 6. 容量（≤ 7）、lockout／每日次數。
-7. 寫入：ticket finalize＋`instance_admissions(instance_seq, character_id, ticket_id, attempt) UNIQUE(ticket_id, attempt)`＋次數記帳＋角色 WorldLocation 更新。同票同 attempt 重放 → 回原結果，不重複扣次、不增 occupancy。
+7. 寫入：ticket finalize＋`instance_admissions(instance_seq, character_id, ticket_id, attempt) UNIQUE(ticket_id, attempt)`＋次數記帳＋角色 WorldLocation 更新。同票同 attempt 重放 → 回原結果，不重複扣次、不增 occupancy。只有成功的入場寫入 ledger；非終局失敗（non-terminal failure）不寫 ledger，所以重試可以從失敗變成功。每日次數在同一角色、同一 `instance_seq` 只扣一次，跨日也不再扣；扣在首次成功入場的那一天（2026-12-29 決議）。
 Registry 分配時的檢查**不能**取代每位後加入成員的此檢查。
 
 ### 4.3 Closing fence（B5）：逐步次序
@@ -179,7 +179,7 @@ Registry 分配時的檢查**不能**取代每位後加入成員的此檢查。
 
 | 方向 | ID | 名稱 | 欄位（提案） |
 |---|---|---|---|
-| C2S | 55 | DungeonCapabilities | version:u16=1 |
+| C2S | 55 | ClientFeatureCapabilities（客戶端功能宣告）| exact 5B：version:u8=1、features:u32 LE；bit0 DungeonV1、bit1 ServerProbeRtt，其餘 reserved=0。同連線首次宣告後，相同內容重送冪等；改 mask 或 version 視為協定衝突。宣告支援不等於授權。（2026-12-29 與 Codex 凍結，取代舊 DungeonCapabilities）|
 | C2S | 56 | DungeonEnterV1 | requestId:u32, entranceId:u32, difficulty:u8, expectedPartyId:u64, expectedGeneration:u64 |
 | C2S | 57 | DungeonResetV1 | requestId:u32, templateMap:u32, difficulty:u8 |
 | C2S | 58 | DungeonLeaveV1 | requestId:u32 |
