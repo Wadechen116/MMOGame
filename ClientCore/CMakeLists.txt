@@ -19,6 +19,15 @@ if(MMO_BUILD_TERRAIN_MAP_READER)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(collision_windows_macro_tests ../tests/collision_windows_macro_tests.cpp)
+    set_target_properties(collision_windows_macro_tests PROPERTIES AUTOMOC OFF)
+    target_link_libraries(collision_windows_macro_tests PRIVATE mmo_client_core)
+    if(MSVC)
+        target_compile_options(collision_windows_macro_tests PRIVATE /W4 /WX /utf-8)
+    else()
+        target_compile_options(collision_windows_macro_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+    add_test(NAME collision_windows_macro_integrity COMMAND collision_windows_macro_tests)
     foreach(suite IN ITEMS client_floating_damage client_hit_event monster_attack_rules
                            skill_attack_rules monster_aggro_rules party_experience_rules experience_progression_rules
                            level_difference_exp_rules unsigned_ratio_rules area_shape_rules monster_catalog_rules gameplay_v2_wire

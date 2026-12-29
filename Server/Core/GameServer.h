@@ -149,6 +149,11 @@ public:
         // stays authoritative; counters/logs only ([COLLISION-SHADOW]). Enforce: not implemented (main.cpp refuses it).
         // Shadow refuses to start when mapSize > 4096 (TerrainCollision::kMaxDimension).
         mmo::world::CollisionMode collisionMode = mmo::world::CollisionMode::Off;
+        // Placement rule + startup map validation (Server/World/SpawnPlacement.h). Off = legacy (no grid, nothing
+        // moved, no validation). Warn (default) = place on standable cells, log violations. Strict = also refuse to
+        // start on any violation. Map edge > 4096: no grid (logged, placement skipped) unless Strict (refused).
+        enum class MapValidate : uint8_t { Off, Warn, Strict };
+        MapValidate mapValidate = MapValidate::Warn;
         uint32_t mapId = 1;       // map content this process serves (D9: one MapService process = one map instance)
         std::string instanceId = "1"; // instance/channel of that map, unique per deployment
         bool spawnRandom = false; // load-test fixture: place players at random positions on the whole map  // square world edge in tiles; > LEGACY_TILE_DUMP_MAX tiles: no full tile dump
@@ -284,6 +289,7 @@ public:
         verbose = opt.verbose;
         world::g_width = world::g_height = opt.mapSize;
         if (!InitCollisionShadow(opt)) return false;
+        if (!InitPlacementGrid(opt)) { startupFailureCode = 2; return false; }
         spawnRandom = opt.spawnRandom;
         chatScope = opt.chatScope;
         pendingNormalChat.Clear();
@@ -541,6 +547,7 @@ public:
             printf("[FIXTURE] fixture_drop_item=%u (every kill drops this item through CommitKill)\n", fixtureDropItem);
         }
         MonsterManager::GetInstance().Initialize(opt.monsters);
+        if (!ValidateMapPlacement(opt)) { startupFailureCode = 2; return false; }
         // Shared-world authority BEFORE accepting players: region lease + restore/persist monsters and ground items.
         if (!StartWorldAuthority(opt)) return false;
 
@@ -3366,6 +3373,7 @@ private:
             p.x = ux(spawnRng);
             p.y = uy(spawnRng);
         }
+        PlacePlayer(p);  // placement rule: start / restored / portal-arrival / random fixture point must be standable
         p.RecalculateStats();
         if (created || r.hp <= 0)
         {
@@ -3774,7 +3782,16 @@ private:
             const PlayerEntity* p = players.GetPlayer(m.aggroTarget);
             if (!p) continue;
             collisionShadow.monsterChaseChecks++;
-            const mmo::world::Cell pc{ mmo::world::CellOf(p->x), mmo::world::CellOf(p->y) };
+            mmo::world::Cell pc{ mmo::world::CellOf(p->x), mmo::world::CellOf(p->y) };
+            if (!collisionPass->Walkable(pc.x, pc.y))
+            {
+                // The player stands on blocked terrain (legacy player movement is not enforced). A path-following
+                // monster would target the nearest standable cell next to the player (placement rule), so the
+                // diagnostic search does too; the raw case is counted separately (player_goal_blocked).
+                collisionShadow.playerGoalBlocked++;
+                const auto g = mmo::world::placement::Resolve(collisionView.grid.get(), p->x, p->y, TerrainCollision::kMonster);
+                if (g.ok) pc = { mmo::world::CellOf(g.x), mmo::world::CellOf(g.y) };
+            }
             if (mmo::world::DirectLineBlocked(*collisionPass, mc, pc)) collisionShadow.directLineBlocked++;
             const auto t0 = std::chrono::steady_clock::now();
             const auto r = shadowPathfinder->FindPath(*collisionPass, mc, pc, budget, shadowPath);
@@ -3791,7 +3808,14 @@ private:
         std::string j = metrics.Json(now, tickIndex, TICK_HZ);
         j.insert(1, "\"map_id\":" + std::to_string(mapContext.mapId) + ",\"instance_id\":\"" + mapContext.instanceId + "\",");
         printf("[METRICS] %s\n", j.c_str());
-        if (collisionMode != mmo::world::CollisionMode::Off) printf("[COLLISION-SHADOW-METRICS] %s\n", collisionShadow.Json().c_str());
+        if (collisionMode != mmo::world::CollisionMode::Off)
+        {
+            printf("[COLLISION-SHADOW-METRICS] %s\n", collisionShadow.Json().c_str());
+            const auto& ps = mmo::world::placement::g_stats;
+            printf("[PLACEMENT-METRICS] {\"resolved\":%llu,\"failed\":%llu,\"step_refused\":%llu,\"step_slid\":%llu}\n",
+                (unsigned long long)ps.resolved, (unsigned long long)ps.failed, (unsigned long long)ps.stepRefused,
+                (unsigned long long)ps.stepSlid);
+        }
 #ifdef MMO_ENABLE_BENCH
         printf("[PROFILE] %s\n", mmo::core::bench::Profile::Get().Json(metrics.SimulatedTicks()).c_str());
         mmo::core::bench::Profile::Get().Reset();
@@ -3994,6 +4018,19 @@ private:
                 // Durable position checkpoint (schema v11): resume where this life was, patrol anchored there.
                 m.x = m.patrolX = cx;
                 m.y = m.patrolY = cy;
+            }
+            if (life.hasState || life.alive)
+            {
+                // placement rule: a restored anchor on blocked terrain (older map / legacy walk) moves to the nearest
+                // standable cell; standable restored positions are kept bit-for-bit.
+                const auto pl = mmo::world::PlaceOrKeep(m.x, m.y, TerrainCollision::kMonster,
+                    [](float x, float y) { return !MonsterManager::InSafeZone(x, y); });
+                if (pl.moved) { m.x = pl.x; m.y = pl.y; m.patrolX = pl.x; m.patrolY = pl.y; }
+                else if (!mmo::world::StandableHere(m.patrolX, m.patrolY, TerrainCollision::kMonster))
+                {
+                    m.patrolX = m.x;
+                    m.patrolY = m.y;
+                }
             }
             monsterMoveThrottle.Note(i, m.x, m.y);  // restored position = last mark (no boot-time burst)
             if (!life.alive)
@@ -5920,15 +5957,125 @@ private:
                     snapshots.ForgetObserver(mmo::core::IdOf(k));
     }
 
+    // Configured respawn point (before the placement rule): the safe-zone centre (town), kept inside the map.
+    static void ConfiguredRespawnPoint(float& x, float& y)
+    {
+        x = (std::min)((std::max)(MonsterManager::SAFE_ZONE_X, 0.5f), world::W() - 0.5f);
+        y = (std::min)((std::max)(MonsterManager::SAFE_ZONE_Y, 0.5f), world::H() - 0.5f);
+    }
+    // Resolved once at startup (InitPlacementGrid); equals the configured point unless that is not standable.
+    float respawnPointX = 0.f, respawnPointY = 0.f;
+
     mmo::core::vitals::MapRespawn MapRespawnPoint() const
     {
-        mmo::core::vitals::MapRespawn m;  // the safe-zone centre (town), kept inside the walkable map
+        mmo::core::vitals::MapRespawn m;
         m.hasRespawnPoint = true;
-        m.respawnX = (std::min)((std::max)(MonsterManager::SAFE_ZONE_X, 0.5f), world::W() - 0.5f);
-        m.respawnY = (std::min)((std::max)(MonsterManager::SAFE_ZONE_Y, 0.5f), world::H() - 0.5f);
+        m.respawnX = respawnPointX;
+        m.respawnY = respawnPointY;
         m.spawnX = m.respawnX;
         m.spawnY = m.respawnY;
         return m;
+    }
+
+    // ---------------- Placement rule + startup map validation (Server/World/SpawnPlacement.h) ----------------
+    Options::MapValidate mapValidate = Options::MapValidate::Warn;
+
+    bool InitPlacementGrid(const Options& opt)
+    {
+        mapValidate = opt.mapValidate;
+        mmo::world::g_placementGrid.reset();
+        mmo::world::placement::g_stats = {};
+        ConfiguredRespawnPoint(respawnPointX, respawnPointY);
+        if (mapValidate == Options::MapValidate::Off)
+        {
+            printf("[MAP-VALIDATE] off: legacy placement (no standable check)\n");
+            return true;
+        }
+        if (opt.mapSize > (int)TerrainCollision::kMaxDimension)
+        {
+            printf("[MAP-VALIDATE] %s: no placement grid for --map-size %d > %u; placement rule skipped\n",
+                mapValidate == Options::MapValidate::Strict ? "REFUSED" : "WARN", opt.mapSize, (unsigned)TerrainCollision::kMaxDimension);
+            return mapValidate != Options::MapValidate::Strict;
+        }
+        // Same formula grid as SendMapData / CollisionShadow (shared immutable grid when shadow is on).
+        mmo::world::g_placementGrid = collisionView.grid ? collisionView.grid
+                                                         : mmo::world::BuildFormulaGrid(opt.mapId, opt.mapSize, opt.mapSize);
+        if (!mmo::world::g_placementGrid)
+        {
+            printf("[MAP-VALIDATE] REFUSED: cannot build the placement grid (map %u, %dx%d)\n", opt.mapId, opt.mapSize, opt.mapSize);
+            return false;
+        }
+        const auto r = mmo::world::placement::Resolve(mmo::world::g_placementGrid.get(), respawnPointX, respawnPointY, TerrainCollision::kPlayer);
+        if (!r.ok)
+        {
+            printf("[MAP-VALIDATE] REFUSED: respawn point (%.2f,%.2f) has no standable cell within %d\n", respawnPointX,
+                respawnPointY, mmo::world::placement::kDefaultMaxRadius);
+            return false;  // no safe fallback point exists at all: refuse in every mode
+        }
+        if (r.moved) printf("[MAP-VALIDATE] respawn point (%.2f,%.2f) not standable -> (%.2f,%.2f)\n", respawnPointX, respawnPointY, r.x, r.y);
+        respawnPointX = r.x;
+        respawnPointY = r.y;
+        return true;
+    }
+
+    // Player placement (ApplyRecord): blocked -> nearest standable cell; unresolvable -> the (validated) respawn point.
+    void PlacePlayer(PlayerEntity& p)
+    {
+        if (!mmo::world::g_placementGrid) return;
+        const float ox = p.x, oy = p.y;
+        const auto pl = mmo::world::PlaceOrKeep(p.x, p.y, TerrainCollision::kPlayer);
+        if (pl.ok) { p.x = pl.x; p.y = pl.y; }
+        else { p.x = respawnPointX; p.y = respawnPointY; }
+        if (pl.moved || !pl.ok)
+            printf("[PLACEMENT] player (%.2f,%.2f) on blocked terrain -> (%.2f,%.2f)%s\n", ox, oy, p.x, p.y, pl.ok ? "" : " (respawn point)");
+    }
+
+    // Startup validation: respawn/start point, every portal arrival on this map and source rect, every monster spawn
+    // (standable or resolvable; connected to its leash area); portals/start must be in the respawn region. Strict
+    // refuses to start on any violation; Warn logs them.
+    bool ValidateMapPlacement(const Options& opt)
+    {
+        namespace pl = mmo::world::placement;
+        if (!mmo::world::g_placementGrid) return true;
+        const auto t0 = std::chrono::steady_clock::now();
+        float rx = 0, ry = 0;
+        ConfiguredRespawnPoint(rx, ry);
+        pl::NamedPoint anchor{ "respawn point", rx, ry, TerrainCollision::kPlayer, false };
+        std::vector<pl::NamedPoint> points;
+        PlayerEntity fresh;  // a new character's start position
+        points.push_back({ "player start", fresh.x, fresh.y, TerrainCollision::kPlayer, true });
+        std::vector<pl::RectReq> rects;
+        for (const auto& d : portals.All())
+        {
+            if (d.map == opt.mapId)
+                points.push_back({ "portal " + std::to_string(d.id) + " arrival", d.tx, d.ty, TerrainCollision::kPlayer, true });
+            if (d.srcMap == opt.mapId)
+                rects.push_back({ "portal " + std::to_string(d.id) + " source", d.x0, d.y0, d.x1, d.y1 });
+        }
+        std::vector<pl::NamedPoint> spawns;
+        for (const auto& m : MonsterManager::GetInstance().GetMonsters())
+            spawns.push_back({ "monster " + std::to_string(m.id) + " spawn", m.patrolX, m.patrolY, TerrainCollision::kMonster, false });
+        const pl::ValidationReport rep = pl::ValidateMap(mmo::world::g_placementGrid.get(), anchor, points, spawns, rects);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        printf("[MAP-VALIDATE] mode=%s map=%u %dx%d points=%u standable=%u resolved=%u unresolvable=%u monster_spawns_moved=%llu"
+               " regions=%u walkable=%llu respawn_region=%llu leash_checked=%u leash_violations=%u min_leash_reach=%.2f"
+               " region_violations=%u portal_rect_violations=%u violations=%zu %.1f ms -> %s\n",
+            mapValidate == Options::MapValidate::Strict ? "strict" : "warn", opt.mapId, opt.mapSize, opt.mapSize, rep.points,
+            rep.standable, rep.resolved, rep.unresolvable, (unsigned long long)pl::g_stats.resolved, rep.components,
+            (unsigned long long)rep.walkableCells, (unsigned long long)rep.mainRegionCells, rep.leashChecked, rep.leashViolations,
+            rep.minLeashReach, rep.regionViolations, rep.rectViolations, rep.violations.size(), ms, rep.Ok() ? "OK" : "VIOLATIONS");
+        size_t shown = 0;
+        for (const auto& v : rep.violations)
+        {
+            if (++shown > 32) { printf("[MAP-VALIDATE] ... %zu more\n", rep.violations.size() - 32); break; }
+            printf("[MAP-VALIDATE] violation: %s\n", v.c_str());
+        }
+        if (!rep.Ok() && mapValidate == Options::MapValidate::Strict)
+        {
+            printf("[MAP-VALIDATE] REFUSED: strict mode and %zu violation(s)\n", rep.violations.size());
+            return false;
+        }
+        return true;
     }
 
     // Respawn as a same-map teleport. seq: server-side per-player counter (vitals::NextAutoSeq); C2S_Respawn has no seq.
@@ -6640,6 +6787,10 @@ private:
     // Same-map teleport (as a respawn jump): authoritative position, AOI, PlayerMove to self + observers this tick.
     void GmTeleport(uint32_t sid, PlayerEntity& p, float x, float y)
     {
+        {
+            const auto pl = mmo::world::PlaceOrKeep(x, y, TerrainCollision::kPlayer);  // never land on blocked terrain
+            if (pl.ok) { x = pl.x; y = pl.y; }
+        }
         p.x = x;
         p.y = y;
         p.movement.Reset(mmo::platform::NowMs());

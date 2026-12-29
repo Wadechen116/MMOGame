@@ -15,17 +15,10 @@
 // also block sight (kSight, for the future LOS rule). Map edge > kMaxDimension (4096) is refused at startup.
 #pragma once
 
-// <windows.h> (minwindef.h) defines empty `near` / `far` macros; Shared/CollisionRules.h (Codex-owned, adopted
-// unchanged) uses them as local variable names. Hide the macros only around that include.
-#pragma push_macro("near")
-#pragma push_macro("far")
-#undef near
-#undef far
 #include <CollisionMovement.h>  // Shared (Codex): TerrainCollision + CollisionMovement
-#pragma pop_macro("far")
-#pragma pop_macro("near")
 #include <GameTypes.h>
 #include "TerrainPathfinder.h"
+#include "SpawnPlacement.h"
 
 #include <algorithm>
 #include <array>
@@ -148,6 +141,7 @@ struct CollisionShadowStats {
     std::uint64_t recentCount = 0, logged = 0;
     // monsters (diagnostic A* comparison; monster movement itself unchanged)
     std::uint64_t monsterChecks = 0, monsterInBlocked = 0, monsterChaseChecks = 0, directLineBlocked = 0;
+    std::uint64_t playerGoalBlocked = 0;  // chase target player stood on blocked terrain (goal = nearest standable cell)
     std::array<std::uint64_t, 7> pathStatus{};  // PathStatus histogram
     std::uint64_t pathNodes = 0, pathNs = 0, pathNsMax = 0;
 
@@ -170,14 +164,14 @@ struct CollisionShadowStats {
 
     std::string Json() const
     {
-        char b[2048];
+        char b[2304];
         std::snprintf(b, sizeof b,
             "{\"attempted\":%llu,\"gap_canonical\":%llu,\"gap_invalid\":%llu,\"gap_missing_grid\":%llu,\"charged_units\":%llu,"
             "\"legacy_accepted\":%llu,\"endpoint_delta_units_max\":%llu,\"synth_evaluated\":%llu,\"synth_ns\":%llu,\"synth_ns_max\":%llu,"
             "\"evaluated\":%llu,\"agreed\":%llu,\"would_block\":%llu,\"would_clip\":%llu,\"legacy_only_rejected\":%llu,"
             "\"start_blocked\":%llu,\"terrain_hit\":%llu,\"precision_stopped\":%llu,\"cap_reject\":%llu,"
             "\"eval_ns\":%llu,\"eval_ns_max\":%llu,\"scan_visits\":%llu,\"scan_visits_max\":%llu,"
-            "\"monster_checks\":%llu,\"monster_in_blocked\":%llu,\"monster_chase_checks\":%llu,\"direct_line_blocked\":%llu,"
+            "\"monster_checks\":%llu,\"monster_in_blocked\":%llu,\"player_goal_blocked\":%llu,\"monster_chase_checks\":%llu,\"direct_line_blocked\":%llu,"
             "\"path_found\":%llu,\"path_already\":%llu,\"path_unreachable\":%llu,\"path_node_budget\":%llu,\"path_tick_budget\":%llu,"
             "\"path_invalid_start\":%llu,\"path_invalid_goal\":%llu,\"path_nodes\":%llu,\"path_ns\":%llu,\"path_ns_max\":%llu}",
             (unsigned long long)attempted, (unsigned long long)gapCanonical, (unsigned long long)gapInvalid,
@@ -188,7 +182,7 @@ struct CollisionShadowStats {
             (unsigned long long)terrainHit, (unsigned long long)precisionStopped,
             (unsigned long long)capReject, (unsigned long long)evalNs, (unsigned long long)evalNsMax,
             (unsigned long long)scanVisits, (unsigned long long)scanVisitsMax, (unsigned long long)monsterChecks,
-            (unsigned long long)monsterInBlocked, (unsigned long long)monsterChaseChecks, (unsigned long long)directLineBlocked,
+            (unsigned long long)monsterInBlocked, (unsigned long long)playerGoalBlocked, (unsigned long long)monsterChaseChecks, (unsigned long long)directLineBlocked,
             (unsigned long long)pathStatus[0], (unsigned long long)pathStatus[1], (unsigned long long)pathStatus[2],
             (unsigned long long)pathStatus[3], (unsigned long long)pathStatus[4], (unsigned long long)pathStatus[5],
             (unsigned long long)pathStatus[6], (unsigned long long)pathNodes, (unsigned long long)pathNs, (unsigned long long)pathNsMax);

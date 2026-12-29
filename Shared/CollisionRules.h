@@ -127,15 +127,15 @@ inline Hit RectHit(Point from, Point to, int64_t left, int64_t top, int64_t righ
             if (origin[axis] <= lo[axis] || origin[axis] >= hi[axis]) return {};
             continue;
         }
-        Ratio near, far;
+        Ratio entryRatio, exitRatio;
         if (delta[axis] > 0) {
-            near = {lo[axis]-origin[axis],delta[axis]}; far = {hi[axis]-origin[axis],delta[axis]};
+            entryRatio = {lo[axis]-origin[axis],delta[axis]}; exitRatio = {hi[axis]-origin[axis],delta[axis]};
         } else {
-            near = {origin[axis]-hi[axis],-delta[axis]}; far = {origin[axis]-lo[axis],-delta[axis]};
+            entryRatio = {origin[axis]-hi[axis],-delta[axis]}; exitRatio = {origin[axis]-lo[axis],-delta[axis]};
         }
-        if (Less(enter,near)) { enter=near; axes=uint8_t(1u<<axis); }
-        else if (Equal(enter,near)) axes=uint8_t(axes | (1u<<axis));
-        if (Less(far,exit)) exit=far;
+        if (Less(enter,entryRatio)) { enter=entryRatio; axes=uint8_t(1u<<axis); }
+        else if (Equal(enter,entryRatio)) axes=uint8_t(axes | (1u<<axis));
+        if (Less(exitRatio,exit)) exit=exitRatio;
     }
     if (!Less(enter,exit) || !Less({0,1},exit) || !Less(enter,{1,1})) return {};
     if (Less(enter,{0,1})) enter={0,1};

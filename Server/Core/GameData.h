@@ -15,6 +15,7 @@
 #include <MovementRules.h>
 #include <ExperienceProgressionRules.h>
 #include "VitalsCore.h"
+#include <SpawnPlacement.h>  // Server/World: shared standable-placement rule (lane spawn-placement)
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -503,10 +504,12 @@ public:
             monster.defense = s.defense;
             monster.expReward = s.exp;
             monster.goldReward = s.gold;
-            monster.x = x;
-            monster.y = y;
-            monster.patrolX = x;
-            monster.patrolY = y;
+            // placement rule: a blocked (x, y) is moved to the nearest standable cell (unresolvable: kept, counted)
+            const auto pl = mmo::world::PlaceOrKeep(x, y, TerrainCollision::kMonster);
+            monster.x = pl.x;
+            monster.y = pl.y;
+            monster.patrolX = pl.x;
+            monster.patrolY = pl.y;
             monsters.push_back(monster);
             return monster.id;
         }
@@ -592,8 +595,11 @@ public:
     {
         std::lock_guard<std::recursive_mutex> lock(mutex);
         monster.Reset(monster.id);
-        monster.x = monster.patrolX;
-        monster.y = monster.patrolY;
+        // placement rule (patrol points are already standable; this also covers restored / legacy anchors)
+        const auto pl = mmo::world::PlaceOrKeep(monster.patrolX, monster.patrolY, TerrainCollision::kMonster,
+            [](float x, float y) { return !InSafeZone(x, y); });
+        monster.x = monster.patrolX = pl.x;
+        monster.y = monster.patrolY = pl.y;
     }
 
     void DamageMonster(uint32_t monsterId, int32_t damage, uint32_t attackerId)
@@ -624,6 +630,9 @@ private:
     std::recursive_mutex mutex;
 
     // Moves toward (tx, ty) by at most step tiles; refuses steps that would enter the safe zone.
+    // Placement rule (lane spawn-placement): the end point must be standable for the monster mask; otherwise the x-only
+    // and then the y-only part of the step is tried (axis slide), else the monster stays. A monster that already stands
+    // on blocked terrain (legacy state) may step anywhere standable. No RNG.
     static void StepToward(MonsterEntity& m, float tx, float ty, float step)
     {
         float dx = tx - m.x, dy = ty - m.y;
@@ -632,6 +641,14 @@ private:
         float s = (std::min)(step, dist);
         float nx = m.x + dx / dist * s, ny = m.y + dy / dist * s;
         if (InSafeZone(nx, ny)) return;
+        constexpr std::uint8_t kMask = TerrainCollision::kMonster;
+        if (!mmo::world::StandableHere(nx, ny, kMask))
+        {
+            if (!InSafeZone(nx, m.y) && nx != m.x && mmo::world::StandableHere(nx, m.y, kMask)) ny = m.y;
+            else if (!InSafeZone(m.x, ny) && ny != m.y && mmo::world::StandableHere(m.x, ny, kMask)) nx = m.x;
+            else { mmo::world::placement::g_stats.stepRefused++; return; }
+            mmo::world::placement::g_stats.stepSlid++;
+        }
         m.x = nx;
         m.y = ny;
     }
@@ -659,6 +676,11 @@ private:
                     monster.x = 10.0f + ((float)rand() / RAND_MAX) * (world::W() - 20);
                     monster.y = 10.0f + ((float)rand() / RAND_MAX) * (world::H() - 20);
                 } while (InSafeZone(monster.x, monster.y));
+                // placement rule: same rand() consumption as before; only a blocked draw is moved (deterministic)
+                const auto pl = mmo::world::PlaceOrKeep(monster.x, monster.y, TerrainCollision::kMonster,
+                    [](float x, float y) { return !InSafeZone(x, y); });
+                monster.x = pl.x;
+                monster.y = pl.y;
                 monster.patrolX = monster.x;
                 monster.patrolY = monster.y;
 
@@ -695,8 +717,11 @@ private:
                 else
                 {
                     monster.aggroTarget = 0;
-                    monster.patrolX = monster.x;
-                    monster.patrolY = monster.y;
+                    // leash: anchor at the current position, made standable (placement rule)
+                    const auto pl = mmo::world::PlaceOrKeep(monster.x, monster.y, TerrainCollision::kMonster,
+                        [](float x, float y) { return !InSafeZone(x, y); });
+                    monster.patrolX = pl.x;
+                    monster.patrolY = pl.y;
                 }
             }
             else
@@ -713,6 +738,11 @@ private:
                 float offsetY = ((float)rand() / RAND_MAX - 0.5f) * 5;
                 monster.patrolX = std::max(1.0f, std::min(world::W() - 1, monster.patrolX + offsetX));
                 monster.patrolY = std::max(1.0f, std::min(world::H() - 1, monster.patrolY + offsetY));
+                // wander target: same two rand() draws as before; a blocked target becomes the nearest standable cell
+                const auto pl = mmo::world::PlaceOrKeep(monster.patrolX, monster.patrolY, TerrainCollision::kMonster,
+                    [](float x, float y) { return !InSafeZone(x, y); });
+                monster.patrolX = pl.x;
+                monster.patrolY = pl.y;
             }
 
             StepToward(monster, monster.patrolX, monster.patrolY, MONSTER_PATROL_SPEED * dt);
