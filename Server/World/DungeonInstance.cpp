@@ -306,14 +306,50 @@ Status InstanceManager::BossKilled(std::uint32_t seq) {
     DungeonInstance* in = Get(seq);
     if (!in) return Status::NoSuchInstance;
     if (in->state != State::Open) return Status::WrongState;
-    if (in->clearedAt == 0) in->clearedAt = now;
-    // Two passes so a full lockout table binds nobody (all-or-nothing); rows added in pass 1 are empty rows.
-    std::array<Lockout*, Limits::kMaxMembers> rows{};
+#ifdef DUNGEON_MUTANT_BOSS_PARTIAL_WRITE
+    if (in->clearedAt == 0) in->clearedAt = now;  // regression: rows inserted / clearedAt set before TableFull
+    std::array<Lockout*, Limits::kMaxMembers> mrows{};
     for (int i = 0; i < in->memberCount; ++i) {
-        rows[static_cast<std::size_t>(i)] = GetOrAddLockout(in->members[i].characterId, in->templateMap, in->difficulty);
-        if (!rows[static_cast<std::size_t>(i)]) return Status::TableFull;
+        mrows[static_cast<std::size_t>(i)] = GetOrAddLockout(in->members[i].characterId, in->templateMap, in->difficulty);
+        if (!mrows[static_cast<std::size_t>(i)]) return Status::TableFull;
     }
-    for (int i = 0; i < in->memberCount; ++i) rows[static_cast<std::size_t>(i)]->boundSeq = seq;
+#endif
+    // Check pass (read-only): replay GetOrAddLockout's sequential slot choice on a virtual view, where a slot
+    // claimed earlier in this call holds that member's new row. A rejected call writes nothing.
+    {
+        std::array<int, Limits::kMaxMembers> claimedSlot{};
+        std::array<std::uint64_t, Limits::kMaxMembers> claimedChar{};
+        int claimed = 0;
+        const Ms ps = PeriodStart(now);
+        for (int i = 0; i < in->memberCount; ++i) {
+            const std::uint64_t c = in->members[i].characterId;
+            int found = -1, freeSlot = -1;
+            for (int k = 0; k < Limits::kMaxLockouts && found < 0; ++k) {
+                int cj = -1;
+                for (int j = 0; j < claimed; ++j) if (claimedSlot[static_cast<std::size_t>(j)] == k) cj = j;
+                const Lockout& l = lockouts_[static_cast<std::size_t>(k)];
+                if (cj >= 0) {
+                    if (claimedChar[static_cast<std::size_t>(cj)] == c) found = k;  // same template/difficulty
+                } else if (l.used && l.characterId == c && l.templateMap == in->templateMap &&
+                           l.difficulty == in->difficulty) {
+                    found = k;
+                } else if (freeSlot < 0 && (!l.used || (l.periodStart < ps && l.boundSeq == 0))) {
+                    freeSlot = k;
+                }
+            }
+            if (found >= 0) continue;
+            if (freeSlot < 0) return Status::TableFull;
+            claimedSlot[static_cast<std::size_t>(claimed)] = freeSlot;
+            claimedChar[static_cast<std::size_t>(claimed)] = c;
+            ++claimed;
+        }
+    }
+    // Write pass: every member is known to get a row.
+    if (in->clearedAt == 0) in->clearedAt = now;
+    for (int i = 0; i < in->memberCount; ++i) {
+        Lockout* row = GetOrAddLockout(in->members[i].characterId, in->templateMap, in->difficulty);
+        if (row) row->boundSeq = seq;
+    }
     return Status::Ok;
 }
 

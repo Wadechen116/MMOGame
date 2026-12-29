@@ -1,5 +1,6 @@
 // Tests for Server/World/DungeonInstance (pure, unwired). Built normally and as must-fail mutants
-// (DUNGEON_MUTANT_SEQ_REUSE, DUNGEON_MUTANT_REPLAY_READMITS, DUNGEON_MUTANT_IGNORE_GRACE, DUNGEON_MUTANT_PRE_REJECT_WRITE) registered WILL_FAIL.
+// (DUNGEON_MUTANT_SEQ_REUSE, DUNGEON_MUTANT_REPLAY_READMITS, DUNGEON_MUTANT_IGNORE_GRACE, DUNGEON_MUTANT_PRE_REJECT_WRITE,
+// DUNGEON_MUTANT_BOSS_PARTIAL_WRITE) registered WILL_FAIL.
 #include "DungeonInstance.h"
 
 #include <cstdint>
@@ -538,6 +539,75 @@ static void TestEveryRejectCodeWritesNothing() {
     CHECK(m.CheckInvariants());
 }
 
+// Fill the lockout table to `target` used rows with Hard admissions of fresh characters (bounded loops).
+static void FillLockouts(Env& e, InstanceManager& m, int target, std::uint64_t& ch, std::uint64_t& tk) {
+    int used = 0;
+    for (std::uint64_t c = 1; c < 100; ++c) used += Peer::Rows(m, c);
+    for (std::uint64_t acct = 500; used < target && acct < 520; ++acct) {
+        ++e.party.gen;
+        CreateRequest r = PartyReq(acct); r.difficulty = Difficulty::Hard; r.partyGeneration = e.party.gen;
+        auto x = m.Create(r); CHECK(x.status == Status::Ok); CHECK(m.MarkReady(x.instanceSeq, 9) == Status::Ok);
+        for (int k = 0; k < Limits::kMaxLedger && used < target; ++k, ++ch) {
+            e.party.members.insert(ch);
+            CHECK(Admit(m, x.instanceSeq, ch, tk++) == Status::Ok);
+            CHECK(m.Leave(x.instanceSeq, ch) == Status::Ok && m.ReturnCompleted(x.instanceSeq, ch) == Status::Ok);
+            ++used;
+        }
+    }
+    CHECK(used == target);
+}
+
+// Q5: BossKilled with a nearly full lockout table. The old pass 1 inserted 2 of 4 rows and set clearedAt,
+// then returned TableFull. Now the rejected call must leave every byte unchanged.
+static void TestBossKilledTableFullWritesNothing() {
+    Config c; c.enabledDifficultyMask = 0x0F;
+    Env e; auto m = e.Make(c);
+    std::uint64_t ch = 2000, tk = 1;
+    // Normal is unlimited: admission writes no lockout row, so members 1..4 have none.
+    const std::uint32_t s = OpenParty(e, m);
+    for (std::uint64_t id = 1; id <= 4; ++id) CHECK(Admit(m, s, id, 900 + id) == Status::Ok);
+    for (std::uint64_t id = 1; id <= 4; ++id) CHECK(Peer::Rows(m, id) == 0);
+    FillLockouts(e, m, Limits::kMaxLockouts - 2, ch, tk);  // 2 free slots, 4 rows needed
+    const auto before = Peer::Snapshot(m);
+    CHECK(m.BossKilled(s) == Status::TableFull);
+    CHECK(Peer::Snapshot(m) == before);
+    CHECK(m.Find(s) && m.Find(s)->clearedAt == 0);
+    for (std::uint64_t id = 1; id <= 4; ++id) CHECK(Peer::Rows(m, id) == 0);
+    // Exactly enough room: 3 of the 4 leave, the remaining 1 member needs 1 of 2 free slots -> accepted.
+    for (std::uint64_t id = 2; id <= 4; ++id)
+        CHECK(m.Leave(s, id) == Status::Ok && m.ReturnCompleted(s, id) == Status::Ok);
+    CHECK(m.BossKilled(s) == Status::Ok);
+    CHECK(m.BoundInstance(1, 1066, Difficulty::Normal) == s);
+    CHECK(m.Find(s) && m.Find(s)->clearedAt == e.now);
+    CHECK(m.CheckInvariants());
+}
+
+// Positive multi-member clear: rows for some members exist, others are new; all get bound, clearedAt set once.
+static void TestBossKilledMultiMember() {
+    Config c; c.enabledDifficultyMask = 0x0F;
+    Env e; auto m = e.Make(c);
+    CreateRequest r = PartyReq(); r.difficulty = Difficulty::Hard;
+    auto x = m.Create(r); CHECK(m.MarkReady(x.instanceSeq, 9) == Status::Ok);
+    const std::uint32_t s = x.instanceSeq;
+    for (std::uint64_t id = 1; id <= 7; ++id) CHECK(Admit(m, s, id, 50 + id) == Status::Ok);  // Hard: rows exist
+    Env e2; auto n = e2.Make(c);
+    const std::uint32_t sn = OpenParty(e2, n);
+    for (std::uint64_t id = 1; id <= 7; ++id) CHECK(Admit(n, sn, id, 60 + id) == Status::Ok);  // Normal: no rows
+    const Ms t1 = e.now;
+    CHECK(m.BossKilled(s) == Status::Ok);
+    CHECK(n.BossKilled(sn) == Status::Ok);
+    for (std::uint64_t id = 1; id <= 7; ++id) {
+        CHECK(m.BoundInstance(id, 1066, Difficulty::Hard) == s);
+        CHECK(n.BoundInstance(id, 1066, Difficulty::Normal) == sn);
+        CHECK(Peer::Rows(m, id) == 1 && Peer::Rows(n, id) == 1);
+        CHECK(m.EntriesLeft(id, 1066, Difficulty::Hard) == 2);  // binding does not charge an entry
+    }
+    e.now += 1000;
+    CHECK(m.BossKilled(s) == Status::Ok);  // second kill: idempotent, clearedAt kept
+    CHECK(m.Find(s) && m.Find(s)->clearedAt == t1);
+    CHECK(m.CheckInvariants() && n.CheckInvariants());
+}
+
 int main() {
     TestIdsAndCreate();
     TestAllocDeadline();
@@ -549,6 +619,8 @@ int main() {
     TestLockout();
     TestRejectAfterDayChangeWritesNothing();
     TestEveryRejectCodeWritesNothing();
+    TestBossKilledTableFullWritesNothing();
+    TestBossKilledMultiMember();
     TestRandomized();
     std::printf("dungeon_instance_tests: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
