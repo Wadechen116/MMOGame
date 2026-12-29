@@ -706,6 +706,8 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
 | R-57 | 現行隊伍 snapshot（1044）無法表達離線成員：離線者從名單消失、隊長離線時客戶端把第一位在線成員顯示為隊長（按邀請得 NotLeader） | 玩家誤解隊伍狀態、操作被拒 | 🟠 Codex 依 build-reports/phase0gs/RESULT.md §3 提案改 Protocol/Qt（presence、characterRef、剩餘寬限、leaderRef），下一版協定 | Codex |  |
 | R-58 | Medium | Windows 動態保留連接埠（Hyper-V/WSL excluded port range (Windows excluded TCP port range)）重開機後覆蓋私有 PostgreSQL 叢集範圍 55600–55699（實測 55593–55792 被保留），PG 全套無法啟動 | Claude | OPEN：2026-12-29 postrc5 PG serial 未完成；唯讀查得 56600–56699 未被保留，待使用者決定改用範圍或以管理員解除保留；測試腳本應在啟動前檢查 excludedportrange |
 | R-59 | Info | RC5 最終凍結與配對結果記錄（Release Candidate 5） | Claude/Codex | CLOSED 2026-12-29：RC5 = 9696d76（tag rc5-final）；build-reports/rc5final（no-PG 198/0/41、PG 239/239）；Codex 真 Qt 配對 loot 3 模式＋guild 全 PASS（build-reports/continue-20261229/final-native-v1）；manifest commit 欄筆誤已更正並留原檔 |
+| R-54 (update) | Medium | R-54 尾巴（DelayedReplay 不可觀測、Register RetryLater、Whole-RPC 上界）| Claude | CLOSED 2026-12-29：根因在測試預算，改確定性時鐘比較與有界重試（build-reports/r54tails）；4 份並行＋負載各 150 輪 0 失敗 0 不確定；2 個 mutant 必失敗；no-PG serial 204/204 |
+| R-60 | Medium | PG 全套在主機重負載下 pg_world_store_tests case 5（Mutation vs takeover）與 pg_offline_identity_tests 逾時 | Claude | OPEN：build-reports/pgfull 247/249（兩項逾時，閒置單跑 PASS）；待空機重跑全套，若再卡 case 5 當下抓 pg_locks |
 
 ---
 
