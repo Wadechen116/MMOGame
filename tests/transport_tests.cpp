@@ -397,6 +397,8 @@ static void TestMovedOutput()
     const auto emptyCapacity = empty.capacity();
     session->QueueSend(std::move(empty));
     CHECK(empty.empty() && empty.data() == emptyStorage && empty.capacity() == emptyCapacity);
+    CHECK(!session->TryQueueSend(std::move(empty)));  // empty: refused, nothing queued, still live
+    CHECK(empty.data() == emptyStorage && empty.capacity() == emptyCapacity);
     CHECK(session->IsLive() && session->QueuedSendBytes() == 0);
 
     std::vector<char> expected;
@@ -405,6 +407,11 @@ static void TestMovedOutput()
         std::vector<char> bytes(73, static_cast<char>(index));
         expected.insert(expected.end(), bytes.begin(), bytes.end());
         if (index % 2) session->QueueSend(bytes.data(), bytes.size());
+        else if (index % 4 == 0)
+        {
+            CHECK(session->TryQueueSend(std::move(bytes)));  // explicit synchronous enqueue success
+            CHECK(bytes.empty() && bytes.capacity() == 0);
+        }
         else
         {
             session->QueueSend(std::move(bytes));
@@ -429,6 +436,8 @@ static void TestMovedOutput()
     std::vector<char> rejected(config.maxQueuedSendBytes + 1, 'r');
     rejected.resize(1); // A tiny payload cannot bypass retained-allocation caps.
     const auto* rejectedStorage = rejected.data();
+    CHECK(!session->TryQueueSend(std::move(rejected)));  // over budget: false, unchanged, close requested
+    CHECK(rejected.data() == rejectedStorage && rejected.size() == 1 && !session->IsLive());
     session->QueueSend(std::move(rejected));
     CHECK(rejected.data() == rejectedStorage && rejected.size() == 1);
     CHECK(std::all_of(rejected.begin(), rejected.end(), [](char value) { return value == 'r'; }));
@@ -438,6 +447,8 @@ static void TestMovedOutput()
     session->QueueSend(std::move(rejected));
     CHECK(rejected.data() == rejectedStorage && rejected.size() == 1);
     CHECK(session->QueuedSendBytes() == 0);
+    CHECK(!session->TryQueueSend(std::move(rejected)));  // closed: refused, caller buffer unchanged
+    CHECK(rejected.data() == rejectedStorage && rejected.size() == 1);
 
     // Shutdown drains an accepted allocation whether pending or in async_write.
     AsioNetworkManager pending;

@@ -651,12 +651,18 @@ void AsioNetworkSession::QueueSend(std::vector<char>&& data)
     QueueSendImpl(data.data(), data.size(), &data);
 }
 
-void AsioNetworkSession::QueueSendImpl(const void* data, size_t size, std::vector<char>* owned)
+bool AsioNetworkSession::TryQueueSend(std::vector<char>&& data)
 {
-    if (!size || !IsLive()) return;
+    return QueueSendImpl(data.data(), data.size(), &data);
+}
+
+bool AsioNetworkSession::QueueSendImpl(const void* data, size_t size, std::vector<char>* owned)
+{
+    if (!size || !IsLive()) return false;
+    bool accepted = false;
     {
         std::lock_guard<std::mutex> lock(data_->sendMutex);
-        if (!IsLive()) return;
+        if (!IsLive()) return false;
         size_t charged = owned ? owned->capacity() : size;
         if (!data || !NetworkPolicy::TryReserveBytes(data_->allocatedSendBytes, charged, data_->maxSendBytes))
         {
@@ -688,6 +694,7 @@ void AsioNetworkSession::QueueSendImpl(const void* data, size_t size, std::vecto
                     // Once published under this lock, swap cannot throw.
                     data_->outgoing.push_back(buffer);
                     if (owned) buffer->swap(*owned);
+                    accepted = true;
                 }
             }
             catch (const std::exception&)
@@ -699,6 +706,7 @@ void AsioNetworkSession::QueueSendImpl(const void* data, size_t size, std::vecto
         }
     }
     if (const auto owner = data_->owner.lock()) owner->Wake(sessionId, data_);
+    return accepted;
 }
 
 void AsioNetworkSession::Disconnect()

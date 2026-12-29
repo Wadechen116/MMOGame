@@ -667,6 +667,36 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   # server_probe_wire tests are registered once, in ClientCore/CMakeLists.txt.
 endif()
 
+# Central C2S 55 declaration latch (Server/Net/FeatureCapsLatch.h) + S2C 1060 enqueue-success sink
+# (Server/Net/ProbeSendSink.h). Pure; mutants must fail their own tests (WILL_FAIL).
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  foreach(_fc_variant IN ITEMS "" "FEATURE_CAPS_MUTANT_DUPLICATE_IS_CONFLICT" "FEATURE_CAPS_MUTANT_CHANGED_OVERWRITES"
+                               "FEATURE_CAPS_MUTANT_CONFLICT_KEEPS_FEATURES" "FEATURE_CAPS_MUTANT_NO_GENERATION_RESET"
+                               "PROBE_SINK_MUTANT_VOID_IS_SUCCESS" "PROBE_SINK_MUTANT_IGNORE_MOVED_RESULT")
+    if(_fc_variant STREQUAL "")
+      set(_fc_target feature_caps_latch_tests)
+    else()
+      string(TOLOWER "${_fc_variant}" _fc_lower)
+      set(_fc_target feature_caps_latch_${_fc_lower}_tests)
+    endif()
+    add_executable(${_fc_target} ${MMO_ROOT}/tests/feature_caps_latch_tests.cpp ${MMO_ROOT}/Server/Net/RttProbeState.cpp)
+    target_compile_features(${_fc_target} PRIVATE cxx_std_17)
+    target_include_directories(${_fc_target} PRIVATE ${MMO_ROOT}/Server/Net)
+    if(NOT _fc_variant STREQUAL "")
+      target_compile_definitions(${_fc_target} PRIVATE ${_fc_variant})
+    endif()
+    if(MSVC)
+      target_compile_options(${_fc_target} PRIVATE /W4 /WX /utf-8)
+    else()
+      target_compile_options(${_fc_target} PRIVATE -Wall -Wextra -Werror)
+    endif()
+    add_test(NAME ${_fc_target} COMMAND ${_fc_target})
+    if(NOT _fc_variant STREQUAL "")
+      set_tests_properties(${_fc_target} PROPERTIES WILL_FAIL TRUE)
+    endif()
+  endforeach()
+endif()
+
 # --- dungeon-model lane (2026-12-29): pure dungeon instance model tests + must-fail mutants (WILL_FAIL). ---
 # Self-contained block; no dependency on other targets in this file.
 if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)

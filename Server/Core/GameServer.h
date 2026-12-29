@@ -66,6 +66,8 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include "TickMetrics.h"
 #include "../World/CollisionShadow.h"  // terrain collision shadow mode (diagnostic only)
 #include "../Net/LagCompWiring.h"
+#include "../Net/FeatureCapsLatch.h"
+#include "../Net/ProbeSendSink.h"
 #include <ClientFeatureCapabilities.h>  // C2S 55 body codec (Codex-owned; accepted only with the paired release profile)      // --lag-comp off|probe|on (RTT probe; off = not constructed)
 #include "GmCommands.h"
 #include "BenchProfile.h"
@@ -85,6 +87,7 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include <cstdio>
 #include <deque>
 #include <variant>
+#include <optional>
 
 // S2C_Error text of a pickup refused by the party loot window (WErr::NotLootEligible); code stays 409.
 inline constexpr const char* kNotYourLootMessage = "Not your loot yet";
@@ -3833,8 +3836,8 @@ private:
         {
             printf("[LAGCOMP-METRICS] %s\n", lagComp->Counters().Json(lagComp->Mode(), lagComp->Sessions()).c_str());
             printf("[LAGCOMP-CAPS] {\"accept_c2s55\":%s,\"declared\":%llu,\"duplicates\":%llu,\"conflicts\":%llu}\n",
-                kAcceptFeatureCaps55 ? "true" : "false", (unsigned long long)lagCompCapsStats.declared,
-                (unsigned long long)lagCompCapsStats.duplicates, (unsigned long long)lagCompCapsStats.conflicts);
+                kAcceptFeatureCaps55 ? "true" : "false", (unsigned long long)featureCaps.GetStats().declared,
+                (unsigned long long)featureCaps.GetStats().duplicates, (unsigned long long)featureCaps.GetStats().conflicts);
             lagComp->Counters().Reset();
         }
         metrics.Reset(now);
@@ -3849,55 +3852,81 @@ private:
     // production because S2C 1060 / C2S 59 are not in the release Protocol.h (kProbeOpcodesInReleaseProtocol).
     RttProbe::LagCompManager::PingSink lagCompPingSink;
     // Client capability gate: C2S 55 ClientFeatureCapabilities (Shared/ClientFeatureCapabilities.h, Codex-owned, 5 B
-    // {u8 version=1, u32 LE features}). Ping / compensate only when the session declared it (declSeen) AND the
-    // ServerProbeRtt bit. mask 0 = declared, supports nothing (distinct from undeclared). Identical repeat: idempotent,
-    // probe + filter untouched. Changed mask/version or undecodable body: protocol conflict -> unsupported for the
-    // rest of the session (counted; probe state dropped). Accepting C2S 55 at all needs the paired release profile:
-    // kAcceptFeatureCaps55 stays false, so the dispatcher never calls LagCompOnFeatureCaps (tests call it directly).
+    // {u8 version=1, u32 LE features}). ONE central owner per session (Server/Net/FeatureCapsLatch.h) shared by every
+    // C2S 55 consumer (RTT probe and Dungeon): FeatureCapsAllows / FeatureCapsForbidden are the only queries.
+    // mask 0 = declared, supports nothing (distinct from undeclared). Identical repeat: idempotent, nothing reset.
+    // Changed mask/version or a semantically invalid exact-5 B body: soft-disable (no disconnect, no PacketValidation
+    // INVALID): RTT pending + filter cancelled, all feature-dependent operations forbidden, counted, logged once
+    // (bounded, no payload); repeats never recover; a fresh session (generation) starts undeclared.
+    // Admission (exact 5 B AND the matched paired release profile) stays the framer's existing rejection.
+    // kAcceptFeatureCaps55 stays false, so the dispatcher never calls OnFeatureCaps55 (tests call it directly).
     static constexpr bool kAcceptFeatureCaps55 = false;
-    struct LagCompFeatureDecl { bool seen = false; bool conflict = false; ClientFeatureCapabilities::Body body{}; ClientFeatureCapabilities::Declaration decl{}; };
-    std::unordered_map<uint32_t, LagCompFeatureDecl> lagCompFeatureDecl;
-    struct LagCompCapsStats { uint64_t declared = 0, duplicates = 0, conflicts = 0; } lagCompCapsStats;
-    bool LagCompCapable(uint32_t sid) const
+    static void LogFeatureCapsConflict(uint32_t sid, FeatureCaps::ConflictReason r)
     {
-        auto it = lagCompFeatureDecl.find(sid);
-        return it != lagCompFeatureDecl.end() && it->second.seen && !it->second.conflict &&
-               ClientFeatureCapabilities::KnownHasFeature(it->second.decl, ClientFeatureCapabilities::ServerProbeRtt);
+        printf("[FEATURE-CAPS] session=%u c2s55 conflict=%s: feature-dependent operations disabled for this session\n",
+               (unsigned)sid, FeatureCaps::ToString(r));
     }
-    // Returns false on a protocol conflict / malformed body (caller policy: the paired release decides close vs ignore).
+    FeatureCaps::Table featureCaps{ &GameServer::LogFeatureCapsConflict };
+    uint64_t FeatureCapsGeneration(uint32_t sid) const
+    {
+        auto it = sessionGenerations.find(sid);
+        return it == sessionGenerations.end() ? 0 : it->second;
+    }
+    // Single defined feature bit (DungeonV1 / ServerProbeRtt) for the current session generation.
+    bool FeatureCapsAllows(uint32_t sid, uint32_t feature) const
+    {
+        return featureCaps.Allows(sid, FeatureCapsGeneration(sid), feature);
+    }
+    bool FeatureCapsForbidden(uint32_t sid) const { return featureCaps.Forbidden(sid, FeatureCapsGeneration(sid)); }
+    bool LagCompCapable(uint32_t sid) const { return lagComp && FeatureCapsAllows(sid, ClientFeatureCapabilities::ServerProbeRtt); }
+    // C2S 55 ingress. profileMatched / exact size not met: the existing framing rejection applies (returns
+    // std::nullopt, latch untouched). Otherwise the latch result; never a disconnect.
+    std::optional<FeatureCaps::Ingress> OnFeatureCaps55(uint32_t sid, bool profileMatched, const void* body, size_t size)
+    {
+        if (!profileMatched || !body || size != ClientFeatureCapabilities::kBodySize) return std::nullopt;
+        ClientFeatureCapabilities::Body b{};
+        std::memcpy(b.data(), body, b.size());
+        const FeatureCaps::Ingress r = featureCaps.OnAdmitted(sid, SessionGeneration(sid), b);
+        if (r == FeatureCaps::Ingress::ConflictNow && lagComp) lagComp->Forget(sid);  // RTT pending + filter cancelled
+        return r;
+    }
+    // Back-compat test entry: true unless the latch is (or just became) conflicted.
     bool LagCompOnFeatureCaps(uint32_t sid, const void* body, size_t size)
     {
-        if (!lagComp) return true;  // off: never reached in production; state untouched
-        LagCompFeatureDecl& d = lagCompFeatureDecl[sid];
-        if (d.conflict) return false;
-        ClientFeatureCapabilities::Declaration decl;
-        const bool ok = ClientFeatureCapabilities::Decode(body, size, decl);  // false must be honoured
-        if (ok && d.seen && size == d.body.size() && std::memcmp(body, d.body.data(), d.body.size()) == 0)
-        {
-            lagCompCapsStats.duplicates++;  // idempotent: probe + filter untouched
-            return true;
-        }
-        if (!ok || d.seen)
-        {
-            d.conflict = true;  // malformed, or a changed mask/version: never merge masks
-            lagCompCapsStats.conflicts++;
-            lagComp->Forget(sid);
-            return false;
-        }
-        d.seen = true;
-        d.decl = decl;
-        std::memcpy(d.body.data(), body, d.body.size());
-        lagCompCapsStats.declared++;
-        return true;
+        const auto r = OnFeatureCaps55(sid, true, body, size);
+        return r && (*r == FeatureCaps::Ingress::Committed || *r == FeatureCaps::Ingress::Duplicate);
+    }
+
+    // S2C 1060 ServerProbePing sink: true only when the complete frame was synchronously published to the session
+    // outbox (TryQueueSend, or the moved-vector contract "empty after QueueSend"). A transport with only a void copying
+    // send gives no success signal and is refused (the probe is then cancelled, never armed). Metrics / order / budget
+    // are exactly SendPacket's immediate path. Installed only when kProbeOpcodesInReleaseProtocol (false): unused.
+    template <typename S>
+    bool LagCompSendPingTo(const std::shared_ptr<S>& session, const ServerProbeWire::Bytes& body)
+    {
+        if (batching || !session || !session->IsLive()) return false;  // never parked in a batch: not synchronous
+        std::vector<char> frame(sizeof(PacketHeader) + body.size());
+        PacketHeader* header = (PacketHeader*)frame.data();
+        header->type = static_cast<PacketType>(ServerProbeWire::kPingOpcode);
+        header->size = (uint32_t)body.size();
+        std::memcpy(frame.data() + sizeof(PacketHeader), body.data(), body.size());
+        metrics.Out(1, frame.size());
+        FlushPendingChatFor(session);
+        return ProbeSendSink::TryQueueOwned(*session, frame);
+    }
+    bool LagCompSendPing(uint32_t sid, const ServerProbeWire::Bytes& body)
+    {
+        return LagCompSendPingTo(NetworkManager::GetInstance().GetSession(sid), body);
     }
 
     void InitLagComp(RttProbe::LagCompMode mode)
     {
         lagComp.reset();
         lagCompMonsterSpeed.clear();
-        lagCompFeatureDecl.clear();
-        lagCompCapsStats = LagCompCapsStats{};
+        featureCaps.Clear();
         if (mode == RttProbe::LagCompMode::Off) return;
+        if constexpr (RttProbe::kProbeOpcodesInReleaseProtocol)
+            lagCompPingSink = [this](uint32_t sid, const ServerProbeWire::Bytes& body) { return LagCompSendPing(sid, body); };
         auto clock = [] { return (std::uint64_t)mmo::platform::NowMs(); };
         auto rng = [] {
             std::random_device rd;  // MSVC: rand_s (CSPRNG); bounded draws in TryIssuePing
@@ -9281,7 +9310,7 @@ private:
         portalClosing.erase(sid);
         DetachTransferSlot(sid);
         sessionGenerations.erase(sid);
-        lagCompFeatureDecl.erase(sid);
+        featureCaps.ResetSession(sid);
         if (lagComp) lagComp->Forget(sid);  // session end: pending probe + filter gone with the generation
     }
 

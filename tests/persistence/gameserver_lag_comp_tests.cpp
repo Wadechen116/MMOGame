@@ -33,6 +33,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -272,8 +273,14 @@ struct GameServerTestPeer {
     }
     static bool Capable(uint32_t sid) { return gs().LagCompCapable(sid); }
     static bool Accept55() { return GameServer::kAcceptFeatureCaps55; }
-    static void Undeclare(uint32_t sid) { gs().lagCompFeatureDecl.erase(sid); }
-    static const auto& CapsStats() { return gs().lagCompCapsStats; }
+    static void Undeclare(uint32_t sid) { gs().featureCaps.ResetSession(sid); }
+    static const auto& CapsStats() { return gs().featureCaps.GetStats(); }
+    static std::optional<FeatureCaps::Ingress> Caps55(uint32_t sid, bool matched, const void* b, size_t n)
+    {
+        return gs().OnFeatureCaps55(sid, matched, b, n);
+    }
+    static bool Forbidden(uint32_t sid) { return gs().FeatureCapsForbidden(sid); }
+    static bool Allows(uint32_t sid, uint32_t f) { return gs().FeatureCapsAllows(sid, f); }
 };
 ActionCodeT GameServerTestPeer::Attack(uint32_t sid, uint32_t mid)
 {
@@ -401,7 +408,7 @@ static void Run()
     CHECK(P::Lag() == nullptr);  // Options default is Off
     CHECK(!P::HasSink());        // production sink is the stub
     CHECK(!P::Accept55());  // C2S 55 acceptance waits for the paired release profile
-    CHECK(P::Caps(a, ClientFeatureCapabilities::ServerProbeRtt) && !P::Capable(a));  // off: ignored, nothing stored
+    CHECK(P::Caps(a, ClientFeatureCapabilities::ServerProbeRtt) && !P::Capable(a));  // off: stored by the central owner, RTT never capable
     const std::vector<int> ref = ReferenceGrid(a, *m, skillRange);
     const std::vector<int> off = Grid(a, *m, skillId, skillRange);
     CHECK(off == ref);
@@ -503,11 +510,42 @@ static void Run()
     const uint64_t oldGen = P::Gen(a);
     P::Gen(a) = oldGen + 1000;
     CHECK(P::Pong(a, ob.data(), ob.size()) == PongResult::WrongGeneration);
+    CHECK(!P::Capable(a));  // fresh session generation: declaration latch starts undeclared
+    CHECK(P::Caps(a, ClientFeatureCapabilities::ServerProbeRtt | ClientFeatureCapabilities::DungeonV1));
     P::Tick();
     st = P::Lag()->Find(a);
     CHECK(st && !st->HasSample() && st->Generation() == (uint32_t)(oldGen + 1000));
     P::Gen(a) = oldGen;
+    CHECK(P::Caps(a, ClientFeatureCapabilities::ServerProbeRtt | ClientFeatureCapabilities::DungeonV1));
     CHECK(c.pingsSent == sent.size());
+    {   // central C2S 55 latch through GameServer: framing rejections untouched, conflict soft-disables + cancels RTT
+        g_clock += 10000;
+        P::Tick();
+        CHECK(P::Lag()->Find(a) && P::Lag()->Find(a)->HasPending() && P::Capable(a));
+        const uint32_t both = ClientFeatureCapabilities::ServerProbeRtt | ClientFeatureCapabilities::DungeonV1;
+        ClientFeatureCapabilities::Body same{}, changed{};
+        CHECK(ClientFeatureCapabilities::Encode({ both }, same));
+        CHECK(ClientFeatureCapabilities::Encode({ ClientFeatureCapabilities::ServerProbeRtt }, changed));
+        const auto stats0 = P::CapsStats();
+        CHECK(!P::Caps55(a, true, changed.data(), 4));       // structurally wrong length: framing rejection
+        CHECK(!P::Caps55(a, false, changed.data(), 5));      // profile not matched: framing rejection
+        CHECK(P::CapsStats().conflicts == stats0.conflicts && P::Capable(a) && P::Lag()->Find(a)->HasPending());
+        CHECK(P::Caps55(a, true, same.data(), 5) == FeatureCaps::Ingress::Duplicate && P::Lag()->Find(a)->HasPending());
+        CHECK(P::Allows(a, ClientFeatureCapabilities::DungeonV1) && !P::Forbidden(a));
+        CHECK(P::Caps55(a, true, changed.data(), 5) == FeatureCaps::Ingress::ConflictNow);
+        CHECK(P::Lag()->Find(a) == nullptr && P::Forbidden(a) && !P::Capable(a));  // pending + filter cancelled
+        CHECK(!P::Allows(a, ClientFeatureCapabilities::DungeonV1) && P::CapsStats().conflicts == stats0.conflicts + 1);
+        const size_t n = sent.size();
+        g_clock += 10000;
+        P::Tick();
+        CHECK(sent.size() == n && P::Lag()->Find(a) == nullptr);  // no ping while forbidden
+        CHECK(P::Caps55(a, true, same.data(), 5) == FeatureCaps::Ingress::ConflictRepeat && P::Forbidden(a));
+        CHECK(P::CapsStats().conflicts == stats0.conflicts + 1 && P::CapsStats().conflictRepeats == stats0.conflictRepeats + 1);
+        P::Gen(a) = oldGen + 77;  // fresh session generation: latch starts undeclared
+        CHECK(!P::Forbidden(a) && !P::Capable(a));
+        CHECK(P::Caps55(a, true, same.data(), 5) == FeatureCaps::Ingress::Committed && P::Capable(a));
+        P::Gen(a) = oldGen;
+    }
     std::printf("probe counters: %s\n", c.Json(LagCompMode::Probe, P::Lag()->Sessions()).c_str());
     P::Emit();
 

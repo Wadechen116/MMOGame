@@ -34,6 +34,11 @@ public:
     // Empty, closed, over-budget and allocation-failed submissions leave the
     // caller unchanged. Capacity/allocation failures request connection close.
     void QueueSend(std::vector<char>&& data);
+    // Same path, metrics, ordering and budget as QueueSend(std::vector<char>&&), plus an explicit
+    // synchronous result: true iff the buffer was published to the outbox (data is then empty);
+    // false = empty / closed / over budget / allocation failed (data unchanged; budget and allocation
+    // failures request close exactly as QueueSend does).
+    bool TryQueueSend(std::vector<char>&& data);
     // Immediately changes public state; only the IO thread touches the socket.
     void Disconnect();
     size_t QueuedSendBytes() const; // Retained vector capacity, including in-flight writes.
@@ -42,7 +47,7 @@ private:
     friend struct mmo::net::detail::TransportCore;
     friend class AsioNetworkManager;
     AsioNetworkSession(uint32_t id, std::shared_ptr<mmo::net::detail::SessionData> data);
-    void QueueSendImpl(const void* data, size_t size, std::vector<char>* owned);
+    bool QueueSendImpl(const void* data, size_t size, std::vector<char>* owned);
     std::shared_ptr<mmo::net::detail::SessionData> data_;
 };
 
