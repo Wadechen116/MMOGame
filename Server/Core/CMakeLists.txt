@@ -1178,3 +1178,34 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   endforeach()
 endif()
 # ---- end lane p4mount ----
+
+# ---- lane p2items ----
+# Lane p2items (2026-12-30): equipment layout (Server/Items), town catalog parser, shop service (Server/Town).
+# Mutants (WILL_FAIL): P2_MUTANT_2H_ALLOWS_SHIELD, P2_MUTANT_NO_GOLD_CHECK.
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  foreach(_p2_variant IN ITEMS "" "2H_ALLOWS_SHIELD" "NO_GOLD_CHECK")
+    if(_p2_variant STREQUAL "")
+      set(_p2_target p2items_tests)
+    else()
+      string(TOLOWER "${_p2_variant}" _p2_lower)
+      set(_p2_target p2items_mutant_${_p2_lower}_tests)
+    endif()
+    add_executable(${_p2_target} ${MMO_ROOT}/tests/p2items_tests.cpp
+      ${MMO_ROOT}/Server/Items/EquipLayout.cpp ${MMO_ROOT}/Server/Items/ItemCatalog.cpp
+      ${MMO_ROOT}/Server/Town/ShopService.cpp)
+    if(NOT _p2_variant STREQUAL "")
+      target_compile_definitions(${_p2_target} PRIVATE P2_MUTANT_${_p2_variant})
+    endif()
+    target_include_directories(${_p2_target} PRIVATE ${MMO_ROOT}/Server)
+    target_compile_features(${_p2_target} PRIVATE cxx_std_17)
+    if(MSVC)
+      target_compile_options(${_p2_target} PRIVATE /utf-8 /W4 /WX)
+    endif()
+    add_test(NAME ${_p2_target} COMMAND ${_p2_target} ${MMO_ROOT}/Server/Data/item_catalog_town.txt)
+    set_tests_properties(${_p2_target} PROPERTIES TIMEOUT 60)
+    if(NOT _p2_variant STREQUAL "")
+      set_tests_properties(${_p2_target} PROPERTIES WILL_FAIL TRUE)
+    endif()
+  endforeach()
+endif()
+# ---- end lane p2items ----

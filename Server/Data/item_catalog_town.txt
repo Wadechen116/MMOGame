@@ -1,0 +1,38 @@
+# Town shop catalog (lane p2items, 2026-12-30). All names original. All numbers are proposals: TUNABLE.
+# id|name|subtype|levelReq|atk|def|hp|mp|buy|sell|stack|shop|currency
+# ids 2001+ avoid the legacy ItemDatabase ids 1..15.
+# ---- WeaponShop ----
+2001|Brightsteel Saber|OneHandSword|1|10|0|0|0|120|30|1|WeaponShop|Gold
+2002|Ridgebreaker Greatblade|TwoHandSword|1|18|0|0|0|220|55|1|WeaponShop|Gold
+2003|Quarryman Cleaver|TwoHandAxe|5|22|0|10|0|300|75|1|WeaponShop|Gold
+2004|Oakheart Buckler|Shield|1|0|8|20|0|100|25|1|WeaponShop|Gold
+2005|Emberline Wand|OneHandStaff|1|7|0|0|15|110|27|1|WeaponShop|Gold
+2006|Stormroot Rod|TwoHandStaff|1|13|0|0|30|210|52|1|WeaponShop|Gold
+2007|Swiftwillow Shortbow|OneHandBow|1|9|0|0|0|115|28|1|WeaponShop|Gold
+2008|Ironlatch Arbalest|TwoHandCrossbow|1|16|0|0|0|215|53|1|WeaponShop|Gold
+2009|Copperbore Pistol|SingleGun|1|9|0|0|0|125|31|1|WeaponShop|Gold
+2010|Twinflare Revolvers|DualGuns|1|17|0|0|0|230|57|1|WeaponShop|Gold
+2011|Nightsliver Dirk|Dagger|1|8|0|0|0|105|26|1|WeaponShop|Gold
+2013|Gale Twinedge|DualBlades|1|16|0|0|0|210|52|1|WeaponShop|Gold
+2012|Fangpair Talons|Claws|1|15|0|0|0|205|51|1|WeaponShop|Gold
+# ---- ArmorShop ----
+2101|Tinplate Visor|Helmet|1|0|4|10|0|60|15|1|ArmorShop|Gold
+2102|Wayfarer Brigandine|ChestArmor|1|0|9|25|0|140|35|1|ArmorShop|Gold
+2103|Wayfarer Greaves|LegArmor|1|0|6|15|0|100|25|1|ArmorShop|Gold
+2104|Wayfarer Grips|Gloves|1|1|3|0|0|70|17|1|ArmorShop|Gold
+2105|Wayfarer Treads|Boots|1|0|3|0|0|70|17|1|ArmorShop|Gold
+2106|Hidecord Sash|Belt|1|0|2|10|5|60|15|1|ArmorShop|Gold
+# ---- AccessoryShop ----
+2201|Mothwing Mantle|Wings|10|2|2|20|20|300|0|1|AccessoryShop|Points
+2202|Riverstone Pendant|Necklace|1|0|0|15|15|150|37|1|AccessoryShop|Gold
+2203|Braided Copper Cuff|Bracelet|1|1|1|0|0|80|20|1|AccessoryShop|Gold
+2204|Seaglass Drop|Earring|1|0|0|0|10|80|20|1|AccessoryShop|Gold
+2205|Plain Silver Band|Ring|1|1|0|5|0|90|22|1|AccessoryShop|Gold
+2206|Wardstone Charm|ProtectionCharm|1|0|0|0|0|50|0|99|AccessoryShop|Points
+# ---- Potion (3 tiers each) ----
+2301|Sprig Tonic|HpPotion|1|0|0|80|0|10|2|99|Potion|Gold
+2302|Heartbloom Tonic|HpPotion|10|0|0|250|0|35|8|99|Potion|Gold
+2303|Crimson Elixir|HpPotion|25|0|0|700|0|90|22|99|Potion|Gold
+2311|Dewdrop Draught|MpPotion|1|0|0|0|60|12|3|99|Potion|Gold
+2312|Moonwell Draught|MpPotion|10|0|0|0|200|40|10|99|Potion|Gold
+2313|Azure Elixir|MpPotion|25|0|0|0|550|100|25|99|Potion|Gold
