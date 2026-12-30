@@ -30,6 +30,20 @@ static bool Raw(const std::string& path, const char* sql) {
     sqlite3_close(db);
     return ok;
 }
+// The store borrows a connection; in production it comes from OpenCapped (CappedOpen.h). Tests own a raw handle here
+// (tests/ is outside the T-inv opener inventory) and attach the store to it. The handle outlives the attachment.
+struct Store : DungeonCounterStore {
+    sqlite3* h = nullptr;
+    DcStatus Open(const std::string& path) {
+        Close();
+        if (sqlite3_open_v2(path.c_str(), &h, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) !=
+            SQLITE_OK) { sqlite3_close_v2(h); h = nullptr; return DcStatus::Io; }
+        sqlite3_busy_timeout(h, 5000);
+        return Attach(h);
+    }
+    void Close() { Detach(); sqlite3_close_v2(h); h = nullptr; }
+    ~Store() { Close(); }
+};
 static long long RawInt(const std::string& path, const char* sql) {
     sqlite3* db = nullptr; sqlite3_stmt* s = nullptr; long long v = -999;
     if (sqlite3_open(path.c_str(), &db) == SQLITE_OK && sqlite3_prepare_v2(db, sql, -1, &s, nullptr) == SQLITE_OK &&
@@ -53,7 +67,7 @@ static const char* kV1 =
 static void RoundTrip() {
     std::string p = Fresh("rt.db");
     {
-        DungeonCounterStore s;
+        Store s;
         EQ(s.Open(p), DcStatus::Ok);
         EQ(s.SchemaVersion(), 2);
         std::uint32_t n = 0;
@@ -69,7 +83,7 @@ static void RoundTrip() {
         EQ(o.entries, 1u); EQ(o.clears, 1u); EQ(o.updatedMs, 100);
         EQ(s.Increment(K(5, 200, 0, 20001), 1, 0, 5, o), DcStatus::Ok);  // other day
     }
-    DungeonCounterStore s;  // reopen: everything survived
+    Store s;  // reopen: everything survived
     EQ(s.Open(p), DcStatus::Ok);
     std::uint32_t n = 0;
     EQ(s.LoadNextSeq(n), DcStatus::Ok); EQ(n, 3u);
@@ -98,7 +112,7 @@ static void RoundTrip() {
 
 static void SeqRules() {
     std::string p = Fresh("seq.db");
-    DungeonCounterStore s;
+    Store s;
     EQ(s.Open(p), DcStatus::Ok);
     EQ(s.SaveNextSeq(10), DcStatus::Ok);
     EQ(s.SaveNextSeq(9), DcStatus::NotMonotonic);
@@ -119,7 +133,7 @@ static void MigrationAndIdempotent() {
     std::string p0 = Fresh("v0.db");
     CHECK(Raw(p0, "CREATE TABLE characters(id INTEGER PRIMARY KEY); INSERT INTO characters VALUES (1);"));
     {
-        DungeonCounterStore s;
+        Store s;
         EQ(s.Open(p0), DcStatus::Ok); EQ(s.SchemaVersion(), 2);
     }
     EQ(RawInt(p0, "SELECT count(*) FROM characters"), 1);
@@ -129,7 +143,7 @@ static void MigrationAndIdempotent() {
     std::string p1 = Fresh("v1.db");
     CHECK(Raw(p1, kV1));
     {
-        DungeonCounterStore s;
+        Store s;
         EQ(s.Open(p1), DcStatus::Ok);
         EQ(s.SchemaVersion(), 2);
         std::uint32_t n = 0;
@@ -143,7 +157,7 @@ static void MigrationAndIdempotent() {
     // Idempotent: repeated Open changes nothing (schema text + data_version + rows stable).
     long long before = RawInt(p1, "SELECT count(*) FROM sqlite_master");
     for (int i = 0; i < 3; ++i) {
-        DungeonCounterStore s;
+        Store s;
         EQ(s.Open(p1), DcStatus::Ok); EQ(s.SchemaVersion(), 2);
     }
     EQ(RawInt(p1, "SELECT count(*) FROM sqlite_master"), before);
@@ -154,13 +168,13 @@ static void MigrationAndIdempotent() {
     std::string pn = Fresh("newer.db");
     CHECK(Raw(pn, kV1));
     CHECK(Raw(pn, "PRAGMA ignore_check_constraints = 1; UPDATE mmo_dungeon_counters_meta SET version = 3;"));
-    { DungeonCounterStore s; EQ(s.Open(pn), DcStatus::SchemaTooNew); CHECK(!s.IsOpen()); }
+    { Store s; EQ(s.Open(pn), DcStatus::SchemaTooNew); CHECK(!s.IsOpen()); }
     EQ(RawInt(pn, "SELECT count(*) FROM sqlite_master WHERE name = 'dungeon_entry_counters'"), 0);
 
     // Marker/table disagreement -> Corrupt.
     std::string pm = Fresh("mismatch.db");
     CHECK(Raw(pm, "CREATE TABLE instance_counters(k INTEGER PRIMARY KEY, next_seq INTEGER);"));
-    { DungeonCounterStore s; EQ(s.Open(pm), DcStatus::Corrupt); }
+    { Store s; EQ(s.Open(pm), DcStatus::Corrupt); }
 }
 
 static void CorruptRows() {
@@ -181,10 +195,10 @@ static void CorruptRows() {
     };
     for (const Case& c : cases) {
         std::string p = Fresh((std::string("corrupt_") + c.name + ".db").c_str());
-        { DungeonCounterStore s; EQ(s.Open(p), DcStatus::Ok); }
+        { Store s; EQ(s.Open(p), DcStatus::Ok); }
         std::string sql = std::string("PRAGMA ignore_check_constraints = 1; ") + c.sql + ";";
         CHECK(Raw(p, sql.c_str()));
-        DungeonCounterStore s;
+        Store s;
         DcStatus st = s.Open(p);
         if (st != DcStatus::Corrupt) std::printf("case %s -> %s\n", c.name, DcStatusText(st));
         EQ(st, DcStatus::Corrupt);
@@ -192,7 +206,7 @@ static void CorruptRows() {
     }
     // A row corrupted after Open is refused by the per-row loaders too.
     std::string p = Fresh("corrupt_late.db");
-    DungeonCounterStore s;
+    Store s;
     EQ(s.Open(p), DcStatus::Ok);
     EntryCounterRow o;
     EQ(s.Increment(K(3, 1, 0, 1), 1, 0, 0, o), DcStatus::Ok);
@@ -206,7 +220,7 @@ static void CorruptRows() {
 
 static void Purge() {
     std::string p = Fresh("purge.db");
-    DungeonCounterStore s;
+    Store s;
     EQ(s.Open(p), DcStatus::Ok);
     EntryCounterRow o;
     for (std::uint32_t c = 1; c <= 7; ++c) EQ(s.Increment(K(c, 1, 0, 10), 1, 0, 0, o), DcStatus::Ok);
@@ -221,6 +235,26 @@ static void Purge() {
     EQ(s.LoadCounter(K(1, 1, 0, 11), o, found), DcStatus::Ok); CHECK(found);
 }
 
+
+static void Borrowed() {
+    std::string p = Fresh("borrow.db");
+    { DungeonCounterStore s; EQ(s.Attach(nullptr), DcStatus::InvalidInput); CHECK(!s.IsOpen()); }
+    sqlite3* h = nullptr;
+    CHECK(sqlite3_open_v2(p.c_str(), &h, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+    {
+        DungeonCounterStore s;
+        EQ(s.Attach(h), DcStatus::Ok);
+        std::uint32_t a = 0; EQ(s.AllocateSeq(a), DcStatus::Ok);
+        s.Detach(); CHECK(!s.IsOpen());
+    }  // store destroyed: the borrowed handle must still be open and usable
+    sqlite3_stmt* st = nullptr; long long v = -1;
+    if (sqlite3_prepare_v2(h, "SELECT next_seq FROM instance_counters", -1, &st, nullptr) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) v = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    EQ(v, 2);
+    EQ(sqlite3_close(h), SQLITE_OK);
+}
+
 int main(int argc, char** argv) {
     g_dir = argc > 1 ? fs::path(argv[1]) : fs::path("dungeon_counter_store_db");
     std::error_code ec;
@@ -230,6 +264,7 @@ int main(int argc, char** argv) {
     MigrationAndIdempotent();
     CorruptRows();
     Purge();
+    Borrowed();
     std::printf("dungeon_counter_store_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

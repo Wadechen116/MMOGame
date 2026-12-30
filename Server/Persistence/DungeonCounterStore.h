@@ -7,7 +7,9 @@
 // user_version chain (production pin, offline exp16/party17 seams):
 //   v1: instance_counters(k = 1, next_seq)
 //   v2: + dungeon_entry_counters(character_id, template_map, difficulty, day_index, entries, clears, updated_ms)
-// Open() creates or upgrades (v0 -> v2, v1 -> v2) in ONE BEGIN IMMEDIATE transaction; repeat Open is a no-op.
+// The store never opens a database file: it BORROWS a connection the server already obtained through the capped opener
+// (CappedOpen.h OpenCapped -> persist::Database). Attach() creates or upgrades (v0 -> v2, v1 -> v2) in ONE BEGIN
+// IMMEDIATE transaction; repeat Attach is a no-op. The caller keeps ownership and must outlive the attachment.
 // Every row read is validated; any out-of-range / wrong-typed row is refused as Corrupt (nothing is clamped).
 // Counters never wrap: overflow and exhaustion are explicit errors. The PostgreSQL DDL is sql/dungeon_counters_pg.sql.
 #pragma once
@@ -54,13 +56,14 @@ bool ValidRow(const EntryCounterRow& r);
 class DungeonCounterStore {
 public:
     DungeonCounterStore() = default;
-    ~DungeonCounterStore();
+    ~DungeonCounterStore() = default;
     DungeonCounterStore(const DungeonCounterStore&) = delete;
     DungeonCounterStore& operator=(const DungeonCounterStore&) = delete;
 
-    // Opens (creating the file if absent), creates/upgrades the schema, then validates every stored row.
-    DcStatus Open(const std::string& path);
-    void Close();
+    // Attaches to a borrowed, already-open connection (never closed by the store), creates/upgrades the schema, then
+    // validates every stored row. On any failure the store stays detached. nullptr -> InvalidInput.
+    DcStatus Attach(sqlite3* borrowed);
+    void Detach() { db_ = nullptr; }   // does NOT close the borrowed connection
     bool IsOpen() const { return db_ != nullptr; }
     int SchemaVersion(DcStatus* st = nullptr) const;  // 0 when the meta table is absent
 
@@ -82,7 +85,7 @@ public:
 private:
     DcStatus Upgrade_();
     DcStatus VerifyAll_() const;
-    sqlite3* db_ = nullptr;
+    sqlite3* db_ = nullptr;  // borrowed, not owned
 };
 
 }  // namespace mmo::persistence::dungeon

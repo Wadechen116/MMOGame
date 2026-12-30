@@ -183,26 +183,13 @@ bool ValidRow(const EntryCounterRow& r) {
     return ValidKey(r.key) && r.entries <= kMaxCounterValue && r.clears <= r.entries && r.updatedMs >= 0;
 }
 
-DungeonCounterStore::~DungeonCounterStore() { Close(); }
-
-void DungeonCounterStore::Close() {
-    if (db_) sqlite3_close_v2(db_);
-    db_ = nullptr;
-}
-
-DcStatus DungeonCounterStore::Open(const std::string& path) {
-    Close();
-    sqlite3* db = nullptr;
-    if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) !=
-        SQLITE_OK) {
-        sqlite3_close_v2(db);
-        return DcStatus::Io;
-    }
-    sqlite3_busy_timeout(db, 5000);  // bounded wait
-    db_ = db;
+DcStatus DungeonCounterStore::Attach(sqlite3* borrowed) {
+    Detach();
+    if (!borrowed) return DcStatus::InvalidInput;
+    db_ = borrowed;  // borrowed: opened (and busy-timeout configured) by the capped opener, never closed here
     DcStatus st = Upgrade_();
     if (st == DcStatus::Ok) st = VerifyAll_();
-    if (st != DcStatus::Ok) Close();
+    if (st != DcStatus::Ok) Detach();
     return st;
 }
 
