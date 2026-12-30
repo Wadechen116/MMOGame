@@ -196,7 +196,13 @@ static void TestObservers()
     CHECK(reg.RetireObserver(10, 1, ObserverOutcome::Opened, enq) == RetireResult::NotRegistered);
     CHECK(reg.ExpireDue(5000, [](std::uint32_t) { return InstState::Open; }, enq).empty());
     CHECK(sent.size() == 8); // ctx 8 on seq 11 expired (state given Open -> Opened)
+    CHECK(sent.size() == 8 && sent[7].first == 8 && sent[7].second == ObserverOutcome::Opened);
     CHECK(reg.Size() == 0);
+    // no duplicate outcome on either path afterwards
+    reg.ExpireDue(9000, [](std::uint32_t) { return InstState::Open; }, enq);
+    reg.OnInstanceTransition(11, ObserverOutcome::Opened, enq);
+    reg.OnInstanceTransition(10, ObserverOutcome::Opened, enq);
+    CHECK(sent.size() == 8);
 
     // timer first: ObserverExpired, then later Open transition finds nothing
     sent.clear();
@@ -230,11 +236,87 @@ static void TestObservers()
     CHECK(reg.RetireObserver(40, 3, ObserverOutcome::Failed, enq) == RetireResult::NotRegistered);
     CHECK(sent.empty());
 
+    // timer-path enqueue failure: close signal for that ctx, observer removed, nothing resent
+    CHECK(reg.Add(5, 60, 0) == Register::Registered);
+    queueOk = false;
+    close = reg.ExpireDue(1000, [](std::uint32_t) { return InstState::Allocating; }, enq);
+    CHECK(close.size() == 1 && close[0] == 5);
+    CHECK(!reg.IsRegistered(5, 60) && reg.Size() == 0);
+    queueOk = true;
+    reg.ExpireDue(5000, [](std::uint32_t) { return InstState::Allocating; }, enq);
+    reg.OnInstanceTransition(60, ObserverOutcome::Opened, enq);
+    CHECK(sent.empty());
+
     // context retirement drops silently
     CHECK(reg.Add(4, 50, 0) == Register::Registered);
     reg.DropContext(4);
     reg.OnInstanceTransition(50, ObserverOutcome::Opened, enq);
     CHECK(sent.empty());
+}
+
+static void TestEndSubscriptionNoReset()
+{
+    Context c(1, 1, CapsYes(), true);
+    CHECK(c.Deliver(5, 1, Event::Snapshot, InstState::Open).deliverySerial == 1);
+    CHECK(c.EndSubscription(5) == EndResult::Ended);
+    Delivery d = c.Deliver(5, 2, Event::Snapshot, InstState::Open); // Codex repro
+    CHECK(d.status == DeliveryStatus::Ended && d.deliverySerial == 0);
+    CHECK(c.Deliver(5, 3, Event::Opened, InstState::Open).status == DeliveryStatus::Ended);
+    CHECK(c.EndSubscription(5) == EndResult::AlreadyEnded);
+    CHECK(c.IsEnded(5) && !c.IsRetired());
+    // ending a never-subscribed seq also blocks it
+    CHECK(c.EndSubscription(6) == EndResult::Ended);
+    CHECK(c.Deliver(6, 1, Event::Snapshot, InstState::Open).status == DeliveryStatus::Ended);
+    // bounded store: fill, then overflow retires the context
+    Context b(1, 1, CapsYes(), true);
+    for (std::uint32_t s = 1; s <= kMaxEndedSubscriptions; ++s) {
+        CHECK(b.Deliver(s, 1, Event::Snapshot, InstState::Open).deliverySerial == 1);
+        CHECK(b.EndSubscription(s) == EndResult::Ended);
+    }
+    CHECK(b.EndedCount() == kMaxEndedSubscriptions);
+    CHECK(b.Deliver(1000, 1, Event::Snapshot, InstState::Open).deliverySerial == 1);
+    CHECK(b.EndSubscription(1000) == EndResult::ContextRetired);
+    CHECK(b.IsRetired());
+    CHECK(b.Deliver(1, 9, Event::Snapshot, InstState::Open).status == DeliveryStatus::Retired);
+    CHECK(b.EndSubscription(2) == EndResult::Retired);
+}
+
+static void TestObserverDeadlineBounds()
+{
+    ObserverRegistry reg;
+    int sent = 0;
+    ObserverRegistry::Enqueue enq = [&](std::uint64_t, std::uint32_t, ObserverOutcome) { ++sent; return true; };
+    auto alloc = [](std::uint32_t) { return InstState::Allocating; };
+    CHECK(reg.Add(1, 10, UINT64_MAX - 500) == Register::InvalidDeadline); // Codex repro
+    CHECK(reg.Size() == 0);
+    CHECK(reg.Add(1, 10, kMaxAllocDeadlineMs + 1) == Register::InvalidDeadline);
+    CHECK(reg.Add(1, 10, kMaxAllocDeadlineMs) == Register::Registered);
+    reg.ExpireDue(0, alloc, enq);
+    reg.ExpireDue(kMaxClockMs - 1, alloc, enq);
+    CHECK(sent == 0 && reg.IsRegistered(1, 10)); // not early
+    reg.ExpireDue(kMaxClockMs, alloc, enq);
+    CHECK(sent == 1 && reg.Size() == 0);
+}
+
+static void TestOpenVsTimerExactlyOne()
+{
+    // Both orders, both outcomes: Open transition and timer never both emit.
+    for (int order = 0; order < 2; ++order) {
+        ObserverRegistry reg;
+        std::vector<ObserverOutcome> sent;
+        ObserverRegistry::Enqueue enq = [&](std::uint64_t, std::uint32_t, ObserverOutcome o) { sent.push_back(o); return true; };
+        auto open = [](std::uint32_t) { return InstState::Open; };
+        CHECK(reg.Add(1, 10, 1000) == Register::Registered);
+        if (order == 0) {
+            reg.OnInstanceTransition(10, ObserverOutcome::Opened, enq);
+            reg.ExpireDue(5000, open, enq);
+        } else {
+            reg.ExpireDue(5000, open, enq); // already Open at expiry -> Opened
+            reg.OnInstanceTransition(10, ObserverOutcome::Opened, enq);
+        }
+        CHECK(sent.size() == 1 && sent[0] == ObserverOutcome::Opened);
+        CHECK(reg.Size() == 0);
+    }
 }
 
 static void TestLockoutVersion()
@@ -388,6 +470,9 @@ int main()
     TestLateCompletion();
     TestDelivery();
     TestObservers();
+    TestEndSubscriptionNoReset();
+    TestObserverDeadlineBounds();
+    TestOpenVsTimerExactlyOne();
     TestLockoutVersion();
     TestMergeBasics();
     for (std::uint64_t s = 1; s <= 5; ++s) { TestMergeRandom(s * 0x9E3779B97F4A7C15ull); TestRandomRequests(s * 0xD1B54A32D192ED03ull); }

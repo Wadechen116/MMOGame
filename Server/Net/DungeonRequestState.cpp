@@ -93,6 +93,7 @@ Delivery Context::Deliver(std::uint32_t instanceSeq, std::uint32_t sourceRevisio
 {
     Delivery d;
     if (m_retired) { d.status = DeliveryStatus::Retired; return d; }
+    if (m_ended.count(instanceSeq)) { d.status = DeliveryStatus::Ended; return d; }
     auto it = m_subs.find(instanceSeq);
     if (it == m_subs.end()) {
         const bool fullState = ev == Event::Snapshot || ev == Event::Opened || ev == Event::ObserverExpired ||
@@ -105,7 +106,7 @@ Delivery Context::Deliver(std::uint32_t instanceSeq, std::uint32_t sourceRevisio
     }
     Sub& s = it->second;
     if (s.lastSerial == 0xFFFFFFFFu) {
-        m_subs.erase(it);
+        if (Tombstone_(instanceSeq) == EndResult::ContextRetired) { d.status = DeliveryStatus::Retired; return d; }
         d.status = DeliveryStatus::SerialExhausted;
         return d;
     }
@@ -120,11 +121,35 @@ Delivery Context::Deliver(std::uint32_t instanceSeq, std::uint32_t sourceRevisio
     return d;
 }
 
+EndResult Context::Tombstone_(std::uint32_t instanceSeq)
+{
+    m_subs.erase(instanceSeq);
+    if (m_ended.count(instanceSeq)) return EndResult::AlreadyEnded;
+    if (m_ended.size() >= kMaxEndedSubscriptions) {
+        Retire();
+        return EndResult::ContextRetired;
+    }
+    m_ended.insert(instanceSeq);
+    return EndResult::Ended;
+}
+
+EndResult Context::EndSubscription(std::uint32_t instanceSeq)
+{
+    if (m_retired) return EndResult::Retired;
+#ifdef DREQ_MUTANT_ENDSUB_ERASES_FLOOR
+    m_subs.erase(instanceSeq);
+    return EndResult::Ended;
+#else
+    return Tombstone_(instanceSeq);
+#endif
+}
+
 void Context::Retire()
 {
     m_retired = true;
     m_cache.clear();
     m_subs.clear();
+    m_ended.clear(); // retired Context refuses everything; tombstones no longer needed
 }
 
 // ---------------- observers ----------------
@@ -145,6 +170,9 @@ bool ObserverRegistry::IsRegistered(std::uint64_t ctx, std::uint32_t seq) const
 
 Register ObserverRegistry::Add(std::uint64_t ctx, std::uint32_t seq, std::uint64_t allocDeadlineMs)
 {
+#ifndef DREQ_MUTANT_UNCHECKED_DEADLINE
+    if (allocDeadlineMs > kMaxAllocDeadlineMs) return Register::InvalidDeadline;
+#endif
     if (m_byCtx.count(ctx) >= kMaxObserversPerContext) return Register::BusyContext;
     if (CountForInstance(seq) >= kMaxObserversPerInstance) return Register::BusyInstance;
     m_byCtx.emplace(ctx, Obs{seq, allocDeadlineMs + kObserverGraceMs});

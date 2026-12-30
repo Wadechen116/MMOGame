@@ -9,6 +9,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -20,6 +21,19 @@ inline constexpr std::size_t kCacheSize = 8;                // §6.2
 inline constexpr std::uint32_t kObserverGraceMs = 1000;     // §4.6.3
 inline constexpr std::size_t kMaxObserversPerContext = 1;
 inline constexpr std::size_t kMaxObserversPerInstance = 7;
+// (A) Ended-subscription tombstones per context. A (connection, world, instanceSeq) delivery
+// serial never resets (rev4 §4.6.1), so an ended/exhausted seq is remembered for the life of the
+// Context. Bounded: when the store is full, ending one more subscription retires the whole
+// Context (EndResult::ContextRetired) and the caller must close the connection / world context;
+// a fresh Context (new connection or world) legitimately starts every serial at 1 again.
+inline constexpr std::size_t kMaxEndedSubscriptions = 64;
+// (B) Clock domain: every *Ms value handed to ObserverRegistry is the authoritative server
+// monotonic clock in milliseconds, an int64 domain (0 .. INT64_MAX) carried in uint64.
+// An observer expiry (allocDeadlineMs + kObserverGraceMs) must itself stay <= INT64_MAX, so
+// the largest accepted deadline is kMaxAllocDeadlineMs; anything larger is refused
+// (Register::InvalidDeadline) instead of wrapping and expiring early.
+inline constexpr std::uint64_t kMaxClockMs = 0x7FFFFFFFFFFFFFFFull; // INT64_MAX
+inline constexpr std::uint64_t kMaxAllocDeadlineMs = kMaxClockMs - kObserverGraceMs;
 
 using CapsPredicate = std::function<bool(std::uint32_t sid, std::uint32_t feature)>;
 using Bytes = std::vector<std::uint8_t>;
@@ -51,7 +65,12 @@ enum class Completion : std::uint8_t { Stored, DroppedRetired, UnknownId, Alread
 enum class Event : std::uint8_t { Snapshot = 0, Entered, Cleared, MemberChanged, EvictScheduled, Returned, Expiring, Opened, ObserverExpired };
 enum class InstState : std::uint8_t { Allocating = 0, Open, Closing, Destroyed, Failed };
 
-enum class DeliveryStatus : std::uint8_t { Ok, Retired, StaleRevision, FirstNotFullState, SerialExhausted };
+// Ended: instanceSeq's subscription was ended (EndSubscription) or exhausted on this Context;
+// it can never deliver again on this Context (no serial reset). SerialExhausted also tombstones.
+enum class DeliveryStatus : std::uint8_t { Ok, Retired, StaleRevision, FirstNotFullState, SerialExhausted, Ended };
+// EndSubscription result. Ended = tombstoned (idempotent: AlreadyEnded on repeat).
+// ContextRetired = tombstone store full (kMaxEndedSubscriptions): Context retired, caller closes.
+enum class EndResult : std::uint8_t { Ended, AlreadyEnded, ContextRetired, Retired };
 struct Delivery {
     DeliveryStatus status = DeliveryStatus::Retired;
     std::uint32_t deliverySerial = 0; // valid when Ok
@@ -76,8 +95,12 @@ public:
 
     // §4.6.1: next 1064 delivery for instanceSeq. Strictly increasing from 1; the first packet
     // of a subscription must be full state (Snapshot, or observer Opened/Failed/ObserverExpired).
+    // Once a seq is Ended on this Context every later Deliver for it returns DeliveryStatus::Ended.
     Delivery Deliver(std::uint32_t instanceSeq, std::uint32_t sourceRevision, Event ev, InstState st);
-    void EndSubscription(std::uint32_t instanceSeq) { m_subs.erase(instanceSeq); }
+    // Permanently ends delivery for instanceSeq on this Context (tombstone; never resumable).
+    EndResult EndSubscription(std::uint32_t instanceSeq);
+    bool IsEnded(std::uint32_t instanceSeq) const { return m_ended.count(instanceSeq) != 0; }
+    std::size_t EndedCount() const { return m_ended.size(); }
 
     // Connection close / world change. Drops cache, in-flight, subscriptions. Irreversible.
     void Retire();
@@ -104,11 +127,13 @@ private:
     std::uint32_t m_high = 0;
     std::deque<Entry> m_cache; // oldest first; in-flight entries are never evicted
     std::map<std::uint32_t, Sub> m_subs;
+    std::set<std::uint32_t> m_ended; // tombstones, size <= kMaxEndedSubscriptions
+    EndResult Tombstone_(std::uint32_t instanceSeq);
 };
 
 // §4.6.3 Pending observers. One registry per world, game-thread only. Context ids are opaque.
 enum class ObserverOutcome : std::uint8_t { Opened, Failed, ObserverExpired };
-enum class Register : std::uint8_t { Registered, BusyContext, BusyInstance };
+enum class Register : std::uint8_t { Registered, BusyContext, BusyInstance, InvalidDeadline };
 enum class RetireResult : std::uint8_t { NotRegistered, Enqueued, CloseConnection };
 
 class ObserverRegistry {
@@ -116,9 +141,19 @@ public:
     // Enqueue the outcome 1064 to ctx's send queue; false = queue full / socket closed.
     using Enqueue = std::function<bool(std::uint64_t ctx, std::uint32_t seq, ObserverOutcome)>;
 
-    // allocDeadlineMs: the instance allocation deadline; observer expires at deadline + 1 s grace.
+    // allocDeadlineMs: the instance allocation deadline (server monotonic ms, see kMaxClockMs);
+    // observer expires at deadline + 1 s grace. deadline > kMaxAllocDeadlineMs -> InvalidDeadline.
     Register Add(std::uint64_t ctx, std::uint32_t seq, std::uint64_t allocDeadlineMs);
     // Single decision point: if still registered -> remove, then enqueue. Second call is a no-op.
+    // Exactly-one guarantee: an observer yields exactly one outcome. Both OnInstanceTransition and
+    // ExpireDue go through this function, which erases the registration BEFORE enqueueing, so
+    // whichever runs first wins and the other finds NotRegistered. If the instance is already Open
+    // when the timer fires, ExpireDue sends Opened (not ObserverExpired) via this same path, so the
+    // later Open transition produces nothing. Game-thread only (no concurrent callers).
+    // Host contract (rev4 §4.6.3): the Open/Failed transition MUST call OnInstanceTransition in
+    // the same game-thread step that changes the instance state. The ExpireDue "already Open ->
+    // Opened" branch only guards an abnormal residual entry; it does not license delaying Opened
+    // until the timer fires.
     RetireResult RetireObserver(std::uint32_t seq, std::uint64_t ctx, ObserverOutcome outcome, const Enqueue& enq);
     // Instance transition Open/Failed: retire every observer of seq. Returns contexts to close.
     std::vector<std::uint64_t> OnInstanceTransition(std::uint32_t seq, ObserverOutcome outcome, const Enqueue& enq);

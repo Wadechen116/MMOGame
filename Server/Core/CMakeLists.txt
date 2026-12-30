@@ -767,7 +767,8 @@ endif()
 # Self-contained block; no dependency on other targets in this file.
 if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   foreach(_drq_variant IN ITEMS "" "BUSY_ADVANCES_H" "EVICT_INFLIGHT" "STALE_REEXEC" "SERIAL_NOT_INCREMENTED"
-                                   "NO_COMPLETE_FLOOR" "RETIRE_KEEPS_OBSERVER" "LATE_COMPLETION_STORED" "FILTERED_DELETES")
+                                   "NO_COMPLETE_FLOOR" "RETIRE_KEEPS_OBSERVER" "LATE_COMPLETION_STORED" "FILTERED_DELETES"
+                                   "ENDSUB_ERASES_FLOOR" "UNCHECKED_DEADLINE")
     if(_drq_variant STREQUAL "")
       set(_drq_target dungeon_request_state_tests)
     else()
