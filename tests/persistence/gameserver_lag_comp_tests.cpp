@@ -572,7 +572,8 @@ static void Run()
     // monster at chase speed (0.1 tile/tick at 30 Hz = 3 tiles/s) for 16 ticks
     P::Sink(nullptr);
     for (int i = 0; i < 16; ++i) { m->x += 0.1f; P::Tick(); }
-    CHECK(std::fabs(P::Speed(m->id) - 3.0) < 1e-3);
+    // hitevent lane: the estimate is capped at MONSTER_CHASE_SPEED (now 2.0, below the 3.0 tiles/s fed here)
+    CHECK(std::fabs(P::Speed(m->id) - (double)MonsterManager::MONSTER_CHASE_SPEED) < 1e-3);
     const double eb = P::Extra(a, AttackKind::BasicAttack, m->id), es = P::Extra(a, AttackKind::Skill, m->id);
     std::printf("on: vTarget %.4f extra basic %.4f skill %.4f\n", P::Speed(m->id), eb, es);
     P::Undeclare(a);  // undeclared client: compensation 0, counted
@@ -602,7 +603,7 @@ static void Run()
     CHECK(P::Attack(a, m->id) == ActionCodeT::Range);
     // death clears too
     for (int i = 0; i < 16; ++i) { m->x += 0.1f; P::Tick(); }
-    CHECK(P::Speed(m->id) > 2.9);
+    CHECK(P::Speed(m->id) > (double)MonsterManager::MONSTER_CHASE_SPEED - 0.1);
     m->isAlive = false;
     P::Tick();
     m->isAlive = true;

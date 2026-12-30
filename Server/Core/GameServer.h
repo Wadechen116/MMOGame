@@ -11,6 +11,7 @@
 #include "CappedOpen.h"  // schema16 E3: ValidDbInstanceId (Exp16 network gate)
 #include "../Platform/Platform.h"
 #include <PacketValidation.h>  // S2C_ItemLeave validator (Shared)
+#include <HitEventRules.h>    // S2C_HitEvent (1049) validator (Shared)
 #include <cstring>
 #include <ctime>
 #include <fstream>
@@ -2649,6 +2650,78 @@ private:
         metrics.Out(receivers, receivers * buffer.size());
     }
 
+    // Recipient walk of SendToSubjectAndObservers: the live subject session, then its live AOI observers (GM /hide aware).
+    template <typename Fn>
+    void ForEachSubjectRecipient(uint32_t subjectId, Fn&& fn)
+    {
+        auto& net = NetworkManager::GetInstance();
+        if (auto self = net.GetSession(subjectId); self && self->IsLive()) fn(self, subjectId);
+        const auto subjectKey = mmo::core::MakeKey(mmo::core::EntityKind::Player, subjectId);
+        const auto* view = interest.ViewOf(subjectKey);
+        // GM /hide: views are no longer symmetric. A hidden subject's view lists players that must not see it, and a
+        // hidden GM that sees the subject is missing from the subject's view. Nothing changes while nobody hides.
+        const bool hiding = !gmHiddenSessions.empty();
+        if (view)
+            for (auto k : *view)
+            {
+                if (mmo::core::KindOf(k) != mmo::core::EntityKind::Player) continue;
+                if (hiding && !GmVisibleTo(mmo::core::IdOf(k), subjectKey)) continue;
+                auto to = net.GetSession(mmo::core::IdOf(k));
+                if (!to || !to->IsLive()) continue;
+                fn(to, mmo::core::IdOf(k));
+            }
+        if (hiding)
+            for (uint32_t h : gmHiddenSessions)
+            {
+                if (h == subjectId) continue;
+                const auto hk = mmo::core::MakeKey(mmo::core::EntityKind::Player, h);
+                if (view && std::binary_search(view->begin(), view->end(), hk)) continue;  // already sent above
+                const auto* hv = interest.ViewOf(hk);
+                if (!hv || !std::binary_search(hv->begin(), hv->end(), subjectKey)) continue;
+                auto to = net.GetSession(h);
+                if (to && to->IsLive()) fn(to, h);
+            }
+    }
+
+    // S2C 1049 HitEvent (hitevent lane, 2026-12-30): floating damage label, a pure presentation event. Same recipients
+    // as the damage/combat fan-out of `subjectId` (the player involved), but only sessions with Build2 payload widths
+    // (accepted Build2 or the exact dev3 tuple; never Build1). Zero damage / an invalid event emits nothing. Droppable:
+    // skipped when the recipient's send queue is already half full, so a label can never trip the queue cap (close).
+    static constexpr size_t kHitEventDropQueuedBytes = NetworkPolicy::MaxQueuedSendBytes / 2;
+    void EmitHitEvent(uint32_t subjectId, uint32_t attackerId, HitEntityKind attackerKind, uint32_t targetId,
+                      HitEntityKind targetKind, int32_t damage, bool isCritical, bool isSkill)
+    {
+        if (damage <= 0) return;
+        S2C_HitEvent ev{};
+        ev.attackerId = attackerId;
+        ev.attackerKind = (uint8_t)attackerKind;
+        ev.targetId = targetId;
+        ev.targetKind = (uint8_t)targetKind;
+        ev.damage = damage;
+        ev.flags = (uint8_t)((isCritical ? HitEventRules::Critical : 0) | (isSkill ? HitEventRules::Skill : 0));
+        if (!HitEventRules::Valid(ev)) return;
+        char frame[sizeof(PacketHeader) + sizeof(S2C_HitEvent)];
+        PacketHeader header{};
+        header.type = PacketType::S2C_HitEvent;
+        header.size = (uint32_t)sizeof(S2C_HitEvent);
+        std::memcpy(frame, &header, sizeof(header));
+        std::memcpy(frame + sizeof(header), &ev, sizeof(ev));
+        size_t receivers = 0;
+        ForEachSubjectRecipient(subjectId, [&](const std::shared_ptr<NetworkSession>& to, uint32_t id) {
+#ifndef HITEVENT_MUTANT_SEND_BUILD1
+            if (!UsesBuild2PayloadWidths(id)) return;  // never to Build1
+#else
+            (void)id;  // mutant: Build1 sessions get 1049 too (tests must FAIL)
+#endif
+            if (QueuedBytesImpl(*to, 0) > kHitEventDropQueuedBytes) { ++hitEventDrops; return; }
+            FlushPendingChatFor(to);
+            to->QueueSend(frame, sizeof(frame));
+            ++receivers;
+        });
+        metrics.Out(receivers, receivers * sizeof(frame));
+    }
+    uint64_t hitEventDrops = 0;  // presentation labels skipped under send backpressure
+
     // ---------------- Combat fan-out (AOI) ----------------
     // Combat packets go to the subject player and the players that see it (its AOI view as of the last world-sync
     // tick), never to the whole server. Views are symmetric (same grid, same radius, all recomputed in one Tick), so
@@ -2672,7 +2745,6 @@ private:
         const std::vector<char> buffer = frame(type, payload, payloadSize);
         const bool split = v1Payload != nullptr && !motion.empty();
         const std::vector<char> v1Buffer = split ? frame(v1Type, v1Payload, v1Size) : std::vector<char>();
-        auto& net = NetworkManager::GetInstance();
         size_t receivers = 0, bytes = 0;
         const PendingNormalChat::Frame shared = deferNormalChat && type == PacketType::S2C_ChatMessage && !v1Payload
             ? std::make_shared<const std::vector<char>>(buffer) : nullptr;
@@ -2683,32 +2755,7 @@ private:
             receivers++;
             bytes += b.size();
         };
-        if (auto self = net.GetSession(subjectId); self && self->IsLive()) send(self, subjectId);
-        const auto subjectKey = mmo::core::MakeKey(mmo::core::EntityKind::Player, subjectId);
-        const auto* view = interest.ViewOf(subjectKey);
-        // GM /hide: views are no longer symmetric. A hidden subject's view lists players that must not see it, and a
-        // hidden GM that sees the subject is missing from the subject's view. Nothing changes while nobody hides.
-        const bool hiding = !gmHiddenSessions.empty();
-        if (view)
-            for (auto k : *view)
-            {
-                if (mmo::core::KindOf(k) != mmo::core::EntityKind::Player) continue;
-                if (hiding && !GmVisibleTo(mmo::core::IdOf(k), subjectKey)) continue;
-                auto to = net.GetSession(mmo::core::IdOf(k));
-                if (!to || !to->IsLive()) continue;
-                send(to, mmo::core::IdOf(k));
-            }
-        if (hiding)
-            for (uint32_t h : gmHiddenSessions)
-            {
-                if (h == subjectId) continue;
-                const auto hk = mmo::core::MakeKey(mmo::core::EntityKind::Player, h);
-                if (view && std::binary_search(view->begin(), view->end(), hk)) continue;  // already sent above
-                const auto* hv = interest.ViewOf(hk);
-                if (!hv || !std::binary_search(hv->begin(), hv->end(), subjectKey)) continue;
-                auto to = net.GetSession(h);
-                if (to && to->IsLive()) send(to, h);
-            }
+        ForEachSubjectRecipient(subjectId, send);
         metrics.Out(receivers, bytes);
     }
 
@@ -6641,8 +6688,9 @@ private:
 
         if (verbose) printf("[ATTACK] Session %u -> Monster %u: damage=%d, critical=%s\n", session->sessionId, targetId, damage, isCritical ? "YES" : "no");
 
+        const int32_t hpBefore = monster->hp;
         MonsterManager::GetInstance().DamageMonster(targetId, damage, session->sessionId);
-        EmitDamage(session->sessionId, targetId, damage, isCritical, false, monster->hp);
+        EmitDamage(session->sessionId, targetId, damage, isCritical, false, monster->hp, hpBefore - monster->hp);
 
         MarkMonsterHpDirty(*monster);
         if (monster->hp <= 0)
@@ -6712,8 +6760,9 @@ private:
             int32_t baseDamage = player.CalculateDamage(isCritical);
             int32_t damage = (int32_t)(baseDamage * skillData.damageMultiplier / 100.0f);
 
+            const int32_t hpBefore = monster->hp;
             MonsterManager::GetInstance().DamageMonster(targetId, damage, session->sessionId);
-            EmitDamage(session->sessionId, targetId, damage, isCritical, true, monster->hp);
+            EmitDamage(session->sessionId, targetId, damage, isCritical, true, monster->hp, hpBefore - monster->hp);
 
             MarkMonsterHpDirty(*monster);
             if (monster->hp <= 0)
@@ -6733,7 +6782,10 @@ private:
     }
 
     // Damage fan-out (AOI): legacy recipients get S2C_DamageResult, Motion v1 recipients S2C_CombatEvent.
-    void EmitDamage(uint32_t attackerId, uint32_t targetId, int32_t damage, bool isCritical, bool isSkill, int32_t targetHp)
+    // appliedDamage: HP the monster actually lost (after defense) -> the 1049 label. Called before OnMonsterKilled, so
+    // on a lethal hit every recipient's 1049 is queued before S2C_MonsterDie (the client drops a hit on a removed target).
+    void EmitDamage(uint32_t attackerId, uint32_t targetId, int32_t damage, bool isCritical, bool isSkill, int32_t targetHp,
+                    int32_t appliedDamage)
     {
         S2C_DamageResult dmgResult{};
         dmgResult.attackerId = attackerId;
@@ -6750,6 +6802,7 @@ private:
         else
             SendToSubjectAndObservers(attackerId, PacketType::S2C_DamageResult, &dmgResult, sizeof(dmgResult),
                                       PacketType::S2C_CombatEvent, &ev, sizeof(ev));
+        EmitHitEvent(attackerId, attackerId, HitEntityKind::Player, targetId, HitEntityKind::Monster, appliedDamage, isCritical, isSkill);
     }
 
     void HandleAttack(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
@@ -6850,6 +6903,9 @@ private:
         if (p.gmGod) return;  // GM /god: the hit lands on nothing (no hp change, no death)
         const auto d = mmo::core::vitals::ApplyDamage(p.vitals, damage, now, p.x, p.y);
         NoteVitals(id, p, mmo::core::vitals::HpSource::MonsterDamage, d.died);
+        // 1049: the HP actually removed (0 when refused / already dead -> no label).
+        if (d.changed && d.before > d.after)
+            EmitHitEvent(id, monsterId, HitEntityKind::Monster, id, HitEntityKind::Player, d.before - d.after, false, false);
     }
     // Self always gets its PlayerUpdate (Motion v1 snapshots exclude self); public fields also go to the observers.
     // hp == 0 is the death signal. SendPlayerUpdateIfChanged dedupes against what the handlers already sent.
@@ -8136,7 +8192,7 @@ private:
             const uint32_t id = best->id;
             const int32_t hpBefore = best->hp;
             MonsterManager::GetInstance().DamageMonster(id, best->hp + best->defense, sid);  // defense/2 absorbed
-            EmitDamage(sid, id, hpBefore - (std::max)(best->hp, 0), false, false, best->hp);
+            EmitDamage(sid, id, hpBefore - (std::max)(best->hp, 0), false, false, best->hp, hpBefore - best->hp);
             MarkMonsterHpDirty(*best);
             if (best->hp <= 0) OnMonsterKilled(sid, p, *best);
             return { true, "ok", "Killed monster " + std::to_string(id) };

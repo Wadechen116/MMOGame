@@ -367,8 +367,19 @@ static void Run(uint32_t build)
         CHECK(P::HitCalls() == before + 1);
         CHECK(P::LastHitMonster() == attackerId);
         CHECK(p->hp < hpBefore);  // damage path unchanged: the hit still lands
-        for (const auto& e : g_net.Since(mark))  // no new packet: S2C_HitEvent (1049) is never emitted
-            CHECK(!(e.kind == NetEvent::Kind::Packet && e.type == PacketType::S2C_HitEvent));
+        // hitevent lane (2026-12-30): the hit now emits S2C_HitEvent (1049) to Build2 sessions only (monster -> player,
+        // the HP actually removed); a Build1 session never receives it.
+        int hits = 0;
+        for (const auto& e : g_net.Since(mark))
+            if (e.kind == NetEvent::Kind::Packet && e.type == PacketType::S2C_HitEvent) {
+                ++hits;
+                S2C_HitEvent h{};
+                CHECK(e.payload.size() == sizeof(h));
+                std::memcpy(&h, e.payload.data(), (std::min)(sizeof(h), e.payload.size()));
+                CHECK(e.session == ok && h.attackerId == attackerId && h.attackerKind == (uint8_t)HitEntityKind::Monster);
+                CHECK(h.targetId == ok && h.targetKind == (uint8_t)HitEntityKind::Player && h.damage == hpBefore - p->hp);
+            }
+        CHECK(hits == (build == 2 ? 1 : 0));
         m->aggroTarget = 0;
         m->x = m->patrolX = 95.f; m->y = m->patrolY = 95.f;
         m->lastMoveTime = mmo::platform::NowMs();

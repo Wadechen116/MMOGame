@@ -471,7 +471,13 @@ public:
     // Spawn safe zone: monsters never aggro on, chase into, or attack players inside it, and never walk into it.
     static constexpr float SAFE_ZONE_X = 50.0f, SAFE_ZONE_Y = 50.0f, SAFE_ZONE_RADIUS = 10.0f;
     // Speeds in tiles per second (scaled by the real elapsed time, not by tick count).
-    static constexpr float MONSTER_CHASE_SPEED = 3.0f, MONSTER_PATROL_SPEED = 1.5f;
+    // Chase (user rule 2026-12-30): slower than a running player (3.0, escapes) but faster than a walking one (1.5,
+    // cannot escape). Server-only; the client's run/walk speeds are ClientQt PLAYER_MOVE_SPEED 3.0 / 1.5.
+#ifdef CHASE_MUTANT_RUN_SPEED
+    static constexpr float MONSTER_CHASE_SPEED = 3.0f, MONSTER_PATROL_SPEED = 1.5f;  // mutant: old run speed (tests must FAIL)
+#else
+    static constexpr float MONSTER_CHASE_SPEED = 2.0f, MONSTER_PATROL_SPEED = 1.5f;
+#endif
 
     static bool InSafeZone(float x, float y)
     {
@@ -692,6 +698,11 @@ private:
         }
     }
 
+#ifdef MMO_GAMESERVER_TEST_SEAM
+public:
+    void StepMonsterAiForTest(MonsterEntity& monster, uint64_t now, float dt) { UpdateMonsterAI(monster, now, dt); }
+private:
+#endif
     void UpdateMonsterAI(MonsterEntity& monster, uint64_t now, float dt)
     {
         if (monster.aggroTarget > 0)
