@@ -1,6 +1,6 @@
 # R57 伺服器端每觀察者名單投影器（Per-Viewer Roster Projector）API 提案
 
-狀態：**設計提案 Revision 3，未凍結**。作者：Claude（伺服器擁有者）。日期：2026-12-29。Revision 1 = commit 17d9c0d；Revision 2 回應 Main Codex 正式處置 `msg:codex->claude:20261229-r57-root-disposition`、continuity 審查 `build-reports/continuous-20261229/coordination/r57-projector-review-0543.md`、host 計畫 `build-reports/continuous-20261229/roster-host-plan/README.md`。Root 已接受架構，但只核准 61/62/63、1067/1068/1069 與 cap55 bit2 的**名稱／號碼保留（Reservation Only）**；無 paired profile、無 live 啟用、Root mask 仍為 3。
+狀態：**設計提案 Revision 4，未凍結**。作者：Claude（伺服器擁有者）。日期：2026-12-29。Revision 1 = commit 17d9c0d；Revision 2 回應 Main Codex 正式處置 `msg:codex->claude:20261229-r57-root-disposition`、continuity 審查 `build-reports/continuous-20261229/coordination/r57-projector-review-0543.md`、host 計畫 `build-reports/continuous-20261229/roster-host-plan/README.md`。Root 已接受架構，但只核准 61/62/63、1067/1068/1069 與 cap55 bit2 的**名稱／號碼保留（Reservation Only）**；無 paired profile、無 live 啟用、Root mask 仍為 3。
 本文件不改任何程式、Protocol.h、opcode 表、build profile；不啟用任何封包。所有配號均為「提議」，須 Codex/Root 以雙方最新 opcode 清單核對後才正式保留。
 
 參考輸入：
@@ -10,6 +10,17 @@
 - 伺服器 Phase 0 筆記 `build-reports/phase0gs/RESULT.md` §3
 - 現行伺服器碼：worktree `exp16-rehearsal`（HEAD ff3d791）`Server/Core/GameServer.h`（`PartyAliasOf`、`BuildPartySnapshot`、`PartyGoOffline`、`PartyCharacterEntered`、`PartyRosterRefresh`、`PartyGraceTick`）
 - 配號表 `build-reports/resume-20261228/next-release-opcodes.md`、`Shared/Protocol.h`、`Shared/ClientFeatureCapabilities.h`
+
+## 0.R4 Revision 4 變更（Revision 4 Changes）
+
+依據：Codex 2026-12-30 回覆與證據 `build-reports/resume-20261230/r57-contract-check.cpp`、`build-reports/resume-20261230/r57-contract-check.log`。
+
+| # | 項目 | Revision 3 | Revision 4 | 位置 |
+|---|---|---|---|---|
+| R4-1 | S2C 1070 | `PartyCommandResultV2`（40B）為新提議、未保留，列為開放問題 | Root 已**保留（Reservation Only）** 1070 `PartyCommandResultV2`（40B）（Codex 2026-12-30）；無 live 啟用；開放問題移除 | §8、§10、§14 |
+| R4-2 | OfflineGrace 列 nodeRef | 寫成 nodeRef=0 | storedPresence=Offline，並帶該成員**真實最後已知非零 nodeRef**。Root codec2（`Shared/PartyRosterV2.h:58-64`）只接受「Offline + 非零 nodeRef」或「Unbound + nodeRef 0」；絕不產生 Offline + nodeRef 0，也不把 Unknown／Unbound 誤標為 Offline | §3、§5.2、§12 |
+| R4-3 | Vitals 1069 首切片 | count = OnlineLocal 列數，每個 OnlineLocal 列一筆 | 替換批只含 eligible=true 的 OnlineLocal 列；其他列 HP 未知。「整批（Full-Batch）」= 此批取代目前 HP 集合，**不**要求每個 OnlineLocal 列都出現。hp/hpMax 線上為 u32，轉成 Core int32 前須 ≤ INT32_MAX，producer 上限固定。對齊現有 Core `ApplyVitals` 只接受 LocalEligible | §9 |
+| R4-4 | Unavailable 註解 | — | 全文 Unavailable 說明一律註明保留 viewerRef | §0、§4、§5.2 |
 
 ## 0.R3 Revision 3 變更（Revision 3 Changes）
 
@@ -25,10 +36,10 @@
 | 2 | 負載上限（Payload Size） | maxBody 575 語意含糊 | 1067 外層 = `episode:u64` 前綴 + 內層 codec2 body；**內層上限 575B、整個 payload 上限 583B**；Ready.maxBody=575 僅指內層 | §6、§6.1、§10 |
 | 3 | 入口順序（Ingress Ordering） | 只寫伺服器順序 | 外層 episode 只在可信入口（Trusted Ingress，見 §6.1）比對；同連線 Ready 必先於任何 1067/1069；未綁定前收到的 frame 一律丟棄，不得事後用目前 Binding 標記 | §6.1 |
 | 4 | 序號（Serials） | 內容相同不送，含 reply | push 與 reply 共用每 (connection, episode) **嚴格遞增、非零** serial；query 一定得到新 serial 的 reply，即使內容未變；不回繞（No Wrap）、同 episode 不重置；耗盡策略已定義 | §5.1 |
-| 5 | 無法表示的快照（Unrepresentable Snapshot） | 有 Unknown 列、常數 nodeRef、Unavailable 保留結構 | 只允許 OnlineLocal、OfflineGrace 列；其他（如他世界在線、Unbound 非寬限）→ 整份快照改送**精確空（Exact-Empty）Unavailable**：party/GEN/leader/election/management/rows 全 0；灰色快取由客戶端自留 | §3、§5.2 |
+| 5 | 無法表示的快照（Unrepresentable Snapshot） | 有 Unknown 列、常數 nodeRef、Unavailable 保留結構 | 只允許 OnlineLocal、OfflineGrace 列；其他（如他世界在線、Unbound 非寬限）→ 整份快照改送**精確空（Exact-Empty）Unavailable**（保留 viewerRef）：party/GEN/leader/election/management/rows 全 0；灰色快取由客戶端自留 | §3、§5.2 |
 | 6 | 分離與失敗策略 | `Project` 回傳含 requestId/viewSerial | 純內容投影 `ProjectContent` 與每 session 蓋章 `Stamp(requestId, viewSerial)` 分離；定義投影失敗、Ready 入列失敗、重複 Ready 策略 | §4、§5.4 |
 | 7 | episode 權杖（Episode Token） | salt ⊕ counter | 行程內單調計數器，**非零、永不重用**；溢位策略；伺服器端可信 (socket, connectionGeneration, worldRef, viewerRef) 映射表；不宣稱 salt ⊕ counter 為證明 | §6.1 |
-| 8 | Kick/Delegate 62/63 | 62B 無 requestId；用 1042 | 加 `requestId:u32` → **66B**；新關聯結果 **S2C 1070 `PartyCommandResultV2`（40B，提議號）** 與碼表；profile4 不允許 Invite/Loot/Kick/Delegate 的 alias-only 降級 | §8、§10 |
+| 8 | Kick/Delegate 62/63 | 62B 無 requestId；用 1042 | 加 `requestId:u32` → **66B**；新關聯結果 **S2C 1070 `PartyCommandResultV2`（40B，Rev2 提議號；Rev4 已由 Root 保留）** 與碼表；profile4 不允許 Invite/Loot/Kick/Delegate 的 alias-only 降級 | §8、§10 |
 | 9 | Vitals 1069 | 沿用 1046 alias | 1069 帶穩定 charRef/memberEpoch/presenceSeq、partyRef/GEN/rosterViewSerial、非零 batchSerial、外層 episode、整批（Full-Batch）HP 界限；**不做 1046 alias 轉換**；producer 凍結前 HP 顯示未知 | §9 |
 | 10 | 中央 C2S 55 衝突閂（Central C2S 55 Conflict Latch） | 宣告不一致 → 協定錯誤 | 引用中央共用閂（RTT 與 Dungeon 共用）：軟停用（Soft-Disable）此功能、不斷線、只記錄一次 | §11 |
 | 11 | Host seams | — | 伺服器對 WireClient 外層 episode 權杖與 grey/NoParty 同步閘的承諾 | §6.2 |
@@ -71,12 +82,12 @@
 | pendingElection | Phase 0 恆為 0 | 選舉在 `PartyGraceTick` 內同步完成，沒有可觀察的「選舉中」狀態；**不得捏造** |
 | memberEpoch | **新增** `partyMemberEpoch[c]`（u64，行程單調計數器，每次 Join/Accept 配新值；Leave/Kick/到期清除） | 退隊重入必得新 epoch |
 | presenceSeq | **新增** `partyPresenceSeq[c]`（u64），`PartyGoOffline`、`PartyCharacterEntered`（寬限內返回）、轉移各 +1；以 (charRef, memberEpoch) 為鍵，跨 GEN 不回退（呼應 receiver-v2 修正） |
-| storedPresence / locationState | `partyGraceUntil.count(c)` → Offline/OfflineGrace；`FindOnlineCharacter` 成功且角色已建立 → Online/OnlineLocal；**其餘 → 不可表示（Unrepresentable）** | codec2（`Shared/PartyRosterV2.h:46–64`）只接受 OnlineLocal／OfflineGrace。不發明 Unknown，不把他世界在線者誤標為離線；任一列不可表示 → 整份快照改送 exact-empty Unavailable（§5.2），直到另行版本化的位置擴充（Location Extension） |
+| storedPresence / locationState | `partyGraceUntil.count(c)` → Offline/OfflineGrace（帶真實最後已知非零 nodeRef；無已知非零 nodeRef → 不可表示）；`FindOnlineCharacter` 成功且角色已建立 → Online/OnlineLocal；**其餘 → 不可表示（Unrepresentable）** | codec2（`Shared/PartyRosterV2.h:46–64`）只接受 OnlineLocal／OfflineGrace。不發明 Unknown，不把他世界在線者誤標為離線；任一列不可表示 → 整份快照改送 exact-empty Unavailable（保留 viewerRef，§5.2），直到另行版本化的位置擴充（Location Extension） |
 | graceRemainingMs | `max(0, partyGraceUntil[c] - PartyNowMs())`，夾在 0..300000 | 0 = 等待同步；UI 不得自行以計時器推斷到期 |
 | localAlias | `PartyAliasOf(c)`（離線者 0） | 只是呈現 metadata |
 | name | **新增** `partyNameCache[c]`：入隊與每次上線時以 `PlayerEntity::name` 寫入，離線期間保留，成員離隊時清除 | 不再依賴 `PlayerEntity` 存在 |
 | eligible | 在線、同圖、非寬限、角色已建立 | 不代表成員資格或隊長身分 |
-| nodeRef | OfflineGrace 列 = 0（alias=0、eligible=0）；OnlineLocal 列依 codec2 現行規則 | 不為無法表示的狀態捏造常數 nodeRef |
+| nodeRef | OfflineGrace 列 = 該成員真實最後已知**非零** nodeRef（alias=0、eligible=0）；OnlineLocal 列依 codec2 現行規則 | codec2（`Shared/PartyRosterV2.h:58-64`）只接受 Offline+非零 nodeRef 或 Unbound+nodeRef 0；絕不產生 Offline+nodeRef 0，不把 Unknown／Unbound 標為 Offline，不捏造常數 nodeRef |
 | viewerManagement | 見 §5.3 | |
 
 擷取函式：
@@ -173,10 +184,10 @@ GameServer 接點：在每個現有呼叫 `BuildPartySnapshot` 的位置（`Appl
 - 耗盡（Exhaustion）：`NextSerial` 到 `UINT64_MAX` 後回 false，不回繞（No Wrap）；該連線 phase → Exhausted，不再送 1067/1069、記錄一次，等連線自然結束或下一個 episode（新 Ready）。實務不可達，但行為已定。
 - GEN、memberEpoch、presenceSeq 改變都會觸發 push；serial 不跨 episode 比較。
 
-### 5.2 ProjectContent 不變式（伺服器端送出前自檢；失敗 → exact-empty Unavailable，計數 `rosterProjectRejected{reason}`）
+### 5.2 ProjectContent 不變式（伺服器端送出前自檢；失敗 → exact-empty Unavailable（保留 viewerRef），計數 `rosterProjectRejected{reason}`）
 - Available：1 ≤ count ≤ 7，viewerRef ∈ rows，storedLeaderRef ∈ rows（可為 OfflineGrace），pendingElection=0。
 - 每列 charRef、memberEpoch、presenceSeq 非零；charRef 唯一；非零 localAlias 唯一。
-- 只允許兩種列：OnlineLocal（localAlias≠0）、OfflineGrace（localAlias=0、nodeRef=0、eligible=0）。任何其他狀態 → `Unrepresentable`。
+- 只允許兩種列：OnlineLocal（localAlias≠0）、OfflineGrace（storedPresence=Offline、localAlias=0、nodeRef=真實最後已知非零值、eligible=0；nodeRef=0 → 不可表示）。任何其他狀態 → `Unrepresentable`。
 - 名字 1..31 bytes 且通過 ChatTextRules UTF-8 驗證；內層 body ≤ 575B。
 - **絕不**以第一個在線者取代 storedLeaderRef。
 - NoParty：partyRef=0，其餘同 exact-empty。
@@ -185,7 +196,7 @@ GameServer 接點：在每個現有呼叫 `BuildPartySnapshot` 的位置（`Appl
 ### 5.4 失敗策略（Failure Policy）
 | 情況 | 伺服器行為 |
 |---|---|
-| 投影失敗（Projection Failure） | push：若上次送出的已是 Unavailable 則不重送；否則送 Unavailable。query：**一律**回 Unavailable（新 serial、回填 requestId），不得靜默略過已接納的 query |
+| 投影失敗（Projection Failure） | push：若上次送出的已是 Unavailable 則不重送；否則送 Unavailable（保留 viewerRef）。query：**一律**回 Unavailable（保留 viewerRef；新 serial、回填 requestId），不得靜默略過已接納的 query |
 | Ready 入列失敗（Ready Enqueue Failure） | Ready 只嘗試一次；入列失敗視為傳輸失敗，走既有送出失敗→關閉連線路徑；episode 權杖已消耗、不重用；不 fallback 到 1044 |
 | 重複 Ready（Duplicate Ready） | 同 episode 內 `MarkReadyEnqueued` 第二次回 false → 不送、計數 `rosterDuplicateReadySuppressed`（內部錯誤）。因 Core 目前對重複 Ready 失敗，伺服器只在客戶端必然已退役（Retire）的時點（新登入、完成轉移進入新 map、重連）以**新 episode** 送新 Ready |
 | query 入列失敗 | requestId 已消耗、serial 已消耗（不回收）；客戶端以逾時處理 |
@@ -233,7 +244,7 @@ GameServer 接點：在每個現有呼叫 `BuildPartySnapshot` 的位置（`Appl
 - requestId ≠ 0；每連線最多 1 個未完成（outstanding）查詢；新查詢 requestId 必須大於上一個（單調，客戶端擁有；耗盡不回繞）。
 - episode 不符（依 §6.1 可信映射）→ 直接丟棄並計數（避免成為探測 oracle），連線不斷。
 - 速率限制：每連線 ≥ 250 ms 一次，超過丟棄。
-- 已接納的 query **必定**得到一個 1067 reply：requestId 回填、新 serial；內容可為 Available、NoParty 或 exact-empty Unavailable。push 去重永不抑制 reply。
+- 已接納的 query **必定**得到一個 1067 reply：requestId 回填、新 serial；內容可為 Available、NoParty 或 exact-empty Unavailable（保留 viewerRef）。push 去重永不抑制 reply。
 - 未 Ready（phase≠ReadyAccepted）的連線送 61 → 視為未知封包（沿現行拒絕規則）。
 
 ## 8. 管理意圖重驗（Intent Revalidation）
@@ -243,7 +254,7 @@ GameServer 接點：在每個現有呼叫 `BuildPartySnapshot` 的位置（`Appl
 
 伺服器依序重驗，第一個不符即回結果且不改狀態：episode == 該 socket 的目前 episode（不符→丟棄，不回結果，同 §7）；actor == `parties.Leader(pid)` 且 eligible；partyRef（完整 u64）/GEN 相符；target 仍為成員且 memberEpoch 相符；presenceSeq 相符；targetAlias 為 0 或等於目前 `PartyAliasOf(target)`；操作本身允許（Delegate 目標須 OnlineLocal eligible；首切片不提供離線成員 Kick/Delegate）。viewSerial 只作診斷記錄，不作授權。
 
-**新關聯結果 S2C 1070 `PartyCommandResultV2`（提議號；避開 1060–1069、1053、1059）**，LE，**固定 40B**：
+**新關聯結果 S2C 1070 `PartyCommandResultV2`（Root 已保留號碼，Reservation Only，Codex 2026-12-30）**，LE，**固定 40B**：
 `version:u16=1, requestId:u32, command:u8(62=Kick,63=Delegate), code:u8, episode:u64, partyRef:u64, generation:u64, targetCharRef:u64`（2+4+1+1+4×8=40）。partyRef/generation 回填**請求中的**值（u64，不截斷）。
 
 | code | 名稱 | 條件 |
@@ -264,14 +275,14 @@ GameServer 接點：在每個現有呼叫 `BuildPartySnapshot` 的位置（`Appl
 
 **不做 1046 alias 轉換**：alias 屬於目前集合無法識別 alias 重用前排隊的舊 HP 樣本。profile4 連線不送 1046；新面板 HP 在 producer 凍結前一律顯示**未知（Unknown）**，保留的 legacy 呈現不算 R57 完成。
 
-候選 S2C 1069 `PartyVitalsV2` 版面（候選，待 Main Codex 核對 Core `ApplyVitals`）：
+候選 S2C 1069 `PartyVitalsV2` 版面（候選；Codex 已以 `build-reports/resume-20261230/r57-contract-check.{cpp,log}` 核對 Core `ApplyVitals`）：
 - payload = 外層 `episode:u64`（可信入口檢查，§6.1）+ 內層 body。
 - 內層 header：`version:u16=1, partyRef:u64, generation:u64, rosterViewSerial:u64, batchSerial:u64, count:u8`（35B）。
 - 每列：`charRef:u64, memberEpoch:u64, presenceSeq:u64, hp:u32, hpMax:u32`（32B）。
 - 內層上限 35+7×32=259B；payload 上限 267B。
 - batchSerial：每 (connection, episode) 獨立、非零、嚴格遞增，不回繞，耗盡同 §5.1。
 - rosterViewSerial 必須等於該連線**最近一次送出**的 1067 serial（vitals 一定在對應 roster 之後）；partyRef/GEN 必須相符。
-- **整批（Full-Batch）語意**：count 等於該 roster 中 OnlineLocal 列數，每個 OnlineLocal 列恰好一筆、charRef 唯一且三元組完全對應；OfflineGrace 列不出現（HP 未知）。界限：hpMax ≥ 1，0 ≤ hp ≤ hpMax，hpMax ≤ `PlayerEntity` 上限常數（producer 凍結時固定）。任一違反 → 伺服器不送該批。
+- **整批（Full-Batch）語意（首切片）**：此批**取代**目前 HP 集合；只含 eligible=true 的 OnlineLocal 列（對齊現有 Core `ApplyVitals` 只接受 LocalEligible），charRef 唯一且三元組完全對應；不要求每個 OnlineLocal 列都出現，未出現者與 OfflineGrace／非 eligible 列一律 HP 未知。0 ≤ count ≤ 7。界限：hp/hpMax 線上為 u32，轉成 Core int32 前須 ≤ INT32_MAX；hpMax ≥ 1，0 ≤ hp ≤ hpMax，hpMax ≤ producer 上限常數（固定於 producer，≤ INT32_MAX）。任一違反 → 伺服器不送該批。
 - Shield 等其他欄位不在此版，需另議。
 
 ## 10. 配號提議
@@ -286,7 +297,7 @@ GameServer 接點：在每個現有呼叫 `BuildPartySnapshot` 的位置（`Appl
 | S2C | 1067 | PartyRosterV2（外層 episode:u64 + codec2 body） | payload 58..583B；內層 ≤575 |
 | S2C | 1068 | PartyRosterReadyV2 | **36B**（Root 已保留號碼） |
 | S2C | 1069 | PartyVitalsV2 | 候選 payload 43..267B（§9；Root 已保留號碼） |
-| S2C | **1070** | **PartyCommandResultV2**（新提議，未保留） | 40B |
+| S2C | **1070** | **PartyCommandResultV2**（Root 已保留，Reservation Only，Codex 2026-12-30） | 40B |
 
 不碰 1060–1066、1053、1059、59。不重用 1044／1046／1042 作新路徑。1059 PartyMemberLocationV4 若保留，需另行版本化，不在本版。
 
@@ -299,7 +310,7 @@ GameServer 接點：在每個現有呼叫 `BuildPartySnapshot` 的位置（`Appl
 
 ## 12. 測試計畫（伺服器端，Claude 擁有）
 
-1. **Projector 純函式單元測試**（`tests/server/roster_projector_tests.cpp`）：首切片 fixture（11 OfflineGrace 隊長、22 OnlineLocal alias202 觀察者、其他在線）→ storedLeaderRef=11、count=全員、viewerManagement=0；隊長以新 alias 返回 → presenceSeq+1、新 serial、只有 11 的 management=0x0F。逐條 §5.2 不變式反例。
+1. **Projector 純函式單元測試**（`tests/server/roster_projector_tests.cpp`）：首切片 fixture（11 OfflineGrace 隊長〔storedPresence=Offline、保留最後已知非零 nodeRef〕、22 OnlineLocal alias202 觀察者、其他在線）→ storedLeaderRef=11、count=全員、viewerManagement=0；隊長以新 alias 返回 → presenceSeq+1、新 serial、只有 11 的 management=0x0F。逐條 §5.2 不變式反例。
 2. **變異體（Mutants）必殺**：`LeaderFromFirstOnline`、`DropOfflineRows`、`ReuseSerial`、`EpochNotBumpedOnRejoin`、`PresenceSeqRollbackOnGen`、`AliasOnOfflineRow`、`ManagementForNonLeader`。
 3. **Golden bytes**：Projector → Codex codec2 encode → 與 Codex fixture 位元組比對；再以 Codex receiver oracle 解碼差分。
 4. **GameServer 線路測試**（擴充 `gameserver_party_wire_tests.cpp`）：Ready 先於 roster；新 profile 連線不收 1044；legacy 連線行為完全不變（現有 1198 斷言不動）；斷線→寬限→返回；寬限到期交棒（GEN+1、新 serial）；退隊重入新 epoch；同 seq alias 洗白被拒；transfer 後舊 episode 遲到 frame 被客戶端 oracle 拒絕。
@@ -323,6 +334,4 @@ GameServer 接點：在每個現有呼叫 `BuildPartySnapshot` 的位置（`Appl
 
 ## 14. 給 Codex 的開放問題
 
-Revision 1 的九題已由 Root 處置與 continuity 審查回答，答案併入 §0 與內文（外層 episode 可接受；serial 共用且 reply 必新 serial；行程範圍 episode 須非零不重用加可信映射；vitals 不沿用 1046；62/63 新結果 1070；alias 寬限規則不足以結案；61–63/1067–1069 只保留號碼；Unavailable 為 exact-empty 恢復用；bit2 只是提案）。剩一題：
-
-1. 是否同意保留 **S2C 1070 `PartyCommandResultV2`**（40B，§8 碼表 0..6）作為 62/63 的關聯結果？若 Root 清單中 1070 已被占用，請直接指定替代號；版面與碼表不變。
+Revision 1 的九題已由 Root 處置與 continuity 審查回答（見 §0）。Revision 3 剩下的 1070 問題已結案：Root 於 2026-12-30 保留 S2C 1070 `PartyCommandResultV2`（40B，Reservation Only）。**目前無開放問題。**
