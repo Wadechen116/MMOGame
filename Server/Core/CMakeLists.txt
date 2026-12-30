@@ -125,15 +125,20 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   endforeach()
 
   # ---- spawnres lane (spawn placement residuals, 2026-12-30): GameServer-level PlacePlayer / respawn re-validation /
-  # GM teleport placement. The NO_PORTAL_FILTER mutant disables the PlacePlayer portal-rect filter and must FAIL.
-  foreach(_sp_variant IN ITEMS "" "NO_PORTAL_FILTER")
+  # GM teleport placement. The NO_PORTAL_FILTER mutant disables the PlacePlayer portal-rect filter and must FAIL; the
+  # SKIP_REVAL fixture mutant (spawnstart) runs the startup-refusal case with --map-validate off and must FAIL.
+  foreach(_sp_variant IN ITEMS "" "NO_PORTAL_FILTER" "SKIP_REVAL")
     if(_sp_variant STREQUAL "")
       set(_sp_target gameserver_spawn_placement_tests)
+    elseif(_sp_variant STREQUAL "SKIP_REVAL")
+      set(_sp_target gameserver_spawn_start_mutant_skip_revalidation_tests)
     else()
       set(_sp_target gameserver_spawn_placement_mutant_no_portal_filter_tests)
     endif()
     add_executable(${_sp_target} ${MMO_ROOT}/tests/persistence/gameserver_spawn_placement_tests.cpp)
-    if(NOT _sp_variant STREQUAL "")
+    if(_sp_variant STREQUAL "SKIP_REVAL")
+      target_compile_definitions(${_sp_target} PRIVATE SPAWN_START_MUTANT_SKIP_REVALIDATION)
+    elseif(NOT _sp_variant STREQUAL "")
       target_compile_definitions(${_sp_target} PRIVATE SPAWN_PLACEMENT_MUTANT_NO_PORTAL_FILTER)
     endif()
     target_include_directories(${_sp_target} PRIVATE ${MMO_ROOT}/Shared)
@@ -146,6 +151,12 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
     set_tests_properties(${_sp_target} PROPERTIES TIMEOUT 180)
     if(NOT _sp_variant STREQUAL "")
       set_tests_properties(${_sp_target} PROPERTIES WILL_FAIL TRUE)
+    else()
+      # Revalidation-skip branches (no grid / no rects): startup succeeds (spawnstart).
+      foreach(_sp_mode IN ITEMS nogrid norects)
+        add_test(NAME gameserver_spawn_placement_${_sp_mode}_tests COMMAND ${_sp_target} ${CMAKE_CURRENT_BINARY_DIR} ${_sp_mode})
+        set_tests_properties(gameserver_spawn_placement_${_sp_mode}_tests PROPERTIES TIMEOUT 180)
+      endforeach()
     endif()
   endforeach()
   # ---- end spawnres lane ----

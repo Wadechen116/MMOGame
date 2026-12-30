@@ -6,6 +6,14 @@
 //  (3) GM /goto into a portal rect or onto blocked terrain is resolved by the same routine; an unresolvable target is
 //      refused with a GM-visible message and the player does not move; /summon likewise.
 // Built a second time with SPAWN_PLACEMENT_MUTANT_NO_PORTAL_FILTER (PlacePlayer ignores the rects): must FAIL.
+//  (4) startup refusal (lane spawnstart): a portal table whose source rects cover the whole map leaves the respawn
+//      anchor no standable cell outside the rects -> Initialize returns false, StartupFailureCode() == 2 (runs first,
+//      in the default mode; the refusal happens before the stores are opened, so the normal Initialize follows).
+//  (5) modes "nogrid" / "norects" (argv[2], own ctest entries): with --map-validate off (no placement grid) or with no
+//      portal table (no rects) RevalidateRespawnAfterPortals is skipped and startup SUCCEEDS; with no grid the anchor
+//      stays at the configured point INSIDE the rect (current behaviour, documented, not endorsed).
+// Built a third time with SPAWN_START_MUTANT_SKIP_REVALIDATION (fixture mutant: the (4) fixture runs with
+// --map-validate off, i.e. the revalidation is skipped, so Initialize succeeds): must FAIL.
 #define MMO_GAMESERVER_TEST_SEAM 1
 #define MMO_GAMESERVER_FAKE_NETWORK 1
 // Compile the Gateway-authority calls of GameServer against the fake transport (scenario 7).
@@ -222,6 +230,13 @@ static const char* kTable =
     "# spawnres test portals\n"
     "portal 1 1 47 47 54 54 -> 7 2 9 5 6\n";
 static const float kR0 = 47.f, kR1 = 54.f;
+// Four 50x50 rects (kMaxPortalSide 64) tiling the whole 100x100 map 1: no cell outside every rect exists.
+static const char* kCoverTable =
+    "# spawnstart: rects cover the whole map\n"
+    "portal 1 1 0 0 50 50 -> 7 2 9 5 6\n"
+    "portal 2 1 50 0 100 50 -> 7 2 9 5 6\n"
+    "portal 3 1 0 50 50 100 -> 7 2 9 5 6\n"
+    "portal 4 1 50 50 100 100 -> 7 2 9 5 6\n";
 static bool InRect(float x, float y) { return x >= kR0 && x < kR1 && y >= kR0 && y < kR1; }
 
 struct GameServerTestPeer {
@@ -242,6 +257,8 @@ struct GameServerTestPeer {
         o.portalsEnabled = false;  // rects are loaded either way; no transfer machinery needed
         return o;
     }
+    static bool Init(const GameServer::Options& o) { return gs().Initialize(o); }
+    static int FailureCode() { return gs().StartupFailureCode(); }
     static void Pump() { gs().PumpIngress(); }
     static void Settle(int rounds = 4)
     {
@@ -419,13 +436,65 @@ int main(int argc, char** argv)
     if (argc < 2) { std::printf("usage: gameserver_spawn_placement_tests <scratch dir>\n"); return 2; }
 #ifdef SPAWN_PLACEMENT_MUTANT_NO_PORTAL_FILTER
     const std::string tag = "gameserver_spawn_placement_mutant";
+#elif defined(SPAWN_START_MUTANT_SKIP_REVALIDATION)
+    const std::string tag = "gameserver_spawn_start_mutant";
 #else
     const std::string tag = "gameserver_spawn_placement";
 #endif
-    const std::string db = std::string(argv[1]) + "/" + tag + ".db";
-    const std::string table = std::string(argv[1]) + "/" + tag + "_portals.txt";
+    const std::string mode = argc >= 3 ? argv[2] : "";
+    const std::string tagm = mode.empty() ? tag : tag + "_" + mode;  // modes run as separate ctest entries: own files
+    const std::string db = std::string(argv[1]) + "/" + tagm + ".db";
+    const std::string table = std::string(argv[1]) + "/" + tagm + "_portals.txt";
     for (const char* sfx : { "", "-wal", "-shm" }) std::remove((db + sfx).c_str());
     { std::ofstream f(table, std::ios::binary); f << kTable; }
+    if (mode == "nogrid" || mode == "norects") {
+        // (5) revalidation skipped: startup succeeds.
+        auto o = P::Opt(db, table);
+        if (mode == "nogrid") o.mapValidate = GameServer::Options::MapValidate::Off;
+        else o.portalTablePath.clear();
+        const bool ok = P::Init(o);
+        CHECK(ok);
+        if (!ok) { std::printf("FAIL: Initialize failed (%s)\n", mode.c_str()); return 1; }
+        std::printf("%s: grid=%d rects=%zu respawn=(%.2f,%.2f)\n", mode.c_str(), (int)(mmo::world::g_placementGrid != nullptr),
+            pl::g_portalSourceRects.size(), P::RespawnX(), P::RespawnY());
+        if (mode == "nogrid") {
+            CHECK(mmo::world::g_placementGrid == nullptr);
+            CHECK(pl::g_portalSourceRects.size() == 1);
+            CHECK(InRect(P::RespawnX(), P::RespawnY()));  // not moved out: no grid -> no revalidation
+            CHECK(P::Revalidate());                       // the skip branch itself
+        } else {
+            CHECK(mmo::world::g_placementGrid != nullptr);
+            CHECK(pl::g_portalSourceRects.empty());
+            CHECK(pl::Standable(mmo::world::g_placementGrid.get(), P::RespawnX(), P::RespawnY(), tc::kPlayer));
+            CHECK(P::Revalidate());
+        }
+        P::Shutdown();
+        std::remove(table.c_str());
+        std::printf("gameserver_spawn_placement_tests(%s): %d checks passed, %d failed\n", mode.c_str(), g_pass, g_fail);
+        return g_fail == 0 ? 0 : 1;
+    }
+    {  // (4) unsolvable respawn anchor after LoadPortals -> startup refused with code 2
+        const std::string cover = std::string(argv[1]) + "/" + tag + "_cover_portals.txt";
+        { std::ofstream f(cover, std::ios::binary); f << kCoverTable; }
+        const std::string cdb = std::string(argv[1]) + "/" + tag + "_cover.db";
+        for (const char* sfx : { "", "-wal", "-shm" }) std::remove((cdb + sfx).c_str());
+        auto o = P::Opt(cdb, cover);
+#ifdef SPAWN_START_MUTANT_SKIP_REVALIDATION
+        o.mapValidate = GameServer::Options::MapValidate::Off;  // mutant: no grid -> revalidation skipped
+#endif
+        const bool ok = P::Init(o);
+        std::printf("cover table: Initialize=%d StartupFailureCode=%d rects=%zu\n", (int)ok, P::FailureCode(),
+            pl::g_portalSourceRects.size());
+        CHECK(!ok);
+        CHECK(P::FailureCode() == 2);
+        CHECK(pl::g_portalSourceRects.size() == 4);
+        std::remove(cover.c_str());
+        if (ok) {  // unexpected success opened the stores: stop here instead of initializing twice
+            P::Shutdown();
+            std::printf("gameserver_spawn_placement_tests: %d checks passed, %d failed\n", g_pass, g_fail);
+            return 1;
+        }
+    }
     if (!P::gs().Initialize(P::Opt(db, table))) { std::printf("FAIL: Initialize failed\n"); return 1; }
     Run();
     P::Shutdown();
