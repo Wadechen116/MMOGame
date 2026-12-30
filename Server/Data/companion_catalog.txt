@@ -1,0 +1,22 @@
+# Companion catalog (lane comp 2026-12-31). Server-authoritative; parsed by Server/Items/Companions.h.
+# ALL MAGNITUDES ARE PROPOSALS (TUNABLE) - not approved balance. Names are original to this project.
+#   mount <id> <Name> skus=<mount_catalog ids> [effect...]
+#   pet   <id> <Name> <gold|points> <price7> <price30> <pricePerm> [effect...]   (price 0 = tenure not offered)
+#   effect: <EffectKind>=<value>/<chanceBasisPoints>/<skillId>   (Shared/CompanionEffects.h field shapes)
+#     RunSpeedBonus/LootBonus/ExperienceBonus value = bonus basis points (10000 = +100%); AutoLoot value = milli-tiles;
+#     Defense/HpPerSecond/AssistAttack/AssistHeal/ArmorPenetration value = integer units;
+#     BlockChance/DodgeChance/CriticalChanceBonus = chance only; ComboSkill = skill only; MagicProc = chance + skill.
+# Ids are globally unique across mounts and pets. Mount species attach to mount SKUs from mount_catalog.txt.
+
+# Mount species (effects apply only while mounted; mounts dismount on attack / skill / damage - see
+# docs/design/companion-effects-server.md for the snapshot ordering).
+mount 101 Dustmane_Pony   skus=1,2,3 RunSpeedBonus=500/0/0 HpPerSecond=5/0/0 LootBonus=500/0/0
+mount 102 Ashhorn_Stag    skus=4,5,6 Defense=40/0/0 BlockChance=0/600/0 DodgeChance=0/400/0
+mount 103 Gloamwing_Drake skus=7,8,9 CriticalChanceBonus=0/500/0 ComboSkill=0/0/15 HpPerSecond=10/0/0
+
+# Pets (effects apply while summoned; independent of mounting).
+pet 201 Pip_Lantern-Fox   gold   2000 6000 80000 AutoLoot=3000/0/0
+pet 202 Sage_Owlet        points  200  600  5000 ExperienceBonus=1000/0/0
+pet 203 Ember_Whelp       gold   3000 9000 120000 AssistAttack=25/0/0 ArmorPenetration=15/0/0
+pet 204 Dew_Sprite        points  250  750  6000 AssistHeal=40/0/0
+pet 205 Storm_Wisp        points  300  900  8000 MagicProc=0/500/3 AutoLoot=2000/0/0

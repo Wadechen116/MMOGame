@@ -1462,3 +1462,39 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   set_tests_properties(gameserver_town_store_tests PROPERTIES TIMEOUT 300)
 endif()
 # ---- end lane twstore ----
+
+# ---- lane comp ----
+# Goddess service, companion catalog / pet lifecycle, companion effect resolver (pure, UNWIRED: not linked into
+# mmo_core) + TownItemStore v2 pets. Mutants (WILL_FAIL): COMP_MUTANT_BONUS_AFTER_DISMOUNT, COMP_MUTANT_NO_CAP.
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  foreach(_comp_variant IN ITEMS "" "BONUS_AFTER_DISMOUNT" "NO_CAP")
+    if(_comp_variant STREQUAL "")
+      set(_comp_target companion_server_tests)
+    else()
+      string(TOLOWER "${_comp_variant}" _comp_lower)
+      set(_comp_target companion_server_mutant_${_comp_lower}_tests)
+    endif()
+    add_executable(${_comp_target} ${MMO_ROOT}/tests/comp/companion_server_tests.cpp
+      ${MMO_ROOT}/Server/Town/GoddessService.cpp ${MMO_ROOT}/Server/World/NpcRegistry.cpp
+      ${MMO_ROOT}/Server/Items/Companions.cpp ${MMO_ROOT}/Server/Items/Mounts.cpp
+      ${MMO_ROOT}/Server/Combat/CompanionEffectResolver.cpp ${MMO_ROOT}/Server/Persistence/TownItemStore.cpp)
+    target_compile_features(${_comp_target} PRIVATE cxx_std_17)
+    target_include_directories(${_comp_target} PRIVATE ${MMO_ROOT}/Server ${MMO_ROOT}/Shared)
+    target_link_libraries(${_comp_target} PRIVATE mmo_sqlite)
+    target_compile_definitions(${_comp_target} PRIVATE "COMP_SRC_ROOT=\"${MMO_ROOT}\"")
+    if(NOT _comp_variant STREQUAL "")
+      target_compile_definitions(${_comp_target} PRIVATE COMP_MUTANT_${_comp_variant})
+    endif()
+    if(MSVC)
+      target_compile_options(${_comp_target} PRIVATE /W4 /WX /utf-8)
+    else()
+      target_compile_options(${_comp_target} PRIVATE -Wall -Wextra -Werror)
+    endif()
+    add_test(NAME ${_comp_target} COMMAND ${_comp_target} ${CMAKE_CURRENT_BINARY_DIR}/${_comp_target}_db)
+    set_tests_properties(${_comp_target} PROPERTIES TIMEOUT 180)
+    if(NOT _comp_variant STREQUAL "")
+      set_tests_properties(${_comp_target} PROPERTIES WILL_FAIL TRUE)
+    endif()
+  endforeach()
+endif()
+# ---- end lane comp ----

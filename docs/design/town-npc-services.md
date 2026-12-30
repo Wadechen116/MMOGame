@@ -162,6 +162,13 @@ struct ItemInstance { uint32_t itemId; uint32_t quantity; uint8_t enhance; uint8
   - 服務請求限速（rate limit）10 次/秒；
   - 所有服務結果寫入審計日誌（audit log）。
 
+- **NPC 種類 `Goddess = 10`（lane comp，2026-12-31）**：
+  - 新增於 `NpcKind` 列舉最後，既有 1..9 不重新編號；
+  - 資料 `npc 1011`（愛丁堡城廣場北側）暫存在 `Server/Data/town_npcs_goddess.txt`，等 TownWireService 接受這個種類後再併入 `town_npcs.txt`；
+  - 祝福女神（Blessing Goddess）只恢復 HP（生命值，Hit Points）、MP（魔力值，Mana Points）與可解除的異常狀態（Status Ailment），不復活、不清除增益（Buff）；
+  - 它不是商店表（Shop Table），也不是服務位元（Service Bit）；服務位元與 opcode 由 Codex 協調；
+  - 詳見 `docs/design/companion-effects-server.md` §3。
+
 ## 5. 商店（shops）
 
 - **購買**：`ShopBuy(npcId, itemIndex, qty)`。價格只來自伺服器表（`Server/Data/shop_*.txt`），客戶端送來的價格一律忽略。

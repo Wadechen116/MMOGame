@@ -22,7 +22,9 @@ struct sqlite3;
 
 namespace mmo::persistence::town {
 
-constexpr int kTownItemsSchemaVersion = 1;
+// v1: lane twpersist. v2 (lane comp 2026-12-31): + town_pets (pet ownership, tenure, summoned flag); v1 -> v2 in
+// one BEGIN IMMEDIATE transaction (CREATE TABLE + version bump), v0 -> v2 directly.
+constexpr int kTownItemsSchemaVersion = 2;
 constexpr int kEquipStorageSlots = 20;      // storage width (Shared MAX_EQUIP_SLOTS planned 20)
 constexpr int kEquipActiveSlots = 17;       // items::kEquipSlotCount; slots 17..19 are reserved and must stay empty
 constexpr int kLegacyEquipSlots = 6;        // legacy Shared MAX_EQUIP_SLOTS
@@ -64,6 +66,17 @@ using EquipArray = std::array<EquipEntry, kEquipActiveSlots>;
 
 struct OwnedMountRow { std::uint32_t mountId = 0; std::int64_t expiresAtMs = 0; };   // 0 = permanent
 
+// Pet ownership (v2). uid comes from AllocateUid (shared monotonic counter). tenureDays 0/7/30 =
+// CompanionEffects::Tenure; permanent <=> expiresAtMs == 0. At most one summoned pet per character.
+struct OwnedPetRow {
+    std::uint64_t uid = 0;
+    std::uint32_t catalogId = 0;
+    std::uint8_t tenureDays = 0;
+    std::int64_t expiresAtMs = 0;
+    bool summoned = false;
+};
+bool ValidPetRow(const OwnedPetRow& p);
+
 struct LegacyOverflowRow { std::uint64_t characterId = 0; int legacySlot = 0; std::uint32_t itemId = 0; std::int64_t migratedMs = 0; };
 
 // Result recorded with an operation receipt and returned verbatim on every replay.
@@ -83,6 +96,7 @@ struct OpRequest {
     std::vector<ItemInstance> upserts;       // must belong to characterId
     std::vector<std::uint64_t> deletes;      // instance uids owned by characterId (e.g. +8 break destroy); unequipped
     std::vector<OwnedMountRow> mountGrants;  // durationMs semantics: expiresAtMs = absolute; 0 = permanent
+    std::vector<OwnedPetRow> petGrants;      // v2: upsert by uid (owner change -> Conflict); `summoned` ignored, kept as stored
     std::int32_t resultCode = 0;
     std::string payload;
     std::int64_t nowMs = 0;
@@ -117,6 +131,11 @@ public:
     TwStatus LoadMounts(std::uint64_t characterId, std::vector<OwnedMountRow>& out) const;
     TwStatus GrantMount(std::uint64_t characterId, std::uint32_t mountId, std::int64_t durationMs, std::int64_t nowMs,
                         OwnedMountRow& out);
+
+    // Pets (v2). SetSummonedPet: uid 0 = dismiss all; otherwise exactly that owned pet becomes the only summoned one
+    // (NotFound if not owned). Activity / expiry is policy (Server/Items/Companions.h), not checked here.
+    TwStatus LoadPets(std::uint64_t characterId, std::vector<OwnedPetRow>& out) const;
+    TwStatus SetSummonedPet(std::uint64_t characterId, std::uint64_t uid);
 
     // Legacy migration: reads the main-schema `equipment` rows of one character (read-only, never modified) and writes
     // slots 0..3 into town equipment, slots 4/5 (and anything >= 6) losslessly into town_legacy_equip_overflow.

@@ -1,0 +1,4 @@
+# Lane comp 2026-12-31: Blessing Goddess (NpcKind Goddess = 10). STAGED here, NOT in town_npcs.txt, because
+# TownWireService::Configure (lane twstore) refuses unknown NPC kinds. Merge this line into town_npcs.txt once
+# TownWireService accepts / skips kind Goddess (no shop table).
+npc 1011 3 50 44 90 Goddess 3 Blessing Goddess Aurelia

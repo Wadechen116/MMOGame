@@ -69,6 +69,20 @@ constexpr const char* kSchemaDdl =
     " created_ms INTEGER NOT NULL CHECK (typeof(created_ms) = 'integer' AND created_ms >= 0)) WITHOUT ROWID;"
     "INSERT INTO mmo_town_items_meta(k, version) VALUES (1, 1);";
 
+// v1 -> v2 (lane comp): pet ownership. Runs inside the same transaction as the version check.
+constexpr const char* kV2Ddl =
+    "CREATE TABLE town_pets("
+    " uid INTEGER PRIMARY KEY CHECK (typeof(uid) = 'integer' AND uid >= 1),"
+    " character_id INTEGER NOT NULL CHECK (typeof(character_id) = 'integer' AND character_id >= 1),"
+    " catalog_id INTEGER NOT NULL CHECK (typeof(catalog_id) = 'integer' AND catalog_id BETWEEN 1 AND 4294967295),"
+    " tenure INTEGER NOT NULL CHECK (typeof(tenure) = 'integer' AND tenure IN (0, 7, 30)),"
+    " expires_at_ms INTEGER NOT NULL CHECK (typeof(expires_at_ms) = 'integer' AND expires_at_ms >= 0"
+    "  AND ((tenure = 0) = (expires_at_ms = 0))),"
+    " summoned INTEGER NOT NULL CHECK (summoned IN (0, 1)));"
+    "CREATE INDEX town_pets_owner ON town_pets(character_id);"
+    "CREATE UNIQUE INDEX town_pets_one_summoned ON town_pets(character_id) WHERE summoned = 1;"
+    "UPDATE mmo_town_items_meta SET version = 2 WHERE k = 1;";
+
 const char* const kOwnTables[] = {"town_wallets", "town_uid_counter", "town_item_instances", "town_equipment",
                                   "town_mounts", "town_legacy_migrated", "town_legacy_equip_overflow",
                                   "town_op_receipts"};
@@ -245,6 +259,46 @@ TwStatus MergeMount(sqlite3* db, std::uint64_t c, const OwnedMountRow& g, OwnedM
     return TwStatus::Ok;
 }
 
+// ---- pets (v2)
+bool ReadPet(sqlite3_stmt* s, OwnedPetRow& r) {
+    std::int64_t v[5];
+    for (int i = 0; i < 5; ++i)
+        if (!IntCol(s, i, v[i])) return false;
+    if (v[0] < 1 || v[1] < 1 || v[1] > 0xFFFFFFFFLL || (v[2] != 0 && v[2] != 7 && v[2] != 30) || v[3] < 0 ||
+        (v[4] != 0 && v[4] != 1))
+        return false;
+    r.uid = static_cast<std::uint64_t>(v[0]);
+    r.catalogId = static_cast<std::uint32_t>(v[1]);
+    r.tenureDays = static_cast<std::uint8_t>(v[2]);
+    r.expiresAtMs = v[3];
+    r.summoned = v[4] == 1;
+    return ValidPetRow(r);
+}
+
+// Insert or update one pet. The uid must already be allocated (behind the counter); an owner change is a Conflict.
+TwStatus UpsertPet(sqlite3* db, std::uint64_t c, const OwnedPetRow& p) {
+    Stmt cnt(db, "SELECT next_uid FROM town_uid_counter WHERE k = 1");
+    if (!cnt.ok() || sqlite3_step(cnt.s) != SQLITE_ROW) return TwStatus::Io;
+    if (static_cast<std::uint64_t>(sqlite3_column_int64(cnt.s, 0)) <= p.uid) return TwStatus::InvalidInput;
+    Stmt own(db, "SELECT character_id FROM town_pets WHERE uid = ?1");
+    if (!own.ok()) return TwStatus::Io;
+    BU(own.s, 1, p.uid);
+    int rc = sqlite3_step(own.s);
+    if (rc == SQLITE_ROW) {
+        if (static_cast<std::uint64_t>(sqlite3_column_int64(own.s, 0)) != c) return TwStatus::Conflict;
+        Stmt u(db, "UPDATE town_pets SET catalog_id = ?2, tenure = ?3, expires_at_ms = ?4 WHERE uid = ?1");
+        if (!u.ok()) return TwStatus::Io;
+        BU(u.s, 1, p.uid); B(u.s, 2, p.catalogId); B(u.s, 3, p.tenureDays); B(u.s, 4, p.expiresAtMs);
+        return sqlite3_step(u.s) == SQLITE_DONE ? TwStatus::Ok : TwStatus::Io;
+    }
+    if (rc != SQLITE_DONE) return TwStatus::Io;
+    Stmt i(db, "INSERT INTO town_pets(uid, character_id, catalog_id, tenure, expires_at_ms, summoned)"
+               " VALUES (?1, ?2, ?3, ?4, ?5, 0)");
+    if (!i.ok()) return TwStatus::Io;
+    BU(i.s, 1, p.uid); BU(i.s, 2, c); B(i.s, 3, p.catalogId); B(i.s, 4, p.tenureDays); B(i.s, 5, p.expiresAtMs);
+    return sqlite3_step(i.s) == SQLITE_DONE ? TwStatus::Ok : TwStatus::Io;
+}
+
 // ---- receipts
 TwStatus ReadReceipt(sqlite3* db, const std::string& opId, std::uint64_t& ch, std::int64_t& kind, OpResult& out,
                      bool& found) {
@@ -325,6 +379,12 @@ bool ValidInstance(const ItemInstance& i) {
     return true;
 }
 
+bool ValidPetRow(const OwnedPetRow& p) {
+    if (p.uid < 1 || p.uid > kMaxId || p.catalogId < 1 || p.expiresAtMs < 0) return false;
+    if (p.tenureDays != 0 && p.tenureDays != 7 && p.tenureDays != 30) return false;
+    return (p.tenureDays == 0) == (p.expiresAtMs == 0);
+}
+
 TwStatus TownItemStore::Attach(sqlite3* borrowed) {
     Detach();
     if (!borrowed) return TwStatus::InvalidInput;
@@ -366,10 +426,15 @@ TwStatus TownItemStore::Upgrade_() {
         present += e ? 1 : 0;
     }
     constexpr int kAll = static_cast<int>(sizeof(kOwnTables) / sizeof(kOwnTables[0]));
-    if (v == 0 && present != 0) return TwStatus::Corrupt;     // tables without our marker are not ours
-    if (v == 1 && present != kAll) return TwStatus::Corrupt;  // marker must agree with its tables
-    if (v == kTownItemsSchemaVersion) return TwStatus::Ok;     // idempotent: no write
-    if (!Exec(db_, kSchemaDdl)) return TwStatus::Io;
+    bool pets = false;
+    if (!TableExists(db_, "town_pets", pets)) return TwStatus::Io;
+    if (v == 0 && (present != 0 || pets)) return TwStatus::Corrupt;  // tables without our marker are not ours
+    if (v >= 1 && present != kAll) return TwStatus::Corrupt;         // marker must agree with its tables
+    if (v == 1 && pets) return TwStatus::Corrupt;                    // v2 table under a v1 marker
+    if (v == 2 && !pets) return TwStatus::Corrupt;
+    if (v == kTownItemsSchemaVersion) return TwStatus::Ok;            // idempotent: no write
+    if (v == 0 && !Exec(db_, kSchemaDdl)) return TwStatus::Io;        // v0 -> v1
+    if (!Exec(db_, kV2Ddl)) return TwStatus::Io;                      // v1 -> v2
     return t.Commit() ? TwStatus::Ok : TwStatus::Io;
 }
 
@@ -419,6 +484,16 @@ TwStatus TownItemStore::VerifyAll_() const {
     if (st != TwStatus::Ok) return st;
     st = CountBad(db_, "SELECT count(*) FROM town_legacy_migrated WHERE typeof(migrated_ms) != 'integer'"
                        " OR migrated_ms < 0");
+    if (st != TwStatus::Ok) return st;
+    // v2 pets: field shapes, permanent <=> expiry 0, uid behind the shared counter, at most one summoned per owner.
+    st = CountBad(db_, "SELECT count(*) FROM town_pets p WHERE typeof(p.uid) != 'integer' OR p.uid < 1"
+                       " OR typeof(p.character_id) != 'integer' OR p.character_id < 1 OR typeof(p.catalog_id) != 'integer'"
+                       " OR p.catalog_id NOT BETWEEN 1 AND 4294967295 OR typeof(p.tenure) != 'integer'"
+                       " OR p.tenure NOT IN (0, 7, 30) OR typeof(p.expires_at_ms) != 'integer' OR p.expires_at_ms < 0"
+                       " OR ((p.tenure = 0) != (p.expires_at_ms = 0)) OR p.summoned NOT IN (0, 1)"
+                       " OR p.uid >= (SELECT next_uid FROM town_uid_counter WHERE k = 1)"
+                       " OR (p.summoned = 1 AND (SELECT count(*) FROM town_pets q WHERE q.character_id = p.character_id"
+                       "  AND q.summoned = 1) > 1)");
     if (st != TwStatus::Ok) return st;
     return CountBad(db_, "SELECT count(*) FROM town_op_receipts WHERE typeof(op_id) != 'text' OR length(op_id) NOT"
                          " BETWEEN 1 AND 64 OR typeof(character_id) != 'integer' OR character_id < 1"
@@ -703,11 +778,60 @@ TwStatus TownItemStore::LookupReceipt(const std::string& opId, std::uint64_t c, 
     return TwStatus::Ok;
 }
 
+// ---------------------------------------------------------------- pets (v2)
+TwStatus TownItemStore::LoadPets(std::uint64_t c, std::vector<OwnedPetRow>& out) const {
+    out.clear();
+    if (!db_) return TwStatus::NotOpen;
+    if (!ValidChar(c)) return TwStatus::InvalidInput;
+    Stmt s(db_, "SELECT uid, catalog_id, tenure, expires_at_ms, summoned FROM town_pets WHERE character_id = ?1"
+                " ORDER BY uid LIMIT ?2");
+    if (!s.ok()) return TwStatus::Io;
+    BU(s.s, 1, c);
+    B(s.s, 2, static_cast<std::int64_t>(kMaxRowsPerCharacter) + 1);
+    std::vector<OwnedPetRow> rows;
+    for (;;) {
+        int rc = sqlite3_step(s.s);
+        if (rc == SQLITE_DONE) break;
+        if (rc != SQLITE_ROW) return TwStatus::Io;
+        if (rows.size() >= kMaxRowsPerCharacter) return TwStatus::TooManyRows;
+        OwnedPetRow r;
+        if (!ReadPet(s.s, r)) return TwStatus::Corrupt;
+        rows.push_back(r);
+    }
+    out.swap(rows);
+    return TwStatus::Ok;
+}
+
+TwStatus TownItemStore::SetSummonedPet(std::uint64_t c, std::uint64_t uid) {
+    if (!db_) return TwStatus::NotOpen;
+    if (!ValidChar(c) || uid > kMaxId) return TwStatus::InvalidInput;
+    Txn t(db_);
+    if (!t.began) return TwStatus::Io;
+    if (uid) {
+        Stmt f(db_, "SELECT count(*) FROM town_pets WHERE uid = ?1 AND character_id = ?2");
+        if (!f.ok()) return TwStatus::Io;
+        BU(f.s, 1, uid); BU(f.s, 2, c);
+        if (sqlite3_step(f.s) != SQLITE_ROW) return TwStatus::Io;
+        if (sqlite3_column_int64(f.s, 0) != 1) return TwStatus::NotFound;
+    }
+    Stmt clr(db_, "UPDATE town_pets SET summoned = 0 WHERE character_id = ?1 AND summoned = 1");
+    if (!clr.ok()) return TwStatus::Io;
+    BU(clr.s, 1, c);
+    if (sqlite3_step(clr.s) != SQLITE_DONE) return TwStatus::Io;
+    if (uid) {
+        Stmt set(db_, "UPDATE town_pets SET summoned = 1 WHERE uid = ?1 AND character_id = ?2");
+        if (!set.ok()) return TwStatus::Io;
+        BU(set.s, 1, uid); BU(set.s, 2, c);
+        if (sqlite3_step(set.s) != SQLITE_DONE) return TwStatus::Io;
+    }
+    return t.Commit() ? TwStatus::Ok : TwStatus::Io;
+}
+
 TwStatus TownItemStore::ApplyOp(const OpRequest& q, OpResult& out, bool& replayed) {
     replayed = false;
     if (!db_) return TwStatus::NotOpen;
     if (!ValidOpId(q.opId) || !ValidChar(q.characterId) || q.payload.size() > kMaxPayloadLen || q.nowMs < 0 ||
-        q.upserts.size() + q.deletes.size() + q.mountGrants.size() > kMaxOpChanges ||
+        q.upserts.size() + q.deletes.size() + q.mountGrants.size() + q.petGrants.size() > kMaxOpChanges ||
         q.goldDelta == std::numeric_limits<std::int64_t>::min() ||
         q.pointsDelta == std::numeric_limits<std::int64_t>::min())
         return TwStatus::InvalidInput;
@@ -717,6 +841,8 @@ TwStatus TownItemStore::ApplyOp(const OpRequest& q, OpResult& out, bool& replaye
         if (uid < 1 || uid > kMaxId) return TwStatus::InvalidInput;
     for (const auto& m : q.mountGrants)
         if (m.mountId == 0 || m.expiresAtMs < 0) return TwStatus::InvalidInput;
+    for (const auto& p : q.petGrants)
+        if (!ValidPetRow(p)) return TwStatus::InvalidInput;
 
     Txn t(db_);
     if (!t.began) return TwStatus::Io;
@@ -765,6 +891,8 @@ TwStatus TownItemStore::ApplyOp(const OpRequest& q, OpResult& out, bool& replaye
         OwnedMountRow merged;
         if ((st = MergeMount(db_, q.characterId, m, merged)) != TwStatus::Ok) return st;
     }
+    for (const auto& p : q.petGrants)
+        if ((st = UpsertPet(db_, q.characterId, p)) != TwStatus::Ok) return st;
     OpResult r;
     r.code = q.resultCode;
     r.walletAfter = nw;

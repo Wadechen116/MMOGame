@@ -16,6 +16,7 @@ constexpr KindName kKinds[] = {
     {NpcKind::WeaponShop, "WeaponShop"}, {NpcKind::ArmorShop, "ArmorShop"}, {NpcKind::AccessoryShop, "AccessoryShop"},
     {NpcKind::Potion, "Potion"}, {NpcKind::Enhance, "Enhance"}, {NpcKind::Socket, "Socket"}, {NpcKind::Mount, "Mount"},
     {NpcKind::Teleporter, "Teleporter"}, {NpcKind::Storage, "Storage"},
+    {NpcKind::Goddess, "Goddess"},
 };
 
 // Unsigned decimal integer, digits only, at most 9 digits (no sign, no spaces, no hex).

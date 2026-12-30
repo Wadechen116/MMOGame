@@ -34,7 +34,10 @@ constexpr float kMaxNpcRadius = 8.0f;
 constexpr float kMinNpcSpacing = 1.0f;
 
 enum class NpcKind : uint8_t {
-    WeaponShop = 1, ArmorShop, AccessoryShop, Potion, Enhance, Socket, Mount, Teleporter, Storage
+    WeaponShop = 1, ArmorShop, AccessoryShop, Potion, Enhance, Socket, Mount, Teleporter, Storage,
+    // Lane comp 2026-12-31: appended at the END (existing values never renumbered). Blessing Goddess: restores HP / MP /
+    // cleansable ailments (Server/Town/GoddessService.h). Not a shop table and not a service bit.
+    Goddess = 10
 };
 const char* NpcKindName(NpcKind k);
 bool ParseNpcKind(const std::string& s, NpcKind& out);

@@ -88,7 +88,7 @@ static void TestRoundTrip() {
     CHECK(Raw(p, "PRAGMA user_version = 16; CREATE TABLE characters(id INTEGER PRIMARY KEY);"));
     Store s;
     EQ(s.Open(p), TwStatus::Ok);
-    EQ(s.SchemaVersion(), 1);
+    EQ(s.SchemaVersion(), kTownItemsSchemaVersion);
     // wallet incl. INT64_MAX
     Wallet w{std::numeric_limits<std::int64_t>::max(), 12345};
     EQ(s.SaveWallet(7, w), TwStatus::Ok);
@@ -263,7 +263,7 @@ static void TestSchemaAndCorruption() {
     // schema too new
     std::string p = Fresh("new.db");
     { Store s; EQ(s.Open(p), TwStatus::Ok); }
-    CHECK(Raw(p, "UPDATE mmo_town_items_meta SET version = 2"));
+    CHECK(Raw(p, "UPDATE mmo_town_items_meta SET version = 3"));
     { Store s; EQ(s.Open(p), TwStatus::SchemaTooNew); CHECK(!s.IsOpen()); }
     // repeated opens make no change
     std::string q = Fresh("repeat.db");
@@ -271,7 +271,7 @@ static void TestSchemaAndCorruption() {
     { Store s; EQ(s.Open(q), TwStatus::Ok); EQ(s.SaveWallet(1, Wallet{5, 6}), TwStatus::Ok); }
     std::string d1 = Dump(q);
     long long chg = RawInt(q, "SELECT count(*) FROM town_wallets");
-    for (int i = 0; i < 3; ++i) { Store s; EQ(s.Open(q), TwStatus::Ok); EQ(s.SchemaVersion(), 1); }
+    for (int i = 0; i < 3; ++i) { Store s; EQ(s.Open(q), TwStatus::Ok); EQ(s.SchemaVersion(), kTownItemsSchemaVersion); }
     EQ(Dump(q), d1);
     EQ(RawInt(q, "SELECT count(*) FROM town_wallets"), chg);
     EQ(RawInt(q, "PRAGMA user_version"), 16);
