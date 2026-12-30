@@ -96,6 +96,11 @@ static bool IsDottedIPv4(const std::string& t)
 //                (DevelopmentFeaturesV1); C2S 55/5B + 59/12B framing, S2C 1060/12B pings to such sessions only.
 //   --net-dev-dungeon-v1  net.dev_dungeon_v1.enabled (default off): Hello also accepts exactly protocol 1 build 4
 //                (DevelopmentDungeonV1); C2S 55/5B + 56/24B framing; 56 = dungeon admission (needs --dungeon-catalog).
+//   --net-dev-town-v1  net.dev_town_v1.enabled (default off): DevelopmentTownV1. Hello accepts ONLY protocol 1 build 5
+//                (every other tuple: UpdateRequired, build 5); C2S 81/13B 82/21B 83/30B 84/35B (town NPC / shop).
+//                Requires --npcs FILE and --town-catalog FILE (exit 2 otherwise).
+//   --npcs FILE  town NPC table (Server/Data/town_npcs.txt format). Any parse error: exit 2.
+//   --town-catalog FILE  town shop catalog (Server/Data/item_catalog_town.txt format). Invalid: exit 2.
 //   --dungeon-catalog FILE  dungeon V1 catalog (Server/World/DungeonCatalog.h). Unset or "enabled 0": OFF. Invalid: exit 2.
 //                C2S 56 is admitted only under --net-dev-dungeon-v1; 57/58/64 by no profile yet.
 //   --collision off|shadow  terrain collision (default off). shadow: also evaluate every player move with the Shared
@@ -316,6 +321,8 @@ int main(int argc, char** argv)
     mmo::world::CollisionMode collisionMode = mmo::world::CollisionMode::Off;  // --collision off|shadow
     RttProbe::LagCompMode lagCompMode = RttProbe::LagCompMode::Off;            // --lag-comp off|probe|on
     bool netDevDungeonV1 = false;                                               // --net-dev-dungeon-v1
+    bool netDevTownV1 = false;                                                  // --net-dev-town-v1
+    std::string npcsPath, townCatalogPath;                                      // --npcs FILE, --town-catalog FILE
     bool netDevFeaturesV1 = false;                                              // --net-dev-features-v1
     GameServer::Options::MapValidate mapValidate = GameServer::Options::MapValidate::Warn;  // --map-validate off|warn|strict
     bool gmCommands = false;
@@ -409,6 +416,9 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--collision") && hasValue && mmo::world::ParseCollisionMode(argv[i + 1], collisionMode)) i++;
         else if (!strcmp(argv[i], "--net-dev-features-v1")) netDevFeaturesV1 = true;
         else if (!strcmp(argv[i], "--net-dev-dungeon-v1")) netDevDungeonV1 = true;
+        else if (!strcmp(argv[i], "--net-dev-town-v1")) netDevTownV1 = true;
+        else if (!strcmp(argv[i], "--npcs") && hasValue && argv[i + 1][0]) npcsPath = argv[++i];
+        else if (!strcmp(argv[i], "--town-catalog") && hasValue && argv[i + 1][0]) townCatalogPath = argv[++i];
         else if (!strcmp(argv[i], "--lag-comp") && hasValue && RttProbe::ParseLagCompMode(argv[i + 1], lagCompMode)) i++;
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "legacy")) { chatScope = GameServer::Options::ChatScope::Legacy; i++; }
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "aoi")) { chatScope = GameServer::Options::ChatScope::Aoi; i++; }
@@ -547,6 +557,9 @@ int main(int argc, char** argv)
     opt.lagCompMode = lagCompMode;
     opt.netDevFeaturesV1 = netDevFeaturesV1;
     opt.netDevDungeonV1 = netDevDungeonV1;
+    opt.netDevTownV1 = netDevTownV1;
+    opt.npcsPath = npcsPath;
+    opt.townCatalogPath = townCatalogPath;
     opt.mapValidate = mapValidate;
     opt.gmCommands = gmCommands;
     if (!bindAddress.empty() && !IsDottedIPv4(bindAddress))

@@ -74,6 +74,9 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include "../Net/DungeonRequestState.h"  // dungeon V1 per-connection context + Pending observers (lane dgs; wire OFF)
 #include "../Net/DungeonDevProfile.h"    // DevelopmentDungeonV1 profile (lane dadmit; default Disabled)
 #include "../Net/DungeonWireCodec.h"     // dungeon V1 byte codec (docs/design/dungeon-wire.md rev4)
+#include "../Net/TownDevProfile.h"       // DevelopmentTownV1 profile (lane twire; default Disabled)
+#include "../Town/TownWireService.h"     // town NPC / shop service behind DevelopmentTownV1 (lane twire)
+#include "../World/NpcRegistry.h"        // --npcs FILE
 #include "../World/DungeonCatalog.h"     // --dungeon-catalog FILE (enabled 0|1)
 #include <ClientFeatureCapabilities.h>  // C2S 55 body codec (Codex-owned; accepted only with the paired release profile)      // --lag-comp off|probe|on (RTT probe; off = not constructed)
 #include <DevelopmentFeatureProfile.h>  // DevelopmentFeaturesV1 paired profile (net.dev_features_v1.enabled, default off)
@@ -160,6 +163,13 @@ public:
     { return n.ConfigureDungeonProfile(p); }
     template <typename N>
     static bool ConfigureDungeonFraming(N&, DungeonDevProfile::Profile, long) { return true; }
+    template <typename N>
+    static auto ConfigureTownFraming(N& n, TownDevProfile::Profile p, int)
+        -> decltype(bool(n.ConfigureTownProfile(p)))
+    { return n.ConfigureTownProfile(p); }
+    // A transport without the town hook can only run the profile Disabled.
+    template <typename N>
+    static bool ConfigureTownFraming(N&, TownDevProfile::Profile p, long) { return !TownDevProfile::Enabled(p); }
 
     struct Options
     {
@@ -233,6 +243,13 @@ public:
         // admit C2S 55/5 B + 56/24 B, 55 from such a session feeds the central caps latch and 56 reaches the dungeon
         // admission (still requires an enabled catalog + the caps55 DungeonV1 bit). 57/58/64 stay unadmitted.
         bool netDevDungeonV1 = false;
+        // DevelopmentTownV1 (lane twire, main.cpp --net-dev-town-v1; Server/Net/TownDevProfile.h). false (default):
+        // nothing changes. true: Hello accepts EXACTLY (protocol 1, build 5) and refuses every other tuple with
+        // UpdateRequired (required build 5); the transports admit C2S 81/13, 82/21, 83/30, 84/35 B; requires
+        // --npcs and --town-catalog (startup refused, code 2, otherwise).
+        bool netDevTownV1 = false;
+        std::string npcsPath;         // --npcs FILE: NpcRegistry table; a parse error refuses startup (code 2)
+        std::string townCatalogPath;  // --town-catalog FILE: shop catalog (item_catalog_town.txt format)
         // Legacy C2S_Chat (channel Normal = say) delivery. Legacy (default): server-wide broadcast, as before.
         // Aoi: say goes to the sender + its AOI observers on this map only. Other channels keep the legacy path
         // (whisper/guild/world are the social lane). main.cpp: --chat-scope legacy|aoi.
@@ -384,6 +401,7 @@ public:
         devStats = DevFeatureStats{};
         dungeonProfile = opt.netDevDungeonV1 ? DungeonDevProfile::Profile::DevelopmentDungeonV1
                                              : DungeonDevProfile::Profile::Disabled;
+        townProfile = opt.netDevTownV1 ? TownDevProfile::Profile::DevelopmentTownV1 : TownDevProfile::Profile::Disabled;
         InitLagComp(opt.lagCompMode);  // after devProfile: the production 1060 sink is installed only under the profile
         SetSocialBridge(opt.socialBridge, opt.socialWorld);
         mapContext.mapId = opt.mapId;
@@ -391,6 +409,7 @@ public:
         printf("[MAP] map_id=%u instance_id=%s\n", mapContext.mapId, mapContext.instanceId.c_str());
         if (!LoadPortals(opt)) { startupFailureCode = 2; return false; }
         if (!InitDungeon(opt)) { startupFailureCode = 2; return false; }  // after LoadPortals: knownMaps include portal maps
+        if (!InitTown(opt)) { startupFailureCode = 2; return false; }
         // The respawn anchor was resolved by InitPlacementGrid BEFORE the portal rects existed: re-validate it now.
         if (!RevalidateRespawnAfterPortals()) { startupFailureCode = 2; return false; }
         if (opt.requiredClientBuild == 0)
@@ -655,6 +674,16 @@ public:
             startupFailureCode = 2;
             return false;
         }
+        if (!ConfigureTownFraming(network, townProfile, 0))
+        {
+            printf("[TOWN] transport refused the DevelopmentTownV1 profile\n");
+            startupFailureCode = 2;
+            return false;
+        }
+        if (TownDevProfile::Enabled(townProfile))
+            printf("[TOWN] net.dev_town_v1.enabled=true: Hello accepts ONLY protocol %u build %u (others UpdateRequired); "
+                   "C2S 81/13B 82/21B 83/30B 84/35B; npcs=%zu on map %u\n", TownDevProfile::kReleaseProtocolVersion,
+                   TownDevProfile::kClientBuild, townNpcs.OnMap(mapContext.mapId).size(), mapContext.mapId);
         if (DungeonDevProfile::Enabled(dungeonProfile))
             printf("[DUNGEON] net.dev_dungeon_v1.enabled=true: Hello also accepts protocol %u build %u (exact); "
                    "C2S 55/5B, 56/24B; catalog enabled=%d\n", DungeonDevProfile::kReleaseProtocolVersion,
@@ -1034,6 +1063,11 @@ private:
     DevelopmentFeatureProfile::Profile devProfile = DevelopmentFeatureProfile::Profile::Disabled;
     // DevelopmentDungeonV1 (Options::netDevDungeonV1). Disabled = no dungeon frame is ever admitted outside tests.
     DungeonDevProfile::Profile dungeonProfile = DungeonDevProfile::Profile::Disabled;
+    // DevelopmentTownV1 (Options::netDevTownV1). Disabled = no town frame is admitted and nothing below runs.
+    TownDevProfile::Profile townProfile = TownDevProfile::Profile::Disabled;
+    mmo::world::NpcRegistry townNpcs;          // --npcs (loaded whenever given; published only under the profile)
+    mmo::town::SessionWalletStore townWalletStore;  // TODO(twpersist): DB-backed IWalletStore
+    mmo::town::TownWireService townSvc;
     struct DevFeatureStats {
         uint64_t helloAccepted = 0;     // Hello accepted through the exact DevelopmentFeaturesV1 tuple
         uint64_t caps55Routed = 0;      // C2S 55 handed to the central latch (accepted paired session)
@@ -2232,6 +2266,15 @@ private:
                 const bool dungeonAccepted = ClientReleaseRules::Valid(hello) &&
                     DungeonDevProfile::SessionAccepted(dungeonProfile, hello.releaseProtocolVersion, hello.clientBuild);
                 if (dungeonAccepted) devAccepted = true;
+                // DevelopmentTownV1: a town-ON realm accepts EXACTLY (protocol 1, build 5); every other valid tuple
+                // (production build 2, dev 3, dungeon 4) gets UpdateRequired naming build 5.
+                if (TownDevProfile::Enabled(townProfile) && ClientReleaseRules::Valid(hello))
+                {
+                    devAccepted = TownDevProfile::SessionAccepted(townProfile, hello.releaseProtocolVersion, hello.clientBuild);
+                    if (!devAccepted)
+                        r = S2C_HelloResult{ uint8_t(ClientHelloResultCode::UpdateRequired),
+                                             TownDevProfile::kReleaseProtocolVersion, TownDevProfile::kClientBuild };
+                }
                 if (devAccepted && r.result != uint8_t(ClientHelloResultCode::Ok))
                     r = S2C_HelloResult{ uint8_t(ClientHelloResultCode::Ok), ClientReleaseRules::kReleaseProtocolVersion,
                                          hello.clientBuild };
@@ -2350,6 +2393,9 @@ private:
         // Dungeon V1 (C2S 56/57/58): handled only when the catalog is enabled, the central caps55 latch allows
         // DungeonV1 and the profile admits the frame; otherwise false and the frame falls through exactly as before.
         if (DungeonDispatch(session, (uint16_t)type, payload, size)) return;
+        // DevelopmentTownV1 (C2S 81..84): only from an exact (1,5) session with a created character; else the frame
+        // falls through to the unknown-opcode path exactly as before.
+        if (TownDispatch(session, (uint16_t)type, payload, size)) return;
 
         switch (type)
         {
@@ -3772,6 +3818,7 @@ private:
         LagCompEpisodeReset(session->sessionId);  // F1: world entry retires any probe context from before entry
         if (player.characterDbId > 0) PartyCharacterEntered(player.characterDbId, session->sessionId);
         DungeonContextOpen(session);  // world entry (login select or transfer finalize): a fresh dungeon context
+        TownWorldEnter(session, player);  // DevelopmentTownV1: fresh dialog / NPC view / uid state
         player.movement.Reset(mmo::platform::NowMs());
         player.skills.clear();
         for (auto& skill : ItemDatabase::GetInstance().GetClassSkills(player.characterClass))
@@ -3919,6 +3966,7 @@ private:
             respawnedThisTick.clear();
         }
         { MMO_BENCH_SCOPE(GroundViews); SyncGroundItemViews(); }  // after the player AOI of this tick: items the players walked near
+        TownObserveAll();  // DevelopmentTownV1 NPC AOI enter/leave + dialog auto-close (no-op when Disabled)
         {
         MMO_BENCH_SCOPE(MovedLoop);
         for (const auto& mv : movedThisTick)
@@ -4608,6 +4656,151 @@ private:
         (void)sid;
 #endif
     }
+
+    // ---- DevelopmentTownV1 (lane twire) ----
+    bool InitTown(const Options& opt)
+    {
+        if (!opt.npcsPath.empty())
+        {
+            mmo::world::NpcRegistry::Config cfg;
+            cfg.mapSizes[mapContext.mapId] = { world::W(), world::H() };
+            const auto r = townNpcs.LoadFile(opt.npcsPath, cfg);
+            if (!r.ok())
+            {
+                printf("[TOWN] --npcs %s refused: %s\n", opt.npcsPath.c_str(), r.Describe().c_str());
+                return false;
+            }
+            printf("[TOWN] npcs loaded: %zu (map %u: %zu)\n", townNpcs.Size(), mapContext.mapId,
+                   townNpcs.OnMap(mapContext.mapId).size());
+        }
+        if (!TownDevProfile::Enabled(townProfile)) return true;
+        if (opt.npcsPath.empty() || opt.townCatalogPath.empty())
+        {
+            printf("[TOWN] --net-dev-town-v1 requires --npcs FILE and --town-catalog FILE\n");
+            return false;
+        }
+        std::string err;
+        if (!townSvc.LoadCatalog(opt.townCatalogPath, err))
+        {
+            printf("[TOWN] --town-catalog %s refused: %s\n", opt.townCatalogPath.c_str(), err.c_str());
+            return false;
+        }
+        if (!townSvc.Configure(&townNpcs, townSvc.OwnedCatalog(), &townWalletStore, mapContext.mapId, AOI_CELL))
+        {
+            printf("[TOWN] npc table / catalog not expressible on the DevelopmentTownV1 wire\n");
+            return false;
+        }
+        return true;
+    }
+    bool TownSessionAccepted(const std::shared_ptr<NetworkSession>& session) const
+    {
+        if (!session || !TownDevProfile::Enabled(townProfile)) return false;
+        const auto it = helloStates.find(session->sessionId);
+        return it != helloStates.end() && it->second.phase == HelloPhase::Accepted &&
+            it->second.session.lock().get() == session.get() &&
+            TownDevProfile::SessionAccepted(townProfile, it->second.acceptedProtocol, it->second.acceptedClientBuild);
+    }
+    static mmo::town::PlayerView TownView(const PlayerEntity& p)
+    {
+        mmo::town::PlayerView v;
+        v.characterId = p.characterDbId;
+        v.map = 0;  // set by the caller (this process's map)
+        v.x = p.x;
+        v.y = p.y;
+        v.alive = p.hp > 0;
+        return v;
+    }
+    void SendTownFrames(const std::shared_ptr<NetworkSession>& session, const mmo::town::OutFrames& out)
+    {
+        if (!session || !session->IsLive()) return;
+        for (const auto& f : out)
+        {
+            // Every emitted frame passes the Shared outbound syntax gate (exact opcode + size).
+            if (!TownFeatureProfile::AllowsServerFrame(townProfile, TownDevProfile::kClientBuild, f.opcode, f.body.size()))
+            {
+                townSendRefused++;
+                continue;
+            }
+            SendPacket(session, (PacketType)f.opcode, f.body.data(), f.body.size());
+        }
+    }
+    void TownWorldEnter(const std::shared_ptr<NetworkSession>& session, PlayerEntity& player)
+    {
+        if (!townSvc.Configured() || !TownSessionAccepted(session)) return;
+        auto v = TownView(player);
+        v.map = mapContext.mapId;
+        mmo::town::ArrayInventoryPort<InventorySlot> inv(player.inventory, MAX_INVENTORY_SLOTS);
+        townSvc.Open(session->sessionId, v, player.gold, inv);
+    }
+    void TownEnd(uint32_t sid, TownServicesWire::CloseReason reason)
+    {
+        if (!townSvc.Has(sid)) return;
+        mmo::town::OutFrames out;
+        townSvc.End(sid, reason, &out);
+        SendTownFrames(NetworkManager::GetInstance().GetSession(sid), out);
+    }
+    void TownObserveAll()
+    {
+        if (!townSvc.Configured()) return;
+        PlayerManager::GetInstance().ForEachPlayer([&](uint32_t sid, PlayerEntity& p) {
+            if (!p.characterCreated || !townSvc.Has(sid) || portalFrozen.count(sid)) return;
+            auto v = TownView(p);
+            v.map = mapContext.mapId;
+            mmo::town::OutFrames out;
+            townSvc.Observe(sid, v, out);
+            if (!out.empty()) SendTownFrames(NetworkManager::GetInstance().GetSession(sid), out);
+        });
+    }
+    // true = consumed. false = not 81..84, profile off, or not an exact (1,5) session: the legacy path continues.
+    bool TownDispatch(const std::shared_ptr<NetworkSession>& session, uint16_t type, const char* payload, size_t size)
+    {
+        if (type < TownServicesWire::kInteractOpcode || type > TownServicesWire::kSellOpcode) return false;
+        if (!townSvc.Configured() || !TownDevProfile::AllowsClientFrame(townProfile, type, size) ||
+            !TownSessionAccepted(session))
+            return false;
+        auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
+        if (!player || !player->characterCreated || !townSvc.Has(session->sessionId)) return false;
+        townSvc.SyncLegacyGold(session->sessionId, player->gold);
+        auto v = TownView(*player);
+        v.map = mapContext.mapId;
+        mmo::town::OutFrames out;
+        std::vector<int> changed;
+        mmo::town::ArrayInventoryPort<InventorySlot> inv(player->inventory, MAX_INVENTORY_SLOTS);
+        switch (type)
+        {
+        case TownServicesWire::kInteractOpcode:
+        {
+            const auto r = townSvc.Interact(session->sessionId, v, payload, size, out);
+            if (r == mmo::town::InteractOutcome::OutOfRange) SendError(session, 403, "NPC out of range");
+            else if (r == mmo::town::InteractOutcome::UnknownNpc) SendError(session, 404, "NPC not found");
+            else if (r == mmo::town::InteractOutcome::Dead || r == mmo::town::InteractOutcome::NoService)
+                SendError(session, 403, "NPC unavailable");
+            break;
+        }
+        case TownServicesWire::kCloseRequestOpcode:
+            townSvc.CloseRequest(session->sessionId, payload, size, out);
+            break;
+        case TownServicesWire::kBuyOpcode:
+        case TownServicesWire::kSellOpcode:
+            if (saves->IsHeld(player->characterDbId))
+            {
+                SendError(session, 503, "Character is resynchronizing, try again");
+                return true;
+            }
+            if (RefuseIfWorldGrantBusy(session, *player)) return true;
+            if (type == TownServicesWire::kBuyOpcode)
+                townSvc.Buy(session->sessionId, v, inv, player->gold, payload, size, out, changed);
+            else
+                townSvc.Sell(session->sessionId, v, inv, player->gold, payload, size, out, changed);
+            break;
+        default: return false;
+        }
+        SendTownFrames(session, out);
+        for (const int slot : changed) SendInventorySlot(session, *player, slot);  // legacy inventory view
+        if (!changed.empty()) SendPlayerUpdateIfChanged(session, *player);
+        return true;
+    }
+    uint64_t townSendRefused = 0;  // outbound frames dropped by the Shared server-frame gate (must stay 0)
 
     // ---- dispatch ----
     // The connection instance's Hello was accepted with the exact DevelopmentDungeonV1 tuple.
@@ -10477,6 +10670,7 @@ private:
         portalFrozen.insert(sid);
         LagCompEpisodeReset(sid);  // the source world episode ends at the freeze
         DungeonEpisodeEnd(sid);    // ... and with it the dungeon context (observers dropped, late results not sent)
+        TownEnd(sid, TownServicesWire::CloseReason::WorldChanged);  // map change: the dialog context dies here
         portalStats.started++;
         printf("[PORTAL] character %lld session %u entered portal %u -> map %u: frozen\n", (long long)id, sid, d->id, d->map);
         PumpPortal(id, now);
@@ -11354,6 +11548,7 @@ private:
         EndSocialSession(session->sessionId);  // ForgetRecipient with this session's token
         ForgetMotion(session->sessionId);
         partyPeers.erase(session->sessionId);  // Party v1 capability, request cache and limiter end with the session
+        TownEnd(session->sessionId, TownServicesWire::CloseReason::Disconnected);
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
         GuildInviteSessionEnded(session, player);  // guild invite v1: capability + every invite sent or held
         if (player)

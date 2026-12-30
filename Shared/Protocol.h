@@ -53,6 +53,13 @@ enum class PacketType : uint16_t
     C2S_GuildCapabilities = 53,
     C2S_GuildInviteReply = 54,
     C2S_PartyRewardCapabilities = 52, // isolated draft, opt-in only
+    // Exact DevelopmentTownV1 only. Adding identities does not admit their
+    // syntax to legacy framing; bodies use TownServicesWire LE codecs.
+    C2S_TownCapabilities = 80,
+    C2S_TownNpcInteract = 81,
+    C2S_TownNpcClose = 82,
+    C2S_TownShopBuy = 83,
+    C2S_TownShopSell = 84,
 
     S2C_LoginResult = 1001,
     S2C_RegisterResult,
@@ -112,7 +119,15 @@ enum class PacketType : uint16_t
     S2C_PartyRewardReady = 1055,
     S2C_GuildReady = 1056,
     S2C_GuildInviteNotify = 1057,
-    S2C_GuildInviteClosed = 1058
+    S2C_GuildInviteClosed = 1058,
+    S2C_TownNpcSpawn = 1100,
+    S2C_TownNpcDespawn = 1101,
+    S2C_TownNpcDialogOpen = 1102,
+    S2C_TownNpcDialogClose = 1103,
+    S2C_TownShopList = 1104,
+    S2C_TownServiceResult = 1105,
+    S2C_TownWallet = 1106,
+    S2C_TownEquipmentFull = 1107
 };
 
 enum class ClientHelloResultCode : uint8_t { Ok = 0, UpdateRequired = 1, Malformed = 2 };

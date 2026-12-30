@@ -2,6 +2,7 @@
 // Lane p2items: pure server-side shop logic (no wire protocol, no persistence). Operates on an inventory port so
 // GameData.h InventorySlot arrays (or a DB-backed view) can be wired later.
 #include "../Items/ItemCatalog.h"
+#include "TownTypes.h"  // Wallet, SlotValue, InventoryPort (split out so GameServer.h need not see ItemCatalog.h)
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
@@ -13,33 +14,6 @@ using mmo::items::Catalog;
 using mmo::items::CatalogItem;
 using mmo::items::ShopKind;
 using mmo::items::Currency;
-
-// Character balances: uint64 like the wire, canonical max INT64_MAX (fits signed DB columns). DB storage is still
-// uint32 gold / no points: widening is a persistence lane (RESULT.md). All arithmetic below is checked.
-struct Wallet { uint64_t gold = 0; uint64_t points = 0; };
-inline constexpr uint64_t kCurrencyMax = 0x7FFFFFFFFFFFFFFFull;  // INT64_MAX
-
-struct SlotValue { uint32_t itemId = 0; uint32_t quantity = 0; };
-
-// Inventory abstraction. Adapter for any array of structs with itemId/quantity (e.g. InventorySlot) below.
-class InventoryPort {
-public:
-    virtual ~InventoryPort() = default;
-    virtual size_t SlotCount() const = 0;
-    virtual SlotValue Get(size_t i) const = 0;
-    virtual void Set(size_t i, SlotValue v) = 0;
-};
-template <class Slot>
-class ArrayInventoryPort final : public InventoryPort {
-public:
-    ArrayInventoryPort(Slot* slots, size_t n) : s_(slots), n_(n) {}
-    size_t SlotCount() const override { return n_; }
-    SlotValue Get(size_t i) const override { return {s_[i].itemId, s_[i].quantity}; }
-    void Set(size_t i, SlotValue v) override { s_[i].itemId = v.itemId; s_[i].quantity = v.quantity; }
-private:
-    Slot* s_;
-    size_t n_;
-};
 
 enum class ShopStatus : uint8_t {
     Ok, BadQuantity, UnknownItem, NotSoldHere, NotEnoughGold, NotEnoughPoints, NotSellable, PriceOverflow, InventoryFull, EmptySlot,

@@ -8,6 +8,7 @@
 // raised. Syntax only: accepted-Hello / connection / latch / world authorization happen in GameServer's ordered
 // game-thread dispatch.
 #include "../Net/DungeonDevProfile.h"  // DevelopmentDungeonV1 (lane dadmit, default Disabled)
+#include "../Net/TownDevProfile.h"     // DevelopmentTownV1 (lane twire, default Disabled)
 #include <DevelopmentFeatureFraming.h>
 #include <DevelopmentFeatureProfile.h>
 #include <PacketValidation.h>
@@ -35,10 +36,32 @@ inline bool InspectDungeonIngress(const char* bytes, std::size_t available, Pack
     return true;
 }
 
+// DevelopmentTownV1 receive syntax (default Disabled = nothing changes): C2S 81/13, 82/21, 83/30, 84/35 B exactly,
+// header-time size check; any other size of those opcodes is Invalid (the connection closes).
+inline bool InspectTownIngress(const char* bytes, std::size_t available, PacketHeader& header,
+                               TownDevProfile::Profile town, PacketValidation::FrameStatus& out)
+{
+    if (!TownDevProfile::Enabled(town) || available < sizeof(PacketHeader) || !bytes) return false;
+    PacketHeader h{};
+    std::memcpy(&h, bytes, sizeof(h));
+    const auto op = static_cast<std::uint16_t>(h.type);
+    if (!TownDevProfile::OwnsClientOpcode(town, op)) return false;
+    header = h;
+#ifndef TWIRE_MUTANT_FRAMER_ANY_SIZE
+    if (!TownDevProfile::AllowsClientFrame(town, op, h.size)) { out = PacketValidation::FrameStatus::Invalid; return true; }
+#endif
+    out = available - sizeof(PacketHeader) < h.size ? PacketValidation::FrameStatus::Incomplete
+                                                    : PacketValidation::FrameStatus::Ready;
+    return true;
+}
+
 inline PacketValidation::FrameStatus InspectIngress(const char* bytes, std::size_t available, PacketHeader& header,
                                                     DevelopmentFeatureProfile::Profile profile,
-                                                    DungeonDevProfile::Profile dungeon = DungeonDevProfile::Profile::Disabled)
+                                                    DungeonDevProfile::Profile dungeon = DungeonDevProfile::Profile::Disabled,
+                                                    TownDevProfile::Profile town = TownDevProfile::Profile::Disabled)
 {
+    // 81..84 belong to no other profile.
+    if (PacketValidation::FrameStatus ts{}; InspectTownIngress(bytes, available, header, town, ts)) return ts;
     // C2S 55 belongs to both profiles with the same exact 5 B rule, so the order between them changes nothing.
     if (PacketValidation::FrameStatus ds{}; InspectDungeonIngress(bytes, available, header, dungeon, ds)) return ds;
     if (profile == DevelopmentFeatureProfile::Profile::Disabled)
