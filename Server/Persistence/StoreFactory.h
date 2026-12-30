@@ -12,6 +12,8 @@
 #include <memory>
 #include <string>
 
+struct sqlite3;
+
 namespace mmo::store {
 
 enum class BackendKind { Sqlite, Postgres, Invalid };
@@ -69,6 +71,18 @@ struct StoreOptions {
     // refused (not wired; fail closed).
     bool party17 = false;
 };
+
+// Lane dwire (2026-12-30): one more capped SQLite connection for the game thread (DungeonCounterStore attaches to it;
+// the store never opens files). Same capped open and the same shared deployment lock rules as the world store of that
+// url + options (Legacy15 / V15 / V16 / V17). Kind != Sqlite -> nullptr + error (PostgreSQL has no counter store yet).
+// The handle stays valid until the returned holder is destroyed (the lock is released after the connection closes).
+class CappedSqliteHandle {
+public:
+    virtual ~CappedSqliteHandle() = default;
+    virtual ::sqlite3* Handle() const = 0;
+};
+std::unique_ptr<CappedSqliteHandle> OpenCappedSqliteHandle(const std::string& url, const StoreOptions& options,
+                                                           std::string& error);
 
 // Old overloads: StoreOptions{} (enforcement OFF).
 std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, std::string& error);

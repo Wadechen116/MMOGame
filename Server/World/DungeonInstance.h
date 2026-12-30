@@ -174,6 +174,13 @@ public:
     const DungeonInstance* Find(std::uint32_t seq) const;
     int ActiveCount() const;
     std::uint32_t NextSeq() const { return nextSeq_; }
+    // Lane dwire: the persisted instance_counters allocator handed out `seq` (DungeonCounterStore::AllocateSeq); the
+    // next Create uses it. Monotonic only (never reuse): false + unchanged if seq < NextSeq() or seq is 0 / > kMaxSeq.
+    bool AdoptNextSeq(std::uint32_t seq) {
+        if (seq == 0 || seq > Limits::kMaxSeq || seq < nextSeq_) return false;
+        nextSeq_ = seq;
+        return true;
+    }
     // §6 query: remaining entries (255 = unlimited) and bound instance (0 = none).
     std::uint8_t EntriesLeft(std::uint64_t c, std::uint32_t templateMap, Difficulty d) const;
     std::uint32_t BoundInstance(std::uint64_t c, std::uint32_t templateMap, Difficulty d) const;

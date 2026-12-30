@@ -8,6 +8,7 @@
 #endif
 
 #include "StoreFactory.h"
+#include "DungeonCounterStore.h"  // lane dwire: persisted instance_seq + daily entry counters (profile ON only)
 #include "CappedOpen.h"  // schema16 E3: ValidDbInstanceId (Exp16 network gate)
 #include "../Platform/Platform.h"
 #include <PacketValidation.h>  // S2C_ItemLeave validator (Shared)
@@ -531,6 +532,7 @@ public:
             storeOptions.experienceProfile = expProfile;  // both stores are opened only through Open(profile)
             storeOptions.dbInstanceId = opt.dbInstanceId;  // schema16 E3: Exp16 SQLite capped V16 identity
             storeOptions.party17 = partyAwards;            // schema17 lane D2: explicit V17 open path (OFF: unchanged)
+            dungeonStoreOptions = storeOptions;            // lane dwire: the counter connection uses the same capped rules
             const mmo::core::BackendOpeners openers = mmo::core::MakeBackendOpeners(dbPath, kdfIterations, storeOptions);
             cfg.opener = openers.game;
             worldOpener = openers.world;
@@ -585,6 +587,7 @@ public:
         persistence = std::move(svc.value());
         saves = std::make_unique<mmo::core::SaveCoordinator>(*persistence);
         printf("[PERSIST] ready db=%s schema=%d\n", DbForLog().c_str(), persistence->SchemaVersion());
+        AttachDungeonCounters();  // lane dwire: profile OFF -> returns at once (nothing opened, nothing touched)
         listenPort = port;
 
         ItemDatabase::GetInstance().Initialize();
@@ -3717,6 +3720,7 @@ private:
                 printf("[SHUTDOWN] CRITICAL: %zu snapshots unsaved and quarantine file %s could not be written\n", unsaved, path.c_str());
         }
         persistence->Flush();
+        DetachDungeonCounters();
         saves.reset();
         persistence.reset();  // closes the DB
         ReleaseDeployLock();  // only now: the DB is closed and its worker joined
@@ -3738,6 +3742,7 @@ public:
         StopSocial();
         StopWorldAuthority();
         if (persistence) persistence->Flush();
+        DetachDungeonCounters();
         saves.reset();
         persistence.reset();  // joins the worker and closes the DB
         ReleaseDeployLock();
@@ -4333,14 +4338,146 @@ private:
     std::map<uint32_t, DungeonInstMeta> dungeonInst;                   // tracked instance seqs (<= pool cap)
     std::map<std::pair<uint64_t, int64_t>, uint32_t> dungeonByParty;   // (partyId, 0) or (0, solo char) -> seq
     uint32_t dungeonAssignGen = 0;
+    // Lane dwire (2026-12-30): persisted counters (Server/Persistence/DungeonCounterStore.h), DevelopmentDungeonV1 only.
+    // dungeonCountersRequired = profile ON + catalog enabled; then admission needs an attached store, else it fails
+    // closed (ServerBusy). Profile OFF: required stays false and the store / connection are never touched.
+    mmo::store::StoreOptions dungeonStoreOptions;
+    std::unique_ptr<mmo::store::CappedSqliteHandle> dungeonDbConn;   // own capped connection (game thread only)
+    mmo::persistence::dungeon::DungeonCounterStore dungeonCounters;  // borrows dungeonDbConn->Handle()
+    bool dungeonCountersRequired = false;
+    int64_t dungeonNextPurgeMs = 0;
+    std::function<int64_t()> dungeonUtcClock;  // null = system_clock UTC ms (tests inject)
+    static constexpr uint32_t kDungeonCounterRetentionDays = 8;
+    static constexpr int64_t kDungeonPurgeIntervalMs = 60000;
+    struct DungeonCounterStats {
+        uint64_t refusedDetached = 0, seqRefused = 0, entryRefused = 0, incrementFailed = 0, purged = 0, purgeFailed = 0;
+    } dungeonCounterStats;
 #ifdef MMO_GAMESERVER_TEST_SEAM
     bool dungeonTestProfileAllows = false;  // stands in for a future framer profile that admits 56/57/58
 #endif
 
     int64_t DungeonNow() const { return dungeonClock ? dungeonClock() : (int64_t)mmo::platform::NowMs(); }
 
+    int64_t DungeonUtcMs() const
+    {
+        if (dungeonUtcClock) return dungeonUtcClock();
+        return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    }
+    // UTC day index (DungeonCounterStore key); false if the clock is outside the store's range.
+    bool DungeonUtcDay(uint32_t& day, int64_t& nowMs) const
+    {
+        nowMs = DungeonUtcMs();
+        if (nowMs < 0) return false;
+        const int64_t d = nowMs / 86400000;
+        if (d > (int64_t)mmo::persistence::dungeon::kMaxDayIndex) return false;
+        day = (uint32_t)d;
+        return true;
+    }
+    bool DungeonCountersReady() const { return dungeonCountersRequired && dungeonCounters.IsOpen(); }
+    // Startup, after persistence is ready. Every failure is logged once and leaves the store detached: admission then
+    // answers ServerBusy (fail closed); the server keeps running.
+    void AttachDungeonCounters()
+    {
+        DetachDungeonCounters();
+        dungeonCountersRequired = dungeonEnabled && DungeonDevProfile::Enabled(dungeonProfile);
+        dungeonNextPurgeMs = 0;
+        dungeonCounterStats = DungeonCounterStats{};
+        if (!dungeonCountersRequired) return;
+        const auto kind = mmo::store::ParseBackendUrl(dbPath).kind;
+        if (kind != mmo::store::BackendKind::Sqlite)
+        {
+            printf("[DUNGEON] counters: %s backend has no dungeon counter store yet: dungeon admission disabled (ServerBusy)\n",
+                kind == mmo::store::BackendKind::Postgres ? "PostgreSQL" : "this");
+            return;
+        }
+        std::string err;
+        dungeonDbConn = mmo::store::OpenCappedSqliteHandle(dbPath, dungeonStoreOptions, err);
+        if (!dungeonDbConn)
+        {
+            printf("[DUNGEON] counters: capped open refused (%s): dungeon admission disabled (ServerBusy)\n", err.c_str());
+            return;
+        }
+        const auto st = dungeonCounters.Attach(dungeonDbConn->Handle());
+        uint32_t next = 0;
+        const auto ls = st == mmo::persistence::dungeon::DcStatus::Ok ? dungeonCounters.LoadNextSeq(next) : st;
+        if (ls != mmo::persistence::dungeon::DcStatus::Ok)
+        {
+            printf("[DUNGEON] counters: attach refused (%s): dungeon admission disabled (ServerBusy)\n",
+                mmo::persistence::dungeon::DcStatusText(ls));
+            DetachDungeonCounters();
+            return;
+        }
+        printf("[DUNGEON] counters attached (schema %d, next instance_seq %u)\n",
+            mmo::persistence::dungeon::kDungeonCounterSchemaVersion, next);
+    }
+    void DetachDungeonCounters()
+    {
+        dungeonCounters.Detach();
+        dungeonDbConn.reset();  // closes the connection, then releases its shared lock
+    }
+    // Bounded cleanup from DungeonTick: at most one batch (<= kMaxPurgeBatch rows) per kDungeonPurgeIntervalMs.
+    void DungeonPurgeCounters()
+    {
+        if (!DungeonCountersReady()) return;
+        const int64_t now = DungeonNow();
+        if (now < dungeonNextPurgeMs) return;
+        dungeonNextPurgeMs = now + kDungeonPurgeIntervalMs;
+        uint32_t day = 0;
+        int64_t utc = 0;
+        if (!DungeonUtcDay(day, utc) || day < kDungeonCounterRetentionDays) return;
+        size_t deleted = 0;
+        const auto st = dungeonCounters.PurgeBefore(day - kDungeonCounterRetentionDays,
+                                                    mmo::persistence::dungeon::kMaxPurgeBatch, deleted);
+        if (st == mmo::persistence::dungeon::DcStatus::Ok) dungeonCounterStats.purged += deleted;
+        else dungeonCounterStats.purgeFailed++;
+    }
+    // Admitted characters of a new instance: the whole party (join order) or the solo character.
+    std::vector<uint64_t> DungeonAdmitted(mmo::core::party::PartyId pid, int64_t charId) const
+    {
+        std::vector<uint64_t> out;
+        if (pid) for (auto m : parties.Members(pid)) out.push_back((uint64_t)m);
+        else out.push_back((uint64_t)charId);
+        return out;
+    }
+    // Pre-check (no write): every admitted character can take one more entry (the store refuses overflow).
+    bool DungeonEntriesFit(const std::vector<uint64_t>& who, uint32_t templateMap, mmo::world::dungeon::Difficulty diff,
+                           uint32_t day)
+    {
+        namespace pd = mmo::persistence::dungeon;
+        for (uint64_t c : who)
+        {
+            pd::EntryCounterKey k{c, templateMap, (uint8_t)diff, day};
+            if (!pd::ValidKey(k)) return false;
+            pd::EntryCounterRow row;
+            bool found = false;
+            if (dungeonCounters.LoadCounter(k, row, found) != pd::DcStatus::Ok) return false;
+            if (found && row.entries >= pd::kMaxCounterValue) return false;
+        }
+        return true;
+    }
+    void DungeonCountEntries(const std::vector<uint64_t>& who, uint32_t templateMap, mmo::world::dungeon::Difficulty diff,
+                             uint32_t day, int64_t utcMs)
+    {
+        namespace pd = mmo::persistence::dungeon;
+        for (uint64_t c : who)
+        {
+#ifdef DWIRE_MUTANT_NO_INCREMENT
+            if (c != 0) continue;  // mutant: no entry is ever counted
+#endif
+            pd::EntryCounterRow out;
+            const auto st = dungeonCounters.Increment(pd::EntryCounterKey{c, templateMap, (uint8_t)diff, day}, 1, 0, utcMs, out);
+            if (st != pd::DcStatus::Ok)
+            {
+                dungeonCounterStats.incrementFailed++;
+                printf("[DUNGEON] counters: entry increment refused (%s)\n", pd::DcStatusText(st));
+            }
+        }
+    }
+
     bool InitDungeon(const Options& opt)
     {
+        dungeonCountersRequired = false;  // AttachDungeonCounters (after persistence) decides
         dungeonObservers = DungeonReq::ObserverRegistry{};
         dungeonConns.clear();
         dungeonCtxSid.clear();
@@ -4546,6 +4683,12 @@ private:
         const int64_t charId = p.characterDbId;
         const dg::Difficulty diff = DungeonDifficulty(q.difficulty);
         auto finish = [&](Status st) { r.status = st; r.retryAfterMs = RetryAfterMs(st); return EncodeResult(r); };
+        // Lane dwire: DevelopmentDungeonV1 needs the persisted counters; detached (attach failed / PostgreSQL) -> closed.
+        if (dungeonCountersRequired && !dungeonCounters.IsOpen())
+        {
+            dungeonCounterStats.refusedDetached++;
+            return finish(Status::ServerBusy);
+        }
         // (c) AlreadyInside: authoritative membership of an active instance (no entrance check: inside != at entrance).
         for (const auto& [seq, meta] : dungeonInst)
         {
@@ -4614,9 +4757,34 @@ private:
             cr.partyGeneration = 0;
             cr.templateMap = q.templateMap;
             cr.difficulty = diff;
+            std::vector<uint64_t> admitted;
+            uint32_t day = 0;
+            int64_t utcMs = 0;
+            if (DungeonCountersReady())
+            {
+                // Lane dwire: overflow pre-check, then the instance id from the persisted allocator (never reused;
+                // a seq burned by a refused Create below is simply skipped). Any refusal fails closed.
+                namespace pd = mmo::persistence::dungeon;
+                admitted = DungeonAdmitted(pid, charId);
+                if (!DungeonUtcDay(day, utcMs) || !DungeonEntriesFit(admitted, q.templateMap, diff, day))
+                {
+                    dungeonCounterStats.entryRefused++;
+                    return finish(Status::ServerBusy);
+                }
+                uint32_t pseq = 0;
+                const pd::DcStatus as = dungeonCounters.AllocateSeq(pseq);
+                if (as != pd::DcStatus::Ok || !dungeonMgr->AdoptNextSeq(pseq))
+                {
+                    dungeonCounterStats.seqRefused++;
+                    printf("[DUNGEON] counters: instance_seq allocation refused (%s)\n", pd::DcStatusText(as));
+                    return finish(as == pd::DcStatus::Exhausted ? DungeonMapStatus(dg::Status::InstanceExhausted)
+                                                                 : Status::ServerBusy);
+                }
+            }
             cr.assignmentGen = ++dungeonAssignGen;
             const dg::CreateResult res = dungeonMgr->Create(cr);
             if (res.status != dg::Status::Ok) return finish(DungeonMapStatus(res.status));
+            if (DungeonCountersReady()) DungeonCountEntries(admitted, q.templateMap, diff, day, utcMs);
             seq = res.instanceSeq;
             DungeonInstMeta meta;
             meta.templateMap = q.templateMap;
@@ -4821,6 +4989,7 @@ private:
         if (!dungeonMgr) return;
         dungeonMgr->Tick();
         DungeonNoteChanges();
+        DungeonPurgeCounters();
         auto stateOf = [this](uint32_t seq) {
             const auto* in = dungeonMgr->Find(seq);
             return in ? DungeonInstState(in->state) : DungeonReq::InstState::Failed;

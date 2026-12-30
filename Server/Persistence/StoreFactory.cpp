@@ -319,6 +319,33 @@ bool ConninfoHasPassword(const std::string& conninfo)
     return lower.find("password") != std::string::npos;
 }
 
+namespace {
+class OwnedCappedSqlite final : public CappedSqliteHandle {
+public:
+    OwnedCappedSqlite(std::unique_ptr<persist::Database> db, std::unique_ptr<deploy::FileDeployLock> lock)
+        : lock_(std::move(lock)), db_(std::move(db)) {}
+    ::sqlite3* Handle() const override { return db_ ? db_->Handle() : nullptr; }
+private:
+    std::unique_ptr<deploy::FileDeployLock> lock_;  // destroyed after the connection
+    std::unique_ptr<persist::Database> db_;
+};
+}  // namespace
+
+std::unique_ptr<CappedSqliteHandle> OpenCappedSqliteHandle(const std::string& url, const StoreOptions& options,
+                                                           std::string& error)
+{
+    const BackendUrl b = ParseBackendUrl(url);
+    if (b.kind != BackendKind::Sqlite) { error = "not a SQLite backend"; return nullptr; }
+    if (const char* why = Party17Refusal(options, b.kind)) { error = why; return nullptr; }
+    std::unique_ptr<deploy::FileDeployLock> lock;
+    std::unique_ptr<persist::Database> db;
+    if (options.experienceProfile == ExperienceProfile::Exp16) db = OpenExp16Sqlite(b.target, options, lock, error);
+    else if (options.experienceProfile == ExperienceProfile::Legacy) db = OpenLegacySqlite(b.target, options, lock, error);
+    else { error = "unknown experience profile"; return nullptr; }
+    if (!db || !db->Handle()) return nullptr;
+    return std::make_unique<OwnedCappedSqlite>(std::move(db), std::move(lock));
+}
+
 std::unique_ptr<IWorldStore> OpenWorldStore(const std::string& url, std::string& error)
 {
     return OpenWorldStore(url, StoreOptions{}, error);
