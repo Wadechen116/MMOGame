@@ -3,7 +3,9 @@
 #include "SharedTownAdapter.h"
 
 #include <algorithm>
+#include <cinttypes>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace mmo::town {
@@ -335,6 +337,55 @@ void TownWireService::PushSuccess(Sess& s, OutFrames& out, uint64_t req, uint32_
     // 1107 Equipment: buy/sell never touch equipment (sell from equipment is refused), so it is not sent here.
 }
 
+IWalletStore::OpLookup TownWireService::ReceiptGate(Sess& s, const IWalletStore::OpTag& tag, uint64_t req, uint32_t npc, uint64_t ctx,
+                                  tw::Operation op, const InventoryPort& inv, OutFrames& reply,
+                                  const std::function<void(tw::ResultCode)>& refuse, uint32_t expectItem)
+{
+    int slot = -1;
+    switch (store_->Lookup(s.characterId, tag, slot)) {
+    case IWalletStore::OpLookup::NotFound: return IWalletStore::OpLookup::NotFound;
+    case IWalletStore::OpLookup::Replay:
+        // Committed before (e.g. the reply was lost to a crash): answer Ok from the current state, charge nothing.
+        // A Buy whose item is not in the reported slot was committed but its legacy delivery was lost (crash before
+        // the character snapshot was saved): it cannot be reported Ok, and is never charged or delivered twice.
+        if (expectItem != 0 && (slot < 0 || (size_t)slot >= inv.SlotCount() || inv.Get((size_t)slot).itemId != expectItem ||
+                                inv.Get((size_t)slot).quantity == 0)) {
+            stats_.replayUndelivered++;
+            refuse(tw::ResultCode::Conflict);
+            return IWalletStore::OpLookup::Conflict;
+        }
+        stats_.receiptReplays++;
+        PushReplay(s, reply, req, npc, ctx, op, slot, inv);
+        return IWalletStore::OpLookup::Replay;
+    case IWalletStore::OpLookup::Conflict:
+        stats_.receiptConflicts++;
+        refuse(tw::ResultCode::Conflict);
+        return IWalletStore::OpLookup::Conflict;
+    default:
+        stats_.storeErrors++;
+        refuse(tw::ResultCode::Unavailable);
+        return IWalletStore::OpLookup::Error;
+    }
+}
+
+void TownWireService::PushReplay(Sess& s, OutFrames& out, uint64_t req, uint32_t npc, uint64_t ctx, tw::Operation op,
+                                 int slot, const InventoryPort& inv)
+{
+    tw::ServiceResult r{};
+    r.requestId = req; r.npcId = npc; r.contextId = ctx; r.operation = op; r.code = tw::ResultCode::Ok;
+    r.inventoryRevision = s.inventoryRevision; r.walletRevision = s.walletRevision;
+    r.balance = { s.wallet.gold, s.wallet.points };
+    if (slot >= 0 && (size_t)slot < inv.SlotCount() && (size_t)slot < s.uid.size()) {
+        r.inventorySlot = (uint8_t)slot;
+        const SlotValue cur = inv.Get((size_t)slot);
+        if (cur.itemId && cur.quantity) { r.item.instanceUid = s.uid[(size_t)slot]; r.item.itemId = cur.itemId; r.item.quantity = cur.quantity; }
+    }
+    tw::ServiceResultBody b{};
+    if (tw::Encode(r, b)) Push(out, tw::kServiceResultOpcode, b.data(), b.size());
+    tw::WalletBody wb{};
+    if (tw::Encode(tw::Wallet{ s.walletRevision, r.balance }, wb)) Push(out, tw::kWalletOpcode, wb.data(), wb.size());
+}
+
 void TownWireService::Buy(uint32_t sid, const PlayerView& v, InventoryPort& inv, uint32_t& legacyGold, const void* body,
                           size_t size, OutFrames& out, std::vector<int>& changedSlots)
 {
@@ -363,6 +414,26 @@ void TownWireService::Buy(uint32_t sid, const PlayerView& v, InventoryPort& inv,
     if (!npc || !TableToShopKind(TableOf(*npc), kind)) return refuse(tw::ResultCode::Unavailable);
     if (!s.walletOk) return refuse(tw::ResultCode::Unavailable);
     SyncLegacyGold(sid, legacyGold);
+    IWalletStore::OpTag tag;
+    {
+        char b[96];
+        std::snprintf(b, sizeof b, "tw1:%" PRId64 ":B:%" PRIu64, s.characterId, req.requestId);
+        tag.opId = b;
+        std::snprintf(b, sizeof b, "npc=%u item=%u qty=%u cur=%u", req.npcId, req.itemId, req.quantity,
+                      (unsigned)req.currency);
+        tag.fingerprint = b;
+        tag.kind = IWalletStore::kOpKindBuy;
+    }
+#ifndef TWSTORE_MUTANT_NO_RECEIPT_ON_BUY
+    const auto gate = ReceiptGate(s, tag, req.requestId, req.npcId, req.contextId, tw::Operation::Buy, inv, reply, refuse,
+                                  req.itemId);
+    if (gate == IWalletStore::OpLookup::Replay) {
+        if (d == Dedupe::Fresh) Remember(s, tw::kBuyOpcode, body, size, reply);
+        out.insert(out.end(), reply.begin(), reply.end());
+        return;
+    }
+    if (gate != IWalletStore::OpLookup::NotFound) return;  // refused (Conflict / Unavailable) inside the gate
+#endif
     const auto* item = catalog_->Find(req.itemId);
     if (!item || item->shop != kind) return refuse(tw::ResultCode::NotFound);
 #ifndef TWIRE_MUTANT_TRUST_CLIENT_CURRENCY
@@ -376,15 +447,27 @@ void TownWireService::Buy(uint32_t sid, const PlayerView& v, InventoryPort& inv,
     const TxResult tx = ShopService(*catalog_).Buy(kind, next, plan, req.itemId, (int64_t)req.quantity);
     if (tx.status != ShopStatus::Ok) return refuse(MapStatus(tx.status));
     if (next.gold > kLegacyGoldCap) return refuse(tw::ResultCode::LimitExceeded);
-    if (!store_->Commit(s.characterId, next)) return refuse(tw::ResultCode::Unavailable);
-    // Commit: nothing below can fail.
     int first = -1;
+    for (size_t i = 0; i < inv.SlotCount() && first < 0; ++i) {
+        const SlotValue a = inv.Get(i), b = plan.Get(i);
+        if (a.itemId != b.itemId || a.quantity != b.quantity) first = (int)i;
+    }
+#ifdef TWSTORE_MUTANT_NO_RECEIPT_ON_BUY
+    (void)tag;  // mutant: no receipt lookup / record on Buy (a crash retry charges again)
+    if (!store_->Commit(s.characterId, next)) return refuse(tw::ResultCode::Unavailable);
+#else
+    switch (store_->CommitOp(s.characterId, s.wallet, next, tag, first)) {
+    case IWalletStore::OpCommit::Ok: break;
+    case IWalletStore::OpCommit::Conflict: stats_.receiptConflicts++; return refuse(tw::ResultCode::Conflict);
+    default: stats_.storeErrors++; return refuse(tw::ResultCode::Unavailable);  // Replayed here = raced: no change
+    }
+#endif
+    // Commit: nothing below can fail.
     for (size_t i = 0; i < inv.SlotCount(); ++i) {
         const SlotValue a = inv.Get(i), b = plan.Get(i);
         if (a.itemId == b.itemId && a.quantity == b.quantity) continue;
         inv.Set(i, b);
         changedSlots.push_back((int)i);
-        if (first < 0) first = (int)i;
     }
     s.wallet = next;
     legacyGold = (uint32_t)next.gold;
@@ -430,6 +513,23 @@ void TownWireService::Sell(uint32_t sid, const PlayerView& v, InventoryPort& inv
     if (!s.walletOk) return refuse(tw::ResultCode::Unavailable);
     SyncLegacyGold(sid, legacyGold);
     RefreshUids(s, inv);
+    IWalletStore::OpTag tag;
+    {
+        char b[96];
+        std::snprintf(b, sizeof b, "tw1:%" PRId64 ":S:%" PRIu64, s.characterId, req.requestId);
+        tag.opId = b;
+        std::snprintf(b, sizeof b, "npc=%u slot=%u qty=%u cur=%u", req.npcId, (unsigned)req.inventorySlot,
+                      req.quantity, (unsigned)req.currency);
+        tag.fingerprint = b;
+        tag.kind = IWalletStore::kOpKindSell;
+    }
+    const auto gate = ReceiptGate(s, tag, req.requestId, req.npcId, req.contextId, tw::Operation::Sell, inv, reply, refuse, 0);
+    if (gate == IWalletStore::OpLookup::Replay) {
+        if (d == Dedupe::Fresh) Remember(s, tw::kSellOpcode, body, size, reply);
+        out.insert(out.end(), reply.begin(), reply.end());
+        return;
+    }
+    if (gate != IWalletStore::OpLookup::NotFound) return;  // refused (Conflict / Unavailable) inside the gate
     if (req.inventorySlot >= inv.SlotCount() || s.uid[req.inventorySlot] == 0) return refuse(tw::ResultCode::NotFound);
     if (s.uid[req.inventorySlot] != req.expectedInstanceUid) return refuse(tw::ResultCode::Stale);
     VectorPort plan(inv);
@@ -437,7 +537,11 @@ void TownWireService::Sell(uint32_t sid, const PlayerView& v, InventoryPort& inv
     const TxResult tx = ShopService(*catalog_).Sell(next, plan, (int)req.inventorySlot, (int64_t)req.quantity);
     if (tx.status != ShopStatus::Ok) return refuse(MapStatus(tx.status));
     if (next.gold > kLegacyGoldCap) return refuse(tw::ResultCode::LimitExceeded);
-    if (!store_->Commit(s.characterId, next)) return refuse(tw::ResultCode::Unavailable);
+    switch (store_->CommitOp(s.characterId, s.wallet, next, tag, (int)req.inventorySlot)) {
+    case IWalletStore::OpCommit::Ok: break;
+    case IWalletStore::OpCommit::Conflict: stats_.receiptConflicts++; return refuse(tw::ResultCode::Conflict);
+    default: stats_.storeErrors++; return refuse(tw::ResultCode::Unavailable);
+    }
     inv.Set(req.inventorySlot, plan.Get(req.inventorySlot));
     changedSlots.push_back((int)req.inventorySlot);
     s.wallet = next;

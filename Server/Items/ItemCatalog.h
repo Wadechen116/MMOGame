@@ -1,5 +1,6 @@
 #pragma once
 // Lane p2items: strict parser for Server/Data/item_catalog_town.txt. Any malformed line rejects the whole file.
+#include "Currency.h"
 #include "EquipLayout.h"
 #include <cstdint>
 #include <map>
@@ -10,8 +11,7 @@ namespace mmo::items {
 
 enum class ShopKind : uint8_t { WeaponShop = 0, ArmorShop, AccessoryShop, Potion, Count };
 bool ParseShopKind(const std::string& s, ShopKind& out);
-// Two currencies (user decision 2026-12-30): gold and points (premium).
-enum class Currency : uint8_t { Gold = 0, Points };
+// Currency: Currency.h (single definition, lane twstore).
 
 struct CatalogItem {
     uint32_t id = 0;

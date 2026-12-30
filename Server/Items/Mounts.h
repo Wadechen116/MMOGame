@@ -2,6 +2,7 @@
 // Lane p4mount (2026-12-30): mount catalog + per-character mount state machine + movement-speed hook.
 // Mechanics follow the classic-MMO genre convention (cast-to-summon, dismount on combat); names and numbers are
 // ORIGINAL proposals and all TUNABLE. Pure logic: time is injected (ms), no I/O except the catalog parser.
+#include "Currency.h"
 #include <cstdint>
 #include <map>
 #include <string>
@@ -9,7 +10,7 @@
 
 namespace mmo::items
 {
-enum class Currency : uint8_t { Gold, Points };
+// Currency: Currency.h (single definition, lane twstore).
 
 struct MountDef
 {

@@ -1,6 +1,7 @@
 // Lane p3enh: shared minimal types for enhancement + socketing (pure server logic).
 // Intentionally independent of EquipLayout.h (lane P2); map P2 subtypes onto ForgeCategory at integration.
 #pragma once
+#include "Currency.h"
 #include <array>
 #include <cstdint>
 #include <map>
@@ -32,7 +33,7 @@ struct ForgeItem {
 };
 
 // Player resources touched by forge operations. Mutated only on a committed operation.
-enum class Currency : uint8_t { Gold = 0, Points = 1 }; // user decision 2026-12-30: gold + points
+// Currency: Currency.h (single definition, lane twstore).
 bool ParseCurrency(const std::string& text, Currency& out);
 
 struct ForgeWallet {

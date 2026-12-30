@@ -1397,3 +1397,68 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   add_test(NAME gameserver_edinburgh_layout_tests COMMAND gameserver_edinburgh_layout_tests ${CMAKE_CURRENT_BINARY_DIR})
   set_tests_properties(gameserver_edinburgh_layout_tests PROPERTIES TIMEOUT 180)
 endif()
+
+# ---- lane twstore ----
+# DevelopmentTownV1 town store (2026-12-31): DbWalletStore (Server/Town) on TownItemStore, attached by GameServer on its
+# own capped SQLite connection when town is ON (refused startup otherwise; PostgreSQL + town ON refused).
+# Points + Buy/Sell receipts persisted; gold stays the legacy character row. mmo::items::Currency unified (Currency.h).
+# Mutant (WILL_FAIL): TWSTORE_MUTANT_NO_RECEIPT_ON_BUY (town_wallet_store_tests: a crash retry charges twice).
+add_library(mmo_town_db_wallet STATIC ${MMO_ROOT}/Server/Town/DbWalletStore.cpp)
+target_compile_features(mmo_town_db_wallet PUBLIC cxx_std_17)
+target_link_libraries(mmo_town_db_wallet PUBLIC mmo_town_wire mmo_town_items_store)
+if(MSVC)
+  target_compile_options(mmo_town_db_wallet PRIVATE /W4 /WX /utf-8)
+else()
+  target_compile_options(mmo_town_db_wallet PRIVATE -Wall -Wextra -Werror)
+endif()
+target_link_libraries(mmo_core PUBLIC mmo_town_db_wallet)
+
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  add_executable(currency_header_tests ${MMO_ROOT}/tests/town/currency_header_tests.cpp
+    ${MMO_ROOT}/Server/Items/ItemForge.cpp)
+  target_include_directories(currency_header_tests PRIVATE ${MMO_TWIRE_INCLUDES})
+  target_compile_features(currency_header_tests PRIVATE cxx_std_17)
+  if(MSVC)
+    target_compile_options(currency_header_tests PRIVATE /W4 /WX /utf-8)
+  else()
+    target_compile_options(currency_header_tests PRIVATE -Wall -Wextra -Werror)
+  endif()
+  add_test(NAME currency_header_tests COMMAND currency_header_tests)
+  set_tests_properties(currency_header_tests PROPERTIES TIMEOUT 60)
+
+  foreach(_tws_variant IN ITEMS "" "NO_RECEIPT_ON_BUY")
+    if(_tws_variant STREQUAL "")
+      set(_tws_target town_wallet_store_tests)
+    else()
+      set(_tws_target town_wallet_store_mutant_no_receipt_on_buy_tests)
+    endif()
+    add_executable(${_tws_target} ${MMO_ROOT}/tests/town/town_wallet_store_tests.cpp ${MMO_TWIRE_SOURCES}
+      ${MMO_ROOT}/Server/Town/DbWalletStore.cpp ${MMO_ROOT}/Server/Persistence/TownItemStore.cpp)
+    target_include_directories(${_tws_target} PRIVATE ${MMO_TWIRE_INCLUDES} ${MMO_ROOT}/Server/Persistence)
+    target_link_libraries(${_tws_target} PRIVATE mmo_town mmo_sqlite)
+    target_compile_features(${_tws_target} PRIVATE cxx_std_17)
+    if(NOT _tws_variant STREQUAL "")
+      target_compile_definitions(${_tws_target} PRIVATE TWSTORE_MUTANT_${_tws_variant})
+    endif()
+    if(MSVC)
+      target_compile_options(${_tws_target} PRIVATE /W4 /utf-8)
+    endif()
+    add_test(NAME ${_tws_target} COMMAND ${_tws_target} ${CMAKE_CURRENT_BINARY_DIR}/${_tws_target}_db ${MMO_ROOT}/Server/Data)
+    set_tests_properties(${_tws_target} PROPERTIES TIMEOUT 120)
+    if(NOT _tws_variant STREQUAL "")
+      set_tests_properties(${_tws_target} PROPERTIES WILL_FAIL TRUE)
+    endif()
+  endforeach()
+
+  add_executable(gameserver_town_store_tests ${MMO_ROOT}/tests/persistence/gameserver_town_store_tests.cpp)
+  target_include_directories(gameserver_town_store_tests PRIVATE ${MMO_ROOT}/Shared)
+  target_compile_definitions(gameserver_town_store_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_link_libraries(gameserver_town_store_tests PRIVATE mmo_core mmo_sqlite)
+  if(MSVC)
+    target_compile_options(gameserver_town_store_tests PRIVATE /utf-8 /bigobj)
+  endif()
+  add_test(NAME gameserver_town_store_tests COMMAND gameserver_town_store_tests ${CMAKE_CURRENT_BINARY_DIR}
+    ${MMO_ROOT}/Server/Data)
+  set_tests_properties(gameserver_town_store_tests PROPERTIES TIMEOUT 300)
+endif()
+# ---- end lane twstore ----

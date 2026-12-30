@@ -76,6 +76,8 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include "../Net/DungeonWireCodec.h"     // dungeon V1 byte codec (docs/design/dungeon-wire.md rev4)
 #include "../Net/TownDevProfile.h"       // DevelopmentTownV1 profile (lane twire; default Disabled)
 #include "../Town/TownWireService.h"     // town NPC / shop service behind DevelopmentTownV1 (lane twire)
+#include "../Town/DbWalletStore.h"       // lane twstore: persisted points + shop receipts (town ON + SQLite)
+#include "TownItemStore.h"               // lane twstore: Server/Persistence town item store (own meta table)
 #include "../World/NpcRegistry.h"        // --npcs FILE
 #include "../World/DungeonCatalog.h"     // --dungeon-catalog FILE (enabled 0|1)
 #include <ClientFeatureCapabilities.h>  // C2S 55 body codec (Codex-owned; accepted only with the paired release profile)      // --lag-comp off|probe|on (RTT probe; off = not constructed)
@@ -608,6 +610,8 @@ public:
         saves = std::make_unique<mmo::core::SaveCoordinator>(*persistence);
         printf("[PERSIST] ready db=%s schema=%d\n", DbForLog().c_str(), persistence->SchemaVersion());
         AttachDungeonCounters();  // lane dwire: profile OFF -> returns at once (nothing opened, nothing touched)
+        // lane twstore: town ON -> the town store MUST attach (refused startup, code 2, otherwise). OFF: nothing opened.
+        if (!AttachTownStore()) { startupFailureCode = 2; return false; }
         listenPort = port;
 
         ItemDatabase::GetInstance().Initialize();
@@ -1066,7 +1070,11 @@ private:
     // DevelopmentTownV1 (Options::netDevTownV1). Disabled = no town frame is admitted and nothing below runs.
     TownDevProfile::Profile townProfile = TownDevProfile::Profile::Disabled;
     mmo::world::NpcRegistry townNpcs;          // --npcs (loaded whenever given; published only under the profile)
-    mmo::town::SessionWalletStore townWalletStore;  // TODO(twpersist): DB-backed IWalletStore
+    mmo::town::SessionWalletStore townWalletStore;  // non-receipt store: only used when no DB store is configured
+    // lane twstore: town ON + SQLite -> points + Buy/Sell receipts in TownItemStore on an own capped connection.
+    std::unique_ptr<mmo::store::CappedSqliteHandle> townDbConn;
+    mmo::persistence::town::TownItemStore townItems;   // borrows townDbConn->Handle()
+    mmo::town::DbWalletStore townDbWallet{ nullptr };  // set to &townItems only while attached
     mmo::town::TownWireService townSvc;
     struct DevFeatureStats {
         uint64_t helloAccepted = 0;     // Hello accepted through the exact DevelopmentFeaturesV1 tuple
@@ -3770,6 +3778,7 @@ private:
         }
         persistence->Flush();
         DetachDungeonCounters();
+        DetachTownStore();
         saves.reset();
         persistence.reset();  // closes the DB
         ReleaseDeployLock();  // only now: the DB is closed and its worker joined
@@ -3792,6 +3801,7 @@ public:
         StopWorldAuthority();
         if (persistence) persistence->Flush();
         DetachDungeonCounters();
+        DetachTownStore();
         saves.reset();
         persistence.reset();  // joins the worker and closes the DB
         ReleaseDeployLock();
@@ -4679,18 +4689,63 @@ private:
             printf("[TOWN] --net-dev-town-v1 requires --npcs FILE and --town-catalog FILE\n");
             return false;
         }
+        // lane twstore: town data lives in a SQLite-only store (TownItemStore); there is no PostgreSQL town store.
+        // Refused HERE, before any database is opened (nothing is connected or written).
+        {
+            const auto kind = mmo::store::ParseBackendUrl(opt.dbPath).kind;
+            if (kind != mmo::store::BackendKind::Sqlite)
+            {
+                printf("[TOWN] --net-dev-town-v1 refused: the %s backend has no town store (points / shop receipts); "
+                       "use a SQLite --db or start without --net-dev-town-v1\n",
+                       kind == mmo::store::BackendKind::Postgres ? "PostgreSQL" : "configured");
+                return false;
+            }
+        }
         std::string err;
         if (!townSvc.LoadCatalog(opt.townCatalogPath, err))
         {
             printf("[TOWN] --town-catalog %s refused: %s\n", opt.townCatalogPath.c_str(), err.c_str());
             return false;
         }
-        if (!townSvc.Configure(&townNpcs, townSvc.OwnedCatalog(), &townWalletStore, mapContext.mapId, AOI_CELL))
+        // The DB wallet is attached after persistence (AttachTownStore); until then Load fails (Unavailable).
+        townDbWallet.Reset(nullptr);
+        if (!townSvc.Configure(&townNpcs, townSvc.OwnedCatalog(), &townDbWallet, mapContext.mapId, AOI_CELL))
         {
             printf("[TOWN] npc table / catalog not expressible on the DevelopmentTownV1 wire\n");
             return false;
         }
         return true;
+    }
+    // lane twstore. Decision: town ON must NOT run without its store, so any failure refuses startup (exit 2) rather
+    // than serving a shop whose points / receipts would be lost. Profile OFF: returns true, opens nothing.
+    bool AttachTownStore()
+    {
+        DetachTownStore();
+        if (!TownDevProfile::Enabled(townProfile)) return true;
+        std::string err;
+        townDbConn = mmo::store::OpenCappedSqliteHandle(dbPath, dungeonStoreOptions, err);  // same capped rules
+        if (!townDbConn)
+        {
+            printf("[TOWN] store: capped open refused (%s): startup refused\n", err.c_str());
+            return false;
+        }
+        const auto st = townItems.Attach(townDbConn->Handle());
+        if (st != mmo::persistence::town::TwStatus::Ok)
+        {
+            printf("[TOWN] store: attach refused (%s): startup refused\n", mmo::persistence::town::TwStatusText(st));
+            DetachTownStore();
+            return false;
+        }
+        townDbWallet.Reset(&townItems);
+        printf("[TOWN] store attached (schema %d): points + shop receipts persisted; gold stays the character row\n",
+            mmo::persistence::town::kTownItemsSchemaVersion);
+        return true;
+    }
+    void DetachTownStore()
+    {
+        townDbWallet.Reset(nullptr);
+        townItems.Detach();
+        townDbConn.reset();
     }
     bool TownSessionAccepted(const std::shared_ptr<NetworkSession>& session) const
     {
@@ -4795,6 +4850,9 @@ private:
             break;
         default: return false;
         }
+        // lane twstore: a committed Buy / Sell (receipt + points already durable) queues the legacy snapshot at once,
+        // shrinking the window in which gold / inventory exist only in memory (RESULT.md: residual crash window).
+        if (!changed.empty()) SaveCharacter(session->sessionId, *player);
         SendTownFrames(session, out);
         for (const int slot : changed) SendInventorySlot(session, *player, slot);  // legacy inventory view
         if (!changed.empty()) SendPlayerUpdateIfChanged(session, *player);

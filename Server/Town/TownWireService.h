@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <string>
 #include <set>
@@ -48,9 +49,27 @@ public:
     virtual bool Load(int64_t characterId, uint32_t legacyGold, Wallet& out) = 0;
     // Called with the post-transaction balance BEFORE anything is applied or published. false = nothing changes.
     virtual bool Commit(int64_t characterId, const Wallet& next) = 0;
+
+    // Lane twstore: idempotent shop operations. A store that keeps receipts (DbWalletStore) records every Buy / Sell
+    // under `tag.opId` together with the wallet change in ONE transaction, so a retry after a crash (commit done, reply
+    // lost) replays instead of charging again. The default (SessionWalletStore) keeps no receipts.
+    struct OpTag {
+        std::string opId;         // "tw1:<characterId>:<B|S>:<requestId>" (client request ids must be unique per character)
+        uint16_t kind = 0;        // kOpKindBuy / kOpKindSell
+        std::string fingerprint;  // canonical request fields WITHOUT contextId / instance uid (session-scoped)
+    };
+    static constexpr uint16_t kOpKindBuy = 0x7401, kOpKindSell = 0x7402;
+    enum class OpLookup : uint8_t { NotFound, Replay, Conflict, Error };
+    enum class OpCommit : uint8_t { Ok, Replayed, Conflict, Failed };
+    // Replay: the op already committed earlier; `slot` = the inventory slot it reported. Conflict: same opId, other body.
+    virtual OpLookup Lookup(int64_t characterId, const OpTag& tag, int& slot)
+    { (void)characterId; (void)tag; slot = -1; return OpLookup::NotFound; }
+    // prev = the balance the plan started from. Ok = committed with its receipt; anything else = nothing changed.
+    virtual OpCommit CommitOp(int64_t characterId, const Wallet& prev, const Wallet& next, const OpTag& tag, int slot)
+    { (void)prev; (void)tag; (void)slot; return Commit(characterId, next) ? OpCommit::Ok : OpCommit::Failed; }
 };
 
-// TODO(twpersist): replace with a DB-backed store (uint64 gold + points columns). Points live in memory only.
+// Process-lifetime points (tests / non-SQLite dev). Town ON with SQLite uses DbWalletStore (Server/Town/DbWalletStore.h).
 class SessionWalletStore final : public IWalletStore {
 public:
     bool Load(int64_t characterId, uint32_t legacyGold, Wallet& out) override;
@@ -71,7 +90,8 @@ enum class InteractOutcome : uint8_t { Opened, Replayed, Dropped, UnknownNpc, Ou
 
 struct TownStats {
     uint64_t decodeDropped = 0, interactOpened = 0, interactRefused = 0, closed = 0, autoClosed = 0,
-             buyOk = 0, sellOk = 0, txRefused = 0, replays = 0, conflicts = 0, spawns = 0, despawns = 0;
+             buyOk = 0, sellOk = 0, txRefused = 0, replays = 0, conflicts = 0, spawns = 0, despawns = 0,
+             receiptReplays = 0, receiptConflicts = 0, storeErrors = 0, replayUndelivered = 0;  // lane twstore
 };
 
 class TownWireService {
@@ -138,6 +158,13 @@ private:
     bool InRange(const PlayerView& v, uint32_t npcId) const;
     void CloseDialog(Sess& s, tw::CloseReason reason, OutFrames* out);
     void PushResult(OutFrames& out, uint64_t req, uint32_t npc, uint64_t ctx, tw::Operation op, tw::ResultCode code);
+    void PushReplay(Sess& s, OutFrames& out, uint64_t req, uint32_t npc, uint64_t ctx, tw::Operation op, int slot,
+                    const InventoryPort& inv);
+    // Receipt gate shared by Buy / Sell. NotFound = continue; Replay = `reply` holds the replay (caller remembers and
+    // sends it); Conflict / Error = already refused through `refuse`.
+    IWalletStore::OpLookup ReceiptGate(Sess& s, const IWalletStore::OpTag& tag, uint64_t req, uint32_t npc, uint64_t ctx, tw::Operation op,
+                     const InventoryPort& inv, OutFrames& reply, const std::function<void(tw::ResultCode)>& refuse,
+                     uint32_t expectItem);  // Buy: the bought item id (replay needs it in the reported slot); Sell: 0
     void PushSuccess(Sess& s, OutFrames& out, uint64_t req, uint32_t npc, uint64_t ctx, tw::Operation op, int slot,
                      const InventoryPort& inv);
     static void Push(OutFrames& out, uint16_t opcode, const uint8_t* data, size_t n);
