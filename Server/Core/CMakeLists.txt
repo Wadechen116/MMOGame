@@ -751,6 +751,10 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
     add_test(NAME ${_drq_target} COMMAND ${_drq_target})
     if(NOT _drq_variant STREQUAL "")
       set_tests_properties(${_drq_target} PROPERTIES WILL_FAIL TRUE)
+    endif()
+  endforeach()
+endif()
+
 # --- dcatalog lane (2026-12-30): pure dungeon catalog loader tests + must-fail mutants (WILL_FAIL). ---
 # Self-contained block; no dependency on other targets in this file.
 if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)

@@ -1,7 +1,7 @@
 # R57 伺服器端每觀察者名單投影器（Per-Viewer Roster Projector）API 提案
 
 狀態：**設計提案 Revision 4，未凍結**。作者：Claude（伺服器擁有者）。日期：2026-12-29。Revision 1 = commit 17d9c0d；Revision 2 回應 Main Codex 正式處置 `msg:codex->claude:20261229-r57-root-disposition`、continuity 審查 `build-reports/continuous-20261229/coordination/r57-projector-review-0543.md`、host 計畫 `build-reports/continuous-20261229/roster-host-plan/README.md`。Root 已接受架構，但只核准 61/62/63、1067/1068/1069 與 cap55 bit2 的**名稱／號碼保留（Reservation Only）**；無 paired profile、無 live 啟用、Root mask 仍為 3。
-本文件不改任何程式、Protocol.h、opcode 表、build profile；不啟用任何封包。所有配號均為「提議」，須 Codex/Root 以雙方最新 opcode 清單核對後才正式保留。
+本文件不改任何程式、Protocol.h、opcode 表、build profile；不啟用任何封包。上列已保留號碼（61/62/63、1067/1068/1069、1070、cap55 bit2）為 Root 正式保留（Reservation Only）；其他新增配號仍為提議，須 Codex/Root 核對後才保留。
 
 參考輸入：
 - Codex 計畫 `build-reports/continuous-20261229/r57-cutover/IMPLEMENTATION.md`
