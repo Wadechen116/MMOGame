@@ -982,8 +982,9 @@ endif()
 # --- hitevent lane (2026-12-30): server emission of S2C_HitEvent (1049). b2 = Build2 server (emits), b1 = Build1 server
 # (must emit nothing). Mutant HITEVENT_MUTANT_SEND_BUILD1 drops the Build2-width gate and must FAIL the b1 run.
 # hitparty: mutant HITEVENT_MUTANT_ALL_OBSERVERS delivers 1049 to every AOI observer and must FAIL the b2 run.
+# fxobs: mutant HITEVENT_MUTANT_STRANGER_REAL_DAMAGE sends strangers the real Skill damage and must FAIL the b2 run.
 if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
-  foreach(_he_variant IN ITEMS "" "SEND_BUILD1" "CHASE_RUN_SPEED" "ALL_OBSERVERS")
+  foreach(_he_variant IN ITEMS "" "SEND_BUILD1" "CHASE_RUN_SPEED" "ALL_OBSERVERS" "STRANGER_REAL_DAMAGE")
     if(_he_variant STREQUAL "")
       set(_he_target gameserver_hitevent_tests)
     else()
@@ -1010,7 +1011,7 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
     else()
       if(_he_variant STREQUAL "CHASE_RUN_SPEED")
         set(_he_mmode chase)
-      elseif(_he_variant STREQUAL "ALL_OBSERVERS")
+      elseif(_he_variant STREQUAL "ALL_OBSERVERS" OR _he_variant STREQUAL "STRANGER_REAL_DAMAGE")
         set(_he_mmode b2)
       else()
         set(_he_mmode b1)

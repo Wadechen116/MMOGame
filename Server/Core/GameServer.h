@@ -2746,7 +2746,16 @@ private:
         std::memcpy(frame + sizeof(header), &ev, sizeof(ev));
         // hitparty (user rule 2026-12-30): a damage label is private to the players involved (attacker / target
         // player) and their CURRENT party members (PartyCore, authoritative) among the subject's AOI observers.
-        // Unrelated observers never see another player's fights.
+        // fxobs (Codex contract 2026-12-30): other AOI observers get a Skill hit ONLY, as a visual-only copy:
+        // damage 0, flags limited to Critical|Skill, same 15-byte layout. Basic hits: nothing. 1049 carries no HP.
+        S2C_HitEvent visual = ev;
+#ifndef HITEVENT_MUTANT_STRANGER_REAL_DAMAGE
+        visual.damage = 0;
+#endif
+        visual.flags = (uint8_t)(ev.flags & (HitEventRules::Critical | HitEventRules::Skill));
+        char visualFrame[sizeof(frame)];
+        std::memcpy(visualFrame, &header, sizeof(header));
+        std::memcpy(visualFrame + sizeof(header), &visual, sizeof(visual));
         uint32_t involved[2] = { attackerKind == HitEntityKind::Player ? attackerId : 0u,
                                  targetKind == HitEntityKind::Player ? targetId : 0u };
         uint32_t partyIds[2] = { 0, 0 };
@@ -2769,7 +2778,8 @@ private:
         };
         size_t receivers = 0;
         ForEachSubjectRecipient(subjectId, [&](const std::shared_ptr<NetworkSession>& to, uint32_t id) {
-            if (!allowed(id)) return;
+            const bool privateDamage = allowed(id);
+            if (!privateDamage && !isSkill) return;  // strangers: Skill visuals only
 #ifndef HITEVENT_MUTANT_SEND_BUILD1
             if (!UsesBuild2PayloadWidths(id)) return;  // never to Build1
 #else
@@ -2777,7 +2787,7 @@ private:
 #endif
             if (QueuedBytesImpl(*to, 0) > kHitEventDropQueuedBytes) { ++hitEventDrops; return; }
             FlushPendingChatFor(to);
-            to->QueueSend(frame, sizeof(frame));
+            to->QueueSend(privateDamage ? frame : visualFrame, sizeof(frame));
             ++receivers;
         });
         metrics.Out(receivers, receivers * sizeof(frame));

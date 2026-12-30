@@ -8,7 +8,7 @@
 //   b1: server requires Build1: the same hits emit no 1049 to anyone (Build1 must never see it); damage still flows.
 // Mutant (WILL_FAIL, b1 mode): HITEVENT_MUTANT_SEND_BUILD1 sends 1049 without the Build2-width gate.
 // hitparty (2026-12-30): 1049 goes only to the involved players and their current party members in AOI; a near
-//   stranger gets none, a party member gets the same event, a former member none. Mutant (WILL_FAIL, b2 mode):
+//   stranger/former member gets no label; player skills retain a zero-value visual. Party members get real values. Mutant (WILL_FAIL, b2 mode):
 //   HITEVENT_MUTANT_ALL_OBSERVERS delivers to every AOI observer.
 #define MMO_GAMESERVER_TEST_SEAM 1
 #define MMO_GAMESERVER_FAKE_NETWORK 1
@@ -75,6 +75,8 @@ public:
     std::atomic<bool> closeRequested{false};
     std::atomic<uint64_t> lastHeartbeat{0};
     bool authenticated = false;
+    size_t queuedSendBytes = 0;  // controlled backpressure, without changing the product transport
+    size_t QueuedSendBytes() const { return queuedSendBytes; }
 
     bool IsLive() const { return isConnected && !closeRequested.load(); }
     void MarkAuthenticated() { authenticated = true; }
@@ -265,6 +267,9 @@ struct GameServerTestPeer {
     { gs().OnMonsterHitPlayer(sid, *PlayerManager::GetInstance().GetPlayer(sid), damage, mmo::platform::NowMs(), monsterId); }
     static bool Build2Widths(uint32_t sid) { return gs().UsesBuild2PayloadWidths(sid); }
     static uint64_t MonsterHits() { return gs().testMonsterHitCalls; }
+    static void Present(uint32_t actor, uint32_t target, int32_t damage, bool skill, bool critical = false)
+    { gs().EmitHitEvent(actor, actor, HitEntityKind::Player, target, HitEntityKind::Monster, damage, critical, skill); }
+    static uint64_t HitDrops() { return gs().hitEventDrops; }
     // hitparty: authoritative same-map party membership (PartyCore), driven directly (no Party wire needed here).
     static bool PartyUp(uint32_t leaderSid, uint32_t memberSid)
     {
@@ -427,9 +432,57 @@ static void RunBuild2()
             CHECK(h.damage == (std::max)(1, (int32_t)d.damage - m->defense / 2));
             CHECK((h.flags & HitEventRules::Skill) != 0);
             CHECK(((h.flags & HitEventRules::Critical) != 0) == (d.isCritical != 0));
-            CHECK(Of(ev, b, PacketType::S2C_HitEvent).empty());
+            const S2C_HitEvent observer = One(ev, b);
+            CHECK(observer.attackerId == h.attackerId && observer.attackerKind == h.attackerKind);
+            CHECK(observer.targetId == h.targetId && observer.targetKind == h.targetKind);
+            CHECK(observer.damage == 0 && observer.flags == h.flags);
             CHECK(Of(ev, c, PacketType::S2C_HitEvent).empty());
         } else CHECK(false);
+    }
+
+    // 2b) Visual-only observer frame uses existing flags and exact 15B syntax. It changes no HP, never
+    //     sends beyond AOI, and is droppable under the same backpressure as private damage labels.
+    {
+        const int32_t hp0 = m->hp;
+        size_t mk = g_net.Mark();
+        P::Present(a, m->id, 37, true, true);
+        auto ev = g_net.Since(mk);
+        const S2C_HitEvent privateHit = One(ev, a), visualHit = One(ev, b);
+        CHECK(privateHit.damage == 37 && privateHit.flags == (HitEventRules::Critical | HitEventRules::Skill));
+        CHECK(visualHit.damage == 0 && visualHit.flags == privateHit.flags);
+        CHECK(visualHit.attackerId == a && visualHit.targetId == m->id);
+        CHECK(Of(ev, c, PacketType::S2C_HitEvent).empty());
+        CHECK(m->hp == hp0);
+        CHECK(AnyOf(ev, PacketType::S2C_DamageResult) == 0 && AnyOf(ev, PacketType::S2C_CombatEvent) == 0);
+
+        // fxobs: a basic (non-Skill) hit never reaches a stranger, critical or not; involved still gets it.
+        mk = g_net.Mark();
+        P::Present(a, m->id, 39, false, true);
+        ev = g_net.Since(mk);
+        CHECK(One(ev, a).damage == 39 && One(ev, a).flags == HitEventRules::Critical);
+        CHECK(Of(ev, b, PacketType::S2C_HitEvent).empty());
+        CHECK(Of(ev, c, PacketType::S2C_HitEvent).empty());
+        // Non-critical Skill: stranger copy carries exactly the Skill flag, damage 0, and exactly one 1049.
+        mk = g_net.Mark();
+        P::Present(a, m->id, 40, true, false);
+        ev = g_net.Since(mk);
+        CHECK(Of(ev, b, PacketType::S2C_HitEvent).size() == 1);
+        CHECK(One(ev, b).damage == 0 && One(ev, b).flags == HitEventRules::Skill);
+        CHECK(One(ev, a).damage == 40);
+
+        const uint64_t drops0 = P::HitDrops();
+        P::net().GetSession(b)->queuedSendBytes = NetworkPolicy::MaxQueuedSendBytes / 2 + 1;
+        mk = g_net.Mark();
+        P::Present(a, m->id, 38, true);
+        ev = g_net.Since(mk);
+        CHECK(One(ev, a).damage == 38);
+        CHECK(Of(ev, b, PacketType::S2C_HitEvent).empty());
+        CHECK(P::HitDrops() == drops0 + 1);
+        CHECK(!Disconnected(ev));
+        P::net().GetSession(b)->queuedSendBytes = 0;
+        mk = g_net.Mark();
+        P::Present(a, m->id, 0, true);
+        CHECK(AnyOf(g_net.Since(mk), PacketType::S2C_HitEvent) == 0);
     }
 
     // 3) Monster hits the player (user check (a): my own damage is shown): the target gets exactly one 1049 with
@@ -453,6 +506,15 @@ static void RunBuild2()
     // 3b) hitparty: a and b form a party (b still near, c far and partyless). b now gets the same 1049 for a's hit on
     //     the monster and for the monster's hit on a; c still none.
     CHECK(P::PartyUp(a, b));
+    {
+        const size_t mk = g_net.Mark();
+        P::Present(a, m->id, 41, true);
+        const auto ev = g_net.Since(mk);
+        const S2C_HitEvent own = One(ev, a), party = One(ev, b);
+        CHECK(own.damage == 41 && own.flags == HitEventRules::Skill);
+        CHECK(std::memcmp(&own, &party, sizeof(own)) == 0);
+        CHECK(Of(ev, c, PacketType::S2C_HitEvent).empty());
+    }
     {
         m->hp = m->maxHp;
         pa->lastAttackTime = 0;
@@ -551,6 +613,14 @@ static void RunBuild2()
             got = true;
         }
         CHECK(got);
+        mk = g_net.Mark();
+        P::Present(a, m2->id, 43, true);
+        ev = g_net.Since(mk);
+        CHECK(One(ev, a).damage == 43);
+        const S2C_HitEvent formerPartyVisual = One(ev, b);
+        CHECK(formerPartyVisual.damage == 0 && formerPartyVisual.flags == HitEventRules::Skill);
+        CHECK(formerPartyVisual.attackerId == a && formerPartyVisual.targetId == m2->id);
+        CHECK(Of(ev, c, PacketType::S2C_HitEvent).empty());
     }
 }
 
@@ -580,6 +650,11 @@ static void RunBuild1()
         CHECK(AnyOf(ev, PacketType::S2C_HitEvent) == 0);
     }
     CHECK(damaged > 0);
+    {
+        const size_t mk = g_net.Mark();
+        P::Present(a, m->id, 37, true, true);
+        CHECK(AnyOf(g_net.Since(mk), PacketType::S2C_HitEvent) == 0);
+    }
     const size_t mk = g_net.Mark();
     P::MonsterHit(a, 7, m->id);
     CHECK(AnyOf(g_net.Since(mk), PacketType::S2C_HitEvent) == 0);
