@@ -1,0 +1,24 @@
+version 1
+# Lane p3enh enhancement table. ALL numbers are ORIGINAL proposals and tunable.
+# Policy (user decision 2026-12-30): from +5 a fail downgrades; from +8 a fail may break (30%), else downgrades.
+# Ids 70001..70009 are placeholder item ids (owner of the item catalog to assign).
+max_level 15
+allow_break 1                      # 0 turns every break into a downgrade
+guard_break_item 70008 points 300  # "Warden Seal": break -> downgrade; bought with points
+guard_drop_item  70009 points 200  # "Anchor Seal": downgrade -> stay; bought with points
+# level <target> <rate_bp> <fail> <break_bp> <currency> <cost> <material_id> <material_count> <stat_bonus_bp(cumulative)>
+level 1  10000 stay      0    gold 1000    70001 1  300
+level 2   9500 stay      0    gold 2000    70001 1  600
+level 3   9000 stay      0    gold 4000    70001 2  900
+level 4   8000 stay      0    gold 8000    70001 2  1300
+level 5   7000 stay      0    gold 15000   70001 3  1700
+level 6   6000 downgrade 0    gold 25000   70002 1  2200
+level 7   5000 downgrade 0    gold 40000   70002 2  2700
+level 8   4000 downgrade 0    gold 60000   70002 2  3300
+level 9   3200 break     3000 gold 90000   70002 3  3900
+level 10  2500 break     3000 gold 130000  70002 4  4600
+level 11  2000 break     3000 gold 180000  70003 1  5400
+level 12  1500 break     3000 gold 250000  70003 2  6300
+level 13  1100 break     3000 gold 350000  70003 3  7300
+level 14   800 break     3000 gold 500000  70003 4  8400
+level 15   500 break     3000 gold 700000  70003 5  10000

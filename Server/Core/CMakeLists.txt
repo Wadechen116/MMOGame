@@ -1115,3 +1115,37 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
     endif()
   endforeach()
 endif()
+
+# ---- lane p3enh ----
+# Equipment enhancement + socketing (pure server logic). Sources compiled per test so mutants can flip behavior.
+# Mutants (WILL_FAIL): P3_MUTANT_NO_COST_ON_FAIL, P3_MUTANT_SOCKET_OVER_CAP.
+set(MMO_P3ENH_SOURCES
+  ${MMO_ROOT}/Server/Items/ItemForge.cpp
+  ${MMO_ROOT}/Server/Items/Enhancement.cpp
+  ${MMO_ROOT}/Server/Items/Socketing.cpp)
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  foreach(_p3_variant IN ITEMS "" "NO_COST_ON_FAIL" "SOCKET_OVER_CAP")
+    if(_p3_variant STREQUAL "")
+      set(_p3_target items_enhance_socket_tests)
+    else()
+      string(TOLOWER "${_p3_variant}" _p3_lower)
+      set(_p3_target items_enhance_socket_mutant_${_p3_lower}_tests)
+    endif()
+    add_executable(${_p3_target} ${MMO_ROOT}/tests/items/enhance_socket_tests.cpp ${MMO_P3ENH_SOURCES})
+    target_include_directories(${_p3_target} PRIVATE ${MMO_ROOT}/Server/Items)
+    target_compile_features(${_p3_target} PRIVATE cxx_std_17)
+    target_compile_definitions(${_p3_target} PRIVATE MMO_P3_DATA_DIR="${MMO_ROOT}/Server/Data")
+    if(NOT _p3_variant STREQUAL "")
+      target_compile_definitions(${_p3_target} PRIVATE P3_MUTANT_${_p3_variant})
+    endif()
+    if(MSVC)
+      target_compile_options(${_p3_target} PRIVATE /utf-8 /W4)
+    endif()
+    add_test(NAME ${_p3_target} COMMAND ${_p3_target})
+    set_tests_properties(${_p3_target} PROPERTIES TIMEOUT 60)
+    if(NOT _p3_variant STREQUAL "")
+      set_tests_properties(${_p3_target} PROPERTIES WILL_FAIL TRUE)
+    endif()
+  endforeach()
+endif()
+# ---- end lane p3enh ----

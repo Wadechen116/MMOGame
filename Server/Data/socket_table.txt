@@ -1,0 +1,19 @@
+version 1
+# Lane p3enh socket table. ALL names and numbers are ORIGINAL proposals and tunable.
+max_sockets weapon 3
+max_sockets armor 2
+max_sockets accessory 1
+max_sockets wing 0
+# drill <drill_item_id "Bore Spike"> <rate_bp> <gold>
+drill 70101 7000 20000
+# OPEN USER DECISION: 'remove destroy <gold>' or 'remove return <extract_item_id> <gold>'
+remove return 70102 10000  # "Gem Prier" extracts the gem intact
+# gem <id> <name> <stat> <value>
+gem 70201 Emberglass_Shard   attack  12
+gem 70202 Bulwark_Pebble     defense 10
+gem 70203 Vigor_Bead         max_hp  80
+gem 70204 Lumen_Drop         max_mp  60
+gem 70205 Ironroot_Chip      str     5
+gem 70206 Windstep_Flake     dex     5
+gem 70207 Heartoak_Seed      vit     5
+gem 70208 Starmind_Mote      ene     5
