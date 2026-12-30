@@ -3,6 +3,7 @@
 #include "../Server/World/CollisionShadow.h"  // CellByte / BuildFormulaGrid (+ SpawnPlacement.h)
 
 #include <cstdio>
+#include <string>
 #include <vector>
 
 using namespace mmo::world;
@@ -255,6 +256,66 @@ static void ReviewRegressions()
     }
 }
 
+// spawnres residuals: ResolveAvoiding (standable-but-in-rect is moved), PlacePlayerPoint outcomes, bounded log.
+static void AvoidingAndPlayerPolicy()
+{
+    Builder b(16, 16);
+    b.Box(3, 3, 5, 5, kWall);  // blocked block
+    auto g = b.Make();
+    CHECK(g != nullptr);
+    std::vector<pl::RectReq> rects{ { "p", 8.f, 8.f, 11.f, 11.f } };  // [8,11) x [8,11)
+    // standable, outside every rect: kept bit for bit
+    auto r = pl::ResolveAvoiding(g.get(), rects, 12.25f, 2.75f);
+    CHECK(r.ok && !r.moved && r.x == 12.25f && r.y == 2.75f);
+    // standable but INSIDE the rect: plain Resolve keeps it, ResolveAvoiding moves it out (nearest, outside)
+    auto plain = pl::Resolve(g.get(), 9.5f, 9.5f, tc::kPlayer);
+    CHECK(plain.ok && !plain.moved);
+    r = pl::ResolveAvoiding(g.get(), rects, 9.5f, 9.5f);
+    CHECK(r.ok && r.moved && !pl::InAnyRect(rects, r.x, r.y) && pl::Standable(g.get(), r.x, r.y, tc::kPlayer));
+    CHECK(r.x == 9.5f && r.y == 7.5f);  // distance 2 ties (9.5,7.5),(7.5,9.5),(11.5,9.5),(9.5,11.5): smallest y wins
+    // half-open edges: x1/y1 are outside
+    r = pl::ResolveAvoiding(g.get(), rects, 11.0f, 9.5f);
+    CHECK(r.ok && !r.moved);
+    r = pl::ResolveAvoiding(g.get(), rects, 8.0f, 9.5f);
+    CHECK(r.ok && r.moved && !pl::InAnyRect(rects, r.x, r.y));
+    // blocked: nearest standable outside rects
+    r = pl::ResolveAvoiding(g.get(), rects, 4.5f, 4.5f);
+    CHECK(r.ok && r.moved && pl::Standable(g.get(), r.x, r.y, tc::kPlayer) && !pl::InAnyRect(rects, r.x, r.y));
+    // no grid: legacy keep
+    r = pl::ResolveAvoiding(nullptr, rects, 9.5f, 9.5f);
+    CHECK(r.ok && !r.moved && r.x == 9.5f);
+    // bound 0 inside rect: unresolvable
+    r = pl::ResolveAvoiding(g.get(), rects, 9.5f, 9.5f, tc::kPlayer, 0);
+    CHECK(!r.ok && r.x == 9.5f && r.y == 9.5f);
+
+    // PlacePlayerPoint: Kept / Moved / Fallback / Failed
+    auto pp = pl::PlacePlayerPoint(g.get(), rects, 12.5f, 12.5f, 2.f, 2.f);
+    CHECK(pp.kind == pl::PlayerPlace::Kept && pp.x == 12.5f && pp.y == 12.5f);
+    pp = pl::PlacePlayerPoint(g.get(), rects, 9.5f, 9.5f, 2.f, 2.f);
+    CHECK(pp.kind == pl::PlayerPlace::Moved && !pl::InAnyRect(rects, pp.x, pp.y));
+    // a map with a whole blocked area larger than the bound: use a fully walled grid region
+    Builder w(80, 80);
+    w.Box(1, 1, 78, 60, kWall);  // rows 1..60 blocked; row 61+ walkable
+    auto gw = w.Make();
+    CHECK(gw != nullptr);
+    std::vector<pl::RectReq> none;
+    pp = pl::PlacePlayerPoint(gw.get(), none, 40.5f, 10.5f, 40.5f, 70.5f);  // 50+ cells from walkable: fallback
+    CHECK(pp.kind == pl::PlayerPlace::Fallback && pp.x == 40.5f && pp.y == 70.5f);
+    pp = pl::PlacePlayerPoint(gw.get(), none, 40.5f, 10.5f, 20.5f, 10.5f);  // fallback also deep inside: Failed
+    CHECK(pp.kind == pl::PlayerPlace::Failed && pp.x == 20.5f && pp.y == 10.5f);
+    // fallback inside a rect is itself moved out
+    std::vector<pl::RectReq> fr{ { "f", 40.f, 70.f, 41.f, 71.f } };
+    pp = pl::PlacePlayerPoint(gw.get(), fr, 40.5f, 10.5f, 40.5f, 70.5f);
+    CHECK(pp.kind == pl::PlayerPlace::Fallback && !pl::InAnyRect(fr, pp.x, pp.y) && pl::Standable(gw.get(), pp.x, pp.y, tc::kPlayer));
+    CHECK(std::string(pl::PlayerPlaceName(pl::PlayerPlace::Failed)) == "failed");
+
+    // bounded failure log
+    pl::g_failureLogLines = 0;
+    for (int i = 0; i < 100; ++i) pl::LogFailure("test", 1.f, 1.f, "kept");
+    CHECK(pl::g_failureLogLines == pl::kFailureLogLimit);
+    pl::g_failureLogLines = 0;
+}
+
 int main()
 {
     StandableAndNoMove();
@@ -263,6 +324,7 @@ int main()
     FormulaMap();
     Validation();
     ReviewRegressions();
+    AvoidingAndPlayerPolicy();
     std::printf("spawn_placement_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

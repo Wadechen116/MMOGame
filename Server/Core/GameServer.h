@@ -348,6 +348,8 @@ public:
         mapContext.instanceId = opt.instanceId;
         printf("[MAP] map_id=%u instance_id=%s\n", mapContext.mapId, mapContext.instanceId.c_str());
         if (!LoadPortals(opt)) { startupFailureCode = 2; return false; }
+        // The respawn anchor was resolved by InitPlacementGrid BEFORE the portal rects existed: re-validate it now.
+        if (!RevalidateRespawnAfterPortals()) { startupFailureCode = 2; return false; }
         if (opt.requiredClientBuild == 0)
         {
             printf("[HELLO] invalid configuration: required client build must be nonzero\n");
@@ -3385,7 +3387,12 @@ private:
             p.x = ux(spawnRng);
             p.y = uy(spawnRng);
         }
-        PlacePlayer(p);  // placement rule: start / restored / portal-arrival / random fixture point must be standable
+        // placement rule: start / restored / portal-arrival / random fixture point must be standable and outside every
+        // portal source rect. Every outcome is handled inside PlacePlayer: Moved/Fallback/Failed are logged; Failed
+        // (no anchor at all) still has to enter the world, so the raw respawn anchor is used and counted (failed).
+        const auto placed = PlacePlayer(p);
+        if (placed == mmo::world::placement::PlayerPlace::Failed)
+            printf("[PLACEMENT] character %lld entered at the unvalidated respawn anchor\n", (long long)p.characterDbId);
         p.RecalculateStats();
         if (created || r.hp <= 0)
         {
@@ -4187,6 +4194,7 @@ private:
                 // standable cell; standable restored positions are kept bit-for-bit.
                 const auto pl = mmo::world::PlaceOrKeep(m.x, m.y, TerrainCollision::kMonster,
                     [](float x, float y) { return !MonsterManager::InSafeZone(x, y); });
+                if (!pl.ok) mmo::world::placement::LogFailure("restored monster anchor", m.x, m.y, "kept restored position");
                 if (pl.moved) { m.x = pl.x; m.y = pl.y; m.patrolX = pl.x; m.patrolY = pl.y; }
                 else if (!mmo::world::StandableHere(m.patrolX, m.patrolY, TerrainCollision::kMonster))
                 {
@@ -6199,23 +6207,59 @@ private:
         return true;
     }
 
-    // Player placement (ApplyRecord): blocked -> nearest standable cell; unresolvable -> the (validated) respawn point.
-    void PlacePlayer(PlayerEntity& p)
+    // Respawn anchor vs portal source rects (spawnres residual 3, Codex review): InitPlacementGrid resolves the respawn
+    // point before LoadPortals fills g_portalSourceRects, so a respawn point standing inside a portal rect would be
+    // kept. Called right after LoadPortals: the anchor is moved out of every rect; unresolvable refuses to start in
+    // every mode (there would be no safe fallback anchor for players at all).
+    bool RevalidateRespawnAfterPortals()
     {
-        if (!mmo::world::g_placementGrid) return;
-        const float ox = p.x, oy = p.y;
-        const auto& portalRects = mmo::world::placement::g_portalSourceRects;
-        const auto pl = mmo::world::PlaceOrKeep(p.x, p.y, TerrainCollision::kPlayer,
-            [&](float cx, float cy) { return !mmo::world::placement::InAnyRect(portalRects, cx, cy); });
-        if (pl.ok) { p.x = pl.x; p.y = pl.y; }
-        else { p.x = respawnPointX; p.y = respawnPointY; }
-        if (pl.moved || !pl.ok)
-            printf("[PLACEMENT] player (%.2f,%.2f) on blocked terrain -> (%.2f,%.2f)%s\n", ox, oy, p.x, p.y, pl.ok ? "" : " (respawn point)");
-        if ((pl.moved || !pl.ok) && mmo::world::placement::InAnyRect(portalRects, p.x, p.y))
+        const auto* g = mmo::world::g_placementGrid.get();
+        const auto& rects = mmo::world::placement::g_portalSourceRects;
+        if (!g || rects.empty()) return true;
+        const auto r = mmo::world::placement::ResolveAvoiding(g, rects, respawnPointX, respawnPointY);
+        if (!r.ok)
         {
-            mmo::world::placement::g_stats.inPortal++;  // only reachable via an unvalidated (warn) respawn fallback
+            printf("[MAP-VALIDATE] REFUSED: respawn point (%.2f,%.2f) has no standable cell outside the portal source rects within %d\n",
+                respawnPointX, respawnPointY, mmo::world::placement::kDefaultMaxRadius);
+            return false;
+        }
+        if (r.moved)
+            printf("[MAP-VALIDATE] respawn point (%.2f,%.2f) lies in a portal source rect -> (%.2f,%.2f)\n", respawnPointX,
+                respawnPointY, r.x, r.y);
+        respawnPointX = r.x;
+        respawnPointY = r.y;
+        return true;
+    }
+
+    // Player placement (ApplyRecord: start / restored / portal arrival / random fixture): the point must be standable
+    // and outside every portal source rect of this map; otherwise the nearest such cell; unresolvable -> the validated
+    // respawn anchor (explicit Fallback, logged). Failed (no anchor either; only possible with a grid installed after
+    // startup validation) keeps the raw anchor and is logged + counted (failed, in_portal).
+    mmo::world::placement::PlayerPlace PlacePlayer(PlayerEntity& p)
+    {
+        namespace pl = mmo::world::placement;
+        if (!mmo::world::g_placementGrid) return pl::PlayerPlace::Kept;
+        const float ox = p.x, oy = p.y;
+        const auto& portalRects = pl::g_portalSourceRects;
+#ifdef SPAWN_PLACEMENT_MUTANT_NO_PORTAL_FILTER
+        const std::vector<pl::RectReq> noRects;  // mutant: the portal-rect filter is disabled (test must FAIL)
+        const auto out = pl::PlacePlayerPoint(mmo::world::g_placementGrid.get(), noRects, p.x, p.y, respawnPointX, respawnPointY);
+#else
+        const auto out = pl::PlacePlayerPoint(mmo::world::g_placementGrid.get(), portalRects, p.x, p.y, respawnPointX, respawnPointY);
+#endif
+        p.x = out.x;
+        p.y = out.y;
+        if (out.kind == pl::PlayerPlace::Moved) pl::g_stats.resolved++;
+        if (out.kind == pl::PlayerPlace::Fallback || out.kind == pl::PlayerPlace::Failed) pl::g_stats.failed++;
+        if (out.kind != pl::PlayerPlace::Kept)
+            printf("[PLACEMENT] player (%.2f,%.2f) not placeable (blocked or in a portal source rect) -> (%.2f,%.2f) [%s]\n",
+                ox, oy, p.x, p.y, pl::PlayerPlaceName(out.kind));
+        if (pl::InAnyRect(portalRects, p.x, p.y))
+        {
+            pl::g_stats.inPortal++;  // must stay 0: only the Failed path (or the mutant) can get here
             printf("[PLACEMENT] player placement (%.2f,%.2f) lies inside a portal source rect\n", p.x, p.y);
         }
+        return out.kind;
     }
 
     // Startup validation: respawn/start point, every portal arrival on this map and source rect, every monster spawn
@@ -6973,11 +7017,28 @@ private:
     }
 
     // Same-map teleport (as a respawn jump): authoritative position, AOI, PlayerMove to self + observers this tick.
-    void GmTeleport(uint32_t sid, PlayerEntity& p, float x, float y)
+    // Placement policy (spawnres residual 2; there is no GM override flag): a target on blocked terrain or inside a
+    // portal source rect is resolved by the same routine as player placement (nearest standable cell outside every
+    // rect). Unresolvable = refused: returns false and the player is NOT moved (the caller replies to the GM).
+    bool GmTeleport(uint32_t sid, PlayerEntity& p, float x, float y)
     {
         {
-            const auto pl = mmo::world::PlaceOrKeep(x, y, TerrainCollision::kPlayer);  // never land on blocked terrain
-            if (pl.ok) { x = pl.x; y = pl.y; }
+            namespace pl = mmo::world::placement;
+            const auto r = pl::ResolveAvoiding(mmo::world::g_placementGrid.get(), pl::g_portalSourceRects, x, y);
+            if (!r.ok)
+            {
+                pl::g_stats.failed++;
+                printf("[PLACEMENT] GM teleport of session %u to (%.2f,%.2f) refused: no standable cell outside portal rects within %d\n",
+                    sid, x, y, pl::kDefaultMaxRadius);
+                return false;
+            }
+            if (r.moved)
+            {
+                pl::g_stats.resolved++;
+                printf("[PLACEMENT] GM teleport target (%.2f,%.2f) -> (%.2f,%.2f)\n", x, y, r.x, r.y);
+            }
+            x = r.x;
+            y = r.y;
         }
         p.x = x;
         p.y = y;
@@ -6987,6 +7048,7 @@ private:
         interest.MarkDirty(key);
         movedThisTick[sid] = 0;
         respawnedThisTick.push_back(sid);  // v1 observers of the new view get a keyframe
+        return true;
     }
 
     PlayerEntity* GmFindOnlineByName(const std::string& name, uint32_t& outSid)
@@ -7194,8 +7256,9 @@ private:
             if (x < 0.5f || y < 0.5f || x > maxX || y > maxY) return { false, "refused:bounds", "Position outside the map (0.5-" + std::to_string((int)maxX) + ")" };
             if (Refused(p, vit::GatedAction::Move)) return { false, "refused:dead", "You are dead: respawn first" };
             if (portalFrozen.count(sid)) return busy();
-            GmTeleport(sid, p, x, y);
-            return { true, "ok", "Moved to map " + std::to_string(map) + " (" + std::to_string((int)x) + "," + std::to_string((int)y) + ")" };
+            if (!GmTeleport(sid, p, x, y))
+                return { false, "refused:placement", "No standable position near (" + std::to_string((int)x) + "," + std::to_string((int)y) + ") outside portal areas: not moved" };
+            return { true, "ok", "Moved to map " + std::to_string(map) + " (" + std::to_string((int)p.x) + "," + std::to_string((int)p.y) + ")" };
         }
         case gm::Cmd::Speed:
         {
@@ -7305,7 +7368,8 @@ private:
             {
                 if (Refused(*target, vit::GatedAction::Move)) return { false, "refused:dead", "Target is dead" };
                 if (portalFrozen.count(tsid)) return busy();
-                GmTeleport(tsid, *target, p.x, p.y);
+                if (!GmTeleport(tsid, *target, p.x, p.y))
+                    return { false, "refused:placement", "No standable position near you outside portal areas: " + tname + " not moved" };
                 if (tsession && tsession->IsLive()) GmReply(tsession, "You were summoned by a GM");
                 return { true, "ok", "Summoned " + tname };
             }

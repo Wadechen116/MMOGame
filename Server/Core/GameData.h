@@ -506,6 +506,7 @@ public:
             monster.goldReward = s.gold;
             // placement rule: a blocked (x, y) is moved to the nearest standable cell (unresolvable: kept, counted)
             const auto pl = mmo::world::PlaceOrKeep(x, y, TerrainCollision::kMonster);
+            if (!pl.ok) mmo::world::placement::LogFailure("monster spawn", x, y, "kept configured point");
             monster.x = pl.x;
             monster.y = pl.y;
             monster.patrolX = pl.x;
@@ -598,6 +599,7 @@ public:
         // placement rule (patrol points are already standable; this also covers restored / legacy anchors)
         const auto pl = mmo::world::PlaceOrKeep(monster.patrolX, monster.patrolY, TerrainCollision::kMonster,
             [](float x, float y) { return !InSafeZone(x, y); });
+        if (!pl.ok) mmo::world::placement::LogFailure("monster respawn anchor", monster.patrolX, monster.patrolY, "kept anchor");
         monster.x = monster.patrolX = pl.x;
         monster.y = monster.patrolY = pl.y;
     }
@@ -679,6 +681,7 @@ private:
                 // placement rule: same rand() consumption as before; only a blocked draw is moved (deterministic)
                 const auto pl = mmo::world::PlaceOrKeep(monster.x, monster.y, TerrainCollision::kMonster,
                     [](float x, float y) { return !InSafeZone(x, y); });
+                if (!pl.ok) mmo::world::placement::LogFailure("monster random spawn", monster.x, monster.y, "kept draw");
                 monster.x = pl.x;
                 monster.y = pl.y;
                 monster.patrolX = monster.x;
@@ -720,8 +723,8 @@ private:
                     // leash: anchor at the current position, made standable (placement rule)
                     const auto pl = mmo::world::PlaceOrKeep(monster.x, monster.y, TerrainCollision::kMonster,
                         [](float x, float y) { return !InSafeZone(x, y); });
-                    monster.patrolX = pl.x;
-                    monster.patrolY = pl.y;
+                    if (pl.ok) { monster.patrolX = pl.x; monster.patrolY = pl.y; }
+                    else mmo::world::placement::LogFailure("monster leash anchor", monster.x, monster.y, "kept previous anchor");
                 }
             }
             else
@@ -734,6 +737,7 @@ private:
             if (now - monster.lastMoveTime > 2000)
             {
                 monster.lastMoveTime = now;
+                const float prevPatrolX = monster.patrolX, prevPatrolY = monster.patrolY;
                 float offsetX = ((float)rand() / RAND_MAX - 0.5f) * 5;
                 float offsetY = ((float)rand() / RAND_MAX - 0.5f) * 5;
                 monster.patrolX = std::max(1.0f, std::min(world::W() - 1, monster.patrolX + offsetX));
@@ -741,8 +745,13 @@ private:
                 // wander target: same two rand() draws as before; a blocked target becomes the nearest standable cell
                 const auto pl = mmo::world::PlaceOrKeep(monster.patrolX, monster.patrolY, TerrainCollision::kMonster,
                     [](float x, float y) { return !InSafeZone(x, y); });
-                monster.patrolX = pl.x;
-                monster.patrolY = pl.y;
+                if (pl.ok) { monster.patrolX = pl.x; monster.patrolY = pl.y; }
+                else
+                {
+                    mmo::world::placement::LogFailure("monster wander target", monster.patrolX, monster.patrolY, "kept previous anchor");
+                    monster.patrolX = prevPatrolX;
+                    monster.patrolY = prevPatrolY;
+                }
             }
 
             StepToward(monster, monster.patrolX, monster.patrolY, MONSTER_PATROL_SPEED * dt);

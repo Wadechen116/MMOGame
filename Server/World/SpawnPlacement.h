@@ -63,16 +63,12 @@ inline bool CellStandable(const TerrainCollision::CollisionGrid& g, std::int64_t
 
 // accept(x, y): extra caller rule for replacement centres (e.g. "not inside the safe zone"); a rejected centre is
 // skipped like a blocked one. It is NOT applied to the configured point itself.
+// Ring search core: the nearest accepted standable cell centre (r.x/r.y untouched on failure). g != nullptr.
 template <typename Accept>
-Result Resolve(const TerrainCollision::CollisionGrid* g, float x, float y, std::uint8_t mask, int maxRadius, Accept accept)
+void SearchRings(const TerrainCollision::CollisionGrid* g, float x, float y, std::uint8_t mask, int maxRadius,
+    Accept accept, Result& r)
 {
-    Result r;
-    r.x = x;
-    r.y = y;
-    if (!g) { r.ok = true; return r; }
-    // A standable point is never moved (accept() only filters REPLACEMENT centres).
-    if (Standable(g, x, y, mask)) { r.ok = true; return r; }
-    if (!std::isfinite(x) || !std::isfinite(y) || maxRadius < 0) return r;
+    if (!std::isfinite(x) || !std::isfinite(y) || maxRadius < 0) return;
     const std::int64_t W = g->Width(), H = g->Height();
     std::int64_t cx = (std::int64_t)std::floor(x), cy = (std::int64_t)std::floor(y);
     if (cx < 0) cx = 0;
@@ -108,11 +104,23 @@ Result Resolve(const TerrainCollision::CollisionGrid* g, float x, float y, std::
             }
         }
     }
-    if (!found) return r;
+    if (!found) return;
     r.ok = true;
     r.moved = true;
     r.x = (float)bx + 0.5f;
     r.y = (float)by + 0.5f;
+}
+
+template <typename Accept>
+Result Resolve(const TerrainCollision::CollisionGrid* g, float x, float y, std::uint8_t mask, int maxRadius, Accept accept)
+{
+    Result r;
+    r.x = x;
+    r.y = y;
+    if (!g) { r.ok = true; return r; }
+    // A standable point is never moved (accept() only filters REPLACEMENT centres).
+    if (Standable(g, x, y, mask)) { r.ok = true; return r; }
+    SearchRings(g, x, y, mask, maxRadius, accept, r);
     return r;
 }
 
@@ -158,6 +166,71 @@ inline bool InAnyRect(const std::vector<RectReq>& rects, float x, float y)
 // placement that has to move a point never picks a centre inside one (review SPAWN-PORTAL-1: a moved portal arrival
 // must still satisfy TargetInPortal, else the arrival can chain into the next portal).
 inline std::vector<RectReq> g_portalSourceRects;
+
+// Player placement that must also avoid portal source rects (spawnres residuals 1-3). Unlike Resolve, a point that
+// is standable but lies INSIDE a rect is not kept: it is moved to the nearest standable centre outside every rect
+// (same ring search, same tie-break). No grid = legacy: the point is kept unchanged (ok).
+inline Result ResolveAvoiding(const TerrainCollision::CollisionGrid* g, const std::vector<RectReq>& rects, float x,
+    float y, std::uint8_t mask = TerrainCollision::kPlayer, int maxRadius = kDefaultMaxRadius)
+{
+    Result r;
+    r.x = x;
+    r.y = y;
+    if (!g) { r.ok = true; return r; }
+    if (Standable(g, x, y, mask) && !InAnyRect(rects, x, y)) { r.ok = true; return r; }
+    SearchRings(g, x, y, mask, maxRadius, [&](float cx, float cy) { return !InAnyRect(rects, cx, cy); }, r);
+    return r;
+}
+
+// Explicit outcome of a player placement with a fallback anchor (the map's validated respawn / safe start).
+enum class PlayerPlace : std::uint8_t {
+    Kept,      // the requested point is standable and outside every portal source rect
+    Moved,     // replaced by the nearest such cell
+    Fallback,  // unresolvable: the fallback anchor (itself resolved the same way) is used
+    Failed     // neither the point nor the fallback anchor resolves: caller must refuse or use the raw anchor + log
+};
+struct PlayerPlacement {
+    PlayerPlace kind = PlayerPlace::Failed;
+    float x = 0, y = 0;
+};
+inline PlayerPlacement PlacePlayerPoint(const TerrainCollision::CollisionGrid* g, const std::vector<RectReq>& rects,
+    float x, float y, float fallbackX, float fallbackY)
+{
+    PlayerPlacement out;
+    const Result r = ResolveAvoiding(g, rects, x, y);
+    if (r.ok) {
+        out.kind = r.moved ? PlayerPlace::Moved : PlayerPlace::Kept;
+        out.x = r.x;
+        out.y = r.y;
+        return out;
+    }
+    const Result f = ResolveAvoiding(g, rects, fallbackX, fallbackY);
+    out.kind = f.ok ? PlayerPlace::Fallback : PlayerPlace::Failed;
+    out.x = f.ok ? f.x : fallbackX;
+    out.y = f.ok ? f.y : fallbackY;
+    return out;
+}
+inline const char* PlayerPlaceName(PlayerPlace k)
+{
+    switch (k) {
+    case PlayerPlace::Kept: return "kept";
+    case PlayerPlace::Moved: return "moved";
+    case PlayerPlace::Fallback: return "fallback";
+    default: return "failed";
+    }
+}
+
+// Bounded failure log for hot callers (monster wander/leash): the first kFailureLogLimit lines are printed, the rest
+// are only counted (g_stats.failed). Game thread.
+constexpr std::uint32_t kFailureLogLimit = 32;
+inline std::uint32_t g_failureLogLines = 0;
+inline void LogFailure(const char* what, float x, float y, const char* action)
+{
+    if (g_failureLogLines >= kFailureLogLimit) return;
+    g_failureLogLines++;
+    std::printf("[PLACEMENT] %s (%.2f,%.2f): no standable cell within %d -> %s%s\n", what, x, y, kDefaultMaxRadius,
+        action, g_failureLogLines == kFailureLogLimit ? " (further failures only counted)" : "");
+}
 
 struct ValidationReport {
     std::uint32_t points = 0, standable = 0, resolved = 0, unresolvable = 0;
