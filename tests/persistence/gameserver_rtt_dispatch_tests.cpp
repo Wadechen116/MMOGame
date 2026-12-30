@@ -264,6 +264,13 @@ struct GameServerTestPeer {
     static void Pump() { gs().PumpIngress(); }
     static void Shutdown() { gs().ShutdownGracefully(); }
     static DFP::Profile& Profile() { return gs().devProfile; }
+    // followup1 build3: the width decision and the party-reward gate inputs of one connection.
+    static bool SendPing(uint32_t sid, const ServerProbeWire::Bytes& b) { return gs().LagCompSendPing(sid, b); }
+    static bool Widths(uint32_t sid) { return gs().UsesBuild2PayloadWidths(sid); }
+    static uint32_t Accepted(uint32_t sid) { return gs().AcceptedClientBuild(sid); }
+    static Exp16WireDispatch::SendContext Exp16Ctx(uint32_t sid) { return gs().Exp16Context(net().GetSession(sid)); }
+    static bool& PartyAwards() { return gs().partyAwards; }
+    static bool& PartyRewardFeedback() { return gs().partyRewardFeedback; }
     static void Injected(LagCompMode m)
     {
         gs().InitLagComp(LagCompMode::Off);
@@ -802,11 +809,149 @@ static void PortalEpisodeResets(const std::string& db)
         Send59(t, preEntryPong);
         P::Settle();
         CHECK(cnt.pongsMatched == matched && P::Lag()->Find(t) && P::Lag()->Find(t)->HasPending() && !P::Lag()->Find(t)->HasSample());
+        // followup1: positive destination path. The current probe's pong samples exactly once (the stale one did not
+        // consume it); a duplicate of that same pong does not sample a second time.
+        const ServerProbeWire::Bytes currentPong = PongOf(last(t));
+        Send59(t, currentPong);
+        P::Settle();
+        CHECK(cnt.pongsMatched == matched + 1);
+        CHECK(P::Lag()->Find(t) && P::Lag()->Find(t)->HasSample() && !P::Lag()->Find(t)->HasPending());
+        Send59(t, currentPong);
+        P::Settle();
+        CHECK(cnt.pongsMatched == matched + 1);
         std::memset(secret.data(), 0, secret.size());
         P::net().InjectDisconnect(t);
         P::Settle(8);
     }
     P::Sink(nullptr);
+}
+
+// F1 (followup1): Hello(1,3) + cap55 + Login without CreateCharacter is pre-world: no S2C 1060 during a bounded
+// window (12 ticks x 500 ms = 6 s > the 4.5 s counterexample window), production sink installed. A pending probe
+// context seeded before entry is retired by the first world entry; after entry the production Tick issues a probe.
+static void PreworldSilence()
+{
+    P::Injected(LagCompMode::Probe);
+    P::ProductionSink();
+    const uint32_t s = P::net().Connect(DFP::kClientBuild);
+    P::Settle(1);
+    Send55(s, CapsBody(CFC::ServerProbeRtt));
+    P::Settle(1);
+    Register(s, "f1pre");
+    P::Settle();
+    Login(s, "f1pre");
+    P::Settle();
+    CHECK(Player(s) != nullptr && !Player(s)->characterCreated);  // logged in, not in a world
+    CHECK(P::Capable(s));  // latch allows RTT: only the world eligibility withholds the probe
+    const size_t mark = g_net.Mark();
+    const uint64_t sentBefore = P::Lag()->Counters().pingsSent;
+    const uint64_t refusedBefore = P::Lag()->Counters().pingsRefused;
+    for (int i = 0; i < 12; ++i) { g_clock += 500; P::Tick(); P::Settle(1); }
+    std::printf("F1 preworld: pings=%zu\n", PingsSince(mark, s));
+    CHECK(PingsSince(mark, s) == 0);
+    CHECK(P::Lag()->Counters().pingsSent == sentBefore);
+    CHECK(P::Lag()->Counters().pingsRefused == refusedBefore);  // Tick never even attempted an issue
+    CHECK(P::Lag()->Find(s) == nullptr || !P::Lag()->Find(s)->HasPending());
+    // The sink itself refuses a pre-world session (direct issue bypassing Tick): no frame, probe never armed.
+    const size_t m2 = g_net.Mark();
+    P::Lag()->MaybePing(s, P::Gen(s), [](uint32_t sid, const ServerProbeWire::Bytes& b) { return P::SendPing(sid, b); });
+    CHECK(PingsSince(m2, s) == 0);
+    CHECK(P::Lag()->Find(s) == nullptr || !P::Lag()->Find(s)->HasPending());
+    // Seed a pre-entry probe context (capture sink) so the entry retirement is observable.
+    g_clock += 10000;  // past the refused attempt's interval
+    P::Lag()->MaybePing(s, P::Gen(s), [](uint32_t, const ServerProbeWire::Bytes&) { return true; });
+    CHECK(P::Lag()->Find(s) && P::Lag()->Find(s)->HasPending());
+    const uint64_t resets = P::Dev().episodeResets;
+    Create(s, "f1pre");
+    P::Settle();
+    CHECK(Player(s) && Player(s)->characterCreated);
+    CHECK(P::Lag()->Find(s) == nullptr);  // retired at world entry
+    CHECK(P::Dev().episodeResets == resets + 1);
+    // Positive: after entry the production Tick issues exactly one 1060.
+    g_clock += 10000;
+    const size_t m3 = g_net.Mark();
+    P::Tick();
+    CHECK(PingsSince(m3, s) == 1 && P::Lag()->Find(s) && P::Lag()->Find(s)->HasPending());
+    P::Sink(nullptr);
+    P::net().InjectDisconnect(s);
+    P::Settle(8);
+}
+
+// followup1 build3 (policy main_root_policy_20261230.build3): an exact dev3 session privately uses the baseline Build2
+// payload widths only; build 2 and build 1 are unchanged; party reward stays OFF for dev3.
+static uint8_t PartyReadySince(size_t mark, uint32_t sid)  // body[0] of the S2C1055 sent to sid (0xff = none)
+{
+    for (auto& e : g_net.Since(mark))
+        if (e.kind == NetEvent::Kind::Packet && e.session == sid && e.type == PacketType::S2C_PartyRewardReady)
+            return e.payload.empty() ? 0xfe : e.payload[0];
+    return 0xff;
+}
+static void Build3Widths()
+{
+    const uint32_t d3 = Join("b3dev", DFP::kClientBuild);
+    const uint32_t b2 = Join("b3build2", ClientReleaseRules::kClientBuildId);
+    CHECK(Player(d3) && Player(b2));
+    // build 2: unchanged (accepted build 2, wide widths, party-reward input 2).
+    CHECK(P::Accepted(b2) == GameplayV2Wire::Build);
+    CHECK(P::Widths(b2));
+    {
+        const auto c = P::Exp16Ctx(b2);
+        CHECK(c.helloAccepted && c.acceptedBuild == GameplayV2Wire::Build && GameplayV2Wire::Supports(c.acceptedBuild));
+    }
+    // exact dev3: accepted build stays 3 (HelloResult / party gate input), widths are the Build2 widths.
+    CHECK(P::Accepted(d3) == DFP::kClientBuild);
+    CHECK(P::Widths(d3));
+    {
+        const auto c = P::Exp16Ctx(d3);
+        CHECK(c.helloAccepted && c.acceptedBuild == GameplayV2Wire::Build && GameplayV2Wire::Supports(c.acceptedBuild));
+        GameplayV2Wire::ExpBytes eb{};
+        GameplayV2Wire::ExpUpdate ev{};
+        ev.current = 5; ev.required = 10; ev.level = 1;
+        CHECK(GameplayV2Wire::EncodeExp(c.acceptedBuild, ev, eb));  // the wide 1050 body encodes for dev3
+    }
+    // dev3 never gets party reward: the 1054 hint context (acceptedBuild = AcceptedClientBuild) is refused, and C2S52
+    // with feedback + awards forced on yields no Ready(1) for dev3 while build 2 does.
+    {
+        PartyRewardFeedbackWire::Context pc;
+        pc.schema = 17; pc.negotiatedVersion = PartyRewardFeedbackWire::Version; pc.current = pc.live = pc.entered = true;
+        pc.acceptedBuild = P::Accepted(d3);
+        CHECK(!PartyRewardFeedbackWire::Allowed(pc));
+        pc.acceptedBuild = P::Accepted(b2);
+        CHECK(PartyRewardFeedbackWire::Allowed(pc));
+    }
+    const bool awards = P::PartyAwards(), feedback = P::PartyRewardFeedback();
+    P::PartyAwards() = true;
+    P::PartyRewardFeedback() = true;
+    const uint8_t req[2] = { (uint8_t)PartyRewardFeedbackWire::Version, 0 };
+    size_t mark = g_net.Mark();
+    P::net().InjectRaw(d3, (uint16_t)PacketType::C2S_PartyRewardCapabilities, req, sizeof(req));
+    P::Settle();
+    const uint8_t r3 = PartyReadySince(mark, d3);
+    std::printf("build3: dev3 C2S52 -> 1055 body[0]=%u\n", (unsigned)r3);
+    CHECK(r3 != 1);
+    mark = g_net.Mark();
+    P::net().InjectRaw(b2, (uint16_t)PacketType::C2S_PartyRewardCapabilities, req, sizeof(req));
+    P::Settle();
+    CHECK(PartyReadySince(mark, b2) == 1);
+    P::PartyAwards() = awards;
+    P::PartyRewardFeedback() = feedback;
+    // build 1 (and build 4): not accepted by this build-2 server -> no widths, no accepted Hello, unchanged.
+    for (const uint32_t build : { 1u, DFP::kClientBuild + 1 }) {
+        mark = g_net.Mark();
+        const uint32_t s1 = P::net().Connect(build);
+        P::Settle();
+        CHECK(HelloResultSince(mark, s1) == (uint8_t)ClientHelloResultCode::UpdateRequired);
+        CHECK(!P::Widths(s1) && P::Accepted(s1) == 0);
+        if (P::net().GetSession(s1)) {
+            const auto c = P::Exp16Ctx(s1);
+            CHECK(!c.helloAccepted && c.acceptedBuild == 0);
+        }
+        P::net().InjectDisconnect(s1);
+        P::Settle();
+    }
+    P::net().InjectDisconnect(d3);
+    P::net().InjectDisconnect(b2);
+    P::Settle(8);
 }
 
 static void ProfileOffRegression()
@@ -818,6 +963,7 @@ static void ProfileOffRegression()
     const uint32_t h3 = P::net().Connect(DFP::kClientBuild);
     P::Settle();
     CHECK(HelloResultSince(mark, h3) == (uint8_t)ClientHelloResultCode::UpdateRequired);
+    CHECK(!P::Widths(h3));  // build3: profile off -> no dev3 session, no Build2 widths
     P::net().InjectDisconnect(h3);
     P::Settle();
     const uint32_t e = Join("rttoff", ClientReleaseRules::kClientBuildId);
@@ -851,6 +997,10 @@ int main(int argc, char** argv)
     db += "_m3";
 #elif defined(RTTDISP_MUTANT_HELLO_BUILD_GE)
     db += "_m4";
+#elif defined(BUILD3_MUTANT_HELPER_IGNORES_DEV3)
+    db += "_m5";
+#elif defined(F1_MUTANT_TICK_IGNORES_ELIGIBILITY)
+    db += "_m6";
 #endif
     db += ".db";
     for (const char* sfx : { "", "-wal", "-shm" }) std::remove((db + sfx).c_str());
@@ -862,6 +1012,8 @@ int main(int argc, char** argv)
     InvalidCapsSoftDisable();
     PongAuthorization();
     PortalEpisodeResets(db);
+    Build3Widths();
+    PreworldSilence();
     ProfileOffRegression();
     P::Shutdown();
     std::printf("gameserver_rtt_dispatch_tests: %d checks passed, %d failed\n", g_pass, g_fail);

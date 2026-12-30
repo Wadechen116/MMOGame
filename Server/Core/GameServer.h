@@ -3642,6 +3642,7 @@ private:
     void EnterWorld(const std::shared_ptr<NetworkSession>& session, PlayerEntity& player)
     {
         player.characterCreated = true;
+        LagCompEpisodeReset(session->sessionId);  // F1: world entry retires any probe context from before entry
         if (player.characterDbId > 0) PartyCharacterEntered(player.characterDbId, session->sessionId);
         DungeonContextOpen(session);  // world entry (login select or transfer finalize): a fresh dungeon context
         player.movement.Reset(mmo::platform::NowMs());
@@ -3984,6 +3985,15 @@ private:
     }
     bool FeatureCapsForbidden(uint32_t sid) const { return featureCaps.Forbidden(sid, FeatureCapsGeneration(sid)); }
     bool LagCompCapable(uint32_t sid) const { return lagComp && FeatureCapsAllows(sid, ClientFeatureCapabilities::ServerProbeRtt); }
+    // F1 (followup1): the ONE active-world eligibility predicate for every RTT probe step (Tick issue, the 1060 ping
+    // sink, Pong authorization). A logged-in session without an entered character (Hello + cap55 + Login, no
+    // CreateCharacter / select) is pre-world and never receives S2C 1060; nor does a session in a portal transfer.
+    bool LagCompActiveWorld(uint32_t sid) const
+    {
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid);
+        if (!p || !p->characterCreated || p->characterDbId == 0) return false;
+        return !portalFrozen.count(sid) && !portalCommitted.count(sid);
+    }
     // C2S 55 ingress. profileMatched / exact size not met: the existing framing rejection applies (returns
     // std::nullopt, latch untouched). Otherwise the latch result; never a disconnect.
     std::optional<FeatureCaps::Ingress> OnFeatureCaps55(uint32_t sid, bool profileMatched, const void* body, size_t size)
@@ -4026,6 +4036,7 @@ private:
     }
     bool LagCompSendPing(uint32_t sid, const ServerProbeWire::Bytes& body)
     {
+        if (!LagCompActiveWorld(sid)) return false;  // F1: pre-world / transfer -> refused (probe cancelled, never armed)
         return LagCompSendPingTo(NetworkManager::GetInstance().GetSession(sid), body);
     }
 
@@ -4058,8 +4069,11 @@ private:
         uint64_t unsupported = 0;
         for (const auto& [sid, gen] : sessionGenerations)
         {
-            if (!PlayerManager::GetInstance().GetPlayer(sid)) continue;
-            if (portalFrozen.count(sid) || portalCommitted.count(sid)) continue;  // no probe across a transfer
+#ifndef F1_MUTANT_TICK_IGNORES_ELIGIBILITY
+            if (!LagCompActiveWorld(sid)) continue;  // F1: pre-world or in a transfer -> no probe issued
+#else
+            if (!PlayerManager::GetInstance().GetPlayer(sid)) continue;  // mutant: logged-in pre-world sessions probed
+#endif
             if (!LagCompCapable(sid)) { unsupported++; continue; }  // silence from such a client is never "lag"
             if (lagCompPingSink) lagComp->MaybePing(sid, gen, lagCompPingSink);  // stub sink: TryIssuePing not called
         }
@@ -4125,10 +4139,11 @@ private:
         if (!sessionGenerations.count(sid)) return false;                                 // current generation
         if (!LagCompCapable(sid)) return false;                                           // latch allows RTT (+ lagComp)
         if (lagComp->Mode() == RttProbe::LagCompMode::Off) return false;                  // mode collects RTT
-        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid);
-        if (!p || !p->characterCreated || p->characterDbId == 0) return false;            // in an active world
 #ifndef RTTDISP_MUTANT_PONG_IGNORES_FROZEN
-        if (portalFrozen.count(sid) || portalCommitted.count(sid)) return false;          // not in a transfer
+        if (!LagCompActiveWorld(sid)) return false;                                       // F1: active world, no transfer
+#else
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid);
+        if (!p || !p->characterCreated || p->characterDbId == 0) return false;            // mutant: frozen ignored
 #endif
         return true;
     }
@@ -5311,7 +5326,8 @@ private:
         if (it != helloStates.end() && it->second.phase == HelloPhase::Accepted && it->second.session.lock().get() == s.get())
         {
             c.helloAccepted = true;
-            c.acceptedBuild = it->second.acceptedClientBuild;
+            // build3 policy: an exact dev3 session privately selects the baseline Build2 widths (width decision only).
+            c.acceptedBuild = UsesBuild2PayloadWidths(s->sessionId) ? GameplayV2Wire::Build : it->second.acceptedClientBuild;
         }
         return c;
     }
@@ -6926,11 +6942,82 @@ private:
     // point before LoadPortals fills g_portalSourceRects, so a respawn point standing inside a portal rect would be
     // kept. Called right after LoadPortals: the anchor is moved out of every rect; unresolvable refuses to start in
     // every mode (there would be no safe fallback anchor for players at all).
+    // No placement grid (--map-validate off) but portal source rects exist (policy nogrid_spawn, 2026-12-30): the anchor
+    // must still lie outside every rect. Terrain is unknown here, so only the rects and the map bounds constrain it.
+    // Search domain: the cell centres (i + 0.5, j + 0.5), 0 <= i < world::g_width, 0 <= j < world::g_height (the same
+    // map bounds as world::W()/H(); the step is one cell, matching the grid search). The anchor itself is kept when it
+    // is already outside every rect. Otherwise the candidate with the smallest Euclidean distance wins (ties: smaller
+    // y, then smaller x). Square rings of Chebyshev radius r = 0, 1, ... are scanned around the anchor's cell; the loop
+    // is bounded by max(width, height) and stops once r exceeds the best distance found. None -> false (startup
+    // refusal, code 2).
+    bool AvoidRectsWithoutGrid(const std::vector<mmo::world::placement::RectReq>& rects)
+    {
+        namespace pl = mmo::world::placement;
+        const float ax = respawnPointX, ay = respawnPointY;
+        if (!pl::InAnyRect(rects, ax, ay)) return true;
+        const int w = world::g_width, h = world::g_height;
+        if (w <= 0 || h <= 0)
+        {
+            printf("[MAP-VALIDATE] REFUSED: respawn point (%.2f,%.2f) lies in a portal source rect and the map is empty\n", ax, ay);
+            return false;
+        }
+        const int cx = (std::min)((std::max)((int)std::floor(ax), 0), w - 1);
+        const int cy = (std::min)((std::max)((int)std::floor(ay), 0), h - 1);
+        bool found = false;
+        double bestD = 0;
+        float bx = 0, by = 0;
+        const int maxR = (std::max)(w, h);
+        for (int r = 0; r <= maxR; ++r)
+        {
+            if (found && (double)(r - 1) > std::sqrt(bestD)) break;  // every cell of ring r is at least r-1 away
+            for (int j = cy - r; j <= cy + r; ++j)
+            {
+                if (j < 0 || j >= h) continue;
+                const bool edgeRow = j == cy - r || j == cy + r;
+                for (int i = cx - r; i <= cx + r; i += edgeRow ? 1 : 2 * r)
+                {
+                    if (i >= 0 && i < w)
+                    {
+                        const float px = (float)i + 0.5f, py = (float)j + 0.5f;
+                        if (!pl::InAnyRect(rects, px, py))
+                        {
+                            const double d = (double)(px - ax) * (px - ax) + (double)(py - ay) * (py - ay);
+                            if (!found || d < bestD || (d == bestD && (py < by || (py == by && px < bx))))
+                            {
+                                found = true; bestD = d; bx = px; by = py;
+                            }
+                        }
+                    }
+                    if (r == 0) break;
+                }
+            }
+        }
+        if (!found)
+        {
+            printf("[MAP-VALIDATE] REFUSED: respawn point (%.2f,%.2f) lies in a portal source rect and no %dx%d cell centre is outside every rect (no grid)\n",
+                ax, ay, w, h);
+            return false;
+        }
+        printf("[MAP-VALIDATE] respawn point (%.2f,%.2f) lies in a portal source rect -> (%.2f,%.2f) (no grid: bounds-only search)\n",
+            ax, ay, bx, by);
+        respawnPointX = bx;
+        respawnPointY = by;
+        return true;
+    }
+
     bool RevalidateRespawnAfterPortals()
     {
         const auto* g = mmo::world::g_placementGrid.get();
         const auto& rects = mmo::world::placement::g_portalSourceRects;
-        if (!g || rects.empty()) return true;
+        if (rects.empty()) return true;
+        if (!g)
+        {
+#ifdef SPAWN_NOGRID_MUTANT_SKIP_AVOID
+            return true;  // mutant: no grid -> the anchor may stay inside a portal rect (tests must FAIL)
+#else
+            return AvoidRectsWithoutGrid(rects);
+#endif
+        }
         const auto r = mmo::world::placement::ResolveAvoiding(g, rects, respawnPointX, respawnPointY);
         if (!r.ok)
         {
@@ -9179,6 +9266,21 @@ public:
     uint32_t AcceptedClientBuild(uint32_t sessionId) const
     {
         return HasAcceptedHello(sessionId) ? helloStates.find(sessionId)->second.acceptedClientBuild : 0;
+    }
+    // Policy build3 (2026-12-30): the PAYLOAD WIDTH decision only (wide Build2 1050/1051/1052 via Exp16Context). True for an
+    // accepted build 2, or for an EXACT accepted DevelopmentFeaturesV1 tuple (protocol 1 / build 3 with the local
+    // profile on). Never `build >= 2`. Party reward (C2S52 -> 1055 Ready, 1054 hint) stays gated on AcceptedClientBuild() == 2 alone.
+    bool UsesBuild2PayloadWidths(uint32_t sessionId) const
+    {
+        if (!HasAcceptedHello(sessionId)) return false;
+        const auto& hs = helloStates.find(sessionId)->second;
+        if (hs.acceptedClientBuild == GameplayV2Wire::Build) return true;
+#ifdef BUILD3_MUTANT_HELPER_IGNORES_DEV3
+        return false;  // mutant: dev3 falls back to Build1 widths (tests must FAIL)
+#else
+        return DevelopmentFeatureProfile::SessionAccepted(devProfile, DevelopmentFeatureProfile::kClientBuild,
+                                                          hs.acceptedProtocol, hs.acceptedClientBuild);
+#endif
     }
 
 public:

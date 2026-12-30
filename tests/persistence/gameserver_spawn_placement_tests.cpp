@@ -10,8 +10,11 @@
 //      anchor no standable cell outside the rects -> Initialize returns false, StartupFailureCode() == 2 (runs first,
 //      in the default mode; the refusal happens before the stores are opened, so the normal Initialize follows).
 //  (5) modes "nogrid" / "norects" (argv[2], own ctest entries): with --map-validate off (no placement grid) or with no
-//      portal table (no rects) RevalidateRespawnAfterPortals is skipped and startup SUCCEEDS; with no grid the anchor
-//      stays at the configured point INSIDE the rect (current behaviour, documented, not endorsed).
+//      portal table (no rects) startup SUCCEEDS; with no grid but rects (policy nogrid_spawn, followup1) the anchor is
+//      moved to the nearest map cell centre outside every rect ((50,50) -> (49.5,46.5)). Mode "nogridcover": no grid
+//      and rects covering the whole map -> Initialize false, StartupFailureCode() == 2.
+// Built a fourth time with SPAWN_NOGRID_MUTANT_SKIP_AVOID (the no-grid rect avoidance is skipped), run in mode nogrid:
+// must FAIL. The SKIP_REVAL fixture mutant also compiles that macro (with no grid there is otherwise no skip left).
 // Built a third time with SPAWN_START_MUTANT_SKIP_REVALIDATION (fixture mutant: the (4) fixture runs with
 // --map-validate off, i.e. the revalidation is skipped, so Initialize succeeds): must FAIL.
 #define MMO_GAMESERVER_TEST_SEAM 1
@@ -447,6 +450,25 @@ int main(int argc, char** argv)
     const std::string table = std::string(argv[1]) + "/" + tagm + "_portals.txt";
     for (const char* sfx : { "", "-wal", "-shm" }) std::remove((db + sfx).c_str());
     { std::ofstream f(table, std::ios::binary); f << kTable; }
+    if (mode == "nogridcover") {
+        // no grid + rects covering the whole map: no cell centre outside every rect -> startup refused, code 2.
+        const std::string cover = std::string(argv[1]) + "/" + tagm + "_cover_portals.txt";
+        { std::ofstream f(cover, std::ios::binary); f << kCoverTable; }
+        auto o = P::Opt(db, cover);
+        o.mapValidate = GameServer::Options::MapValidate::Off;
+        const bool ok = P::Init(o);
+        std::printf("nogridcover: Initialize=%d StartupFailureCode=%d grid=%d rects=%zu\n", (int)ok, P::FailureCode(),
+            (int)(mmo::world::g_placementGrid != nullptr), pl::g_portalSourceRects.size());
+        CHECK(!ok);
+        CHECK(P::FailureCode() == 2);
+        CHECK(mmo::world::g_placementGrid == nullptr);
+        CHECK(pl::g_portalSourceRects.size() == 4);
+        if (ok) P::Shutdown();
+        std::remove(cover.c_str());
+        std::remove(table.c_str());
+        std::printf("gameserver_spawn_placement_tests(%s): %d checks passed, %d failed\n", mode.c_str(), g_pass, g_fail);
+        return g_fail == 0 ? 0 : 1;
+    }
     if (mode == "nogrid" || mode == "norects") {
         // (5) revalidation skipped: startup succeeds.
         auto o = P::Opt(db, table);
@@ -460,8 +482,12 @@ int main(int argc, char** argv)
         if (mode == "nogrid") {
             CHECK(mmo::world::g_placementGrid == nullptr);
             CHECK(pl::g_portalSourceRects.size() == 1);
-            CHECK(InRect(P::RespawnX(), P::RespawnY()));  // not moved out: no grid -> no revalidation
-            CHECK(P::Revalidate());                       // the skip branch itself
+            CHECK(!InRect(P::RespawnX(), P::RespawnY()));  // moved out even without a grid
+            CHECK(!pl::InAnyRect(pl::g_portalSourceRects, P::RespawnX(), P::RespawnY()));
+            CHECK(P::RespawnX() == 49.5f && P::RespawnY() == 46.5f);  // nearest centre (ties: smaller y, then x)
+            CHECK(P::RespawnX() >= 0.f && P::RespawnX() < 100.f && P::RespawnY() >= 0.f && P::RespawnY() < 100.f);
+            CHECK(P::Revalidate());  // idempotent: already outside
+            CHECK(P::RespawnX() == 49.5f && P::RespawnY() == 46.5f);
         } else {
             CHECK(mmo::world::g_placementGrid != nullptr);
             CHECK(pl::g_portalSourceRects.empty());
