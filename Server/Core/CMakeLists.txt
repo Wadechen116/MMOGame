@@ -1149,3 +1149,32 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   endforeach()
 endif()
 # ---- end lane p3enh ----
+
+# ---- lane p4mount ----
+# Mount catalog + state machine + movement allowance. Mutant (WILL_FAIL): P4_MUTANT_SPEED_WHEN_UNMOUNTED.
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  foreach(_p4_variant IN ITEMS "" "SPEED_WHEN_UNMOUNTED")
+    if(_p4_variant STREQUAL "")
+      set(_p4_target mount_tests)
+    else()
+      set(_p4_target mount_mutant_speed_when_unmounted_tests)
+    endif()
+    add_executable(${_p4_target} ${MMO_ROOT}/tests/mount_tests.cpp ${MMO_ROOT}/Server/Items/Mounts.cpp)
+    target_include_directories(${_p4_target} PRIVATE ${MMO_ROOT}/Shared ${MMO_ROOT}/Server/Items)
+    target_compile_definitions(${_p4_target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
+      MMO_MOUNT_CATALOG="${MMO_ROOT}/Server/Data/mount_catalog.txt")
+    if(NOT _p4_variant STREQUAL "")
+      target_compile_definitions(${_p4_target} PRIVATE P4_MUTANT_${_p4_variant})
+    endif()
+    target_compile_features(${_p4_target} PRIVATE cxx_std_17)
+    if(MSVC)
+      target_compile_options(${_p4_target} PRIVATE /utf-8)
+    endif()
+    add_test(NAME ${_p4_target} COMMAND ${_p4_target})
+    set_tests_properties(${_p4_target} PROPERTIES TIMEOUT 60)
+    if(NOT _p4_variant STREQUAL "")
+      set_tests_properties(${_p4_target} PROPERTIES WILL_FAIL TRUE)
+    endif()
+  endforeach()
+endif()
+# ---- end lane p4mount ----

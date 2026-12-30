@@ -3830,7 +3830,7 @@ private:
         if (collisionMode == mmo::world::CollisionMode::Off)
         {
             MovementRules::Move(player->movement, player->x, player->y, move->x, move->y,
-                mmo::platform::NowMs(), MoveGateHp(*player), PLAYER_MOVE_SPEED * player->gmSpeed,
+                mmo::platform::NowMs(), MoveGateHp(*player), mmo::items::MountedMoveSpeed(PLAYER_MOVE_SPEED * player->gmSpeed, player->mount),
                 0.5f, 0.5f, world::W() - 0.5f, world::H() - 0.5f);
         }
         else
@@ -3988,7 +3988,7 @@ private:
     // Off path), then the comparison. Returns the legacy result.
     bool ShadowMove(uint32_t sid, PlayerEntity& player, float rx, float ry, uint64_t now)
     {
-        const float speed = PLAYER_MOVE_SPEED * player.gmSpeed;
+        const float speed = mmo::items::MountedMoveSpeed(PLAYER_MOVE_SPEED * player.gmSpeed, player.mount);
         const int32_t hp = MoveGateHp(player);
         const float maxX = world::W() - 0.5f, maxY = world::H() - 0.5f;
         const float sx = player.x, sy = player.y;
@@ -7919,7 +7919,7 @@ private:
                 const uint8_t dir = in.direction;
                 const bool ok = collisionMode == mmo::world::CollisionMode::Off
                     ? MovementRules::Move(player->movement, player->x, player->y, rx, ry,
-                          now, MoveGateHp(*player), PLAYER_MOVE_SPEED * player->gmSpeed, 0.5f, 0.5f, world::W() - 0.5f, world::H() - 0.5f)  // dead: rejected SelfAck
+                          now, MoveGateHp(*player), mmo::items::MountedMoveSpeed(PLAYER_MOVE_SPEED * player->gmSpeed, player->mount), 0.5f, 0.5f, world::W() - 0.5f, world::H() - 0.5f)  // dead: rejected SelfAck
                     : ShadowMove(kv.first, *player, rx, ry, now);  // legacy result stays authoritative
                 uint8_t flags = 0;
                 if (!ok) flags |= mmo::motion::SelfAckRejected;

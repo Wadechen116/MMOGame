@@ -1,0 +1,14 @@
+# Mount catalog (lane p4mount). ORIGINAL names; all values are TUNABLE proposals.
+# mount <id> <name> <speedMul (1,2]> <7|30|perm> <price> <gold|points>
+# User decision 2026-12-30: rentals (7 d / 30 d, cheaper) AND permanent (expensive); currencies gold + points.
+# Allowed in the safe town and the field; never in dungeons or in combat.
+# Run 3.0 x mul: 1.30 -> 3.9, 1.45 -> 4.35, 1.60 -> 4.8 tiles/s (monster chase 2.0).
+mount 1  Dustmane_Pony    1.30 7    1500   gold
+mount 2  Dustmane_Pony    1.30 30   5000   gold
+mount 3  Dustmane_Pony    1.30 perm 60000  gold
+mount 4  Ashhorn_Stag     1.45 7    4000   gold
+mount 5  Ashhorn_Stag     1.45 30   12000  gold
+mount 6  Ashhorn_Stag     1.45 perm 180000 gold
+mount 7  Gloamwing_Drake  1.60 7    300    points
+mount 8  Gloamwing_Drake  1.60 30   900    points
+mount 9  Gloamwing_Drake  1.60 perm 6000   points

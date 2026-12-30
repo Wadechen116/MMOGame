@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 
+#include "../Items/Mounts.h"
 #include "../Platform/Platform.h"
 #include <cstring>
 #include <Protocol.h>
@@ -175,6 +176,7 @@ struct PlayerEntity
     bool gmGod = false;      // hp/mp never decrease
     bool gmHidden = false;   // invisible to non-GM observers, never targeted by monsters
     float gmSpeed = 1.0f;    // movement validation multiplier (1..10)
+    mmo::items::MountState mount;  // lane p4mount: mount state; movement allowance via MountedMoveSpeed
 
     PlayerEntity()
         : sessionId(0), accountId(0), characterClass(CharacterClass::Warrior)
