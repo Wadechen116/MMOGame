@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <Protocol.h>
 #include <PacketValidation.h>
+#include "DevFeatureIngress.h"
 #include <Constants.h>
 #include "IngressSecurity.h"
 #include <string>
@@ -343,11 +344,31 @@ public:
         return nullptr;
     }
 
+    // Owner/game thread, before Initialize (refused while listening). Disabled (default) = legacy framing unchanged;
+    // DevelopmentFeaturesV1 adds only C2S 55/5 B and 59/12 B receive syntax (net.dev_features_v1.enabled).
+    // ProcessReceive runs on the game thread (Update), so the plain member needs no synchronization.
+    bool ConfigureDevelopmentFeatureProfile(DevelopmentFeatureProfile::Profile profile)
+    {
+        if (listenSocket != INVALID_SOCKET || acceptThread.joinable()) return false;
+        devProfile = profile;
+        return true;
+    }
+    // Listener port (Initialize(0) picks an ephemeral one); 0 when not listening.
+    uint16_t BoundPort() const
+    {
+        if (listenSocket == INVALID_SOCKET) return 0;
+        sockaddr_in addr{};
+        int len = (int)sizeof(addr);
+        if (getsockname(listenSocket, (sockaddr*)&addr, &len) != 0) return 0;
+        return ntohs(addr.sin_port);
+    }
+
     std::function<void(std::shared_ptr<NetworkSession>)> onConnect;
     std::function<void(std::shared_ptr<NetworkSession>, PacketType, const char*, size_t)> onReceive;
     std::function<void(std::shared_ptr<NetworkSession>)> onDisconnect;
 
 private:
+    DevelopmentFeatureProfile::Profile devProfile = DevelopmentFeatureProfile::Profile::Disabled;
     SOCKET listenSocket;
     bool winsockInitialized;
     std::unordered_map<uint32_t, std::shared_ptr<NetworkSession>> sessions;
@@ -444,8 +465,8 @@ private:
             while (consumed < session->recvBuffer.size())
             {
                 PacketHeader header{};
-                const auto status = PacketValidation::InspectClientPacket(
-                    session->recvBuffer.data() + consumed, session->recvBuffer.size() - consumed, header);
+                const auto status = mmo::net::InspectIngress(
+                    session->recvBuffer.data() + consumed, session->recvBuffer.size() - consumed, header, devProfile);
                 if (status == PacketValidation::FrameStatus::Invalid)
                 {
                     printf("[NET ERROR] Session %u: invalid client packet, disconnecting\n", session->sessionId);

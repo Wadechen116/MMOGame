@@ -92,6 +92,8 @@ static bool IsDottedIPv4(const std::string& t)
 //   --lag-comp off|probe|on  lag compensation (default off = unchanged). probe: RTT probe only; on: also widen
 //                player->monster basic attack/skill range by the capped CompensationTiles. Probe opcodes are not in
 //                the release Protocol yet, so the ping sink is a stub (no ping on the wire in any mode).
+//   --net-dev-features-v1  net.dev_features_v1.enabled (default off): Hello also accepts exactly protocol 1 build 3
+//                (DevelopmentFeaturesV1); C2S 55/5B + 59/12B framing, S2C 1060/12B pings to such sessions only.
 //   --collision off|shadow  terrain collision (default off). shadow: also evaluate every player move with the Shared
 //                     fixed-point solver; legacy movement stays authoritative; counters only ([COLLISION-SHADOW*]).
 //                     shadow needs --map-size <= 4096 (else exit 2). enforce is not implemented (usage error).
@@ -309,6 +311,7 @@ int main(int argc, char** argv)
     GameServer::Options::ChatScope chatScope = GameServer::Options::ChatScope::Legacy;
     mmo::world::CollisionMode collisionMode = mmo::world::CollisionMode::Off;  // --collision off|shadow
     RttProbe::LagCompMode lagCompMode = RttProbe::LagCompMode::Off;            // --lag-comp off|probe|on
+    bool netDevFeaturesV1 = false;                                              // --net-dev-features-v1
     GameServer::Options::MapValidate mapValidate = GameServer::Options::MapValidate::Warn;  // --map-validate off|warn|strict
     bool gmCommands = false;
     std::string bindAddress;  // --bind: empty = 0.0.0.0 (unchanged default)
@@ -397,12 +400,13 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--map-validate") && hasValue && !strcmp(argv[i + 1], "warn")) { mapValidate = GameServer::Options::MapValidate::Warn; i++; }
         else if (!strcmp(argv[i], "--map-validate") && hasValue && !strcmp(argv[i + 1], "strict")) { mapValidate = GameServer::Options::MapValidate::Strict; i++; }
         else if (!strcmp(argv[i], "--collision") && hasValue && mmo::world::ParseCollisionMode(argv[i + 1], collisionMode)) i++;
+        else if (!strcmp(argv[i], "--net-dev-features-v1")) netDevFeaturesV1 = true;
         else if (!strcmp(argv[i], "--lag-comp") && hasValue && RttProbe::ParseLagCompMode(argv[i + 1], lagCompMode)) i++;
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "legacy")) { chatScope = GameServer::Options::ChatScope::Legacy; i++; }
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "aoi")) { chatScope = GameServer::Options::ChatScope::Aoi; i++; }
         else
         {
-            printf("Usage: %s [--db PATH] [--bind IPv4-only a.b.c.d, default 0.0.0.0] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--fixture-monster-respawn-ms 1000-600000] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--collision off|shadow] [--lag-comp off|probe|on] [--map-validate off|warn|strict] [--exp-profile legacy|exp16] [--db-instance-id ID] [--party-awards] [--party-reward-feedback] [--guild-invite-only] [--gm-commands] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
+            printf("Usage: %s [--db PATH] [--bind IPv4-only a.b.c.d, default 0.0.0.0] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--fixture-monster-respawn-ms 1000-600000] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--collision off|shadow] [--lag-comp off|probe|on] [--net-dev-features-v1] [--map-validate off|warn|strict] [--exp-profile legacy|exp16] [--db-instance-id ID] [--party-awards] [--party-reward-feedback] [--guild-invite-only] [--gm-commands] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
             return 2;
         }
     }
@@ -533,6 +537,7 @@ int main(int argc, char** argv)
     opt.chatScope = chatScope;
     opt.collisionMode = collisionMode;
     opt.lagCompMode = lagCompMode;
+    opt.netDevFeaturesV1 = netDevFeaturesV1;
     opt.mapValidate = mapValidate;
     opt.gmCommands = gmCommands;
     if (!bindAddress.empty() && !IsDottedIPv4(bindAddress))

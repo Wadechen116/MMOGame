@@ -272,7 +272,7 @@ struct GameServerTestPeer {
         return gs().LagCompOnFeatureCaps(sid, b.data(), b.size());
     }
     static bool Capable(uint32_t sid) { return gs().LagCompCapable(sid); }
-    static bool Accept55() { return GameServer::kAcceptFeatureCaps55; }
+    static bool Accept55() { return gs().AcceptFeatureCaps55(); }
     static void Undeclare(uint32_t sid) { gs().featureCaps.ResetSession(sid); }
     static const auto& CapsStats() { return gs().featureCaps.GetStats(); }
     static std::optional<FeatureCaps::Ingress> Caps55(uint32_t sid, bool matched, const void* b, size_t n)

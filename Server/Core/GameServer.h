@@ -69,6 +69,7 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include "../Net/FeatureCapsLatch.h"
 #include "../Net/ProbeSendSink.h"
 #include <ClientFeatureCapabilities.h>  // C2S 55 body codec (Codex-owned; accepted only with the paired release profile)      // --lag-comp off|probe|on (RTT probe; off = not constructed)
+#include <DevelopmentFeatureProfile.h>  // DevelopmentFeaturesV1 paired profile (net.dev_features_v1.enabled, default off)
 #include "GmCommands.h"
 #include "BenchProfile.h"
 #include "TickTimer.h"
@@ -138,6 +139,14 @@ public:
     { return addr.empty() && n.Initialize(port); }
     template <typename N>
     static bool InitializeListener(N& n, uint16_t port, const std::string& addr) { return InitializeListener(n, port, addr, 0); }
+    // Receive-syntax profile of the transport. A transport (or test fake) without the hook has no framer to widen:
+    // Disabled is trivially honoured; an enabled profile is still enforced by the ordered dispatcher.
+    template <typename N>
+    static auto ConfigureDevProfile(N& n, DevelopmentFeatureProfile::Profile p, int)
+        -> decltype(bool(n.ConfigureDevelopmentFeatureProfile(p)))
+    { return n.ConfigureDevelopmentFeatureProfile(p); }
+    template <typename N>
+    static bool ConfigureDevProfile(N&, DevelopmentFeatureProfile::Profile, long) { return true; }
 
     struct Options
     {
@@ -196,6 +205,11 @@ public:
         // RttProbeState::CompensationTiles to player->monster basic attack / skill range checks only. main.cpp:
         // --lag-comp off|probe|on. Wire opcodes are not in the release Protocol yet: the ping sink is a stub.
         RttProbe::LagCompMode lagCompMode = RttProbe::LagCompMode::Off;
+        // net.dev_features_v1.enabled (main.cpp --net-dev-features-v1). false (default): framing, Hello and dispatch are
+        // byte-identical to before (55/59 unknown opcodes, 1060 never sent). true: Hello additionally accepts EXACTLY
+        // (protocol 1, build 3) = DevelopmentFeaturesV1, the transports admit C2S 55/5 B + 59/12 B, and the ordered
+        // dispatcher routes 55 to the central FeatureCapsLatch and authorized 59 to LagCompOnPong. Build2 unchanged.
+        bool netDevFeaturesV1 = false;
         // Legacy C2S_Chat (channel Normal = say) delivery. Legacy (default): server-wide broadcast, as before.
         // Aoi: say goes to the sender + its AOI observers on this map only. Other channels keep the legacy path
         // (whisper/guild/world are the social lane). main.cpp: --chat-scope legacy|aoi.
@@ -342,7 +356,10 @@ public:
             partyVitalsStats = PartyVitalsStats{};
         }
         motionSnapshotInterval = (std::min)((std::max)(opt.motionSnapshotInterval, 1u), mmo::motion::MaxSnapshotInterval);
-        InitLagComp(opt.lagCompMode);
+        devProfile = opt.netDevFeaturesV1 ? DevelopmentFeatureProfile::Profile::DevelopmentFeaturesV1
+                                          : DevelopmentFeatureProfile::Profile::Disabled;
+        devStats = DevFeatureStats{};
+        InitLagComp(opt.lagCompMode);  // after devProfile: the production 1060 sink is installed only under the profile
         SetSocialBridge(opt.socialBridge, opt.socialWorld);
         mapContext.mapId = opt.mapId;
         mapContext.instanceId = opt.instanceId;
@@ -596,6 +613,16 @@ public:
         // Standby takeover: the ready proof must be Ok BEFORE the player listener exists (no player can reach a
         // node that has not proven its recovery). Refusal or no Ok -> exit 4.
         if (opt.standby && !PublishStandbyProof()) return false;
+        if (!ConfigureDevProfile(network, devProfile, 0))
+        {
+            printf("[DEVFEAT] transport refused the development feature profile\n");
+            startupFailureCode = 2;
+            return false;
+        }
+        if (devProfile != DevelopmentFeatureProfile::Profile::Disabled)
+            printf("[DEVFEAT] net.dev_features_v1.enabled=true: Hello also accepts protocol %u build %u (exact); "
+                   "C2S 55/5B, 59/12B, S2C 1060/12B\n", DevelopmentFeatureProfile::kReleaseProtocolVersion,
+                   DevelopmentFeatureProfile::kClientBuild);
         if (!InitializeListener(network, port, opt.bindAddress))
         {
             printf("[NET] FAILED to listen on %s:%u\n", opt.bindAddress.empty() ? "0.0.0.0" : opt.bindAddress.c_str(), (unsigned)port);
@@ -960,7 +987,18 @@ private:
         uint32_t frames = 0, bytes = 0;  // pre-Hello budget use
         std::weak_ptr<NetworkSession> session;
         uint32_t acceptedClientBuild = 0;  // the Hello build that was accepted (valid only when phase == Accepted)
+        uint32_t acceptedProtocol = 0;     // the Hello release protocol that was accepted (same validity)
     };
+    // Local paired-feature profile (Options::netDevFeaturesV1). Disabled = nothing below is reachable.
+    DevelopmentFeatureProfile::Profile devProfile = DevelopmentFeatureProfile::Profile::Disabled;
+    struct DevFeatureStats {
+        uint64_t helloAccepted = 0;     // Hello accepted through the exact DevelopmentFeaturesV1 tuple
+        uint64_t caps55Routed = 0;      // C2S 55 handed to the central latch (accepted paired session)
+        uint64_t caps55Refused = 0;     // C2S 55 on a session whose Hello is not the paired profile
+        uint64_t pongsDispatched = 0;   // C2S 59 handed to LagCompOnPong
+        uint64_t pongsRefused = 0;      // C2S 59 failing any authorization condition
+        uint64_t episodeResets = 0;     // RTT state forgotten at a world-episode boundary
+    } devStats;
     std::unordered_map<uint32_t, HelloState> helloStates;
     uint32_t requiredClientBuild = ClientReleaseRules::kClientBuildId;
     uint32_t helloDeadlineMs = 5000, preHelloMaxFrames = 4, preHelloMaxBytes = 256, helloCloseDrainMs = 2000;
@@ -2132,12 +2170,32 @@ private:
             C2S_ClientHello hello{};
             S2C_HelloResult r{ uint8_t(ClientHelloResultCode::Malformed), ClientReleaseRules::kReleaseProtocolVersion,
                                requiredClientBuild };
-            if (ClientReleaseRules::DecodeHello(payload, size, hello)) r = ClientReleaseRules::ResultFor(hello, requiredClientBuild);
+            bool devAccepted = false;
+            if (ClientReleaseRules::DecodeHello(payload, size, hello))
+            {
+                r = ClientReleaseRules::ResultFor(hello, requiredClientBuild);
+                // DevelopmentFeaturesV1: one extra EXACT tuple (protocol 1, build 3), only with the local profile on.
+                // Never build >=; the production tuple and its result bytes are unchanged.
+#ifndef RTTDISP_MUTANT_HELLO_BUILD_GE
+                devAccepted = ClientReleaseRules::Valid(hello) &&
+                    DevelopmentFeatureProfile::SessionAccepted(devProfile, DevelopmentFeatureProfile::kClientBuild,
+                                                               hello.releaseProtocolVersion, hello.clientBuild);
+#else
+                devAccepted = ClientReleaseRules::Valid(hello) && devProfile != DevelopmentFeatureProfile::Profile::Disabled &&
+                    hello.releaseProtocolVersion == DevelopmentFeatureProfile::kReleaseProtocolVersion &&
+                    hello.clientBuild >= DevelopmentFeatureProfile::kClientBuild;
+#endif
+                if (devAccepted && r.result != uint8_t(ClientHelloResultCode::Ok))
+                    r = S2C_HelloResult{ uint8_t(ClientHelloResultCode::Ok), ClientReleaseRules::kReleaseProtocolVersion,
+                                         hello.clientBuild };
+            }
             SendHelloResult(session, r);
             if (r.result == uint8_t(ClientHelloResultCode::Ok))
             {
                 hs.phase = HelloPhase::Accepted;
-                hs.acceptedClientBuild = hello.clientBuild;  // record only; nothing reads it yet (D-prep)
+                hs.acceptedClientBuild = hello.clientBuild;
+                hs.acceptedProtocol = hello.releaseProtocolVersion;
+                if (devAccepted) devStats.helloAccepted++;
             }
             else HelloRefuseAndClose(hs);
             return false;  // the Hello itself is never forwarded
@@ -2200,6 +2258,17 @@ private:
         if (verbose) printf("[RECV] Session %u: PacketType=%u, size=%u\n", session->sessionId, (uint16_t)type, (uint32_t)size);
         if (!HelloGate(session, type, payload, size)) return;  // before ANY Login/Register/transfer/gameplay handling
 
+        // DevelopmentFeaturesV1 (default off: unreachable, 55/59 keep the unknown-opcode path below). Ordered on the
+        // game thread right after HelloGate and BEFORE the logged-in / characterCreated / portalFrozen guard, so a
+        // coalesced Hello+55+Login declares capabilities before Login. Each handler re-checks its own authorization.
+        if (devProfile != DevelopmentFeatureProfile::Profile::Disabled)
+        {
+#ifndef RTTDISP_MUTANT_CAPS_AFTER_GUARDS
+            if ((uint16_t)type == ClientFeatureCapabilities::kOpcode) { OnDevCaps55(session, payload, size); return; }
+#endif
+            if ((uint16_t)type == ServerProbeWire::kPongOpcode) { OnDevProbePong59(session, payload, size); return; }
+        }
+
         // Login creates a session player; entering the world is a separate,
         // one-time transition. Gameplay is unavailable before both transitions.
         if (type != PacketType::C2S_Login && type != PacketType::C2S_Register &&
@@ -2210,6 +2279,10 @@ private:
             const auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
             if (!player || !player->characterCreated) return;
             if (portalFrozen.count(session->sessionId)) return;  // in a portal transfer: no movement / actions / chat
+#ifdef RTTDISP_MUTANT_CAPS_AFTER_GUARDS
+            if (devProfile != DevelopmentFeatureProfile::Profile::Disabled &&
+                (uint16_t)type == ClientFeatureCapabilities::kOpcode) { OnDevCaps55(session, payload, size); return; }
+#endif
             if (RefusedWhileReconciling(type) && saves->IsHeld(player->characterDbId))
             {
                 // The in-memory character is stale until the DB row is reloaded: anything touching items, economy or
@@ -3843,10 +3916,16 @@ private:
         {
             printf("[LAGCOMP-METRICS] %s\n", lagComp->Counters().Json(lagComp->Mode(), lagComp->Sessions()).c_str());
             printf("[LAGCOMP-CAPS] {\"accept_c2s55\":%s,\"declared\":%llu,\"duplicates\":%llu,\"conflicts\":%llu}\n",
-                kAcceptFeatureCaps55 ? "true" : "false", (unsigned long long)featureCaps.GetStats().declared,
+                AcceptFeatureCaps55() ? "true" : "false", (unsigned long long)featureCaps.GetStats().declared,
                 (unsigned long long)featureCaps.GetStats().duplicates, (unsigned long long)featureCaps.GetStats().conflicts);
             lagComp->Counters().Reset();
         }
+        if (devProfile != DevelopmentFeatureProfile::Profile::Disabled)
+            printf("[DEVFEAT-METRICS] {\"hello_accepted\":%llu,\"caps55_routed\":%llu,\"caps55_refused\":%llu,"
+                   "\"pongs_dispatched\":%llu,\"pongs_refused\":%llu,\"episode_resets\":%llu}\n",
+                (unsigned long long)devStats.helloAccepted, (unsigned long long)devStats.caps55Routed,
+                (unsigned long long)devStats.caps55Refused, (unsigned long long)devStats.pongsDispatched,
+                (unsigned long long)devStats.pongsRefused, (unsigned long long)devStats.episodeResets);
         metrics.Reset(now);
     }
 
@@ -3866,8 +3945,9 @@ private:
     // INVALID): RTT pending + filter cancelled, all feature-dependent operations forbidden, counted, logged once
     // (bounded, no payload); repeats never recover; a fresh session (generation) starts undeclared.
     // Admission (exact 5 B AND the matched paired release profile) stays the framer's existing rejection.
-    // kAcceptFeatureCaps55 stays false, so the dispatcher never calls OnFeatureCaps55 (tests call it directly).
-    static constexpr bool kAcceptFeatureCaps55 = false;
+    // The ordered dispatcher calls OnFeatureCaps55 only under the local DevelopmentFeaturesV1 profile, and passes
+    // profileMatched = the current connection's Hello was accepted with that exact tuple (DevSessionAccepted).
+    bool AcceptFeatureCaps55() const { return devProfile != DevelopmentFeatureProfile::Profile::Disabled; }
     static void LogFeatureCapsConflict(uint32_t sid, FeatureCaps::ConflictReason r)
     {
         printf("[FEATURE-CAPS] session=%u c2s55 conflict=%s: feature-dependent operations disabled for this session\n",
@@ -3912,6 +3992,11 @@ private:
     bool LagCompSendPingTo(const std::shared_ptr<S>& session, const ServerProbeWire::Bytes& body)
     {
         if (batching || !session || !session->IsLive()) return false;  // never parked in a batch: not synchronous
+        // S2C admission: exactly 1060 / 12 B, only under the local profile, only to an accepted paired session.
+        if (!DevelopmentFeatureProfile::AllowsServerFrame(devProfile, DevelopmentFeatureProfile::kClientBuild,
+                                                          ServerProbeWire::kPingOpcode, body.size()) ||
+            !DevSessionAccepted(session))
+            return false;
         std::vector<char> frame(sizeof(PacketHeader) + body.size());
         PacketHeader* header = (PacketHeader*)frame.data();
         header->type = static_cast<PacketType>(ServerProbeWire::kPingOpcode);
@@ -3932,7 +4017,9 @@ private:
         lagCompMonsterSpeed.clear();
         featureCaps.Clear();
         if (mode == RttProbe::LagCompMode::Off) return;
-        if constexpr (RttProbe::kProbeOpcodesInReleaseProtocol)
+        lagCompPingSink = nullptr;
+        // Production sink only under the paired profile (the release Protocol.h still has no 1060/59).
+        if (RttProbe::kProbeOpcodesInReleaseProtocol || devProfile != DevelopmentFeatureProfile::Profile::Disabled)
             lagCompPingSink = [this](uint32_t sid, const ServerProbeWire::Bytes& body) { return LagCompSendPing(sid, body); };
         auto clock = [] { return (std::uint64_t)mmo::platform::NowMs(); };
         auto rng = [] {
@@ -3954,6 +4041,7 @@ private:
         for (const auto& [sid, gen] : sessionGenerations)
         {
             if (!PlayerManager::GetInstance().GetPlayer(sid)) continue;
+            if (portalFrozen.count(sid) || portalCommitted.count(sid)) continue;  // no probe across a transfer
             if (!LagCompCapable(sid)) { unsupported++; continue; }  // silence from such a client is never "lag"
             if (lagCompPingSink) lagComp->MaybePing(sid, gen, lagCompPingSink);  // stub sink: TryIssuePing not called
         }
@@ -3990,6 +4078,58 @@ private:
         auto it = sessionGenerations.find(sid);
         if (it == sessionGenerations.end()) return RttProbe::PongResult::NoPending;
         return lagComp->OnPongBody(sid, it->second, body, size);
+    }
+
+    // ---- DevelopmentFeaturesV1 ordered dispatch (game thread; reached only with devProfile enabled) ----
+    // The connection instance's Hello was accepted with the exact paired tuple (not merely any accepted Hello).
+    bool DevSessionAccepted(const std::shared_ptr<NetworkSession>& session) const
+    {
+        if (!session) return false;
+        const auto it = helloStates.find(session->sessionId);
+        return it != helloStates.end() && it->second.phase == HelloPhase::Accepted &&
+            it->second.session.lock().get() == session.get() &&
+            DevelopmentFeatureProfile::SessionAccepted(devProfile, DevelopmentFeatureProfile::kClientBuild,
+                                                       it->second.acceptedProtocol, it->second.acceptedClientBuild);
+    }
+    // C2S 55 (framer already admitted exactly 5 B). Paired session -> central latch (invalid bodies soft-disable
+    // there, never a disconnect). Anything else is dropped and counted; the latch is untouched.
+    void OnDevCaps55(const std::shared_ptr<NetworkSession>& session, const char* payload, size_t size)
+    {
+        if (!OnFeatureCaps55(session->sessionId, DevSessionAccepted(session), payload, size)) { devStats.caps55Refused++; return; }
+        devStats.caps55Routed++;
+    }
+    // C2S 59: LagCompOnPong only when every condition holds; otherwise dropped (no state touched, counted).
+    bool DevPongAuthorized(const std::shared_ptr<NetworkSession>& session) const
+    {
+        const uint32_t sid = session->sessionId;
+        if (!DevSessionAccepted(session)) return false;                                   // exact paired Hello
+        if (NetworkManager::GetInstance().GetSession(sid).get() != session.get()) return false;  // current instance
+        if (!sessionGenerations.count(sid)) return false;                                 // current generation
+        if (!LagCompCapable(sid)) return false;                                           // latch allows RTT (+ lagComp)
+        if (lagComp->Mode() == RttProbe::LagCompMode::Off) return false;                  // mode collects RTT
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid);
+        if (!p || !p->characterCreated || p->characterDbId == 0) return false;            // in an active world
+#ifndef RTTDISP_MUTANT_PONG_IGNORES_FROZEN
+        if (portalFrozen.count(sid) || portalCommitted.count(sid)) return false;          // not in a transfer
+#endif
+        return true;
+    }
+    void OnDevProbePong59(const std::shared_ptr<NetworkSession>& session, const char* payload, size_t size)
+    {
+        if (!DevPongAuthorized(session)) { devStats.pongsRefused++; return; }
+        devStats.pongsDispatched++;
+        LagCompOnPong(session->sessionId, payload, size);  // unknown / expired / duplicate never sampled (OnPongBody)
+    }
+    // World-episode boundary (transfer start, transfer abort back to play, destination world entry): the pending
+    // probe and filter are forgotten, so a 1060 already in the outbox (synchronously enqueued, never parked: the
+    // server holds no 1060 of its own to drop) can only come back as NoPending and no sample crosses episodes.
+    void LagCompEpisodeReset(uint32_t sid)
+    {
+#ifndef RTTDISP_MUTANT_NO_EPISODE_FORGET
+        if (lagComp && lagComp->Find(sid)) { lagComp->Forget(sid); devStats.episodeResets++; }
+#else
+        (void)sid;
+#endif
     }
 
     // ---------------- Shared-world authority (WorldService worker + WorldAuthority decisions) ----------------
@@ -9116,6 +9256,7 @@ private:
         run.ty = d->ty;
         portalRuns[id] = run;
         portalFrozen.insert(sid);
+        LagCompEpisodeReset(sid);  // the source world episode ends at the freeze
         portalStats.started++;
         printf("[PORTAL] character %lld session %u entered portal %u -> map %u: frozen\n", (long long)id, sid, d->id, d->map);
         PumpPortal(id, now);
@@ -9269,7 +9410,10 @@ private:
         if (err == mmo::persist::Error::StaleSnapshot && sameSession)
             saves->HoldForReload(id, p->accountDbId);  // a grant committed meanwhile: the DB row wins
         if (sameSession)
+        {
             portalFrozen.erase(sid);  // back to normal play; the lease is still ours
+            LagCompEpisodeReset(sid);  // a fresh episode: nothing from before the freeze is reusable
+        }
         else if (err != mmo::persist::Error::Ok)
             saves->ReleaseWhenSaved(id, accountId);  // nobody plays it any more: free the still-held lease
     }
@@ -9847,6 +9991,7 @@ private:
             return;
         }
         transferStats.entered++;
+        LagCompEpisodeReset(sid);  // destination admission starts a new world episode
         printf("[TRANSFER] session %u: character %lld entered the world by transfer\n", sid, (long long)player->characterDbId);
     }
 

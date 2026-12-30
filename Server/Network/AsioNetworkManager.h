@@ -2,6 +2,7 @@
 
 #include <Constants.h>
 #include <PacketValidation.h>
+#include "DevFeatureIngress.h"
 #include "GatewayIngress.h"
 #include "IngressSecurity.h"
 #include <atomic>
@@ -91,6 +92,9 @@ public:
     // Owner/game thread. Configure before Initialize; unavailable TLS builds
     // reject explicitly. Only admitted streams become visible to callbacks.
     bool ConfigureGatewayIngress(const mmo::net::GatewayIngressConfig& config);
+    // Owner/game thread, before Initialize (refused afterwards). Disabled (default) = legacy framing unchanged;
+    // DevelopmentFeaturesV1 adds only C2S 55/5 B and 59/12 B receive syntax (net.dev_features_v1.enabled).
+    bool ConfigureDevelopmentFeatureProfile(DevelopmentFeatureProfile::Profile profile);
     void PublishGatewayAuthority(const mmo::net::GatewayAuthoritySnapshot& snapshot);
     void ClearGatewayAuthority();
     void Update();

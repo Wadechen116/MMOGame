@@ -128,6 +128,8 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
     std::atomic<bool> running{false};
     std::mutex postMutex; // prevents posting work after shutdown reset the work guard
     uint16_t boundPort = 0;
+    // Written once by Initialize before the IO thread starts; read-only afterwards (DevFeatureIngress.h).
+    DevelopmentFeatureProfile::Profile devProfile = DevelopmentFeatureProfile::Profile::Disabled;
     std::string boundAddress;
     uint64_t nextSessionId = 1;
     bool stopping = false; // IO thread only
@@ -404,8 +406,8 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
                     while (consumed < state->partial.size())
                     {
                         PacketHeader header{};
-                        const auto status = PacketValidation::InspectClientPacket(state->partial.data() + consumed,
-                            state->partial.size() - consumed, header);
+                        const auto status = mmo::net::InspectIngress(state->partial.data() + consumed,
+                            state->partial.size() - consumed, header, self->devProfile);
                         if (status == PacketValidation::FrameStatus::Invalid) { self->Close(state); return; }
                         if (status == PacketValidation::FrameStatus::Incomplete) break;
                         if (!self->EnqueuePacket(state->session, header.type,
@@ -732,6 +734,7 @@ struct AsioNetworkManager::Impl
     std::shared_ptr<mmo::net::detail::TransportCore> core;
     std::thread thread;
     uint64_t observedEventEpoch = 0;
+    DevelopmentFeatureProfile::Profile devProfile = DevelopmentFeatureProfile::Profile::Disabled;
 };
 
 AsioNetworkManager& AsioNetworkManager::GetInstance()
@@ -754,6 +757,7 @@ bool AsioNetworkManager::Initialize(uint16_t port, const std::string& bindAddres
         if (parseError) return false;
     }
     auto core = std::make_shared<mmo::net::detail::TransportCore>(impl_->config, impl_->ingress, impl_->authority);
+    core->devProfile = impl_->devProfile;  // before any socket / IO thread exists
     if (!core->Open(port, bindAddr)) return false;
     core->running = true;
     core->Accept();
@@ -792,6 +796,13 @@ void AsioNetworkManager::Shutdown()
     // references to this context and can safely outlive the manager.
     impl_->core.reset();
     ClearGatewayAuthority();
+}
+
+bool AsioNetworkManager::ConfigureDevelopmentFeatureProfile(DevelopmentFeatureProfile::Profile profile)
+{
+    if (impl_->core || impl_->thread.joinable()) return false;  // fixed for the listener's lifetime
+    impl_->devProfile = profile;
+    return true;
 }
 
 bool AsioNetworkManager::ConfigureGatewayIngress(const mmo::net::GatewayIngressConfig& config)
