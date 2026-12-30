@@ -77,6 +77,7 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include "../Net/DungeonWireCodec.h"     // dungeon V1 byte codec (docs/design/dungeon-wire.md rev4)
 #include "../Net/TownDevProfile.h"       // DevelopmentTownV1 profile (lane twire; default Disabled)
 #include "../Town/TownWireService.h"     // town NPC / shop service behind DevelopmentTownV1 (lane twire)
+#include "../Town/ShopService.h"         // lane catuse: PotionCooldown for catalog potions
 #include "../Items/ItemCatalog.h"        // lane sniper: catalog subtype -> class mask on the town equip path
 #include "../Town/SharedTownAdapter.h"   // lane catinfo: catalog subtype -> legacy ItemType for S2C 1017 / 1018
 #include <CharacterClassMetadata.h>      // lane sniper: Sniper (4) admission
@@ -8529,14 +8530,49 @@ private:
         if (RefuseIfWorldGrantBusy(session, *player)) return;
 
         ItemData itemData;
-        if (!ItemDatabase::GetInstance().GetItemData(useItem->itemId, itemData) ||
-            itemData.type != (uint8_t)ItemType::Potion) return;
+        if (!ItemDatabase::GetInstance().GetItemData(useItem->itemId, itemData))
+        {
+            UseTownCatalogItem(session, *player, useItem->itemId);  // no-op when town OFF (legacy: silent return)
+            return;
+        }
+        if (itemData.type != (uint8_t)ItemType::Potion) return;
         const int slot = ItemRules::Consume(useItem->itemId, player->inventory);
         if (slot < 0) return;
         ChangeVitals(session->sessionId, *player, 50, 30, mmo::core::vitals::HpSource::Potion);
         SendInventorySlot(session, *player, slot);
 
         SendPlayerUpdateIfChanged(session, *player);
+    }
+
+    // Lane catuse: town ON only. A town-catalog consumable (ids 2001+, unknown to the legacy ItemDatabase) restores the
+    // catalog hp / mp (restore amounts for potions, item_catalog_town.txt) under the shared per-character HP / MP group
+    // cooldown (mmo::town::PotionCooldown, kPotionCooldownMs). Order: owned -> potion subtype -> cooldown -> consume,
+    // so a refusal (not owned, not a potion, on cooldown; dead is refused earlier by Refused(UseItem)) never consumes.
+    // The catalog has no Return Scroll subtype: any non-potion catalog item is refused (nothing consumed).
+    mmo::town::PotionCooldown townPotionCd;
+    void UseTownCatalogItem(const std::shared_ptr<NetworkSession>& session, PlayerEntity& player, uint32_t itemId)
+    {
+        if (!TownDevProfile::Enabled(townProfile) || !townSvc.Configured()) return;
+        const mmo::items::Catalog* cat = townSvc.OwnedCatalog();
+        const mmo::items::CatalogItem* ci = cat ? cat->Find(itemId) : nullptr;
+        if (!ci) return;
+        if (ci->subtype != mmo::items::ItemSubtype::HpPotion && ci->subtype != mmo::items::ItemSubtype::MpPotion) return;
+        if (ItemRules::FindOwned(itemId, player.inventory) < 0) return;
+#ifdef CATUSE_MUTANT_CONSUME_ON_COOLDOWN
+        const int early = ItemRules::Consume(itemId, player.inventory);
+        if (early >= 0) SendInventorySlot(session, player, early);
+#endif
+        if (townPotionCd.TryUse((uint32_t)player.characterDbId, ci->subtype, mmo::platform::NowMs()) !=
+            mmo::town::ShopStatus::Ok) return;
+#ifdef CATUSE_MUTANT_CONSUME_ON_COOLDOWN
+        const int slot = early;
+#else
+        const int slot = ItemRules::Consume(itemId, player.inventory);
+#endif
+        if (slot < 0) return;
+        ChangeVitals(session->sessionId, player, ci->hp, ci->mp, mmo::core::vitals::HpSource::Potion);
+        SendInventorySlot(session, player, slot);
+        SendPlayerUpdateIfChanged(session, player);
     }
 
     void HandleEquipItem(std::shared_ptr<NetworkSession> session, const char* data, size_t size)

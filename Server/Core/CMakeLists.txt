@@ -1594,3 +1594,34 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   endforeach()
 endif()
 # ---- end lane terrain ----
+
+# ---- lane catuse ----
+# Town catalog potions (ids 2001+) usable through C2S UseItem: catalog hp/mp restore, PotionCooldown HP/MP groups,
+# refusal never consumes. Mutant (WILL_FAIL): CATUSE_MUTANT_CONSUME_ON_COOLDOWN (consumes before the cooldown check).
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  foreach(_cu_variant IN ITEMS "" "CONSUME_ON_COOLDOWN")
+    if(_cu_variant STREQUAL "")
+      set(_cu_target gameserver_catuse_tests)
+    else()
+      string(TOLOWER "${_cu_variant}" _cu_lower)
+      set(_cu_target gameserver_catuse_mutant_${_cu_lower}_tests)
+    endif()
+    add_executable(${_cu_target} ${MMO_ROOT}/tests/catuse/gameserver_catuse_tests.cpp)
+    target_include_directories(${_cu_target} PRIVATE ${MMO_ROOT}/Shared)
+    target_compile_definitions(${_cu_target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(${_cu_target} PRIVATE mmo_core mmo_sqlite)
+    if(NOT _cu_variant STREQUAL "")
+      target_compile_definitions(${_cu_target} PRIVATE CATUSE_MUTANT_${_cu_variant})
+    endif()
+    if(MSVC)
+      target_compile_options(${_cu_target} PRIVATE /utf-8 /bigobj)
+    endif()
+    add_test(NAME ${_cu_target} COMMAND ${_cu_target} ${CMAKE_CURRENT_BINARY_DIR}/${_cu_target}_scratch
+      ${MMO_ROOT}/Server/Data)
+    set_tests_properties(${_cu_target} PROPERTIES TIMEOUT 300)
+    if(NOT _cu_variant STREQUAL "")
+      set_tests_properties(${_cu_target} PROPERTIES WILL_FAIL TRUE)
+    endif()
+  endforeach()
+endif()
+# ---- end lane catuse ----
