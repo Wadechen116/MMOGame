@@ -1562,3 +1562,35 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   endforeach()
 endif()
 # ---- end lane catinfo ----
+
+# ---- lane terrain ----
+# Authoritative terrain on the town map (map 3 / 200x200 Edinburgh, DevelopmentTownV1 ON only) for both the legacy
+# C2S_Move and the MotionInput path (Server/World/TownTerrainGate.h). Mutant (WILL_FAIL):
+# TERRAIN_MUTANT_DIAGNOSTIC_ONLY (the gate allows everything, the pre-lane diagnostic-only behaviour).
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  foreach(_tr_variant IN ITEMS "" "DIAGNOSTIC_ONLY")
+    if(_tr_variant STREQUAL "")
+      set(_tr_target gameserver_terrain_tests)
+    else()
+      string(TOLOWER "${_tr_variant}" _tr_lower)
+      set(_tr_target gameserver_terrain_mutant_${_tr_lower}_tests)
+    endif()
+    add_executable(${_tr_target} ${MMO_ROOT}/tests/terrain/gameserver_terrain_tests.cpp)
+    target_include_directories(${_tr_target} PRIVATE ${MMO_ROOT}/Shared)
+    target_compile_definitions(${_tr_target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(${_tr_target} PRIVATE mmo_core mmo_sqlite)
+    if(NOT _tr_variant STREQUAL "")
+      target_compile_definitions(${_tr_target} PRIVATE TERRAIN_MUTANT_${_tr_variant})
+    endif()
+    if(MSVC)
+      target_compile_options(${_tr_target} PRIVATE /utf-8 /bigobj)
+    endif()
+    add_test(NAME ${_tr_target} COMMAND ${_tr_target} ${CMAKE_CURRENT_BINARY_DIR}/${_tr_target}_scratch
+      ${MMO_ROOT}/Server/Data)
+    set_tests_properties(${_tr_target} PROPERTIES TIMEOUT 300)
+    if(NOT _tr_variant STREQUAL "")
+      set_tests_properties(${_tr_target} PROPERTIES WILL_FAIL TRUE)
+    endif()
+  endforeach()
+endif()
+# ---- end lane terrain ----

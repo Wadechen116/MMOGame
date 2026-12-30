@@ -68,6 +68,7 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include <tuple>
 #include "TickMetrics.h"
 #include "../World/CollisionShadow.h"  // terrain collision shadow mode (diagnostic only)
+#include "../World/TownTerrainGate.h"  // lane terrain: authoritative terrain on the town map (town ON only)
 #include "../Net/LagCompWiring.h"
 #include "../Net/FeatureCapsLatch.h"
 #include "../Net/ProbeSendSink.h"
@@ -410,6 +411,9 @@ public:
         InitLagComp(opt.lagCompMode);  // after devProfile: the production 1060 sink is installed only under the profile
         SetSocialBridge(opt.socialBridge, opt.socialWorld);
         mapContext.mapId = opt.mapId;
+        // lane terrain: authoritative terrain only for map 3 / 200x200 Edinburgh layout with the town profile ON.
+        townTerrainGrid = mmo::world::BuildTownTerrainGrid(TownDevProfile::Enabled(townProfile), opt.mapId, opt.mapSize, opt.mapSize);
+        if (townTerrainGrid) printf("[TERRAIN] town map %u: terrain authoritative for player movement (reject)\n", opt.mapId);
         mapContext.instanceId = opt.instanceId;
         printf("[MAP] map_id=%u instance_id=%s\n", mapContext.mapId, mapContext.instanceId.c_str());
         if (!LoadPortals(opt)) { startupFailureCode = 2; return false; }
@@ -3894,15 +3898,14 @@ private:
         if (!player) return;
         if (IsMotion(session->sessionId)) return;  // Motion v1 session: movement only via C2S_MoveInput
         // Dead: refused (hp 0 to MovementRules = position unchanged); the self PlayerMove correction still goes out.
-        if (collisionMode == mmo::world::CollisionMode::Off)
         {
-            MovementRules::Move(player->movement, player->x, player->y, move->x, move->y,
-                mmo::platform::NowMs(), MoveGateHp(*player), mmo::items::MountedMoveSpeed(PLAYER_MOVE_SPEED * player->gmSpeed, player->mount),
-                0.5f, 0.5f, world::W() - 0.5f, world::H() - 0.5f);
-        }
-        else
-        {
-            ShadowMove(session->sessionId, *player, move->x, move->y, mmo::platform::NowMs());  // legacy stays authoritative
+            const TownTerrainSnapshot snap = TownTerrainBegin(*player);
+            const bool ok = collisionMode == mmo::world::CollisionMode::Off
+                ? MovementRules::Move(player->movement, player->x, player->y, move->x, move->y,
+                      mmo::platform::NowMs(), MoveGateHp(*player), mmo::items::MountedMoveSpeed(PLAYER_MOVE_SPEED * player->gmSpeed, player->mount),
+                      0.5f, 0.5f, world::W() - 0.5f, world::H() - 0.5f)
+                : ShadowMove(session->sessionId, *player, move->x, move->y, mmo::platform::NowMs());  // legacy stays authoritative
+            TownTerrainEnd(*player, snap, ok);  // town map only; rejected = unchanged position, self correction below
         }
 
         // Authoritative position is updated now; observers and the sender get ONE PlayerMove per tick
@@ -4054,6 +4057,22 @@ private:
 
     // Shadow mode, both move entrances: solver verdict on copies, then the UNCHANGED legacy call (same arguments as the
     // Off path), then the comparison. Returns the legacy result.
+    // ---- lane terrain: town-map terrain gate (Server/World/TownTerrainGate.h) ----
+    std::shared_ptr<const TerrainCollision::CollisionGrid> townTerrainGrid;  // null = gate off (every non-town case)
+    struct TownTerrainStats { uint64_t checked = 0, rejected = 0; } townTerrainStats;
+    struct TownTerrainSnapshot { float x = 0, y = 0; MovementRules::Budget movement; };
+    TownTerrainSnapshot TownTerrainBegin(const PlayerEntity& p) const { return { p.x, p.y, p.movement }; }
+    // Returns the final verdict. Gate off: returns legacyOk untouched (byte-identical legacy path).
+    bool TownTerrainEnd(PlayerEntity& p, const TownTerrainSnapshot& s, bool legacyOk)
+    {
+        if (!townTerrainGrid || !legacyOk) return legacyOk;
+        townTerrainStats.checked++;
+        if (mmo::world::TownTerrainMoveAllowed(townTerrainGrid.get(), s.x, s.y, p.x, p.y)) return true;
+        townTerrainStats.rejected++;
+        p.x = s.x; p.y = s.y; p.movement = s.movement;  // reject: as if the packet never moved the player
+        return false;
+    }
+
     bool ShadowMove(uint32_t sid, PlayerEntity& player, float rx, float ry, uint64_t now)
     {
         const float speed = mmo::items::MountedMoveSpeed(PLAYER_MOVE_SPEED * player.gmSpeed, player.mount);
@@ -8260,10 +8279,12 @@ private:
                 const C2S_MoveInput in = popped->input;
                 const float rx = in.x, ry = in.y;
                 const uint8_t dir = in.direction;
-                const bool ok = collisionMode == mmo::world::CollisionMode::Off
+                const TownTerrainSnapshot snap = TownTerrainBegin(*player);
+                const bool legacyOk = collisionMode == mmo::world::CollisionMode::Off
                     ? MovementRules::Move(player->movement, player->x, player->y, rx, ry,
                           now, MoveGateHp(*player), mmo::items::MountedMoveSpeed(PLAYER_MOVE_SPEED * player->gmSpeed, player->mount), 0.5f, 0.5f, world::W() - 0.5f, world::H() - 0.5f)  // dead: rejected SelfAck
                     : ShadowMove(kv.first, *player, rx, ry, now);  // legacy result stays authoritative
+                const bool ok = TownTerrainEnd(*player, snap, legacyOk);  // town map: terrain reject -> SelfAckRejected
                 uint8_t flags = 0;
                 if (!ok) flags |= mmo::motion::SelfAckRejected;
                 else if (player->x != rx || player->y != ry) flags |= mmo::motion::SelfAckClamped;
