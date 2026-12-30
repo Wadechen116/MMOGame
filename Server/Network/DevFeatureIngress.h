@@ -7,6 +7,7 @@
 // FeatureCapsLatch, which soft-disables; the framer never disconnects it). The contiguous opcode ceiling is NOT
 // raised. Syntax only: accepted-Hello / connection / latch / world authorization happen in GameServer's ordered
 // game-thread dispatch.
+#include "../Net/DungeonDevProfile.h"  // DevelopmentDungeonV1 (lane dadmit, default Disabled)
 #include <DevelopmentFeatureFraming.h>
 #include <DevelopmentFeatureProfile.h>
 #include <PacketValidation.h>
@@ -16,9 +17,30 @@
 
 namespace mmo::net {
 
-inline PacketValidation::FrameStatus InspectIngress(const char* bytes, std::size_t available, PacketHeader& header,
-                                                    DevelopmentFeatureProfile::Profile profile)
+// DevelopmentDungeonV1 receive syntax (default Disabled = nothing changes): C2S 55 exactly 5 B and C2S 56 exactly
+// 24 B, header-time size check, body never inspected here (version / requestId drops are the ordered dispatcher's).
+// Any other size of those opcodes is Invalid (the connection closes, as for any malformed frame).
+inline bool InspectDungeonIngress(const char* bytes, std::size_t available, PacketHeader& header,
+                                  DungeonDevProfile::Profile dungeon, PacketValidation::FrameStatus& out)
 {
+    if (!DungeonDevProfile::Enabled(dungeon) || available < sizeof(PacketHeader) || !bytes) return false;
+    PacketHeader h{};
+    std::memcpy(&h, bytes, sizeof(h));
+    const auto op = static_cast<std::uint16_t>(h.type);
+    if (!DungeonDevProfile::OwnsClientOpcode(dungeon, op)) return false;
+    header = h;
+    if (!DungeonDevProfile::AllowsClientFrame(dungeon, op, h.size)) { out = PacketValidation::FrameStatus::Invalid; return true; }
+    out = available - sizeof(PacketHeader) < h.size ? PacketValidation::FrameStatus::Incomplete
+                                                    : PacketValidation::FrameStatus::Ready;
+    return true;
+}
+
+inline PacketValidation::FrameStatus InspectIngress(const char* bytes, std::size_t available, PacketHeader& header,
+                                                    DevelopmentFeatureProfile::Profile profile,
+                                                    DungeonDevProfile::Profile dungeon = DungeonDevProfile::Profile::Disabled)
+{
+    // C2S 55 belongs to both profiles with the same exact 5 B rule, so the order between them changes nothing.
+    if (PacketValidation::FrameStatus ds{}; InspectDungeonIngress(bytes, available, header, dungeon, ds)) return ds;
     if (profile == DevelopmentFeatureProfile::Profile::Disabled)
         return PacketValidation::InspectClientPacket(bytes, available, header);
 #ifdef RTTDISP_MUTANT_FRAMER_ANY_SIZE

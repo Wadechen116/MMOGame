@@ -7,6 +7,9 @@
 //   difficulties <name>...                 (once; names: normal hard hell bossrush; each at most once; >= 1)
 //   quota <name> <n>                       (exactly once for EACH of the 4 difficulties; 0 = unlimited, 1..254)
 //   dungeon <templateMap> <entranceMap>    (templateMap unique, 1..65535; entranceMap 1..65535)
+//   dungeon <templateMap> <entranceMap> <x> <y> <radius>
+//                                          (lane dadmit: optional entrance zone, world units; x,y 0..65535,
+//                                           radius 1..1024; a player must be within radius of (x,y) on entranceMap)
 // Startup refuses on any error (explicit code + line). Nothing is ever truncated.
 #pragma once
 #include "DungeonInstance.h"
@@ -38,7 +41,22 @@ struct CatalogKey {  // 1065 row key; order is stable: (templateMap asc, difficu
     bool operator==(const CatalogKey& o) const { return templateMap == o.templateMap && difficulty == o.difficulty; }
 };
 
-struct CatalogDungeon { std::uint32_t templateMap = 0; std::uint32_t entranceMap = 0; };
+constexpr std::uint32_t kMaxEntranceCoord = 65535;
+constexpr std::uint32_t kMaxEntranceRadius = 1024;
+
+struct CatalogDungeon {
+    std::uint32_t templateMap = 0;
+    std::uint32_t entranceMap = 0;
+    bool hasZone = false;          // false: the whole entranceMap is the entrance (pre-dadmit catalogs)
+    std::uint32_t zoneX = 0, zoneY = 0, zoneRadius = 0;
+    // Entrance zone check (closed disc). Coordinates are the server's authoritative world position.
+    bool InEntranceZone(float x, float y) const
+    {
+        if (!hasZone) return true;
+        const double dx = double(x) - double(zoneX), dy = double(y) - double(zoneY), r = double(zoneRadius);
+        return dx * dx + dy * dy <= r * r;  // NaN compares false: never inside
+    }
+};
 
 struct CatalogOptions {
     // Known map ids; when non-empty every entranceMap must be in it.

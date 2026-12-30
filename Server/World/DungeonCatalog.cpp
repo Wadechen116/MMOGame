@@ -122,11 +122,17 @@ CatalogLoadResult LoadCatalogText(const std::string& text, const CatalogOptions&
             haveQuota[di] = true;
             c.config.dailyEntries[static_cast<std::size_t>(di)] = static_cast<std::uint8_t>(v);
         } else if (d == "dungeon") {
-            if (t.size() != 3) return fail(CatalogError::Syntax, lineNo);
+            if (t.size() != 3 && t.size() != 6) return fail(CatalogError::Syntax, lineNo);
             CatalogDungeon g;
             if (!ParseU32(t[1], kMaxCatalogMapId, g.templateMap) || g.templateMap == 0 ||
                 !ParseU32(t[2], kMaxCatalogMapId, g.entranceMap) || g.entranceMap == 0)
                 return fail(CatalogError::BadMapId, lineNo);
+            if (t.size() == 6) {
+                if (!ParseU32(t[3], kMaxEntranceCoord, g.zoneX) || !ParseU32(t[4], kMaxEntranceCoord, g.zoneY) ||
+                    !ParseU32(t[5], kMaxEntranceRadius, g.zoneRadius) || g.zoneRadius == 0)
+                    return fail(CatalogError::BadNumber, lineNo);
+                g.hasZone = true;
+            }
             if (!opt.knownMaps.empty() && !opt.knownMaps.count(g.entranceMap))
                 return fail(CatalogError::UnknownEntranceMap, lineNo);
 #ifndef DCATALOG_MUTANT_NO_DUP_CHECK

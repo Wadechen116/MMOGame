@@ -95,6 +95,8 @@ public:
     // Owner/game thread, before Initialize (refused afterwards). Disabled (default) = legacy framing unchanged;
     // DevelopmentFeaturesV1 adds only C2S 55/5 B and 59/12 B receive syntax (net.dev_features_v1.enabled).
     bool ConfigureDevelopmentFeatureProfile(DevelopmentFeatureProfile::Profile profile);
+    // DevelopmentDungeonV1 receive syntax (Server/Net/DungeonDevProfile.h), same rule. Default Disabled.
+    bool ConfigureDungeonProfile(DungeonDevProfile::Profile profile);
     void PublishGatewayAuthority(const mmo::net::GatewayAuthoritySnapshot& snapshot);
     void ClearGatewayAuthority();
     void Update();

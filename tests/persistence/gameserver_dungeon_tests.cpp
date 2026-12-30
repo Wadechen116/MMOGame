@@ -9,6 +9,10 @@
 // connection; deadline -> Failed outcome; 1065 Complete carries exactly the catalog key set.
 // The dispatch is reached through the test seam flag dungeonTestProfileAllows (no profile admits 56-58 yet).
 // Mutants (WILL_FAIL): DGS_MUTANT_NO_CAPS_GATE, _NO_TRANSFER_RETIRE, _COMPLETE_SKIPS_UNTOUCHED, _OPEN_KEEPS_OBSERVER.
+// Lane dadmit: the real DevelopmentDungeonV1 profile (seam OFF): exact (1,4) Hello, framer 55/5 + 56/24 only, real
+// C2S 55 latch, entrance ZONE (catalog x y r) -> Pending / ServerBusy (Open, transfer unwired) / NotAtEntrance,
+// wrong size rejected (framer Invalid, dispatcher unknown path), profile OFF = unknown-opcode path byte-identical.
+// Mutant (WILL_FAIL): DADMIT_MUTANT_NO_ZONE_CHECK (entrance zone ignored).
 #define MMO_GAMESERVER_TEST_SEAM 1
 #define MMO_GAMESERVER_FAKE_NETWORK 1
 // Compile the Gateway-authority calls of GameServer against the fake transport (scenario 7).
@@ -22,6 +26,7 @@
 #include <Protocol.h>
 #include <ClientReleaseRules.h>
 #include "../../Server/Network/GatewayIngress.h"
+#include "../../Server/Network/DevFeatureIngress.h"
 #include "../../Server/Platform/Platform.h"
 
 #include <atomic>
@@ -261,6 +266,8 @@ struct GameServerTestPeer {
     static void Shutdown() { gs().ShutdownGracefully(); }
     static bool& Enabled() { return gs().dungeonEnabled; }
     static bool& ProfileAllows() { return gs().dungeonTestProfileAllows; }
+    static DungeonDevProfile::Profile& DungeonProfile() { return gs().dungeonProfile; }
+    static bool CapsAllow(uint32_t sid, uint32_t f) { return gs().FeatureCapsAllows(sid, f); }
     static void Clock() { gs().dungeonClock = [] { return g_dclock; }; }
     static bool DirectCaps(uint32_t sid, uint32_t f)
     {
@@ -295,9 +302,9 @@ static PlayerEntity* Player(uint32_t sid) { return PlayerManager::GetInstance().
 template <typename T>
 static void Fill(T& field, const char* s) { mmo::platform::CopyStr(field, s); }
 
-static uint32_t Join(const char* user)
+static uint32_t Join(const char* user, uint32_t build = DFP::kClientBuild)
 {
-    const uint32_t sid = P::net().Connect(DFP::kClientBuild);
+    const uint32_t sid = P::net().Connect(build);
     C2S_Register reg{};
     Fill(reg.username, user);
     Fill(reg.password, "password1");
@@ -671,6 +678,139 @@ static void LockoutsComplete()
     }
 }
 
+// ---- 7. lane dadmit: DevelopmentDungeonV1 profile, seam OFF ----
+static PacketValidation::FrameStatus Frame(uint16_t op, uint32_t bodySize, DFP::Profile dev, DungeonDevProfile::Profile dp)
+{
+    PacketHeader h{};
+    h.type = (PacketType)op;
+    h.size = bodySize;
+    std::vector<char> bytes(sizeof(PacketHeader) + bodySize, 0);
+    std::memcpy(bytes.data(), &h, sizeof(h));
+    PacketHeader out{};
+    return mmo::net::InspectIngress(bytes.data(), bytes.size(), out, dev, dp);
+}
+static PacketValidation::FrameStatus Legacy(uint16_t op, uint32_t bodySize)
+{
+    PacketHeader h{};
+    h.type = (PacketType)op;
+    h.size = bodySize;
+    std::vector<char> bytes(sizeof(PacketHeader) + bodySize, 0);
+    std::memcpy(bytes.data(), &h, sizeof(h));
+    PacketHeader out{};
+    return PacketValidation::InspectClientPacket(bytes.data(), bytes.size(), out);
+}
+static void FramerProfile()
+{
+    using FS = PacketValidation::FrameStatus;
+    constexpr auto OFF = DungeonDevProfile::Profile::Disabled, ON = DungeonDevProfile::Profile::DevelopmentDungeonV1;
+    constexpr auto D0 = DFP::Profile::Disabled;
+    // OFF: byte-identical legacy framing for 55/56/57
+    for (uint16_t op : { uint16_t(55), uint16_t(56), uint16_t(57) })
+        for (uint32_t n : { 5u, 12u, 23u, 24u, 25u }) CHECK(Frame(op, n, D0, OFF) == Legacy(op, n));
+    CHECK(Legacy(56, 24) == FS::Invalid);  // release framing never admits 56
+    // ON: exactly 56/24 and 55/5; any other size of those is Invalid; 57/58/59 unchanged (legacy)
+    CHECK(Frame(56, 24, D0, ON) == FS::Ready);
+    CHECK(Frame(55, 5, D0, ON) == FS::Ready);
+    for (uint32_t n : { 0u, 12u, 23u, 25u, 0x7fffffffu }) CHECK(Frame(56, n, D0, ON) == FS::Invalid);
+    for (uint32_t n : { 4u, 6u }) CHECK(Frame(55, n, D0, ON) == FS::Invalid);
+    CHECK(Frame(57, 12, D0, ON) == Legacy(57, 12) && Frame(58, 12, D0, ON) == Legacy(58, 12));
+    CHECK(Frame(59, 12, D0, ON) == Legacy(59, 12));
+    // header-only 56/24: Incomplete (body awaited), never Ready
+    {
+        PacketHeader h{}; h.type = (PacketType)56; h.size = 24; PacketHeader out{};
+        CHECK(mmo::net::InspectIngress((const char*)&h, sizeof(h), out, D0, ON) == FS::Incomplete);
+    }
+    CHECK(DungeonDevProfile::SessionAccepted(ON, 1, 4) && !DungeonDevProfile::SessionAccepted(ON, 1, 3) &&
+          !DungeonDevProfile::SessionAccepted(ON, 1, 5) && !DungeonDevProfile::SessionAccepted(OFF, 1, 4));
+}
+static void ProfileAdmission()
+{
+    P::ProfileAllows() = false;  // the test seam is OFF for this whole scenario
+    const std::vector<uint8_t> twelve(12, 1);
+    CFC::Body caps{};
+    CFC::Encode(CFC::Declaration{ CFC::DungeonV1 }, caps);
+    // (a) profile OFF: build-4 Hello refused (no world entry); a build-3 session with the caps bit: unknown path.
+    P::DungeonProfile() = DungeonDevProfile::Profile::Disabled;
+    const uint32_t off4 = Join("dadmitoff4", DungeonDevProfile::kClientBuild);
+    CHECK(!Player(off4) || !Player(off4)->characterCreated);
+    const uint32_t off3 = Join("dadmitoff3");
+    CHECK(P::DirectCaps(off3, CFC::DungeonV1));
+    g_dclock += 1000;
+    CHECK(SameEvents(Send(off3, 9999, twelve), Send(off3, DW::kEnterOpcode, EnterBody(1, 1001))));
+    CHECK(P::High(off3) == 0);
+    // (b) profile ON
+    P::DungeonProfile() = DungeonDevProfile::Profile::DevelopmentDungeonV1;
+    const uint32_t a = Join("dadmiton", DungeonDevProfile::kClientBuild);
+    CHECK(Player(a) && Player(a)->characterCreated && P::HasCtx(a));
+    // build-3 session under the dungeon profile: 56 still the unknown path
+    g_dclock += 1000;
+    CHECK(SameEvents(Send(off3, 9999, twelve), Send(off3, DW::kEnterOpcode, EnterBody(2, 1001))));
+    // 56 before any real C2S 55: caps undeclared -> unknown path
+    const auto unknown = Send(a, 9999, twelve);
+    CHECK(SameEvents(unknown, Send(a, DW::kEnterOpcode, EnterBody(1, 1001))));
+    // real C2S 55 through the profile -> central latch
+    Send(a, CFC::kOpcode, std::vector<uint8_t>(caps.begin(), caps.end()));
+    CHECK(P::CapsAllow(a, CFC::DungeonV1));
+    // wrong size at the dispatcher (23 / 25 B): unknown path, no 1063, nothing recorded
+    g_dclock += 1000;
+    const auto e23 = EnterBody(2, 1001);
+    CHECK(SameEvents(unknown, Send(a, DW::kEnterOpcode, std::vector<uint8_t>(e23.begin(), e23.end() - 1))));
+    auto e25 = EnterBody(2, 1001); e25.push_back(0);
+    CHECK(SameEvents(unknown, Send(a, DW::kEnterOpcode, e25)));
+    CHECK(P::High(a) == 0);
+    // 57/58 are not in this profile
+    CHECK(SameEvents(unknown, Send(a, DW::kResetOpcode, SeqBody(3, 1))));
+    CHECK(SameEvents(unknown, Send(a, DW::kLeaveOpcode, SeqBody(3, 1))));
+    // entrance zone around the player's authoritative position
+    auto saved = P::CatalogMut().dungeons;
+    const float px = Player(a) ? Player(a)->x : 0.f, py = Player(a) ? Player(a)->y : 0.f;
+    for (auto& d : P::CatalogMut().dungeons) {
+        d.hasZone = true; d.zoneX = (uint32_t)std::max(0.f, px); d.zoneY = (uint32_t)std::max(0.f, py); d.zoneRadius = 8;
+    }
+    auto statusOf = [&](const std::vector<uint8_t>& b) {
+        g_dclock += 1000;
+        const auto v = Send(a, DW::kEnterOpcode, b);
+        const Ev* e = Result1063(v);
+        return e ? U16(e->payload, 2) : 0xffff;
+    };
+    // outside the zone (same map): NotAtEntrance
+    Player(a)->x = px + 40.f;
+    CHECK(statusOf(EnterBody(4, 1001)) == 0x105);
+    Player(a)->x = px;
+    // context: expected party mismatch -> ContextChanged
+    CHECK(statusOf(EnterBody(5, 1001, 0, 1, 99, 0)) == 0x104);
+    // accepted at the entrance: Pending, then Open -> transfer unwired -> ServerBusy (fail-closed)
+    g_dclock += 1000;
+    const auto pend = Send(a, DW::kEnterOpcode, EnterBody(6, 1001));
+    const Ev* pr = Result1063(pend);
+    CHECK(pr && U16(pr->payload, 2) == 0x100);
+    const uint32_t seq = pr ? U32(pr->payload, 8) : 0;
+    CHECK(seq != 0 && P::Ready(seq) == dg::Status::Ok);
+    g_dclock += 1000;
+    const auto busyEv = Send(a, DW::kEnterOpcode, EnterBody(7, 1001));
+    const Ev* busy = Result1063(busyEv);
+    CHECK(busy && U16(busy->payload, 2) == 17 && U32(busy->payload, 8) == seq && U32(busy->payload, 20) == 1000);
+    CHECK(!Disconnected(busyEv));
+    P::CatalogMut().dungeons = saved;
+    P::DungeonProfile() = DungeonDevProfile::Profile::Disabled;
+    for (uint32_t sid : { off4, off3, a }) P::net().InjectDisconnect(sid);
+    P::Settle();
+}
+
+static void CatalogZoneParse()
+{
+    const char* head = "enabled 1\ndifficulties normal\nquota normal 0\nquota hard 3\nquota hell 1\nquota bossrush 1\n";
+    dg::DungeonCatalog c;
+    CHECK(dg::LoadCatalogText(std::string(head) + "dungeon 1001 1 100 200 8\n", {}, c).ok());
+    CHECK(c.dungeons.size() == 1 && c.dungeons[0].hasZone && c.dungeons[0].zoneX == 100 && c.dungeons[0].zoneRadius == 8);
+    CHECK(c.dungeons[0].InEntranceZone(108.f, 200.f) && !c.dungeons[0].InEntranceZone(108.1f, 200.f));
+    CHECK(!c.dungeons[0].InEntranceZone(std::nanf(""), 200.f));
+    for (const char* bad : { "dungeon 1001 1 100 200 0\n", "dungeon 1001 1 100 200 1025\n", "dungeon 1001 1 65536 0 5\n",
+                             "dungeon 1001 1 100 200\n", "dungeon 1001 1 -1 0 5\n" })
+        CHECK(!dg::LoadCatalogText(std::string(head) + bad, {}, c).ok());
+    CHECK(dg::LoadCatalogText(std::string(head) + "dungeon 1001 1\n", {}, c).ok() && !c.dungeons[0].hasZone);
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 2) { std::printf("usage: gameserver_dungeon_tests <scratch dir>\n"); return 2; }
@@ -685,6 +825,8 @@ int main(int argc, char** argv)
     tag = "_m3";
 #elif defined(DGS_MUTANT_OPEN_KEEPS_OBSERVER)
     tag = "_m4";
+#elif defined(DADMIT_MUTANT_NO_ZONE_CHECK)
+    tag = "_m5";
 #endif
     const std::string db = dir + "/gameserver_dungeon" + tag + ".db";
     const std::string catalog = dir + "/gameserver_dungeon" + tag + "_catalog.txt";
@@ -702,6 +844,9 @@ int main(int argc, char** argv)
     DeliverySerials(a);
     ContextRetire();
     LockoutsComplete();
+    FramerProfile();
+    CatalogZoneParse();
+    ProfileAdmission();
     P::Shutdown();
     std::remove(catalog.c_str());
     std::printf("gameserver_dungeon_tests: %d checks passed, %d failed\n", g_pass, g_fail);

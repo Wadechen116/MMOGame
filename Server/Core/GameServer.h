@@ -70,6 +70,7 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include "../Net/FeatureCapsLatch.h"
 #include "../Net/ProbeSendSink.h"
 #include "../Net/DungeonRequestState.h"  // dungeon V1 per-connection context + Pending observers (lane dgs; wire OFF)
+#include "../Net/DungeonDevProfile.h"    // DevelopmentDungeonV1 profile (lane dadmit; default Disabled)
 #include "../Net/DungeonWireCodec.h"     // dungeon V1 byte codec (docs/design/dungeon-wire.md rev4)
 #include "../World/DungeonCatalog.h"     // --dungeon-catalog FILE (enabled 0|1)
 #include <ClientFeatureCapabilities.h>  // C2S 55 body codec (Codex-owned; accepted only with the paired release profile)      // --lag-comp off|probe|on (RTT probe; off = not constructed)
@@ -151,6 +152,12 @@ public:
     { return n.ConfigureDevelopmentFeatureProfile(p); }
     template <typename N>
     static bool ConfigureDevProfile(N&, DevelopmentFeatureProfile::Profile, long) { return true; }
+    template <typename N>
+    static auto ConfigureDungeonFraming(N& n, DungeonDevProfile::Profile p, int)
+        -> decltype(bool(n.ConfigureDungeonProfile(p)))
+    { return n.ConfigureDungeonProfile(p); }
+    template <typename N>
+    static bool ConfigureDungeonFraming(N&, DungeonDevProfile::Profile, long) { return true; }
 
     struct Options
     {
@@ -219,6 +226,11 @@ public:
         // enabled, C2S 56/57/58 are admitted by no framer profile (DevelopmentFeaturesV1 = 55/59 only), so the wire
         // stays OFF; the server-side dispatch is reachable only through the test seam (DungeonProfileAllowsFrame).
         std::string dungeonCatalogPath;
+        // DevelopmentDungeonV1 (lane dadmit, main.cpp --net-dev-dungeon-v1; Server/Net/DungeonDevProfile.h). false
+        // (default): nothing changes. true: Hello additionally accepts EXACTLY (protocol 1, build 4), the transports
+        // admit C2S 55/5 B + 56/24 B, 55 from such a session feeds the central caps latch and 56 reaches the dungeon
+        // admission (still requires an enabled catalog + the caps55 DungeonV1 bit). 57/58/64 stay unadmitted.
+        bool netDevDungeonV1 = false;
         // Legacy C2S_Chat (channel Normal = say) delivery. Legacy (default): server-wide broadcast, as before.
         // Aoi: say goes to the sender + its AOI observers on this map only. Other channels keep the legacy path
         // (whisper/guild/world are the social lane). main.cpp: --chat-scope legacy|aoi.
@@ -368,6 +380,8 @@ public:
         devProfile = opt.netDevFeaturesV1 ? DevelopmentFeatureProfile::Profile::DevelopmentFeaturesV1
                                           : DevelopmentFeatureProfile::Profile::Disabled;
         devStats = DevFeatureStats{};
+        dungeonProfile = opt.netDevDungeonV1 ? DungeonDevProfile::Profile::DevelopmentDungeonV1
+                                             : DungeonDevProfile::Profile::Disabled;
         InitLagComp(opt.lagCompMode);  // after devProfile: the production 1060 sink is installed only under the profile
         SetSocialBridge(opt.socialBridge, opt.socialWorld);
         mapContext.mapId = opt.mapId;
@@ -629,6 +643,16 @@ public:
             startupFailureCode = 2;
             return false;
         }
+        if (!ConfigureDungeonFraming(network, dungeonProfile, 0))
+        {
+            printf("[DUNGEON] transport refused the DevelopmentDungeonV1 profile\n");
+            startupFailureCode = 2;
+            return false;
+        }
+        if (DungeonDevProfile::Enabled(dungeonProfile))
+            printf("[DUNGEON] net.dev_dungeon_v1.enabled=true: Hello also accepts protocol %u build %u (exact); "
+                   "C2S 55/5B, 56/24B; catalog enabled=%d\n", DungeonDevProfile::kReleaseProtocolVersion,
+                   DungeonDevProfile::kClientBuild, dungeonEnabled ? 1 : 0);
         if (devProfile != DevelopmentFeatureProfile::Profile::Disabled)
             printf("[DEVFEAT] net.dev_features_v1.enabled=true: Hello also accepts protocol %u build %u (exact); "
                    "C2S 55/5B, 59/12B, S2C 1060/12B\n", DevelopmentFeatureProfile::kReleaseProtocolVersion,
@@ -1002,6 +1026,8 @@ private:
     };
     // Local paired-feature profile (Options::netDevFeaturesV1). Disabled = nothing below is reachable.
     DevelopmentFeatureProfile::Profile devProfile = DevelopmentFeatureProfile::Profile::Disabled;
+    // DevelopmentDungeonV1 (Options::netDevDungeonV1). Disabled = no dungeon frame is ever admitted outside tests.
+    DungeonDevProfile::Profile dungeonProfile = DungeonDevProfile::Profile::Disabled;
     struct DevFeatureStats {
         uint64_t helloAccepted = 0;     // Hello accepted through the exact DevelopmentFeaturesV1 tuple
         uint64_t caps55Routed = 0;      // C2S 55 handed to the central latch (accepted paired session)
@@ -2196,6 +2222,10 @@ private:
                     hello.releaseProtocolVersion == DevelopmentFeatureProfile::kReleaseProtocolVersion &&
                     hello.clientBuild >= DevelopmentFeatureProfile::kClientBuild;
 #endif
+                // DevelopmentDungeonV1: one more EXACT tuple (protocol 1, build 4), only with that profile on.
+                const bool dungeonAccepted = ClientReleaseRules::Valid(hello) &&
+                    DungeonDevProfile::SessionAccepted(dungeonProfile, hello.releaseProtocolVersion, hello.clientBuild);
+                if (dungeonAccepted) devAccepted = true;
                 if (devAccepted && r.result != uint8_t(ClientHelloResultCode::Ok))
                     r = S2C_HelloResult{ uint8_t(ClientHelloResultCode::Ok), ClientReleaseRules::kReleaseProtocolVersion,
                                          hello.clientBuild };
@@ -2272,6 +2302,14 @@ private:
         // DevelopmentFeaturesV1 (default off: unreachable, 55/59 keep the unknown-opcode path below). Ordered on the
         // game thread right after HelloGate and BEFORE the logged-in / characterCreated / portalFrozen guard, so a
         // coalesced Hello+55+Login declares capabilities before Login. Each handler re-checks its own authorization.
+        // DevelopmentDungeonV1: C2S 55 from a session accepted with the exact dungeon tuple feeds the same central
+        // latch (profileMatched = that tuple). Other sessions fall through to the DevelopmentFeaturesV1 / legacy path.
+        if ((uint16_t)type == ClientFeatureCapabilities::kOpcode && DungeonSessionAccepted(session))
+        {
+            if (!OnFeatureCaps55(session->sessionId, true, payload, size)) { devStats.caps55Refused++; return; }
+            devStats.caps55Routed++;
+            return;
+        }
         if (devProfile != DevelopmentFeatureProfile::Profile::Disabled)
         {
 #ifndef RTTDISP_MUTANT_CAPS_AFTER_GUARDS
@@ -4381,15 +4419,25 @@ private:
     }
 
     // ---- dispatch ----
-    bool DungeonProfileAllowsFrame(uint16_t type, size_t size) const
+    // The connection instance's Hello was accepted with the exact DevelopmentDungeonV1 tuple.
+    bool DungeonSessionAccepted(const std::shared_ptr<NetworkSession>& session) const
+    {
+        if (!session || !DungeonDevProfile::Enabled(dungeonProfile)) return false;
+        const auto it = helloStates.find(session->sessionId);
+        return it != helloStates.end() && it->second.phase == HelloPhase::Accepted &&
+            it->second.session.lock().get() == session.get() &&
+            DungeonDevProfile::SessionAccepted(dungeonProfile, it->second.acceptedProtocol, it->second.acceptedClientBuild);
+    }
+    bool DungeonProfileAllowsFrame(const std::shared_ptr<NetworkSession>& session, uint16_t type, size_t size) const
     {
 #ifdef MMO_GAMESERVER_TEST_SEAM
         if (dungeonTestProfileAllows)
             return (type == DungeonWire::kEnterOpcode && size == DungeonWire::kEnterSize) ||
                 ((type == DungeonWire::kResetOpcode || type == DungeonWire::kLeaveOpcode) && size == DungeonWire::kSeqReqSize);
 #endif
-        (void)type; (void)size;
-        return false;  // no released or development profile admits 56/57/58 (dungeon-wire.md §2 gate 3)
+        // DevelopmentDungeonV1 (default Disabled): C2S 56 exactly 24 B from an exact-tuple session. 57/58: none.
+        return DungeonDevProfile::AllowsClientFrame(dungeonProfile, type, size) && type == DungeonWire::kEnterOpcode &&
+            DungeonSessionAccepted(session);
     }
     // true = consumed (any reply decided here); false = not a dungeon frame or a gate failed: existing path.
     bool DungeonDispatch(const std::shared_ptr<NetworkSession>& session, uint16_t type, const char* payload, size_t size)
@@ -4401,7 +4449,7 @@ private:
 #ifndef DGS_MUTANT_NO_CAPS_GATE
         if (!FeatureCapsAllows(sid, ClientFeatureCapabilities::DungeonV1)) { dungeonStats.gateDropped++; return false; }
 #endif
-        if (!DungeonProfileAllowsFrame(type, size)) { dungeonStats.gateDropped++; return false; }
+        if (!DungeonProfileAllowsFrame(session, type, size)) { dungeonStats.gateDropped++; return false; }
         auto it = dungeonConns.find(sid);
         if (it == dungeonConns.end() || it->second.session.lock().get() != session.get()) { dungeonStats.gateDropped++; return false; }
         PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid);
@@ -4504,12 +4552,16 @@ private:
             DungeonSendState(c, seq, DungeonReq::Event::Snapshot);  // §4.6.3 Q9: extra Snapshot, never cached
             return finish(Status::AlreadyInside);
         }
-        // 1. entrance: this map hosts a dungeon entrance (map-level; the catalog has no entrance rectangle yet).
+        // 1. entrance: this map hosts a dungeon entrance and the player's authoritative position is inside that
+        // dungeon's entrance zone (catalog "dungeon T E x y r"; no zone = the whole map, lane dgs behaviour).
         const uint32_t here = mapContext.mapId;
         bool entrance = false, inCatalog = false;
         for (const auto& d : dungeonCatalog.dungeons)
         {
             if (d.entranceMap != here) continue;
+#ifndef DADMIT_MUTANT_NO_ZONE_CHECK
+            if (!d.InEntranceZone(p.x, p.y)) continue;
+#endif
             entrance = true;
             if (d.templateMap == q.templateMap) inCatalog = true;
         }

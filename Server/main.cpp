@@ -94,8 +94,10 @@ static bool IsDottedIPv4(const std::string& t)
 //                the release Protocol yet, so the ping sink is a stub (no ping on the wire in any mode).
 //   --net-dev-features-v1  net.dev_features_v1.enabled (default off): Hello also accepts exactly protocol 1 build 3
 //                (DevelopmentFeaturesV1); C2S 55/5B + 59/12B framing, S2C 1060/12B pings to such sessions only.
+//   --net-dev-dungeon-v1  net.dev_dungeon_v1.enabled (default off): Hello also accepts exactly protocol 1 build 4
+//                (DevelopmentDungeonV1); C2S 55/5B + 56/24B framing; 56 = dungeon admission (needs --dungeon-catalog).
 //   --dungeon-catalog FILE  dungeon V1 catalog (Server/World/DungeonCatalog.h). Unset or "enabled 0": OFF. Invalid: exit 2.
-//                Wire stays OFF: no framer profile admits C2S 56/57/58 yet.
+//                C2S 56 is admitted only under --net-dev-dungeon-v1; 57/58/64 by no profile yet.
 //   --collision off|shadow  terrain collision (default off). shadow: also evaluate every player move with the Shared
 //                     fixed-point solver; legacy movement stays authoritative; counters only ([COLLISION-SHADOW*]).
 //                     shadow needs --map-size <= 4096 (else exit 2). enforce is not implemented (usage error).
@@ -313,6 +315,7 @@ int main(int argc, char** argv)
     GameServer::Options::ChatScope chatScope = GameServer::Options::ChatScope::Legacy;
     mmo::world::CollisionMode collisionMode = mmo::world::CollisionMode::Off;  // --collision off|shadow
     RttProbe::LagCompMode lagCompMode = RttProbe::LagCompMode::Off;            // --lag-comp off|probe|on
+    bool netDevDungeonV1 = false;                                               // --net-dev-dungeon-v1
     bool netDevFeaturesV1 = false;                                              // --net-dev-features-v1
     GameServer::Options::MapValidate mapValidate = GameServer::Options::MapValidate::Warn;  // --map-validate off|warn|strict
     bool gmCommands = false;
@@ -405,6 +408,7 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--map-validate") && hasValue && !strcmp(argv[i + 1], "strict")) { mapValidate = GameServer::Options::MapValidate::Strict; i++; }
         else if (!strcmp(argv[i], "--collision") && hasValue && mmo::world::ParseCollisionMode(argv[i + 1], collisionMode)) i++;
         else if (!strcmp(argv[i], "--net-dev-features-v1")) netDevFeaturesV1 = true;
+        else if (!strcmp(argv[i], "--net-dev-dungeon-v1")) netDevDungeonV1 = true;
         else if (!strcmp(argv[i], "--lag-comp") && hasValue && RttProbe::ParseLagCompMode(argv[i + 1], lagCompMode)) i++;
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "legacy")) { chatScope = GameServer::Options::ChatScope::Legacy; i++; }
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "aoi")) { chatScope = GameServer::Options::ChatScope::Aoi; i++; }
@@ -542,6 +546,7 @@ int main(int argc, char** argv)
     opt.collisionMode = collisionMode;
     opt.lagCompMode = lagCompMode;
     opt.netDevFeaturesV1 = netDevFeaturesV1;
+    opt.netDevDungeonV1 = netDevDungeonV1;
     opt.mapValidate = mapValidate;
     opt.gmCommands = gmCommands;
     if (!bindAddress.empty() && !IsDottedIPv4(bindAddress))

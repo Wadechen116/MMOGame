@@ -130,6 +130,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
     uint16_t boundPort = 0;
     // Written once by Initialize before the IO thread starts; read-only afterwards (DevFeatureIngress.h).
     DevelopmentFeatureProfile::Profile devProfile = DevelopmentFeatureProfile::Profile::Disabled;
+    DungeonDevProfile::Profile dungeonProfile = DungeonDevProfile::Profile::Disabled;  // same write-once rule
     std::string boundAddress;
     uint64_t nextSessionId = 1;
     bool stopping = false; // IO thread only
@@ -407,7 +408,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
                     {
                         PacketHeader header{};
                         const auto status = mmo::net::InspectIngress(state->partial.data() + consumed,
-                            state->partial.size() - consumed, header, self->devProfile);
+                            state->partial.size() - consumed, header, self->devProfile, self->dungeonProfile);
                         if (status == PacketValidation::FrameStatus::Invalid) { self->Close(state); return; }
                         if (status == PacketValidation::FrameStatus::Incomplete) break;
                         if (!self->EnqueuePacket(state->session, header.type,
@@ -735,6 +736,7 @@ struct AsioNetworkManager::Impl
     std::thread thread;
     uint64_t observedEventEpoch = 0;
     DevelopmentFeatureProfile::Profile devProfile = DevelopmentFeatureProfile::Profile::Disabled;
+    DungeonDevProfile::Profile dungeonProfile = DungeonDevProfile::Profile::Disabled;
 };
 
 AsioNetworkManager& AsioNetworkManager::GetInstance()
@@ -758,6 +760,7 @@ bool AsioNetworkManager::Initialize(uint16_t port, const std::string& bindAddres
     }
     auto core = std::make_shared<mmo::net::detail::TransportCore>(impl_->config, impl_->ingress, impl_->authority);
     core->devProfile = impl_->devProfile;  // before any socket / IO thread exists
+    core->dungeonProfile = impl_->dungeonProfile;
     if (!core->Open(port, bindAddr)) return false;
     core->running = true;
     core->Accept();
@@ -802,6 +805,13 @@ bool AsioNetworkManager::ConfigureDevelopmentFeatureProfile(DevelopmentFeaturePr
 {
     if (impl_->core || impl_->thread.joinable()) return false;  // fixed for the listener's lifetime
     impl_->devProfile = profile;
+    return true;
+}
+
+bool AsioNetworkManager::ConfigureDungeonProfile(DungeonDevProfile::Profile profile)
+{
+    if (impl_->core || impl_->thread.joinable()) return false;  // fixed for the listener's lifetime
+    impl_->dungeonProfile = profile;
     return true;
 }
 
