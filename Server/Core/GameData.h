@@ -8,6 +8,7 @@
 #endif
 
 #include "../Items/Mounts.h"
+#include "../Items/ItemCatalog.h"  // lane catinfo: town catalog stat fallback (town ON only)
 #include "../Platform/Platform.h"
 #include <cstring>
 #include <Protocol.h>
@@ -1041,6 +1042,14 @@ bool GetItemData(uint32_t itemId, ItemData& out)
     return ItemDatabase::GetInstance().GetItemData(itemId, out);
 }
 
+// Lane catinfo: the town ItemCatalog of the running GameServer, set ONLY when the town profile is ON and configured
+// (GameServer::ConfigureTown), cleared when that server is destroyed. nullptr (town OFF) = legacy behaviour only.
+inline const mmo::items::Catalog*& TownCatalogStatHook()
+{
+    static const mmo::items::Catalog* catalog = nullptr;
+    return catalog;
+}
+
 inline void PlayerEntity::ApplyItemBonus(uint32_t itemId)
 {
     ItemData itemData;
@@ -1050,5 +1059,19 @@ inline void PlayerEntity::ApplyItemBonus(uint32_t itemId)
         currentStats.maxMp += itemData.mpBonus;
         currentStats.attack += itemData.attackBonus;
         currentStats.defense += itemData.defenseBonus;
+        return;
     }
+#ifndef CATINFO_MUTANT_NO_FALLBACK
+    // Town catalog item (ids unknown to the legacy database). Enhancement scaling is NOT applied: legacy equipment
+    // slots hold only an itemId, not a TownItemStore instance (whose enhanceLevel is persisted), so there is no
+    // level to scale by yet.
+    if (const mmo::items::Catalog* cat = TownCatalogStatHook())
+        if (const mmo::items::CatalogItem* ci = cat->Find(itemId))
+        {
+            currentStats.maxHp += ci->hp;
+            currentStats.maxMp += ci->mp;
+            currentStats.attack += ci->atk;
+            currentStats.defense += ci->def;
+        }
+#endif
 }

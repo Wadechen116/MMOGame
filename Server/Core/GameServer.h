@@ -77,6 +77,7 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include "../Net/TownDevProfile.h"       // DevelopmentTownV1 profile (lane twire; default Disabled)
 #include "../Town/TownWireService.h"     // town NPC / shop service behind DevelopmentTownV1 (lane twire)
 #include "../Items/ItemCatalog.h"        // lane sniper: catalog subtype -> class mask on the town equip path
+#include "../Town/SharedTownAdapter.h"   // lane catinfo: catalog subtype -> legacy ItemType for S2C 1017 / 1018
 #include <CharacterClassMetadata.h>      // lane sniper: Sniper (4) admission
 #include "../Town/DbWalletStore.h"       // lane twstore: persisted points + shop receipts (town ON + SQLite)
 #include "TownItemStore.h"               // lane twstore: Server/Persistence town item store (own meta table)
@@ -1078,6 +1079,12 @@ private:
     mmo::persistence::town::TownItemStore townItems;   // borrows townDbConn->Handle()
     mmo::town::DbWalletStore townDbWallet{ nullptr };  // set to &townItems only while attached
     mmo::town::TownWireService townSvc;
+    // Lane catinfo: clears the process-wide catalog stat hook (GameData.h) if this server set it; declared after
+    // townSvc so it runs before the owned catalog is destroyed.
+    struct TownCatalogHookGuard {
+        const mmo::items::Catalog* mine = nullptr;
+        ~TownCatalogHookGuard() { if (mine && TownCatalogStatHook() == mine) TownCatalogStatHook() = nullptr; }
+    } townCatalogHookGuard;
     struct DevFeatureStats {
         uint64_t helloAccepted = 0;     // Hello accepted through the exact DevelopmentFeaturesV1 tuple
         uint64_t caps55Routed = 0;      // C2S 55 handed to the central latch (accepted paired session)
@@ -3468,7 +3475,7 @@ private:
             eq.slotIndex = (uint8_t)i;
             eq.itemId = player.equipment[i].itemId;
             ItemData itemData;
-            if (eq.itemId != 0 && ItemDatabase::GetInstance().GetItemData(eq.itemId, itemData))
+            if (eq.itemId != 0 && LookupItemInfo(eq.itemId, itemData))
                 mmo::platform::CopyStr(eq.itemName, itemData.name);
             SendPacket(session, PacketType::S2C_EquipUpdate, &eq, sizeof(eq));
         }
@@ -3868,7 +3875,7 @@ private:
             eq.slotIndex = (uint8_t)i;
             eq.itemId = player.equipment[i].itemId;
             ItemData itemData;
-            if (ItemDatabase::GetInstance().GetItemData(eq.itemId, itemData))
+            if (LookupItemInfo(eq.itemId, itemData))
                 mmo::platform::CopyStr(eq.itemName, itemData.name);
             SendPacket(session, PacketType::S2C_EquipUpdate, &eq, sizeof(eq));
         }
@@ -4684,6 +4691,34 @@ private:
         return CharacterClassMetadata::SupportsClass(rawClass, TownSessionAccepted(session));
 #endif
     }
+    // Lane catinfo: item info for client-facing packets (1017 InventoryUpdate, 1018 EquipUpdate). Legacy database
+    // first (town OFF: exactly the old lookup). Town ON + configured: fall back to the town ItemCatalog; the legacy
+    // type byte is the catalog subtype mapped through the Shared adapter (TownSharedAdapter::TryMapSubtype; values
+    // above Potion..Material are build-5 types, and town ON already requires build 5). Catalog has no rarity -> 0.
+    // Enhancement is not reflected (legacy slots carry no item instance).
+    bool LookupItemInfo(uint32_t itemId, ItemData& out) const
+    {
+        if (ItemDatabase::GetInstance().GetItemData(itemId, out)) return true;
+#ifdef CATINFO_MUTANT_NO_FALLBACK
+        return false;
+#else
+        if (!TownDevProfile::Enabled(townProfile) || !townSvc.Configured()) return false;
+        const mmo::items::Catalog* cat = townSvc.OwnedCatalog();
+        const mmo::items::CatalogItem* ci = cat ? cat->Find(itemId) : nullptr;
+        if (!ci) return false;
+        ItemType type = ItemType::Material;
+        WeaponClass weapon = WeaponClass::None;
+        if (!TownSharedAdapter::TryMapSubtype(ci->subtype, type, weapon)) return false;
+        out = ItemData{};
+        out.id = itemId;
+        mmo::platform::CopyStr(out.name, ci->name.c_str());
+        out.type = (uint8_t)type;
+        out.rarity = 0;
+        out.attackBonus = ci->atk; out.defenseBonus = ci->def; out.hpBonus = ci->hp; out.mpBonus = ci->mp;
+        out.price = ci->buyPrice;
+        return true;
+#endif
+    }
     // Town ON only: a town-catalog item (ids 2001+, unknown to the legacy ItemDatabase) is equipped through the
     // legacy 4-slot path after the EquipLayout class mask allows the player's class (guns: Sniper only).
     // Returns 0 = not a catalog item (legacy path), 1 = refused (handled), 2 = equip with `out`.
@@ -4722,6 +4757,9 @@ private:
     // ---- DevelopmentTownV1 (lane twire) ----
     bool InitTown(const Options& opt)
     {
+        // lane catinfo: a previous town-ON run of this (singleton) server leaves no catalog hook behind.
+        if (townCatalogHookGuard.mine && TownCatalogStatHook() == townCatalogHookGuard.mine) TownCatalogStatHook() = nullptr;
+        townCatalogHookGuard.mine = nullptr;
         if (!opt.npcsPath.empty())
         {
             mmo::world::NpcRegistry::Config cfg;
@@ -4766,6 +4804,8 @@ private:
             printf("[TOWN] npc table / catalog not expressible on the DevelopmentTownV1 wire\n");
             return false;
         }
+        townCatalogHookGuard.mine = townSvc.OwnedCatalog();  // lane catinfo: equipped catalog items give stats
+        TownCatalogStatHook() = townCatalogHookGuard.mine;
         return true;
     }
     // lane twstore. Decision: town ON must NOT run without its store, so any failure refuses startup (exit 2) rather
@@ -9297,7 +9337,7 @@ private:
         update.itemId = player.inventory[slot].itemId;
         update.quantity = player.inventory[slot].quantity;
         ItemData itemData;
-        if (update.itemId != 0 && ItemDatabase::GetInstance().GetItemData(update.itemId, itemData))
+        if (update.itemId != 0 && LookupItemInfo(update.itemId, itemData))
         {
             mmo::platform::CopyStr(update.itemName, itemData.name);
             update.rarity = itemData.rarity;

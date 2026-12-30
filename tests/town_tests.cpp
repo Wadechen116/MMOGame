@@ -105,7 +105,7 @@ void DataFiles(const std::string& root, NpcRegistry& npcs, mmo::core::PortalTabl
     CHECK(pr.ok() && portals.Size() == 6);
     const auto nr = npcs.LoadFile(root + "/Server/Data/town_npcs.txt", TownCfg());
     if (!nr.ok()) std::fprintf(stderr, "town_npcs: %s\n", nr.Describe().c_str());
-    CHECK(nr.ok() && npcs.Size() == 10 && npcs.OnMap(town::kTownMapId).size() == 10);
+    CHECK(nr.ok() && npcs.Size() == 11 && npcs.OnMap(town::kTownMapId).size() == 11);
     bool kinds[11] = {};
     for (const auto& d : npcs.All()) {
         kinds[(int)d.kind] = true;
@@ -113,7 +113,7 @@ void DataFiles(const std::string& root, NpcRegistry& npcs, mmo::core::PortalTabl
         // the town spawn point does not let a fresh arrival use any NPC by accident... except none: plaza is clear
         CHECK(!npcs.CanInteract(town::kTownSpawnX, town::kTownSpawnY, 3, d.id));
     }
-    for (int k = 1; k <= 9; ++k) CHECK(kinds[k]);  // every service kind is present (10 = Goddess staged separately, lane comp)
+    for (int k = 1; k <= 10; ++k) CHECK(kinds[k]);  // every kind is present (10 = Goddess, merged by lane catinfo)
     CHECK(!portals.Find(3, town::kTownSpawnX, town::kTownSpawnY));
 }
 

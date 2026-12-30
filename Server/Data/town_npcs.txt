@@ -19,3 +19,6 @@ npc 1008 3 60 62 270 Mount 4 Stablemaster Teodric
 # West side near the gates: travel
 npc 1009 3 32 46 0 Teleporter 3 Waygate Keeper Sefa
 npc 1010 3 32 54 0 Teleporter 3 Ferryman Corvald
+# Blessing Goddess (NpcKind Goddess = 10; lane comp, merged by lane catinfo). No shop table and no service bit yet:
+# TownWireService accepts her but keeps her off the DevelopmentTownV1 wire (no NpcSpawn; Interact -> NoService).
+npc 1011 3 50 44 90 Goddess 3 Blessing Goddess Aurelia

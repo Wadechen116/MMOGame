@@ -63,9 +63,9 @@ static void TestGoddess()
     mmo::world::NpcRegistry npcs;
     mmo::world::NpcRegistry::Config cfg;
     cfg.mapSizes[3] = {200.f, 200.f};
-    // town_npcs.txt + the staged Goddess line (Server/Data/town_npcs_goddess.txt), loaded as one table.
+    // town_npcs.txt now carries the Goddess line (lane catinfo merged the staged file).
     std::string text;
-    for (const char* f : {"/Server/Data/town_npcs.txt", "/Server/Data/town_npcs_goddess.txt"}) {
+    for (const char* f : {"/Server/Data/town_npcs.txt"}) {
         std::ifstream in(kRoot + f, std::ios::binary);
         CHECK(static_cast<bool>(in));
         text.append(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());

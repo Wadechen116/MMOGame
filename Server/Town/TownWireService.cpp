@@ -70,6 +70,12 @@ private:
 };
 }  // namespace
 
+// Lane catinfo: an NPC kind that is known but has NO service bit yet (Goddess = 10; Codex has not assigned one).
+// The DevelopmentTownV1 NpcSpawn / DialogOpen frames require a non-zero known service mask, so such an NPC is
+// accepted by Configure but kept OFF the wire: no NpcSpawn, and Interact answers the existing NoService refusal.
+// Any other kind without a service bit still refuses Configure.
+static bool UnpublishedKnownKind(const NpcDef& d) { return d.kind == NpcKind::Goddess; }
+
 TownWireService::TownWireService() = default;
 TownWireService::~TownWireService() = default;
 
@@ -87,6 +93,7 @@ bool TownWireService::Configure(const mmo::world::NpcRegistry* npcs, const mmo::
     if (!npcs || !catalog || !store || !(cellSize > 0)) return false;
     npcs_ = npcs; catalog_ = catalog; store_ = store; map_ = localMap; cell_ = cellSize;
     for (const NpcDef* d : npcs_->OnMap(map_)) {  // every NPC of this map must be publishable
+        if (UnpublishedKnownKind(*d)) continue;
         tw::NpcSpawn s{};
         s.npcId = d->id; s.mapId = d->map; s.x = d->x; s.y = d->y;
         s.services = tw::ServicesFromNpcKind((uint32_t)d->kind); s.shopTableId = TableOf(*d);
@@ -195,6 +202,7 @@ void TownWireService::Observe(uint32_t sid, const PlayerView& v, OutFrames& out)
     if (v.map == map_ && std::isfinite(v.x) && std::isfinite(v.y)) {
         const long pcx = (long)std::floor(v.x / cell_), pcy = (long)std::floor(v.y / cell_);
         for (const NpcDef* d : npcs_->OnMap(map_)) {
+            if (UnpublishedKnownKind(*d)) continue;
             const long cx = (long)std::floor(d->x / cell_), cy = (long)std::floor(d->y / cell_);
             if (std::labs(cx - pcx) <= 1 && std::labs(cy - pcy) <= 1) now.insert(d->id);
         }
@@ -271,6 +279,7 @@ InteractOutcome TownWireService::Interact(uint32_t sid, const PlayerView& v, con
     if (!npc || npc->map != v.map || v.map != map_) { stats_.interactRefused++; return InteractOutcome::UnknownNpc; }
     if (!v.alive) { stats_.interactRefused++; return InteractOutcome::Dead; }
     if (!InRange(v, req.npcId)) { stats_.interactRefused++; return InteractOutcome::OutOfRange; }
+    if (UnpublishedKnownKind(*npc)) { stats_.interactRefused++; return InteractOutcome::NoService; }
     tw::DialogOpen open{};
     open.requestId = req.requestId; open.npcId = npc->id; open.contextId = nextContext_;
     open.services = tw::ServicesFromNpcKind((uint32_t)npc->kind); open.shopTableId = TableOf(*npc);

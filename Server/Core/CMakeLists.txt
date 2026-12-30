@@ -1530,3 +1530,35 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   endforeach()
 endif()
 # ---- end lane sniper ----
+
+# ---- lane catinfo ----
+# Town catalog item info (S2C 1017 / 1018 name + Shared-adapter type) and equipped catalog stats in the real
+# GameServer, Goddess (1011) accepted by TownWireService but kept off the wire. Mutant (WILL_FAIL):
+# CATINFO_MUTANT_NO_FALLBACK (no catalog fallback for item info / stats).
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  foreach(_ci_variant IN ITEMS "" "NO_FALLBACK")
+    if(_ci_variant STREQUAL "")
+      set(_ci_target gameserver_catinfo_tests)
+    else()
+      string(TOLOWER "${_ci_variant}" _ci_lower)
+      set(_ci_target gameserver_catinfo_mutant_${_ci_lower}_tests)
+    endif()
+    add_executable(${_ci_target} ${MMO_ROOT}/tests/catinfo/gameserver_catinfo_tests.cpp)
+    target_include_directories(${_ci_target} PRIVATE ${MMO_ROOT}/Shared)
+    target_compile_definitions(${_ci_target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(${_ci_target} PRIVATE mmo_core mmo_sqlite)
+    if(NOT _ci_variant STREQUAL "")
+      target_compile_definitions(${_ci_target} PRIVATE CATINFO_MUTANT_${_ci_variant})
+    endif()
+    if(MSVC)
+      target_compile_options(${_ci_target} PRIVATE /utf-8 /bigobj)
+    endif()
+    add_test(NAME ${_ci_target} COMMAND ${_ci_target} ${CMAKE_CURRENT_BINARY_DIR}/${_ci_target}_scratch
+      ${MMO_ROOT}/Server/Data)
+    set_tests_properties(${_ci_target} PROPERTIES TIMEOUT 300)
+    if(NOT _ci_variant STREQUAL "")
+      set_tests_properties(${_ci_target} PROPERTIES WILL_FAIL TRUE)
+    endif()
+  endforeach()
+endif()
+# ---- end lane catinfo ----
