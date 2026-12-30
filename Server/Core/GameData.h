@@ -461,9 +461,16 @@ public:
     uint64_t respawnMs = RESPAWN_TIME_MS;
 
     // maxMonsters < 0: full spawn table; otherwise at most that many (test fixtures, e.g. 0 = no monsters).
+    // Lane p1town: set (before Initialize) when this process serves a safe map (mmo::world::town::IsSafeMap): no
+    // monster spawns, and every player on the map is untargetable (no aggro, chase or monster attack).
+    static inline bool wholeMapSafe = false;
+
     void Initialize(int maxMonsters = -1)
     {
         nextMonsterId = 1;
+#ifndef TOWN_MUTANT_SPAWN_MONSTERS
+        if (wholeMapSafe) maxMonsters = 0;  // safe map: never any monster, whatever --monsters says
+#endif
         SpawnInitialMonsters(maxMonsters);
         printf("[MONSTER] Spawned %zu initial monsters\n", monsters.size());
     }
@@ -488,7 +495,7 @@ public:
     // Only players that are in the world, alive, not in a dungeon and outside the safe zone can be targeted.
     static bool Targetable(const PlayerEntity& p)
     {
-        return p.characterCreated && p.hp > 0 && !p.isInDungeon && !p.gmHidden && !InSafeZone(p.x, p.y);
+        return !wholeMapSafe && p.characterCreated && p.hp > 0 && !p.isInDungeon && !p.gmHidden && !InSafeZone(p.x, p.y);
     }
 
     // GM /spawn: appends one monster of the spawn-table type at (x, y) with a new wire id (after every table

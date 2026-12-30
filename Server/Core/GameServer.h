@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 
+#include <TownRules.h>  // Server/World: safe town map policy (lane p1town)
 #include "StoreFactory.h"
 #include "DungeonCounterStore.h"  // lane dwire: persisted instance_seq + daily entry counters (profile ON only)
 #include "CappedOpen.h"  // schema16 E3: ValidDbInstanceId (Exp16 network gate)
@@ -603,6 +604,8 @@ public:
             }
             printf("[FIXTURE] fixture_drop_item=%u (every kill drops this item through CommitKill)\n", fixtureDropItem);
         }
+        MonsterManager::wholeMapSafe = mmo::world::town::IsSafeMap(opt.mapId);  // lane p1town: safe town map
+        if (MonsterManager::wholeMapSafe) printf("[TOWN] map %u is a safe map: no monsters, no PvP\n", opt.mapId);
         MonsterManager::GetInstance().Initialize(opt.monsters);
         if (!ValidateMapPlacement(opt)) { startupFailureCode = 2; return false; }
         // Shared-world authority BEFORE accepting players: region lease + restore/persist monsters and ground items.

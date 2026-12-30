@@ -1,0 +1,21 @@
+# Town NPC registry (lane p1town). Map 3 = safe town, 200x200, plaza / spawn at (50, 50).
+# Format: npc <id> <map> <x> <y> <facing> <kind> <radius> <name...>
+#   id 1..65535 unique; map 1..65535; x/y tile coords inside the map; facing 0..359 degrees (0 = +x, 90 = +y);
+#   kind: WeaponShop ArmorShop AccessoryShop Potion Enhance Socket Mount Teleporter Storage;
+#   radius: interaction radius in tiles, 1..8; name: rest of the line, 1..32 printable ASCII chars.
+# Names are original to this project.
+
+# North row: arms and armour
+npc 1001 3 40 38 90 WeaponShop 3 Armsmaster Kael
+npc 1002 3 50 38 90 ArmorShop 3 Plate-Warden Odessa
+npc 1003 3 60 38 90 AccessoryShop 3 Trinketeer Lyss
+# East side: crafting services
+npc 1004 3 66 46 180 Enhance 3 Forgemaster Brannoch
+npc 1005 3 66 54 180 Socket 3 Gemcutter Ilvane
+# South row: consumables, storage, mounts
+npc 1006 3 40 62 270 Potion 3 Herbalist Mirelle
+npc 1007 3 50 62 270 Storage 3 Vaultkeeper Dorran
+npc 1008 3 60 62 270 Mount 4 Stablemaster Teodric
+# West side near the gates: travel
+npc 1009 3 32 46 0 Teleporter 3 Waygate Keeper Sefa
+npc 1010 3 32 54 0 Teleporter 3 Ferryman Corvald
