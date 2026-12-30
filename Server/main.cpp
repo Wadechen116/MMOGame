@@ -94,6 +94,8 @@ static bool IsDottedIPv4(const std::string& t)
 //                the release Protocol yet, so the ping sink is a stub (no ping on the wire in any mode).
 //   --net-dev-features-v1  net.dev_features_v1.enabled (default off): Hello also accepts exactly protocol 1 build 3
 //                (DevelopmentFeaturesV1); C2S 55/5B + 59/12B framing, S2C 1060/12B pings to such sessions only.
+//   --dungeon-catalog FILE  dungeon V1 catalog (Server/World/DungeonCatalog.h). Unset or "enabled 0": OFF. Invalid: exit 2.
+//                Wire stays OFF: no framer profile admits C2S 56/57/58 yet.
 //   --collision off|shadow  terrain collision (default off). shadow: also evaluate every player move with the Shared
 //                     fixed-point solver; legacy movement stays authoritative; counters only ([COLLISION-SHADOW*]).
 //                     shadow needs --map-size <= 4096 (else exit 2). enforce is not implemented (usage error).
@@ -328,6 +330,7 @@ int main(int argc, char** argv)
     bool standby = false, mapIdGiven = false;
     SocialFlags social;
     std::string portalsPath;
+    std::string dungeonCatalogPath;  // --dungeon-catalog FILE (dungeon V1 catalog; unset = OFF)
     bool enablePortals = false;
     for (int i = 1; i < argc; i++)
     {
@@ -341,6 +344,7 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--verbose")) verbose = true;
         else if (!strcmp(argv[i], "--gm-commands")) gmCommands = true;
         else if (!strcmp(argv[i], "--portals") && hasValue && argv[i + 1][0]) portalsPath = argv[++i];
+        else if (!strcmp(argv[i], "--dungeon-catalog") && hasValue && argv[i + 1][0]) dungeonCatalogPath = argv[++i];
         else if (!strcmp(argv[i], "--enable-portals")) enablePortals = true;
         else if (!strcmp(argv[i], "--spawn-random")) spawnRandom = true;
         else if (!strcmp(argv[i], "--map-id") && hasValue && ParseUint(argv[i + 1], 1, 65535, mapId)) { mapIdGiven = true; i++; }
@@ -406,7 +410,7 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "aoi")) { chatScope = GameServer::Options::ChatScope::Aoi; i++; }
         else
         {
-            printf("Usage: %s [--db PATH] [--bind IPv4-only a.b.c.d, default 0.0.0.0] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--fixture-monster-respawn-ms 1000-600000] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--collision off|shadow] [--lag-comp off|probe|on] [--net-dev-features-v1] [--map-validate off|warn|strict] [--exp-profile legacy|exp16] [--db-instance-id ID] [--party-awards] [--party-reward-feedback] [--guild-invite-only] [--gm-commands] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
+            printf("Usage: %s [--db PATH] [--bind IPv4-only a.b.c.d, default 0.0.0.0] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--fixture-monster-respawn-ms 1000-600000] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--collision off|shadow] [--lag-comp off|probe|on] [--net-dev-features-v1] [--map-validate off|warn|strict] [--exp-profile legacy|exp16] [--db-instance-id ID] [--party-awards] [--party-reward-feedback] [--guild-invite-only] [--gm-commands] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--dungeon-catalog FILE] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
             return 2;
         }
     }
@@ -584,6 +588,7 @@ int main(int argc, char** argv)
     }
     opt.portalTablePath = portalsPath;
     opt.portalsEnabled = enablePortals;
+    opt.dungeonCatalogPath = dungeonCatalogPath;  // invalid catalog -> Initialize fails, exit 2
     if (!server.Initialize(opt))
     {
         printf("Failed to initialize server on port %lu\n", port);

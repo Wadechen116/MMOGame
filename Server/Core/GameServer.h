@@ -68,6 +68,9 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include "../Net/LagCompWiring.h"
 #include "../Net/FeatureCapsLatch.h"
 #include "../Net/ProbeSendSink.h"
+#include "../Net/DungeonRequestState.h"  // dungeon V1 per-connection context + Pending observers (lane dgs; wire OFF)
+#include "../Net/DungeonWireCodec.h"     // dungeon V1 byte codec (docs/design/dungeon-wire.md rev4)
+#include "../World/DungeonCatalog.h"     // --dungeon-catalog FILE (enabled 0|1)
 #include <ClientFeatureCapabilities.h>  // C2S 55 body codec (Codex-owned; accepted only with the paired release profile)      // --lag-comp off|probe|on (RTT probe; off = not constructed)
 #include <DevelopmentFeatureProfile.h>  // DevelopmentFeaturesV1 paired profile (net.dev_features_v1.enabled, default off)
 #include "GmCommands.h"
@@ -210,6 +213,11 @@ public:
         // (protocol 1, build 3) = DevelopmentFeaturesV1, the transports admit C2S 55/5 B + 59/12 B, and the ordered
         // dispatcher routes 55 to the central FeatureCapsLatch and authorized 59 to LagCompOnPong. Build2 unchanged.
         bool netDevFeaturesV1 = false;
+        // Dungeon V1 (lane dgs, main.cpp --dungeon-catalog FILE). Empty (default) or a catalog with "enabled 0": the
+        // feature is OFF and nothing changes. A catalog that fails validation refuses startup (code 2). Even when
+        // enabled, C2S 56/57/58 are admitted by no framer profile (DevelopmentFeaturesV1 = 55/59 only), so the wire
+        // stays OFF; the server-side dispatch is reachable only through the test seam (DungeonProfileAllowsFrame).
+        std::string dungeonCatalogPath;
         // Legacy C2S_Chat (channel Normal = say) delivery. Legacy (default): server-wide broadcast, as before.
         // Aoi: say goes to the sender + its AOI observers on this map only. Other channels keep the legacy path
         // (whisper/guild/world are the social lane). main.cpp: --chat-scope legacy|aoi.
@@ -365,6 +373,7 @@ public:
         mapContext.instanceId = opt.instanceId;
         printf("[MAP] map_id=%u instance_id=%s\n", mapContext.mapId, mapContext.instanceId.c_str());
         if (!LoadPortals(opt)) { startupFailureCode = 2; return false; }
+        if (!InitDungeon(opt)) { startupFailureCode = 2; return false; }  // after LoadPortals: knownMaps include portal maps
         // The respawn anchor was resolved by InitPlacementGrid BEFORE the portal rects existed: re-validate it now.
         if (!RevalidateRespawnAfterPortals()) { startupFailureCode = 2; return false; }
         if (opt.requiredClientBuild == 0)
@@ -896,6 +905,7 @@ private:
     {
         { MMO_BENCH_SCOPE(Monsters); MonsterManager::GetInstance().Update(); }
         if (collisionMode != mmo::world::CollisionMode::Off) CollisionShadowMonsters();  // diagnostic only, reads monsters
+        if (dungeonEnabled) DungeonTick();  // dungeon V1: model Tick + Failed transitions + observer expiry
         if (lagComp) LagCompTick();  // --lag-comp probe|on only: monster speed rings + probe pings (stub sink)
         DrainHpNotifications();  // monster hits of this tick: self (and observers for public fields), hp == 0 = death
         PumpPendingRespawns(now);
@@ -2292,6 +2302,10 @@ private:
             }
         }
 
+        // Dungeon V1 (C2S 56/57/58): handled only when the catalog is enabled, the central caps55 latch allows
+        // DungeonV1 and the profile admits the frame; otherwise false and the frame falls through exactly as before.
+        if (DungeonDispatch(session, (uint16_t)type, payload, size)) return;
+
         switch (type)
         {
         case PacketType::C2S_Login:
@@ -2449,6 +2463,9 @@ private:
         if (auto it = rewardFeedback.find(session->sessionId);
             it != rewardFeedback.end() && (it->second.session.expired() || it->second.session.lock().get() == session.get()))
             rewardFeedback.erase(it);
+        if (auto it = dungeonConns.find(session->sessionId);
+            it != dungeonConns.end() && (it->second.session.expired() || it->second.session.lock().get() == session.get()))
+            DungeonContextRetire(session->sessionId);  // connection closed: context + its Pending observer retired
     }
 
     void SendPacket(std::shared_ptr<NetworkSession> session, PacketType type, const void* payload, size_t payloadSize)
@@ -3626,6 +3643,7 @@ private:
     {
         player.characterCreated = true;
         if (player.characterDbId > 0) PartyCharacterEntered(player.characterDbId, session->sessionId);
+        DungeonContextOpen(session);  // world entry (login select or transfer finalize): a fresh dungeon context
         player.movement.Reset(mmo::platform::NowMs());
         player.skills.clear();
         for (auto& skill : ItemDatabase::GetInstance().GetClassSkills(player.characterClass))
@@ -4130,6 +4148,563 @@ private:
 #else
         (void)sid;
 #endif
+    }
+
+    // ---------------- Dungeon V1 (lane dgs 2026-12-30; docs/design/dungeon-wire.md rev4; wire OFF) ----------------
+    // OFF unless --dungeon-catalog names a valid catalog with "enabled 1". Game thread only. Even when ON no framer
+    // profile admits C2S 56/57/58 (DevelopmentFeaturesV1 is 55/59 only), so production never reaches DungeonDispatch
+    // past DungeonProfileAllowsFrame; the tests open it through the MMO_GAMESERVER_TEST_SEAM flag.
+    // Not wired yet (fail-closed): the transfer into an Open instance (1063 ServerBusy), the allocation worker
+    // (DungeonInstanceReady is its completion entry), C2S 64 (DungeonLockoutsComplete has no caller), entrance range.
+    static_assert(DungeonReq::kDungeonV1Feature == ClientFeatureCapabilities::DungeonV1, "caps55 bit0 = DungeonV1");
+    struct DungeonPartyView final : mmo::world::dungeon::IPartyView {
+        const mmo::core::party::PartyCore* p = nullptr;
+        // PartyCore never reuses a party id, so every party has generation 0 (wire expectedPartyGen 0).
+        bool IsMember(std::uint64_t party, std::uint64_t gen, std::uint64_t c) const override
+        {
+            return p && gen == 0 && party != 0 && party <= 0xFFFFFFFFull &&
+                p->IsMember((mmo::core::party::PartyId)party, (mmo::core::party::CharId)c);
+        }
+        bool IsLeader(std::uint64_t party, std::uint64_t gen, std::uint64_t c) const override
+        {
+            return p && gen == 0 && party != 0 && party <= 0xFFFFFFFFull &&
+                p->Leader((mmo::core::party::PartyId)party) == (mmo::core::party::CharId)c;
+        }
+    };
+    struct DungeonConn {
+        uint64_t ctxId = 0;                          // opaque ObserverRegistry id, never reused
+        std::unique_ptr<DungeonReq::Context> ctx;
+        std::weak_ptr<NetworkSession> session;       // the connection instance this context belongs to
+        std::deque<int64_t> recent;                  // §3 rate window (56/57/58: 4 per second), bounded by 4
+    };
+    struct DungeonInstMeta {
+        uint32_t revision = 1;                       // §4.6.1 sourceRevision (created = 1, +1 per observed change)
+        mmo::world::dungeon::State last = mmo::world::dungeon::State::Allocating;
+        uint32_t templateMap = 0;                    // kept for the Failed outcome: the model frees a Failed slot at once
+        mmo::world::dungeon::Difficulty difficulty = mmo::world::dungeon::Difficulty::Normal;
+    };
+    struct DungeonStats {
+        uint64_t handled = 0, gateDropped = 0, malformed = 0, rateDropped = 0, contextsOpened = 0, contextsRetired = 0,
+                 connectionsClosed = 0, transferUnwired = 0, unmappedStatus = 0;
+    } dungeonStats;
+    bool dungeonEnabled = false;
+    mmo::world::dungeon::DungeonCatalog dungeonCatalog;
+    DungeonPartyView dungeonPartyView;
+    std::unique_ptr<mmo::world::dungeon::InstanceManager> dungeonMgr;
+    std::function<int64_t()> dungeonClock;          // null = server monotonic ms (tests inject)
+    std::unordered_map<uint32_t, DungeonConn> dungeonConns;
+    std::unordered_map<uint64_t, uint32_t> dungeonCtxSid;
+    uint64_t dungeonNextCtx = 1;
+    DungeonReq::ObserverRegistry dungeonObservers;
+    std::map<uint32_t, DungeonInstMeta> dungeonInst;                   // tracked instance seqs (<= pool cap)
+    std::map<std::pair<uint64_t, int64_t>, uint32_t> dungeonByParty;   // (partyId, 0) or (0, solo char) -> seq
+    uint32_t dungeonAssignGen = 0;
+#ifdef MMO_GAMESERVER_TEST_SEAM
+    bool dungeonTestProfileAllows = false;  // stands in for a future framer profile that admits 56/57/58
+#endif
+
+    int64_t DungeonNow() const { return dungeonClock ? dungeonClock() : (int64_t)mmo::platform::NowMs(); }
+
+    bool InitDungeon(const Options& opt)
+    {
+        dungeonObservers = DungeonReq::ObserverRegistry{};
+        dungeonConns.clear();
+        dungeonCtxSid.clear();
+        dungeonInst.clear();
+        dungeonByParty.clear();
+        dungeonMgr.reset();
+        dungeonStats = DungeonStats{};
+        dungeonEnabled = false;
+        dungeonCatalog = mmo::world::dungeon::DungeonCatalog{};
+        dungeonPartyView.p = &parties;
+        if (opt.dungeonCatalogPath.empty()) return true;
+        mmo::world::dungeon::CatalogOptions co;
+        co.knownMaps.insert(opt.mapId);
+        for (const auto& d : portals.All()) { co.knownMaps.insert(d.srcMap); co.knownMaps.insert(d.map); }
+        mmo::world::dungeon::DungeonCatalog cat;
+        const auto res = mmo::world::dungeon::LoadCatalogFile(opt.dungeonCatalogPath, co, cat);
+        if (!res.ok())
+        {
+            printf("[DUNGEON] catalog rejected: %s\n", res.Describe().c_str());  // never echoes file contents
+            return false;
+        }
+        dungeonCatalog = std::move(cat);
+        dungeonEnabled = dungeonCatalog.enabled;
+        if (dungeonEnabled)
+            dungeonMgr = std::make_unique<mmo::world::dungeon::InstanceManager>(
+                [this] { return DungeonNow(); }, dungeonPartyView, dungeonCatalog.config, 1u);
+        printf("[DUNGEON] catalog loaded: %zu dungeon(s), %zu key(s), enabled=%d (wire OFF: no framer profile admits 56-58)\n",
+            dungeonCatalog.dungeons.size(), dungeonCatalog.keys.size(), (int)dungeonEnabled);
+        return true;
+    }
+
+    // ---- per-connection context lifecycle (context = connection instance x world episode) ----
+    void DungeonContextOpen(const std::shared_ptr<NetworkSession>& session)
+    {
+        if (!dungeonEnabled || !session) return;
+        const uint32_t sid = session->sessionId;
+        DungeonContextRetire(sid);  // a new episode never inherits serials, cache or observers
+        DungeonConn c;
+        c.ctxId = dungeonNextCtx++;
+        c.session = session;
+#ifndef DGS_MUTANT_NO_CAPS_GATE
+        auto caps = [this](uint32_t id, uint32_t f) { return FeatureCapsAllows(id, f); };
+#else
+        auto caps = [](uint32_t, uint32_t) { return true; };
+#endif
+        c.ctx = std::make_unique<DungeonReq::Context>(sid, mapContext.mapId, caps, true);
+        dungeonCtxSid[c.ctxId] = sid;
+        dungeonConns[sid] = std::move(c);
+        dungeonStats.contextsOpened++;
+    }
+    void DungeonContextRetire(uint32_t sid)
+    {
+        auto it = dungeonConns.find(sid);
+        if (it == dungeonConns.end()) return;
+        it->second.ctx->Retire();
+        dungeonObservers.DropContext(it->second.ctxId);
+        dungeonCtxSid.erase(it->second.ctxId);
+        dungeonConns.erase(it);
+        dungeonStats.contextsRetired++;
+    }
+    // ContextRetired / DeliveryStatus::Retired / RetireResult::CloseConnection: retire AND close the connection.
+    void DungeonCloseConnection(uint32_t sid)
+    {
+        std::shared_ptr<NetworkSession> s;
+        if (auto it = dungeonConns.find(sid); it != dungeonConns.end()) s = it->second.session.lock();
+        DungeonContextRetire(sid);
+        if (s) { s->Disconnect(); dungeonStats.connectionsClosed++; }
+        printf("[DUNGEON] session %u: context retired on a delivery failure: connection closed\n", sid);
+    }
+    void DungeonCloseContexts(const std::vector<uint64_t>& ctxs)
+    {
+        for (uint64_t ctx : ctxs)
+        {
+            auto it = dungeonCtxSid.find(ctx);
+            if (it != dungeonCtxSid.end()) DungeonCloseConnection(it->second);
+        }
+    }
+    // World-episode end (portal freeze). Destination entry opens a fresh context through EnterWorld.
+    void DungeonEpisodeEnd(uint32_t sid)
+    {
+#ifndef DGS_MUTANT_NO_TRANSFER_RETIRE
+        DungeonContextRetire(sid);
+#else
+        (void)sid;
+#endif
+    }
+
+    // ---- dispatch ----
+    bool DungeonProfileAllowsFrame(uint16_t type, size_t size) const
+    {
+#ifdef MMO_GAMESERVER_TEST_SEAM
+        if (dungeonTestProfileAllows)
+            return (type == DungeonWire::kEnterOpcode && size == DungeonWire::kEnterSize) ||
+                ((type == DungeonWire::kResetOpcode || type == DungeonWire::kLeaveOpcode) && size == DungeonWire::kSeqReqSize);
+#endif
+        (void)type; (void)size;
+        return false;  // no released or development profile admits 56/57/58 (dungeon-wire.md §2 gate 3)
+    }
+    // true = consumed (any reply decided here); false = not a dungeon frame or a gate failed: existing path.
+    bool DungeonDispatch(const std::shared_ptr<NetworkSession>& session, uint16_t type, const char* payload, size_t size)
+    {
+        if (type != DungeonWire::kEnterOpcode && type != DungeonWire::kResetOpcode && type != DungeonWire::kLeaveOpcode)
+            return false;
+        if (!dungeonEnabled) return false;
+        const uint32_t sid = session->sessionId;
+#ifndef DGS_MUTANT_NO_CAPS_GATE
+        if (!FeatureCapsAllows(sid, ClientFeatureCapabilities::DungeonV1)) { dungeonStats.gateDropped++; return false; }
+#endif
+        if (!DungeonProfileAllowsFrame(type, size)) { dungeonStats.gateDropped++; return false; }
+        auto it = dungeonConns.find(sid);
+        if (it == dungeonConns.end() || it->second.session.lock().get() != session.get()) { dungeonStats.gateDropped++; return false; }
+        PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid);
+        if (!p || p->characterDbId <= 0) { dungeonStats.gateDropped++; return false; }
+        DungeonHandle(it->second, *p, type, (const std::uint8_t*)payload, size);
+        return true;
+    }
+    void DungeonHandle(DungeonConn& c, PlayerEntity& p, uint16_t type, const std::uint8_t* payload, size_t size)
+    {
+        using namespace DungeonWire;
+        DungeonReq::Op op = DungeonReq::Op::Enter;
+        EnterReq enter;
+        SeqReq seqReq;
+        Decode dec;
+        uint32_t requestId = 0;
+        if (type == kEnterOpcode) { dec = DecodeEnter(payload, size, enter); requestId = enter.requestId; }
+        else
+        {
+            op = type == kResetOpcode ? DungeonReq::Op::Reset : DungeonReq::Op::Leave;
+            dec = DecodeSeqReq(payload, size, seqReq);
+            requestId = seqReq.requestId;
+        }
+        if (dec == Decode::Drop) { dungeonStats.malformed++; return; }  // §3: version / id 0 / size: no reply
+        const int64_t now = DungeonNow();
+        while (!c.recent.empty() && now - c.recent.front() >= 1000) c.recent.pop_front();
+        if (c.recent.size() >= 4) { dungeonStats.rateDropped++; return; }  // §3: dropped, H not advanced
+        c.recent.push_back(now);
+        dungeonStats.handled++;
+        const DungeonReq::Bytes body(payload, payload + size);
+        Result base;
+        base.op = std::uint8_t(op);
+        base.requestId = requestId;
+        if (type == kEnterOpcode) { base.templateMap = enter.templateMap; base.difficulty = enter.difficulty; }
+        else base.instanceSeq = seqReq.instanceSeq;
+        auto reply = [&](Status st) {
+            Result r = base;
+            r.status = st;
+            r.retryAfterMs = RetryAfterMs(st);
+            return EncodeResult(r);
+        };
+        const auto ad = c.ctx->OnRequest(op, requestId, body);
+        switch (ad.admit)
+        {
+        case DungeonReq::Admit::Replay: DungeonQueue(c, kResultOpcode, ad.replay); return;  // byte-identical
+        case DungeonReq::Admit::ServerBusy: DungeonQueue(c, kResultOpcode, reply(Status::ServerBusy)); return;  // not cached
+        case DungeonReq::Admit::Reused: DungeonQueue(c, kResultOpcode, reply(Status::RequestIdReused)); return;  // not cached
+        case DungeonReq::Admit::Accepted: break;
+        default: return;  // NotAllowed / Retired / Malformed / Exhausted / StaleDrop / Coalesced: no reply
+        }
+        DungeonWire::Bytes result;
+        if (dec == Decode::BadRequest) result = reply(Status::BadRequest);
+        else if (type == kEnterOpcode) result = DungeonEnter(c, p, enter, base);
+        else result = DungeonSeqOp(p, op, seqReq, base);
+        c.ctx->Complete(requestId, result);
+        DungeonQueue(c, kResultOpcode, result);
+    }
+    static mmo::world::dungeon::Difficulty DungeonDifficulty(std::uint8_t d)
+    {
+        using D = mmo::world::dungeon::Difficulty;
+        switch (d) { case 1: return D::Hard; case 2: return D::Hell; case 3: return D::BossRush; default: return D::Normal; }
+    }
+    static std::uint8_t DungeonWireDifficulty(mmo::world::dungeon::Difficulty d)
+    {
+        using D = mmo::world::dungeon::Difficulty;
+        switch (d) { case D::Hard: return 1; case D::Hell: return 2; case D::BossRush: return 3; case D::Normal: return 0; }
+        return 0;
+    }
+    DungeonWire::Status DungeonMapStatus(mmo::world::dungeon::Status s)
+    {
+        const auto w = DungeonWire::FromModel(s);
+        if (w == DungeonWire::Status::ServerBusy && s != mmo::world::dungeon::Status::TableFull) dungeonStats.unmappedStatus++;
+        return w;
+    }
+    static bool DungeonActive(mmo::world::dungeon::State s)
+    {
+        return s == mmo::world::dungeon::State::Allocating || s == mmo::world::dungeon::State::Open;
+    }
+    // §4.1 order after the wire / requestId steps: (c) AlreadyInside, (d) 1 entrance, 2 catalog, 3 expected context,
+    // 4 resolve, 5 Allocating -> Pending + observer, 6 Open -> ticket + transfer (not wired: ServerBusy, fail-closed).
+    DungeonWire::Bytes DungeonEnter(DungeonConn& c, PlayerEntity& p, const DungeonWire::EnterReq& q, DungeonWire::Result r)
+    {
+        using namespace DungeonWire;
+        namespace dg = mmo::world::dungeon;
+        const int64_t charId = p.characterDbId;
+        const dg::Difficulty diff = DungeonDifficulty(q.difficulty);
+        auto finish = [&](Status st) { r.status = st; r.retryAfterMs = RetryAfterMs(st); return EncodeResult(r); };
+        // (c) AlreadyInside: authoritative membership of an active instance (no entrance check: inside != at entrance).
+        for (const auto& [seq, meta] : dungeonInst)
+        {
+            const dg::DungeonInstance* in = dungeonMgr->Find(seq);
+            if (!in || !DungeonActive(in->state) || in->FindMember((std::uint64_t)charId) < 0) continue;
+            r.instanceSeq = seq;
+            if (in->templateMap != q.templateMap || in->difficulty != diff)
+            {
+                r.templateMap = in->templateMap;
+                r.difficulty = DungeonWireDifficulty(in->difficulty);
+                return finish(Status::PartyHasInstance);
+            }
+            r.entriesLeft = dungeonMgr->EntriesLeft((std::uint64_t)charId, q.templateMap, diff);
+            DungeonSendState(c, seq, DungeonReq::Event::Snapshot);  // §4.6.3 Q9: extra Snapshot, never cached
+            return finish(Status::AlreadyInside);
+        }
+        // 1. entrance: this map hosts a dungeon entrance (map-level; the catalog has no entrance rectangle yet).
+        const uint32_t here = mapContext.mapId;
+        bool entrance = false, inCatalog = false;
+        for (const auto& d : dungeonCatalog.dungeons)
+        {
+            if (d.entranceMap != here) continue;
+            entrance = true;
+            if (d.templateMap == q.templateMap) inCatalog = true;
+        }
+        if (!entrance) return finish(Status::NotAtEntrance);
+        // 2. catalog: templateMap of THIS entrance; difficulty enabled.
+        if (!inCatalog) return finish(Status::BadRequest);
+        if ((dungeonCatalog.config.enabledDifficultyMask & (1u << q.difficulty)) == 0) return finish(Status::DifficultyDisabled);
+        r.entriesLeft = dungeonMgr->EntriesLeft((std::uint64_t)charId, q.templateMap, diff);
+        // 3. expected context (optimistic; identity is always derived server-side).
+        const mmo::core::party::PartyId pid = parties.PartyOf(charId);
+        if (q.expectedPartyId != (std::uint64_t)pid || q.expectedPartyGen != 0) return finish(Status::ContextChanged);
+        // 4. resolve the party's (or solo character's) active instance.
+        const auto key = pid ? std::make_pair((uint64_t)pid, (int64_t)0) : std::make_pair((uint64_t)0, charId);
+        uint32_t seq = 0;
+        if (auto it = dungeonByParty.find(key); it != dungeonByParty.end())
+        {
+            const dg::DungeonInstance* in = dungeonMgr->Find(it->second);
+            if (in && DungeonActive(in->state)) seq = it->second;
+            else dungeonByParty.erase(it);
+        }
+        if (seq)
+        {
+            const dg::DungeonInstance* in = dungeonMgr->Find(seq);
+            r.instanceSeq = seq;
+            if (in->templateMap != q.templateMap || in->difficulty != diff)
+            {
+                r.templateMap = in->templateMap;
+                r.difficulty = DungeonWireDifficulty(in->difficulty);
+                return finish(Status::PartyHasInstance);
+            }
+        }
+        else
+        {
+            if (!(q.flags & kFlagCreateIfNone)) return finish(Status::NoSuchInstance);
+            if (pid && parties.Leader(pid) != charId) return finish(Status::NoSuchInstance);
+            dg::CreateRequest cr;
+            cr.accountId = (std::uint64_t)p.accountDbId;
+            cr.leaderCharacterId = (std::uint64_t)charId;
+            cr.partyId = pid;
+            cr.partyGeneration = 0;
+            cr.templateMap = q.templateMap;
+            cr.difficulty = diff;
+            cr.assignmentGen = ++dungeonAssignGen;
+            const dg::CreateResult res = dungeonMgr->Create(cr);
+            if (res.status != dg::Status::Ok) return finish(DungeonMapStatus(res.status));
+            seq = res.instanceSeq;
+            DungeonInstMeta meta;
+            meta.templateMap = q.templateMap;
+            meta.difficulty = diff;
+            dungeonInst[seq] = meta;
+            dungeonByParty[key] = seq;
+            r.instanceSeq = seq;
+        }
+        const dg::DungeonInstance* in = dungeonMgr->Find(seq);
+        if (in->state == dg::State::Allocating)
+        {
+            // 5. Pending + observer (deadline + 1 s grace; same clock domain as the model). A re-query of the seq this
+            // context already observes stays one registration (still exactly one outcome).
+            if (dungeonObservers.IsRegistered(c.ctxId, seq)) return finish(Status::Pending);
+            const auto reg = dungeonObservers.Add(c.ctxId, seq, in->allocDeadline < 0 ? 0 : (std::uint64_t)in->allocDeadline);
+            if (reg != DungeonReq::Register::Registered) return finish(Status::ServerBusy);
+            return finish(Status::Pending);
+        }
+        // 6. Open: IssueTicket + transfer into the instance map is not wired in this lane. Fail closed (non-terminal).
+        dungeonStats.transferUnwired++;
+        printf("[DUNGEON] session %u: instance %u is Open but the instance transfer is not wired: ServerBusy\n",
+            c.ctx->Sid(), seq);
+        return finish(Status::ServerBusy);
+    }
+    DungeonWire::Bytes DungeonSeqOp(PlayerEntity& p, DungeonReq::Op op, const DungeonWire::SeqReq& q, DungeonWire::Result r)
+    {
+        namespace dg = mmo::world::dungeon;
+        const std::uint64_t charId = (std::uint64_t)p.characterDbId;
+        const dg::Status st = op == DungeonReq::Op::Reset ? dungeonMgr->Reset(q.instanceSeq, charId)
+                                                          : dungeonMgr->Leave(q.instanceSeq, charId);
+        if (const dg::DungeonInstance* in = dungeonMgr->Find(q.instanceSeq))
+        {
+            r.templateMap = in->templateMap;
+            r.difficulty = DungeonWireDifficulty(in->difficulty);
+            r.entriesLeft = dungeonMgr->EntriesLeft(charId, in->templateMap, in->difficulty);
+        }
+        DungeonNoteChanges();  // Reset -> Closing / Leave -> member change: new sourceRevision
+        r.status = DungeonMapStatus(st);
+        r.retryAfterMs = DungeonWire::RetryAfterMs(r.status);
+        return DungeonWire::EncodeResult(r);
+    }
+
+    // ---- S2C ----
+    // Synchronous enqueue. false = queue refused / socket gone (observer outcome: the context is then retired).
+    bool DungeonQueue(DungeonConn& c, uint16_t type, const DungeonWire::Bytes& body)
+    {
+        auto s = c.session.lock();
+        if (!s || !s->IsLive()) return false;
+        if (batching) { SendPacket(s, static_cast<PacketType>(type), body.data(), body.size()); return true; }
+        std::vector<char> frame(sizeof(PacketHeader) + body.size());
+        PacketHeader* header = (PacketHeader*)frame.data();
+        header->type = static_cast<PacketType>(type);
+        header->size = (uint32_t)body.size();
+        if (!body.empty()) memcpy(frame.data() + sizeof(PacketHeader), body.data(), body.size());
+        const size_t bytes = frame.size();
+        FlushPendingChatFor(s);
+        if (!ProbeSendSink::TryQueueOwned(*s, frame)) return false;
+        metrics.Out(1, bytes);
+        return true;
+    }
+    static DungeonReq::InstState DungeonInstState(mmo::world::dungeon::State s)
+    {
+        using M = mmo::world::dungeon::State;
+        switch (s)
+        {
+        case M::Allocating: return DungeonReq::InstState::Allocating;
+        case M::Open: return DungeonReq::InstState::Open;
+        case M::Closing: return DungeonReq::InstState::Closing;
+        case M::Destroyed: return DungeonReq::InstState::Destroyed;
+        case M::Failed: return DungeonReq::InstState::Failed;
+        }
+        return DungeonReq::InstState::Failed;
+    }
+    // One 1064 to this context: full current state (never a delta) + §4.6.2 countdowns for an outside receiver.
+    bool DungeonSendState(DungeonConn& c, uint32_t seq, DungeonReq::Event ev)
+    {
+        namespace dg = mmo::world::dungeon;
+        const dg::DungeonInstance* in = dungeonMgr ? dungeonMgr->Find(seq) : nullptr;
+        const auto meta = dungeonInst.find(seq);
+        if (!in)
+        {
+            // Allocating -> Failed releases the model slot in the same Tick: deliver the terminal state from the meta.
+            if (meta == dungeonInst.end() || meta->second.last != dg::State::Failed) return false;
+            const auto d = c.ctx->Deliver(seq, meta->second.revision, ev, DungeonReq::InstState::Failed);
+            if (d.status != DungeonReq::DeliveryStatus::Ok) return false;
+            DungeonWire::State f;
+            f.state = DungeonWire::WireState(dg::State::Failed);
+            f.closeReason = DungeonWire::WireCloseReason(dg::CloseReason::Failed);
+            f.event = std::uint8_t(ev);
+            f.instanceSeq = seq;
+            f.deliverySerial = d.deliverySerial;
+            f.sourceRevision = meta->second.revision;
+            f.templateMap = meta->second.templateMap;
+            f.difficulty = DungeonWireDifficulty(meta->second.difficulty);
+            return DungeonQueue(c, DungeonWire::kStateOpcode, DungeonWire::EncodeState(f));  // countdowns 0xFFFFFFFF
+        }
+        const uint32_t rev = meta == dungeonInst.end() ? 1u : meta->second.revision;
+        const auto d = c.ctx->Deliver(seq, rev, ev, DungeonInstState(in->state));
+        if (d.status != DungeonReq::DeliveryStatus::Ok) return false;
+        DungeonWire::State s;
+        s.state = DungeonWire::WireState(in->state);
+        s.closeReason = DungeonWire::WireCloseReason(in->closeReason);
+        s.event = std::uint8_t(ev);
+        s.instanceSeq = seq;
+        s.deliverySerial = d.deliverySerial;
+        s.sourceRevision = rev;
+        s.templateMap = in->templateMap;
+        s.difficulty = DungeonWireDifficulty(in->difficulty);
+        s.memberCount = (std::uint8_t)in->memberCount;
+        s.cleared = in->clearedAt > 0 ? 1 : 0;
+        const int64_t now = DungeonNow();
+        const auto& cfg = dungeonCatalog.config;
+        if (in->state == dg::State::Open)
+        {
+            int64_t r = in->openedAt + cfg.lifetimeMs - now;
+            if (in->emptySince >= 0) r = (std::min)(r, in->emptySince + cfg.idleCloseMs - now);  // idle only when empty
+            s.msUntilClose = DungeonWire::Countdown(r);
+        }
+        else if (in->state == dg::State::Closing) s.msUntilClose = 0;
+        else s.msUntilClose = 0xFFFFFFFFu;  // Allocating / Destroyed / Failed
+        s.msUntilEvict = 0xFFFFFFFFu;       // the receiver has no personal return scheduled (observer / outside)
+        if (const int idx = in->FindMember((std::uint64_t)PlayerCharacterOf(c.ctx->Sid())); idx >= 0 && in->members[(size_t)idx].evictAt > 0)
+            s.msUntilEvict = DungeonWire::Countdown(in->members[(size_t)idx].evictAt - now);
+        return DungeonQueue(c, DungeonWire::kStateOpcode, DungeonWire::EncodeState(s));
+    }
+    static int64_t PlayerCharacterOf(uint32_t sid)
+    {
+        const PlayerEntity* p = PlayerManager::GetInstance().GetPlayer(sid);
+        return p ? p->characterDbId : 0;
+    }
+    DungeonReq::ObserverRegistry::Enqueue DungeonObserverEnqueue()
+    {
+        return [this](uint64_t ctx, uint32_t seq, DungeonReq::ObserverOutcome o) {
+            const auto it = dungeonCtxSid.find(ctx);
+            if (it == dungeonCtxSid.end()) return false;
+            const auto c = dungeonConns.find(it->second);
+            if (c == dungeonConns.end()) return false;
+            const DungeonReq::Event ev = o == DungeonReq::ObserverOutcome::Opened ? DungeonReq::Event::Opened
+                : o == DungeonReq::ObserverOutcome::ObserverExpired ? DungeonReq::Event::ObserverExpired
+                : DungeonReq::Event::Snapshot;  // Failed: full-state Snapshot with state = Failed
+            return DungeonSendState(c->second, seq, ev);
+        };
+    }
+    // Allocation completion (the instance worker's Ready). Open transition and observer retirement in ONE game-thread
+    // step (rev4 §4.6.3 single decision point): an observer can never see "Open but Opened not yet queued".
+    mmo::world::dungeon::Status DungeonInstanceReady(uint32_t seq)
+    {
+        namespace dg = mmo::world::dungeon;
+        if (!dungeonMgr) return dg::Status::NoSuchInstance;
+        const dg::DungeonInstance* in = dungeonMgr->Find(seq);
+        if (!in) return dg::Status::NoSuchInstance;
+        const dg::Status st = dungeonMgr->MarkReady(seq, in->assignmentGen);
+        if (st == dg::Status::Ok)
+            if (auto m = dungeonInst.find(seq); m != dungeonInst.end())
+            {
+                if (m->second.revision < 0xFFFFFFFFu) m->second.revision++;
+                m->second.last = dg::State::Open;
+            }
+#ifndef DGS_MUTANT_OPEN_KEEPS_OBSERVER
+        if (st == dg::Status::Ok)
+            DungeonCloseContexts(dungeonObservers.OnInstanceTransition(seq, DungeonReq::ObserverOutcome::Opened, DungeonObserverEnqueue()));
+#endif
+        return st;
+    }
+    // Observed model changes -> sourceRevision; Open/Failed transitions retire observers in the same step.
+    void DungeonNoteChanges()
+    {
+        namespace dg = mmo::world::dungeon;
+        if (!dungeonMgr) return;
+        for (auto it = dungeonInst.begin(); it != dungeonInst.end();)
+        {
+            const dg::DungeonInstance* in = dungeonMgr->Find(it->first);
+            if (!in)
+            {
+                // Slot freed. From Allocating that is the deadline -> Failed (model Tick); observers get Failed now.
+                if (it->second.last == dg::State::Allocating)
+                {
+                    if (it->second.revision < 0xFFFFFFFFu) it->second.revision++;
+                    it->second.last = dg::State::Failed;
+                    DungeonCloseContexts(dungeonObservers.OnInstanceTransition(it->first, DungeonReq::ObserverOutcome::Failed,
+                                                                               DungeonObserverEnqueue()));
+                }
+                it = dungeonInst.erase(it);
+                continue;
+            }
+            const bool changed = in->state != it->second.last;
+            if (changed)
+            {
+                if (it->second.revision < 0xFFFFFFFFu) it->second.revision++;
+                it->second.last = in->state;
+                if ((in->state == dg::State::Failed || in->state == dg::State::Open))
+                {
+                    const auto o = in->state == dg::State::Failed ? DungeonReq::ObserverOutcome::Failed : DungeonReq::ObserverOutcome::Opened;
+                    DungeonCloseContexts(dungeonObservers.OnInstanceTransition(it->first, o, DungeonObserverEnqueue()));
+                }
+            }
+            ++it;
+        }
+    }
+    void DungeonTick()
+    {
+        if (!dungeonMgr) return;
+        dungeonMgr->Tick();
+        DungeonNoteChanges();
+        auto stateOf = [this](uint32_t seq) {
+            const auto* in = dungeonMgr->Find(seq);
+            return in ? DungeonInstState(in->state) : DungeonReq::InstState::Failed;
+        };
+        DungeonCloseContexts(dungeonObservers.ExpireDue((std::uint64_t)(std::max)(DungeonNow(), (int64_t)0), stateOf,
+                                                        DungeonObserverEnqueue()));
+    }
+    // §4.7 AllCatalog QueryReply for the character: every fixed catalog key (catalog x enabled difficulties), Complete.
+    // No caller in production yet (C2S 64 is reserved, not registered).
+    DungeonWire::Bytes DungeonLockoutsComplete(int64_t charId, uint32_t requestId)
+    {
+        DungeonWire::Lockouts l;
+        l.kind = DungeonWire::LockoutKind::QueryReply;
+        l.flags = DungeonWire::kLockoutComplete;
+        l.requestId = requestId;
+        l.snapshotVersion = DungeonReq::LockoutVersion{}.Current();  // no lockout change is wired yet: version 1
+        const int64_t period = dungeonCatalog.config.lockoutPeriodMs, now = DungeonNow();
+        l.periodEndsInMs = DungeonWire::Countdown(period - (now % period));
+        if (!dungeonMgr) return {};
+        for (const auto& k : dungeonCatalog.keys)
+        {
+            DungeonWire::LockoutRow row;
+            row.templateMap = k.templateMap;
+            row.difficulty = DungeonWireDifficulty(k.difficulty);
+            row.entriesLeft = dungeonMgr->EntriesLeft((std::uint64_t)charId, k.templateMap, k.difficulty);
+            row.boundSeq = dungeonMgr->BoundInstance((std::uint64_t)charId, k.templateMap, k.difficulty);
+#ifdef DGS_MUTANT_COMPLETE_SKIPS_UNTOUCHED
+            if (row.boundSeq == 0) continue;
+#endif
+            l.rows.push_back(row);
+        }
+        return DungeonWire::EncodeLockouts(l);
     }
 
     // ---------------- Shared-world authority (WorldService worker + WorldAuthority decisions) ----------------
@@ -9257,6 +9832,7 @@ private:
         portalRuns[id] = run;
         portalFrozen.insert(sid);
         LagCompEpisodeReset(sid);  // the source world episode ends at the freeze
+        DungeonEpisodeEnd(sid);    // ... and with it the dungeon context (observers dropped, late results not sent)
         portalStats.started++;
         printf("[PORTAL] character %lld session %u entered portal %u -> map %u: frozen\n", (long long)id, sid, d->id, d->map);
         PumpPortal(id, now);
@@ -9413,6 +9989,7 @@ private:
         {
             portalFrozen.erase(sid);  // back to normal play; the lease is still ours
             LagCompEpisodeReset(sid);  // a fresh episode: nothing from before the freeze is reusable
+            if (auto cur = NetworkManager::GetInstance().GetSession(sid)) DungeonContextOpen(cur);  // new dungeon context
         }
         else if (err != mmo::persist::Error::Ok)
             saves->ReleaseWhenSaved(id, accountId);  // nobody plays it any more: free the still-held lease
