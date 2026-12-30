@@ -1,0 +1,12 @@
+# Sample dungeon catalog (DungeonCatalog.h). DISABLED by default: "enabled 0".
+# Limits (dungeon-wire.md rev4 Q5): dungeons x enabled difficulties <= 16; finite quota <= 254, 0 = unlimited.
+# Catalog / difficulties change only on server restart (fixed-key invariant, §4.7).
+enabled 0
+difficulties normal
+quota normal 0
+quota hard 3
+quota hell 1
+quota bossrush 1
+# dungeon <templateMap> <entranceMap>
+dungeon 1001 1
+dungeon 1002 2
