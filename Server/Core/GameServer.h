@@ -76,6 +76,8 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include "../Net/DungeonWireCodec.h"     // dungeon V1 byte codec (docs/design/dungeon-wire.md rev4)
 #include "../Net/TownDevProfile.h"       // DevelopmentTownV1 profile (lane twire; default Disabled)
 #include "../Town/TownWireService.h"     // town NPC / shop service behind DevelopmentTownV1 (lane twire)
+#include "../Items/ItemCatalog.h"        // lane sniper: catalog subtype -> class mask on the town equip path
+#include <CharacterClassMetadata.h>      // lane sniper: Sniper (4) admission
 #include "../Town/DbWalletStore.h"       // lane twstore: persisted points + shop receipts (town ON + SQLite)
 #include "TownItemStore.h"               // lane twstore: Server/Persistence town item store (own meta table)
 #include "../World/NpcRegistry.h"        // --npcs FILE
@@ -3036,7 +3038,7 @@ private:
         const C2S_CreateCharacter* create = (const C2S_CreateCharacter*)data;
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
         if (!player || player->characterCreated || player->accountDbId == 0 || busySessions.count(session->sessionId) ||
-            create->name[0] == '\0' || create->characterClass > (uint8_t)CharacterClass::Assassin)
+            create->name[0] == '\0' || !SniperCreateAllowed(session, create->characterClass))
             return;
         if (TransferSlotHolding(player->accountDbId, 0))
         {
@@ -3620,7 +3622,8 @@ private:
     // Rejects out-of-range stored data instead of loading it.
     bool ApplyRecord(PlayerEntity& p, const mmo::persist::CharacterRecord& r, bool created)
     {
-        if (r.classId < 0 || r.classId > (int32_t)CharacterClass::Assassin || !RecordProgressInDomain(r) ||
+        if (r.classId < 0 || !CharacterClassMetadata::SupportsClass((uint32_t)r.classId, TownDevProfile::Enabled(townProfile)) ||
+            !RecordProgressInDomain(r) ||
             r.gold < 0 || r.gold > (int64_t)UINT32_MAX)
             return false;
         for (const auto& s : r.inventory)
@@ -4665,6 +4668,55 @@ private:
 #else
         (void)sid;
 #endif
+    }
+
+    // ---- lane sniper: CharacterClass::Sniper (4) admission ----
+    // Legacy classes 0..3 are always creatable. Sniper only from an exact DevelopmentTownV1 session (protocol 1,
+    // build 5); anything else gets the existing invalid-class treatment (the request is dropped). Loading a stored
+    // class-4 record is refused by ApplyRecord when the realm is town OFF, so a Build-2 session never sees class 4:
+    // on a town-ON realm the Hello gate admits only (1,5), so every peer that could observe a Sniper is build 5.
+    bool SniperCreateAllowed(const std::shared_ptr<NetworkSession>& session, uint8_t rawClass) const
+    {
+#ifdef SNIPER_MUTANT_ALLOW_BUILD2
+        (void)session;
+        return CharacterClassMetadata::Valid(rawClass);
+#else
+        return CharacterClassMetadata::SupportsClass(rawClass, TownSessionAccepted(session));
+#endif
+    }
+    // Town ON only: a town-catalog item (ids 2001+, unknown to the legacy ItemDatabase) is equipped through the
+    // legacy 4-slot path after the EquipLayout class mask allows the player's class (guns: Sniper only).
+    // Returns 0 = not a catalog item (legacy path), 1 = refused (handled), 2 = equip with `out`.
+    int TownCatalogEquipCheck(const std::shared_ptr<NetworkSession>& session, const PlayerEntity& player, uint32_t itemId,
+                              ItemData& out)
+    {
+        if (!TownDevProfile::Enabled(townProfile) || !townSvc.Configured()) return 0;
+        const mmo::items::Catalog* cat = townSvc.OwnedCatalog();
+        const mmo::items::CatalogItem* ci = cat ? cat->Find(itemId) : nullptr;
+        if (!ci) return 0;
+        const uint8_t allowed = mmo::items::AllowedClasses(ci->subtype);
+        const auto cls = (uint32_t)player.characterClass;
+        if (cls >= (uint32_t)mmo::items::kClassCount ||
+            (allowed != 0 && (allowed & mmo::items::ClassBit((mmo::items::ClassId)cls)) == 0))
+        {
+            SendError(session, 403, "Class cannot equip this item");
+            return 1;
+        }
+        ItemType legacy;
+        switch (ci->subtype)
+        {
+        case mmo::items::ItemSubtype::Shield: legacy = ItemType::Shield; break;
+        case mmo::items::ItemSubtype::Helmet: legacy = ItemType::Helmet; break;
+        case mmo::items::ItemSubtype::ChestArmor: legacy = ItemType::Armor; break;
+        default:
+            if (!mmo::items::IsWeapon(ci->subtype)) return 1;  // no legacy slot for it: refused silently
+            legacy = ItemType::Weapon;
+        }
+        out = ItemData{};
+        out.id = itemId;
+        mmo::platform::CopyStr(out.name, ci->name.c_str());
+        out.type = (uint8_t)legacy;
+        return 2;
     }
 
     // ---- DevelopmentTownV1 (lane twire) ----
@@ -8434,7 +8486,9 @@ private:
         if (RefuseIfWorldGrantBusy(session, *player)) return;
 
         ItemData itemData;
-        if (!ItemDatabase::GetInstance().GetItemData(equip->itemId, itemData)) return;
+        const int townEquip = TownCatalogEquipCheck(session, *player, equip->itemId, itemData);  // 0 when town OFF
+        if (townEquip == 1) return;
+        if (townEquip == 0 && !ItemDatabase::GetInstance().GetItemData(equip->itemId, itemData)) return;
 
         int8_t slotIndex = -1;
         switch ((ItemType)itemData.type)

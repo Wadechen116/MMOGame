@@ -1498,3 +1498,35 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   endforeach()
 endif()
 # ---- end lane comp ----
+
+# ---- lane sniper ----
+# CharacterClass::Sniper (4) in the real GameServer: creation gated on an exact DevelopmentTownV1 session, persistence
+# round trip, metadata stats, town-ON gun class restriction on the equip path. Mutant (WILL_FAIL):
+# SNIPER_MUTANT_ALLOW_BUILD2 (class 4 admitted without the town session).
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  foreach(_sn_variant IN ITEMS "" "ALLOW_BUILD2")
+    if(_sn_variant STREQUAL "")
+      set(_sn_target gameserver_sniper_tests)
+    else()
+      string(TOLOWER "${_sn_variant}" _sn_lower)
+      set(_sn_target gameserver_sniper_mutant_${_sn_lower}_tests)
+    endif()
+    add_executable(${_sn_target} ${MMO_ROOT}/tests/sniper/gameserver_sniper_tests.cpp)
+    target_include_directories(${_sn_target} PRIVATE ${MMO_ROOT}/Shared)
+    target_compile_definitions(${_sn_target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(${_sn_target} PRIVATE mmo_core mmo_sqlite)
+    if(NOT _sn_variant STREQUAL "")
+      target_compile_definitions(${_sn_target} PRIVATE SNIPER_MUTANT_${_sn_variant})
+    endif()
+    if(MSVC)
+      target_compile_options(${_sn_target} PRIVATE /utf-8 /bigobj)
+    endif()
+    add_test(NAME ${_sn_target} COMMAND ${_sn_target} ${CMAKE_CURRENT_BINARY_DIR}/${_sn_target}_scratch
+      ${MMO_ROOT}/Server/Data)
+    set_tests_properties(${_sn_target} PROPERTIES TIMEOUT 300)
+    if(NOT _sn_variant STREQUAL "")
+      set_tests_properties(${_sn_target} PROPERTIES WILL_FAIL TRUE)
+    endif()
+  endforeach()
+endif()
+# ---- end lane sniper ----
