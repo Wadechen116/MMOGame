@@ -51,6 +51,12 @@ r2 依 `build-reports/resume-20261228/dungeon-review.md`（DG 審查，B1–B6 �
 - 實例內 `entity_id`、drop id 沿用既有編碼，mapId = 模板 mapId；因此兩個同模板實例 entity_id 相同，但 `(world_id, instance_seq, entity_id…)` 不同。
 - 所有 decoder（`MonsterWireOf`、`DecodeDropEntityId`、`PlanRegion`、HP checkpoint、respawn、lost-reply resync）改收 `(instanceSeq, entityId)`；`IdInUse` 的「同 world 共用 ID 空間」改為「同 (world, instance_seq)」。
 - 為何不放進 64-bit：drop 編碼已用滿 64 bit（`WorldAuthority.cpp:27`），任何位元借用都會縮 generation 或 map 範圍。
+- **實作備註（Implementation note，2026-12-30）**：
+  - 上述單列計數器已實作為 `instance_counters` 表。每角色／每日的入場次數與通關（entries and clears）是另一張表 `dungeon_entry_counters`，有自己的 meta 版本表 `mmo_dungeon_counters_meta`（v1→v2）。
+  - 持久化（persistence）經由 `DungeonCounterStore`，它掛在借用（borrowed）的 `OpenCapped` 連線代碼（handle）上，不自行開連線。
+  - 准入設定檔（admission profile）`DevelopmentDungeonV1` = (protocol 1, build 4)，**預設關閉**，以 `--net-dev-dungeon-v1` 開啟。
+  - 目錄（catalog）zone 語法：`dungeon T E x y radius`；x/y 為整數 0..65535，radius 為 1..1024；以浮點位置判斷是否落在閉圓盤（closed disc，含邊界）內。
+  - 開啟傳送（open transfer）目前一律回 1063 `ServerBusy`。
 
 ### 2.2 持久 WorldLocation（B2）
 - `characters` 加 `region_id`、`instance_seq`（schema 18；舊列 region=1、instance_seq=0）。`CharacterRecord` 加同名欄位；所有正常存檔寫完整位置，Save 對 dataVersion 的既有保護不變，避免舊快照把位置覆回靜態 region。

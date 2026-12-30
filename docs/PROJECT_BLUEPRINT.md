@@ -709,6 +709,7 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
 | R-54 (update) | Medium | R-54 尾巴（DelayedReplay 不可觀測、Register RetryLater、Whole-RPC 上界）| Claude | CLOSED 2026-12-29：根因在測試預算，改確定性時鐘比較與有界重試（build-reports/r54tails）；4 份並行＋負載各 150 輪 0 失敗 0 不確定；2 個 mutant 必失敗；no-PG serial 204/204 |
 | R-60 | Medium | PG 全套在主機重負載下 pg_world_store_tests case 5（Mutation vs takeover）與 pg_offline_identity_tests 逾時 | Claude | OPEN：build-reports/pgfull 247/249（兩項逾時，閒置單跑 PASS）；待空機重跑全套，若再卡 case 5 當下抓 pg_locks |
 | R-60 (update) | Medium | PG 全套重負載下逾時 | Claude | CLOSED 2026-12-29：空機重跑 ff3d791 完整 PG serial 255/255（build-reports/pgfull2）；pg_world_store_tests 539 s（case 5 60 次、鎖監控 17 樣本無停滯）、pg_offline_identity_tests 241 s；multi 2/2、TLS 5/5；判定為主機 I/O 負載造成（僅 1 次完整序列證據） |
+| R-61 | Medium | 傷害隱私（damage privacy）僅涵蓋飄字：DamageResult／CombatEvent 仍把真實傷害（damage）與目標 HP（targetHp）送給 AOI（Area of Interest，視野範圍）內的觀察者，1049（HitEvent）隱私只遮住浮動傷害文字（floating text），封包層仍可讀出 | Codex/Claude | OPEN 2026-12-30：已知限制；須讓 DamageResult／CombatEvent 對非當事觀察者降級或移除數值後才能關閉（Shared/* 由 Codex 擁有） |
 
 ---
 

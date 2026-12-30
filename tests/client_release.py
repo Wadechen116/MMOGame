@@ -9,16 +9,39 @@ import re
 import struct
 
 
+_LITERAL = r"(0x[0-9a-fA-F]+|[0-9]+)[uU]?"
+_IDENT = r"([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)"
+
+
+def _shared_text(shared):
+    """All Shared headers; constants may be defined in any included header."""
+    return "\n".join(p.read_text(encoding="utf-8") for p in sorted(shared.glob("*.h")))
+
+
+def _resolve(text, name, seen=()):
+    """Resolve a constant to an integer: a literal, a `#define` default, or another constant."""
+    short = name.split("::")[-1]
+    if short in seen:
+        raise RuntimeError("invalid Shared release manifest: cyclic definition of " + short)
+    patterns = (r"\b" + re.escape(short) + r"\s*=\s*(?:" + _LITERAL + r"|" + _IDENT + r")\s*;",
+                r"^\s*#\s*define\s+" + re.escape(short) + r"\s+(?:" + _LITERAL + r"|" + _IDENT + r")\s*(?://.*)?$")
+    for pattern in patterns:
+        match = re.search(pattern, text, re.MULTILINE)
+        if match:
+            if match.group(1):
+                return int(match.group(1), 0)
+            return _resolve(text, match.group(2), seen + (short,))
+    raise RuntimeError("invalid Shared release manifest: cannot determine " + name +
+                       " (expected an integer literal, #define default or named constant in Shared/*.h)")
+
+
 def _manifest():
-    text = (Path(__file__).resolve().parents[1] / "Shared/ClientReleaseRules.h").read_text(encoding="utf-8")
+    text = _shared_text(Path(__file__).resolve().parents[1] / "Shared")
     values = []
     for name in ("kHelloMagic", "kReleaseProtocolVersion", "kClientBuildId"):
-        match = re.search(r"\b" + name + r"\s*=\s*(0x[0-9a-fA-F]+|[0-9]+)\s*;", text)
-        if not match:
-            raise RuntimeError("invalid Shared release manifest: " + name)
-        value = int(match.group(1), 0)
+        value = _resolve(text, name)
         if not 0 < value <= 0xFFFFFFFF:
-            raise RuntimeError("release manifest value outside uint32 range")
+            raise RuntimeError("release manifest value outside uint32 range: " + name)
         values.append(value)
     return tuple(values)
 
