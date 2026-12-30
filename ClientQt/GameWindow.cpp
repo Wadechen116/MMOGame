@@ -1,5 +1,6 @@
 #include "GameWindow.h"
 #include "UiLocalization.h"
+#include "TownServicesPanel.h"
 #include <PartyRules.h>
 #include <UnsignedRatioRules.h>
 
@@ -47,20 +48,13 @@ template<class Widget> void setTextIfChanged(Widget* widget,const QString& text)
 void setToolTipIfChanged(QWidget* widget,const QString& text)
 { if (widget->toolTip() != text) widget->setToolTip(text); }
 QString className(unsigned index)
-{ return QStringList{uiText("Warrior"),uiText("Mage"),uiText("Archer"),uiText("Assassin")}.value(int(index)); }
+{ const auto* name = CharacterClassMetadata::Name(index); return name ? uiText(name) : QString(); }
 QString rankName(unsigned rank)
 { return QStringList{uiText("Member"),uiText("Officer"),uiText("Vice leader"),uiText("Guild leader")}.value(int(rank)); }
 QString skillName(unsigned characterClass,unsigned slot)
 {
-    // Presentation names only; the session keeps the existing authoritative
-    // class/slot action mapping. No guessed cooldown or MP balance is shown.
-    static const char* names[][4] = {
-        {"Slash","Whirlwind","War Cry","Execute"},
-        {"Fireball","Ice Storm","Heal","Meteor"},
-        {"Arrow Shot","Multi Shot","Eagle Eye","Rain of Arrows"},
-        {"Backstab","Shadow Step","Poison Blade","Death Mark"}
-    };
-    return characterClass < 4 && slot < 4 ? uiText(names[characterClass][slot]) : QString();
+    const auto* name = CharacterClassMetadata::SkillName(characterClass,slot);
+    return name ? uiText(name) : QString();
 }
 QString targetName(uint8_t type)
 {
@@ -131,7 +125,7 @@ QWidget* GameWindow::makeLogin()
     username_ = new QLineEdit(card); username_->setMaxLength(31); username_->setObjectName(QStringLiteral("username")); form->addRow(tr("Account"),username_);
     password_ = new QLineEdit(card); password_->setEchoMode(QLineEdit::Password); password_->setMaxLength(31); password_->setObjectName(QStringLiteral("password")); form->addRow(tr("Password"),password_);
     character_ = new QLineEdit(card); character_->setMaxLength(15); character_->setObjectName(QStringLiteral("characterName")); form->addRow(tr("Character"),character_);
-    characterClass_ = new QComboBox(card); characterClass_->addItems({tr("Warrior"),tr("Mage"),tr("Archer"),tr("Assassin")}); form->addRow(tr("Class for new character"),characterClass_);
+    characterClass_ = new TownClassSelector(card); form->addRow(tr("Class for new character"),characterClass_);
     layout->addLayout(form);
     error_ = new QLabel(card); error_->setObjectName(QStringLiteral("loginError")); error_->setTextFormat(Qt::PlainText); error_->setWordWrap(true); error_->setStyleSheet(QStringLiteral("color:#e6aa96;")); layout->addWidget(error_);
     auto* actions = new QHBoxLayout;

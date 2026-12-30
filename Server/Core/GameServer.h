@@ -11618,13 +11618,8 @@ private:
         {
             for (int x = 0; x < W; x++)
             {
-                uint8_t& t = tiles[(size_t)y * W + x].tileType;
-                if (x == 0 || y == 0 || x == W - 1 || y == H - 1) t = (uint8_t)TileType::Wall;
-                else if (x % 20 == 0 || y % 20 == 0) t = (uint8_t)TileType::Path;
-                else if ((x * 7 + y * 13) % 37 == 0) t = (uint8_t)TileType::Tree;
-                else if ((x * 11 + y * 17) % 53 == 0) t = (uint8_t)TileType::Rock;
-                else if ((x * 3 + y * 5) % 71 == 0) t = (uint8_t)TileType::Water;
-                else t = (uint8_t)TileType::Grass;
+                // lane edin: same per-map tile source as the collision/pathing/spawn grids (map 3 = Edinburgh layout).
+                tiles[(size_t)y * W + x].tileType = mmo::world::MapTile(mapContext.mapId, x, y, W, H);
             }
         }
         if (verbose) printf("[MAPDATA] Session %u: sending %d tiles (%dx%d)\n", session->sessionId, W * H, W, H);

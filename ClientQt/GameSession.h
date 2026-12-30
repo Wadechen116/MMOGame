@@ -109,6 +109,7 @@ public:
     void requestRankings();
     void heartbeat();
     uint8_t tile(int x,int y) const;
+    bool edinburghCityLayoutReady() const;
     uint64_t now() const { return uint64_t(elapsed_.elapsed()); }
     QPointF movementOrigin() const;
     QPointF presentedPosition(uint8_t kind,uint32_t id,QPointF fallback) const;
@@ -214,6 +215,7 @@ private:
     QTimer respawnCooldown_,respawnTimeout_;
     bool deathObserved_ = false;
     QByteArray tiles_;
+    bool edinburghLayoutVerified_ = false;
     uint32_t expectedTiles_ = 0,expectedRankings_ = 0;
     uint8_t rankingEncoding_ = 0; // 0=unset, 1=legacy32, 2=wide64 within this batch
     SocialInbox socialInbox_;

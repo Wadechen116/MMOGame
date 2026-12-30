@@ -5,6 +5,7 @@
 #include <HitEventRules.h>
 #include <MonsterAttackRules.h>
 #include <GameplayV2Wire.h>
+#include <EdinburghCityLayout.h>
 
 #include <QRegularExpression>
 #include <QTime>
@@ -116,6 +117,7 @@ GameSession::GameSession(QObject* parent) : QObject(parent)
     });
     wire.connected = [this] { beginReleaseHandshake(); };
     wire.disconnected = [this] {
+        edinburghLayoutVerified_ = false;
         floatingDamage.Clear();
         resetReleaseHandshake();
         cancelFollowing(tr("Follow stopped: disconnected."));
@@ -130,6 +132,7 @@ GameSession::GameSession(QObject* parent) : QObject(parent)
         setStatus(tr("Disconnected"));
     };
     wire.error = [this](const QString& message) {
+        edinburghLayoutVerified_ = false;
         floatingDamage.Clear();
         resetReleaseHandshake();
         cancelFollowing(tr("Follow stopped: connection failed."));
@@ -187,7 +190,7 @@ bool GameSession::login(const LoginRequest& request)
     motionReady = haveSnapshot_ = false; snapshots_ = {}; tracks_.clear(); snapshotTicks_ = 0; actionStartedAt = 0; actionSequence = 0;
     motionAcks = motionSnapshots = actionResults = 0;
     socialDeliveries = socialReceipts = 0;
-    inventory = {}; equipment = {}; tiles_.clear(); expectedTiles_ = expectedRankings_ = 0; history.clear(); heartbeatAcks = 0;
+    inventory = {}; equipment = {}; tiles_.clear(); edinburghLayoutVerified_ = false; expectedTiles_ = expectedRankings_ = 0; history.clear(); heartbeatAcks = 0;
     setStatus(tr("Connecting…")); wire.open(request.host.trimmed(),request.port,request.transport); return true;
 }
 void GameSession::sendLogin()
@@ -213,6 +216,7 @@ void GameSession::logout()
 }
 void GameSession::protocolError()
 {
+    edinburghLayoutVerified_ = false;
     floatingDamage.Clear();
     resetReleaseHandshake();
     cancelFollowing(tr("Follow stopped: invalid server data."));
@@ -325,7 +329,7 @@ void GameSession::beginTransfer(S2C_MapTransfer& value)
     sessionId = mapId = 0; local = {}; players.clear(); monsters.clear(); items.clear(); guild = {}; rankings.clear();
     motionAcks = motionSnapshots = actionResults = heartbeatAcks = 0;
     socialDeliveries = socialReceipts = 0;
-    inventory = {}; equipment = {}; tiles_.clear(); expectedTiles_ = expectedRankings_ = 0;
+    inventory = {}; equipment = {}; tiles_.clear(); edinburghLayoutVerified_ = false; expectedTiles_ = expectedRankings_ = 0;
     snapshots_ = {}; tracks_.clear(); snapshotTicks_ = 0; actionStartedAt = 0; actionSequence = 0;
     timing_.Reset(tickHz_);
     const auto current = now();
@@ -752,6 +756,12 @@ uint8_t GameSession::tile(int x,int y) const
     if ((x*3+y*5)%71 == 0) return uint8_t(TileType::Water);
     return uint8_t(TileType::Grass);
 }
+bool GameSession::edinburghCityLayoutReady() const
+{
+    return inGame && edinburghLayoutVerified_ &&
+        mapId == EdinburghCityLayout::MapId && mapWidth == EdinburghCityLayout::Width &&
+        mapHeight == EdinburghCityLayout::Height;
+}
 void GameSession::receive(PacketType type,const QByteArray& bytes)
 {
 #define READ_PACKET(T) T value{}; if (!decode(bytes,value)) { protocolError(); return; }
@@ -1025,7 +1035,10 @@ void GameSession::receive(PacketType type,const QByteArray& bytes)
         if (expectedTiles_) {
             if (bytes.size() != expectedTiles_) { protocolError(); return; }
             for (char tile : bytes) if (uint8_t(tile) > uint8_t(TileType::DungeonEntrance)) { protocolError(); return; }
-            tiles_ = bytes; expectedTiles_ = 0; notify(World); break;
+            tiles_ = bytes; expectedTiles_ = 0;
+            edinburghLayoutVerified_ = EdinburghCityLayout::Matches(mapId,mapWidth,mapHeight,
+                [this](int x,int y) { return uint8_t(tiles_[qsizetype(y)*mapWidth+x]); });
+            notify(World); break;
         }
         READ_PACKET(S2C_MapData)
         const uint64_t area = uint64_t(value.width)*value.height;
@@ -1036,7 +1049,7 @@ void GameSession::receive(PacketType type,const QByteArray& bytes)
             cancelFollowing(tr("Follow stopped: map changed.")); visibleFollowPlayers_.clear();
         }
         mapId = value.mapId; mapWidth = value.width; mapHeight = value.height; expectedTiles_ = value.tileCount;
-        tiles_.clear(); notify(World); break;
+        tiles_.clear(); edinburghLayoutVerified_ = false; notify(World); break;
     }
     case PacketType::S2C_PlayerEnter: {
         READ_PACKET(S2C_PlayerEnter)

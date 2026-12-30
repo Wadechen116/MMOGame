@@ -16,6 +16,7 @@
 #pragma once
 
 #include <CollisionMovement.h>  // Shared (Codex): TerrainCollision + CollisionMovement
+#include <EdinburghCityLayout.h>  // Shared (Codex): canonical map-3 terrain (lane edin)
 #include <GameTypes.h>
 #include "TerrainPathfinder.h"
 #include "SpawnPlacement.h"
@@ -57,6 +58,23 @@ inline std::uint8_t FormulaTile(int x, int y, int W, int H)
     return (std::uint8_t)TileType::Grass;
 }
 
+// lane edin: the one per-map tile source for SendMapData, the collision grid, pathing and spawn placement.
+// Map 3 at exactly 200x200 uses the canonical Edinburgh Castle City layout (Shared/EdinburghCityLayout.h, Codex);
+// every other map/size keeps FormulaTile unchanged. EDIN_MUTANT_LAYOUT_ANY_MAP is a test-only mutant.
+inline bool UsesEdinburghLayout(std::uint32_t mapId, int W, int H)
+{
+#ifdef EDIN_MUTANT_LAYOUT_ANY_MAP
+    (void)mapId;
+#else
+    if (mapId != EdinburghCityLayout::MapId) return false;
+#endif
+    return W == (int)EdinburghCityLayout::Width && H == (int)EdinburghCityLayout::Height;
+}
+inline std::uint8_t MapTile(std::uint32_t mapId, int x, int y, int W, int H)
+{
+    return UsesEdinburghLayout(mapId, W, H) ? (std::uint8_t)EdinburghCityLayout::TileAt(x, y) : FormulaTile(x, y, W, H);
+}
+
 // v1 ground profile flags for one tile type (low nibble = TileType, bit4 player, bit5 monster, bit6 sight).
 inline std::uint8_t CellByte(std::uint8_t tile)
 {
@@ -76,7 +94,7 @@ inline std::shared_ptr<const TerrainCollision::CollisionGrid> BuildFormulaGrid(s
     if (W <= 0 || H <= 0 || W > (int)TerrainCollision::kMaxDimension || H > (int)TerrainCollision::kMaxDimension) return {};
     std::vector<std::uint8_t> cells((std::size_t)W * (std::size_t)H);
     for (int y = 0; y < H; ++y)
-        for (int x = 0; x < W; ++x) cells[(std::size_t)y * W + x] = CellByte(FormulaTile(x, y, W, H));
+        for (int x = 0; x < W; ++x) cells[(std::size_t)y * W + x] = CellByte(MapTile(mapId, x, y, W, H));
     return TerrainCollision::CollisionGrid::Create(mapId, 1u, (std::uint32_t)W, (std::uint32_t)H, std::move(cells));
 }
 

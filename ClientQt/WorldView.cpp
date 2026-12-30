@@ -1,4 +1,5 @@
 #include "WorldView.h"
+#include "EdinburghCityPainter.h"
 #include "UiLocalization.h"
 #include <MonsterAttackRules.h>
 #include <WorldViewRules.h>
@@ -193,6 +194,21 @@ void WorldView::paintEvent(QPaintEvent*)
             painter.setBrush(QColor("#667572")); painter.drawRoundedRect(rectangle.adjusted(tileSize_*0.2,tileSize_*0.3,-tileSize_*0.1,-tileSize_*0.1),7,7);
         }
     }
+    // lane edin adaptation: this WorldView has no depth list, so the
+    // verified Edinburgh ground and structures draw after the tile pass.
+    EdinburghCityPainter::Options city;
+    city.mapId = session_.mapId; city.width = session_.mapWidth; city.height = session_.mapHeight;
+    city.layoutAccepted = session_.edinburghCityLayoutReady();
+    city.visibleWorld = QRectF(top,bottom).normalized();
+    city.seconds = qreal(elapsed_.elapsed())/1000; city.pixelsPerTile = tileSize_;
+    const auto project = [this](QPointF world) { return screen(world); };
+    EdinburghCityPainter::DrawGround(painter,city,project);
+    if (EdinburghCityPainter::Supported(city)) {
+        const auto& structures = EdinburghCityPainter::Structures();
+        for (std::size_t i = 0; i < structures.size(); ++i)
+            if (EdinburghCityPainter::Visible(structures[i],city))
+                EdinburghCityPainter::DrawStructure(painter,i,city,project);
+    }
     if (walking_) {
         const auto marker = screen(destination_);
         painter.setPen(QPen(QColor("#e5c77a"),2)); painter.setBrush(Qt::NoBrush);
@@ -275,7 +291,8 @@ void WorldView::paintEvent(QPaintEvent*)
         painter.restore();
     }
     painter.setPen(Qt::NoPen); painter.setBrush(QColor(10,24,29,205)); painter.drawRoundedRect(QRectF(14,14,210,50),8,8);
-    painter.setPen(QColor("#e9eee8")); painter.drawText(QRect(27,22,185,20),tr("Map %1").arg(session_.mapId));
+    painter.setPen(QColor("#e9eee8")); painter.drawText(QRect(27,22,185,20),
+        session_.mapId == EdinburghCityLayout::MapId ? tr("Edinburgh Castle City") : tr("Map %1").arg(session_.mapId));
     painter.setPen(QColor("#9ab4b8")); painter.drawText(QRect(27,42,185,18),tr("%1, %2").arg(session_.local.position.x(),0,'f',1).arg(session_.local.position.y(),0,'f',1));
     // Only the currently visible scene is shown, never a guessed global roster.
     const auto panel = nearbyBounds();

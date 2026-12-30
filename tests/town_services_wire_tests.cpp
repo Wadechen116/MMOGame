@@ -209,19 +209,20 @@ void Shops()
 void Profiles()
 {
     using namespace TownFeatureProfile;
+    struct FrameCase { std::uint16_t first; std::size_t second; };
     for(const auto profile:{Profile::Disabled,Profile::DevelopmentTownV1,static_cast<Profile>(2)})
         for(std::uint32_t build=0;build<=7;++build) {
             const bool local=profile==Profile::DevelopmentTownV1&&build==5;
             CHECK(LocalEnabled(profile,build)==local);
             for(std::uint32_t accepted=0;accepted<=7;++accepted)for(std::uint32_t protocol=0;protocol<=2;++protocol)
                 CHECK(SessionAccepted(profile,build,protocol,accepted)==(local&&protocol==1&&accepted==5));
-            const std::array<std::pair<std::uint16_t,std::size_t>,5> clients{{{80,5},{81,13},{82,21},{83,30},{84,35}}};
+            const std::array<FrameCase,5> clients{{{80,5},{81,13},{82,21},{83,30},{84,35}}};
             for(const auto& entry:clients) {
                 CHECK(AllowsClientFrame(profile,build,entry.first,entry.second)==local);
                 CHECK(!AllowsClientFrame(profile,build,entry.first,entry.second-1));CHECK(!AllowsClientFrame(profile,build,entry.first,entry.second+1));
             }
             for(std::uint16_t opcode=85;opcode<=95;++opcode)CHECK(!AllowsClientFrame(profile,build,opcode,5));
-            const std::array<std::pair<std::uint16_t,std::size_t>,7> servers{{{1100,64},{1101,5},{1102,29},{1103,14},{1105,98},{1106,25},{1107,849}}};
+            const std::array<FrameCase,7> servers{{{1100,64},{1101,5},{1102,29},{1103,14},{1105,98},{1106,25},{1107,849}}};
             for(const auto& entry:servers) {
                 CHECK(AllowsServerFrame(profile,build,entry.first,entry.second)==local);
                 CHECK(!AllowsServerFrame(profile,build,entry.first,entry.second-1));CHECK(!AllowsServerFrame(profile,build,entry.first,entry.second+1));
