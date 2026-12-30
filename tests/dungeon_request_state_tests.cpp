@@ -459,8 +459,33 @@ static void TestRandomRequests(std::uint64_t seed)
     }
 }
 
+// SerialExhausted branch: lastSerial == 0xFFFFFFFF -> SerialExhausted + tombstone; later -> Ended.
+static void TestSerialExhausted()
+{
+    Context c(1, 1, CapsYes(), true);
+    const std::uint32_t seq = 4242;
+    Delivery d0 = c.Deliver(seq, 1, Event::Snapshot, InstState::Open);
+    CHECK(d0.status == DeliveryStatus::Ok && d0.deliverySerial == 1);
+    CHECK(c.TestSetLastSerial(seq, 0xFFFFFFFEu));
+    Delivery dLast = c.Deliver(seq, 2, Event::MemberChanged, InstState::Open);
+    CHECK(dLast.status == DeliveryStatus::Ok && dLast.deliverySerial == 0xFFFFFFFFu);
+    CHECK(!c.IsEnded(seq));
+    const std::size_t endedBefore = c.EndedCount();
+    Delivery dx = c.Deliver(seq, 3, Event::MemberChanged, InstState::Open);
+    CHECK(dx.status == DeliveryStatus::SerialExhausted);
+    CHECK(c.IsEnded(seq));
+    CHECK(c.EndedCount() == endedBefore + 1);
+    CHECK(c.Deliver(seq, 4, Event::MemberChanged, InstState::Open).status == DeliveryStatus::Ended);
+    CHECK(c.Deliver(seq, 5, Event::Snapshot, InstState::Open).status == DeliveryStatus::Ended); // no reset
+    CHECK(c.EndSubscription(seq) == EndResult::AlreadyEnded);
+    CHECK(!c.IsRetired());
+    // Other seqs unaffected.
+    CHECK(c.Deliver(seq + 1, 1, Event::Snapshot, InstState::Open).status == DeliveryStatus::Ok);
+}
+
 int main()
 {
+    TestSerialExhausted();
     TestGating();
     TestHighWater();
     TestInFlightAndBusy();

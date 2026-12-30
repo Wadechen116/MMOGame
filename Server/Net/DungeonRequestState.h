@@ -104,6 +104,17 @@ public:
 
     // Connection close / world change. Drops cache, in-flight, subscriptions. Irreversible.
     void Retire();
+#ifdef DREQ_TEST_HOOKS
+    // Test-only seam: force an existing subscription's last serial (e.g. 0xFFFFFFFF to reach
+    // SerialExhausted). Returns false if instanceSeq has no live subscription.
+    bool TestSetLastSerial(std::uint32_t instanceSeq, std::uint32_t serial)
+    {
+        auto it = m_subs.find(instanceSeq);
+        if (it == m_subs.end()) return false;
+        it->second.lastSerial = serial;
+        return true;
+    }
+#endif
 
 private:
     struct Entry {

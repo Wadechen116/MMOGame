@@ -20,7 +20,9 @@
 #include <Protocol.h>
 #include <ClientReleaseRules.h>
 #include "../../Server/Network/GatewayIngress.h"
+#include "../../Server/Network/IngressSecurity.h"
 #include "../../Server/Platform/Platform.h"
+#include "sqlite3.h"
 
 #include <atomic>
 #include <chrono>
@@ -71,6 +73,9 @@ public:
     std::atomic<bool> closeRequested{false};
     std::atomic<uint64_t> lastHeartbeat{0};
     bool authenticated = false;
+    // Test-controlled ingress (portal scenarios). Default Unknown == the previous fake (no property): never attested.
+    mmo::net::IngressSecurity ingress = mmo::net::IngressSecurity::Unknown;
+    mmo::net::IngressSecurity GetIngressSecurity() const { return ingress; }
 
     bool IsLive() const { return isConnected && !closeRequested.load(); }
     void MarkAuthenticated() { authenticated = true; }
@@ -218,6 +223,7 @@ private:
 #include "GameServer.h"
 
 #include <algorithm>
+#include <fstream>
 
 using namespace mmo;
 using RttProbe::LagCompMode;
@@ -234,7 +240,7 @@ static uint64_t g_rngNext = 0x9e37;
 struct GameServerTestPeer {
     static GameServer& gs() { return GameServer::GetInstance(); }
     static NetworkManager& net() { return NetworkManager::GetInstance(); }
-    static bool Start(const std::string& db)
+    static bool Start(const std::string& db, const std::string& portalTable)
     {
         GameServer::Options o;
         o.allowUnpinnedCapsForTest = true;
@@ -245,6 +251,9 @@ struct GameServerTestPeer {
         o.nodeId = 1;
         o.bootId = 0x5a71;
         o.netDevFeaturesV1 = true;
+        o.mapId = 1;
+        o.portalTablePath = portalTable;  // portal episode scenarios; inert unless a session declares C2S32
+        o.portalsEnabled = true;
         return gs().Initialize(o);
     }
     static void Settle(int rounds = 4)
@@ -285,6 +294,26 @@ struct GameServerTestPeer {
     static std::unordered_set<uint32_t>& Committed() { return gs().portalCommitted; }
     static std::unordered_map<uint32_t, uint64_t>& Gens() { return gs().sessionGenerations; }
     static void EpisodeReset(uint32_t sid) { gs().LagCompEpisodeReset(sid); }
+    static void SimTick()
+    {
+        uint64_t la = platform::NowMs(), lh = platform::NowMs();
+        gs().SimulationTick(platform::NowMs(), la, lh);
+    }
+    static void Place(uint32_t sid, float x, float y)
+    {
+        auto* p = PlayerManager::GetInstance().GetPlayer(sid);
+        if (!p) return;
+        p->x = x;
+        p->y = y;
+        const auto key = core::MakeKey(core::EntityKind::Player, sid);
+        gs().aoi.Upsert(key, x, y);
+        gs().interest.MarkDirty(key);
+    }
+    static void SaveNow(uint32_t sid) { if (auto* p = PlayerManager::GetInstance().GetPlayer(sid)) gs().saves->Save(gs().ToRecord(*p)); }
+    static uint64_t Gen(uint32_t sid) { return gs().SessionGeneration(sid); }
+    static uint64_t PortalsStarted() { return gs().portalStats.started; }
+    static uint64_t PortalsFailed() { return gs().portalStats.failed; }
+    static uint64_t TransfersEntered() { return gs().transferStats.entered; }
 };
 using P = GameServerTestPeer;
 
@@ -563,6 +592,223 @@ static void PongAuthorization()
     CHECK(P::Lag()->Find(b) == nullptr);
 }
 
+// ------------------------------------------------ portal episode resets (real portal / transfer flow) ---------------
+// Portal 1 on map 1: [40.2, 42) x [39, 41) -> world kWorldId, map 2.
+static const char* kPortalTable = "portal 1 1 40.2 39 42 41 -> 1 2 1 5 6\n";
+
+static ServerProbeWire::Bytes PongOf(const ServerProbeWire::Bytes& pingBytes)
+{
+    ServerProbeWire::Ping ping{};
+    ServerProbeWire::DecodePing(pingBytes.data(), pingBytes.size(), ping);
+    ServerProbeWire::Bytes out{};
+    ServerProbeWire::EncodePong(ServerProbeWire::Pong{ ping.nonce, ping.seq }, out);
+    return out;
+}
+// Paired build-3 session, attested ingress, portal v1 capability, RTT latch declared, in world.
+static uint32_t JoinPortal(const char* user)
+{
+    const uint32_t sid = P::net().Connect(DFP::kClientBuild);
+    P::net().GetSession(sid)->ingress = net::IngressSecurity::FrontendTlsAttested;
+    Register(sid, user);
+    P::Settle();
+    Login(sid, user);
+    P::Settle();
+    C2S_PortalCapabilities cap{ PortalRules::Version };
+    P::net().Inject(sid, PacketType::C2S_PortalCapabilities, cap);
+    Create(sid, user);
+    P::Settle();
+    Send55(sid, CapsBody(CFC::ServerProbeRtt));
+    P::Settle();
+    return sid;
+}
+static void UsePortal(uint32_t sid)
+{
+    P::Place(sid, 40.5f, 40.0f);
+    C2S_UsePortal u{ 1 };
+    P::net().Inject(sid, PacketType::C2S_UsePortal, u);
+}
+// The character's row as if it lived on another map (2): a ticket must change the map (same-map = InvalidInput).
+static bool SqlSetMap(const std::string& db, int64_t cid, int map)
+{
+    sqlite3* h = nullptr;
+    bool ok = sqlite3_open_v2(db.c_str(), &h, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK;
+    if (ok) {
+        sqlite3_busy_timeout(h, 5000);
+        const std::string q = "UPDATE characters SET map_id=" + std::to_string(map) + " WHERE id=" + std::to_string(cid);
+        ok = sqlite3_exec(h, q.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK && sqlite3_changes(h) == 1;
+    }
+    sqlite3_close(h);
+    return ok;
+}
+static bool SideIssueHere(const std::string& db, int64_t cid, persist::TransferId& id, std::array<uint8_t, 32>& secret)
+{
+    std::string err;
+    auto s = store::OpenGameStore(db, 1000, err);
+    if (!s || cid == 0) return false;
+    auto l = s->AcquireCharacterLease(cid, store::NodeIdentity{ 2, 77 }, 30000);
+    if (!l) { std::printf("  side lease: %s\n", persist::ToString(l.error())); return false; }
+    auto cur = s->LoadCharacter(cid);
+    if (!cur) { std::printf("  side load: %s\n", persist::ToString(cur.error())); return false; }
+    const persist::crypto::Bytes sec = persist::crypto::RandomBytes(32), tid = persist::crypto::RandomBytes(16);
+    std::memcpy(secret.data(), sec.data(), 32);
+    std::memcpy(id.data(), tid.data(), 16);
+    const persist::crypto::Bytes hash = persist::crypto::Sha256(secret.data(), secret.size());
+    persist::TransferTicketIssue t;
+    t.transferId = id;
+    std::memcpy(t.ticketHash.data(), hash.data(), 32);
+    t.destination = { core::world::kWorldId, 1, core::world::kRegionId };  // this process's map: the destination
+    t.x = 5.f;
+    t.y = 6.f;
+    t.ttlMs = 60000;
+    auto r = s->IssueTransferTicket(cur.value(), persist::CharacterFence{ cid, { 2, 77 }, l.value().epoch }, t);
+    if (!r) std::printf("  side issue: %s\n", persist::ToString(r.error()));
+    return r.ok();
+}
+static int TransferStatusSince(size_t mark, uint32_t sid)
+{
+    int st = -1;
+    for (const auto& e : g_net.Since(mark))
+        if (e.session == sid && e.kind == NetEvent::Kind::Packet && e.type == PacketType::S2C_TransferResult &&
+            e.payload.size() == sizeof(S2C_TransferResult)) {
+            S2C_TransferResult r;
+            std::memcpy(&r, e.payload.data(), sizeof(r));
+            st = r.status;
+        }
+    return st;
+}
+
+static void PortalEpisodeResets(const std::string& db)
+{
+    P::Injected(LagCompMode::Probe);
+    std::map<uint32_t, std::vector<ServerProbeWire::Bytes>> sent;
+    const RttProbe::LagCompManager::PingSink capture = [&](uint32_t sid, const ServerProbeWire::Bytes& b) {
+        sent[sid].push_back(b);
+        return true;
+    };
+    P::Sink(capture);
+    auto last = [&](uint32_t sid) { return sent[sid].empty() ? ServerProbeWire::Bytes{} : sent[sid].back(); };  // mutant-safe
+    auto probe = [&](uint32_t sid) {  // the production Tick issues a fresh probe to every eligible session
+        g_clock += 10000;
+        const size_t n = sent[sid].size();
+        P::Tick();
+        return sent[sid].size() == n + 1 && P::Lag()->Find(sid) && P::Lag()->Find(sid)->HasPending();
+    };
+
+    // (1) Freeze: C2S30 UsePortal -> StartPortal freezes and ends the source episode.
+    {
+        const uint32_t a = JoinPortal("rttfreeze");
+        CHECK(Player(a) && Player(a)->characterCreated && P::Capable(a));
+        CHECK(probe(a));
+        const uint64_t resets = P::Dev().episodeResets, started = P::PortalsStarted();
+        UsePortal(a);
+        P::Pump();  // the request only (StartPortal runs inside the handler)
+        CHECK(P::PortalsStarted() == started + 1);
+        CHECK(P::Dev().episodeResets == resets + 1);
+        CHECK(P::Lag()->Find(a) == nullptr);
+        P::Settle(8);  // the issue completes: the default hook sends S2C1036 and closes the session
+        P::net().InjectDisconnect(a);
+        P::Settle(8);
+    }
+
+    // (2) Abort back to game: frozen in Requested (a pending save), then the run aborts (ingress lost) -> unfrozen.
+    {
+        const uint32_t c = JoinPortal("rttabort");
+        CHECK(Player(c) && P::Capable(c));
+        CHECK(probe(c));
+        const ServerProbeWire::Bytes preFreezePong = PongOf(last(c));
+        P::SaveNow(c);  // keeps the run in Requested
+        const uint64_t resets = P::Dev().episodeResets, failed = P::PortalsFailed();
+        UsePortal(c);
+        P::Pump();
+        CHECK(P::Frozen().count(c) == 1);
+        CHECK(P::Dev().episodeResets == resets + 1 && P::Lag()->Find(c) == nullptr);  // freeze reset
+        // Seed an RTT entry while frozen (Tick skips frozen sessions) so the abort's reset is observable.
+        P::Lag()->MaybePing(c, P::Gen(c), capture);
+        CHECK(P::Lag()->Find(c) && P::Lag()->Find(c)->HasPending());
+        const ServerProbeWire::Bytes frozenPong = PongOf(last(c));
+        P::net().GetSession(c)->ingress = net::IngressSecurity::Plaintext;
+        P::Pump();  // PumpIngress -> PumpPortals: Requested + ingress not attested -> abort -> ApplyPortalFailure(same session)
+        CHECK(P::PortalsFailed() == failed + 1);
+        CHECK(P::Frozen().count(c) == 0 && Player(c) && Player(c)->characterCreated);
+        CHECK(P::Dev().episodeResets == resets + 2);
+        CHECK(P::Lag()->Find(c) == nullptr);
+
+        // Stale pong after a new probe: reset, a new probe pending, then the OLD (nonce, seq) pong arrives.
+        CHECK(probe(c));
+        auto& cnt = P::Lag()->Counters();
+        for (const ServerProbeWire::Bytes* old : { &frozenPong, &preFreezePong }) {
+            const uint64_t matched = cnt.pongsMatched;
+            Send59(c, *old);
+            P::Settle();
+            CHECK(cnt.pongsMatched == matched);
+            CHECK(P::Lag()->Find(c) && P::Lag()->Find(c)->HasPending() && !P::Lag()->Find(c)->HasSample());
+        }
+        // The current probe's pong still samples (the stale ones did not consume it).
+        const uint64_t matched = cnt.pongsMatched;
+        Send59(c, PongOf(last(c)));
+        P::Settle();
+        CHECK(cnt.pongsMatched == matched + 1 && P::Lag()->Find(c) && P::Lag()->Find(c)->HasSample());
+        P::net().InjectDisconnect(c);
+        P::Settle(8);
+    }
+
+    // (3) Destination transfer enter: claim + finalize a ticket for this map -> OnTransferEntryReply admission.
+    {
+        const uint32_t d0 = JoinPortal("rttdest");
+        const int64_t cid = Player(d0) ? Player(d0)->characterDbId : 0;
+        CHECK(cid != 0);
+        P::net().InjectDisconnect(d0);
+        P::Settle(8);  // logout save + lease release
+        persist::TransferId tid{};
+        std::array<uint8_t, 32> secret{};
+        CHECK(SqlSetMap(db, cid, 2));  // source map 2 -> ticket destination map 1 (this process)
+        CHECK(SideIssueHere(db, cid, tid, secret));
+        const uint32_t t = P::net().Connect(DFP::kClientBuild);
+        P::net().GetSession(t)->ingress = net::IngressSecurity::FrontendTlsAttested;
+        P::Settle(1);
+        Send55(t, CapsBody(CFC::ServerProbeRtt));
+        P::Settle(1);
+        std::array<uint8_t, 16> attempt{};
+        attempt.fill(3);
+        attempt[0] = 0xA7;
+        size_t mark = g_net.Mark();
+        C2S_ClaimTransfer cl{};
+        std::memcpy(cl.ticket, secret.data(), 32);
+        std::memcpy(cl.attemptId, attempt.data(), 16);
+        P::net().Inject(t, PacketType::C2S_ClaimTransfer, cl);
+        P::Settle();
+        CHECK(TransferStatusSince(mark, t) == (int)TransferStatus::Claimed);
+        CHECK(!Player(t));
+        // Seed an RTT entry on the claimed (pre-world) session so the admission reset is observable.
+        P::Lag()->MaybePing(t, P::Gen(t), capture);
+        CHECK(P::Lag()->Find(t) && P::Lag()->Find(t)->HasPending());
+        const ServerProbeWire::Bytes preEntryPong = PongOf(last(t));
+        const uint64_t resets = P::Dev().episodeResets, entered = P::TransfersEntered();
+        mark = g_net.Mark();
+        C2S_FinalizeTransfer fin{};
+        std::memcpy(fin.transferId, tid.data(), 16);
+        std::memcpy(fin.attemptId, attempt.data(), 16);
+        P::net().Inject(t, PacketType::C2S_FinalizeTransfer, fin);
+        P::Settle();
+        CHECK(TransferStatusSince(mark, t) == (int)TransferStatus::Complete);
+        CHECK(Player(t) && Player(t)->characterCreated && Player(t)->characterDbId == cid);
+        CHECK(P::TransfersEntered() == entered + 1);
+        CHECK(P::Dev().episodeResets == resets + 1);
+        CHECK(P::Lag()->Find(t) == nullptr);
+        // New episode probe; the pre-entry pong is stale and must not sample it.
+        CHECK(probe(t));
+        auto& cnt = P::Lag()->Counters();
+        const uint64_t matched = cnt.pongsMatched;
+        Send59(t, preEntryPong);
+        P::Settle();
+        CHECK(cnt.pongsMatched == matched && P::Lag()->Find(t) && P::Lag()->Find(t)->HasPending() && !P::Lag()->Find(t)->HasSample());
+        std::memset(secret.data(), 0, secret.size());
+        P::net().InjectDisconnect(t);
+        P::Settle(8);
+    }
+    P::Sink(nullptr);
+}
+
 static void ProfileOffRegression()
 {
     P::Profile() = DFP::Profile::Disabled;
@@ -608,11 +854,14 @@ int main(int argc, char** argv)
 #endif
     db += ".db";
     for (const char* sfx : { "", "-wal", "-shm" }) std::remove((db + sfx).c_str());
-    if (!P::Start(db)) { std::printf("FAIL: Initialize failed\n"); return 1; }
+    const std::string table = std::string(argv[1]) + "/gameserver_rtt_dispatch_portals.txt";
+    { std::ofstream f(table, std::ios::binary); f << kPortalTable; }
+    if (!P::Start(db, table)) { std::printf("FAIL: Initialize failed\n"); return 1; }
     HelloTuples();
     CoalescedHelloCapsLogin();
     InvalidCapsSoftDisable();
     PongAuthorization();
+    PortalEpisodeResets(db);
     ProfileOffRegression();
     P::Shutdown();
     std::printf("gameserver_rtt_dispatch_tests: %d checks passed, %d failed\n", g_pass, g_fail);
