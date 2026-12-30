@@ -384,7 +384,7 @@ if(MMO_BUILD_SERVER)
         target_link_libraries(MMOGameServer PRIVATE mmo_map_social_worker)
     endif()
     if(MSVC)
-        target_compile_options(MMOGameServer PRIVATE /W4 /utf-8)
+        target_compile_options(MMOGameServer PRIVATE /W4 /utf-8 /bigobj)
     endif()
 endif()
 
