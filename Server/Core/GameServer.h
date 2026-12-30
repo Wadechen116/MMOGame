@@ -2683,8 +2683,8 @@ private:
             }
     }
 
-    // S2C 1049 HitEvent (hitevent lane, 2026-12-30): floating damage label, a pure presentation event. Same recipients
-    // as the damage/combat fan-out of `subjectId` (the player involved), but only sessions with Build2 payload widths
+    // S2C 1049 HitEvent (hitevent lane, 2026-12-30): floating damage label, a pure presentation event. Recipients: the
+    // involved players and their current party members among the combat fan-out of `subjectId`, and only sessions with Build2 payload widths
     // (accepted Build2 or the exact dev3 tuple; never Build1). Zero damage / an invalid event emits nothing. Droppable:
     // skipped when the recipient's send queue is already half full, so a label can never trip the queue cap (close).
     static constexpr size_t kHitEventDropQueuedBytes = NetworkPolicy::MaxQueuedSendBytes / 2;
@@ -2706,8 +2706,32 @@ private:
         header.size = (uint32_t)sizeof(S2C_HitEvent);
         std::memcpy(frame, &header, sizeof(header));
         std::memcpy(frame + sizeof(header), &ev, sizeof(ev));
+        // hitparty (user rule 2026-12-30): a damage label is private to the players involved (attacker / target
+        // player) and their CURRENT party members (PartyCore, authoritative) among the subject's AOI observers.
+        // Unrelated observers never see another player's fights.
+        uint32_t involved[2] = { attackerKind == HitEntityKind::Player ? attackerId : 0u,
+                                 targetKind == HitEntityKind::Player ? targetId : 0u };
+        uint32_t partyIds[2] = { 0, 0 };
+        for (int i = 0; i < 2; ++i)
+            if (involved[i])
+                if (const PlayerEntity* ip = PlayerManager::GetInstance().GetPlayer(involved[i]); ip && ip->characterDbId > 0)
+                    partyIds[i] = parties.PartyOf(ip->characterDbId);
+        auto allowed = [&](uint32_t id) {
+#ifdef HITEVENT_MUTANT_ALL_OBSERVERS
+            (void)id;
+            return true;  // mutant: every AOI observer gets the label (tests must FAIL)
+#else
+            if (id == involved[0] || id == involved[1]) return true;
+            if (!partyIds[0] && !partyIds[1]) return false;
+            const PlayerEntity* op = PlayerManager::GetInstance().GetPlayer(id);
+            if (!op || op->characterDbId <= 0) return false;
+            const auto opParty = parties.PartyOf(op->characterDbId);
+            return opParty != 0 && (opParty == partyIds[0] || opParty == partyIds[1]);
+#endif
+        };
         size_t receivers = 0;
         ForEachSubjectRecipient(subjectId, [&](const std::shared_ptr<NetworkSession>& to, uint32_t id) {
+            if (!allowed(id)) return;
 #ifndef HITEVENT_MUTANT_SEND_BUILD1
             if (!UsesBuild2PayloadWidths(id)) return;  // never to Build1
 #else

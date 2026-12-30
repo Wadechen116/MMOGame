@@ -7,6 +7,9 @@
 //       bit1 skill), every event HitEventRules::Valid; zero damage / GM-god / far players get none.
 //   b1: server requires Build1: the same hits emit no 1049 to anyone (Build1 must never see it); damage still flows.
 // Mutant (WILL_FAIL, b1 mode): HITEVENT_MUTANT_SEND_BUILD1 sends 1049 without the Build2-width gate.
+// hitparty (2026-12-30): 1049 goes only to the involved players and their current party members in AOI; a near
+//   stranger gets none, a party member gets the same event, a former member none. Mutant (WILL_FAIL, b2 mode):
+//   HITEVENT_MUTANT_ALL_OBSERVERS delivers to every AOI observer.
 #define MMO_GAMESERVER_TEST_SEAM 1
 #define MMO_GAMESERVER_FAKE_NETWORK 1
 // Compile the Gateway-authority calls of GameServer against the fake transport (scenario 7).
@@ -262,6 +265,22 @@ struct GameServerTestPeer {
     { gs().OnMonsterHitPlayer(sid, *PlayerManager::GetInstance().GetPlayer(sid), damage, mmo::platform::NowMs(), monsterId); }
     static bool Build2Widths(uint32_t sid) { return gs().UsesBuild2PayloadWidths(sid); }
     static uint64_t MonsterHits() { return gs().testMonsterHitCalls; }
+    // hitparty: authoritative same-map party membership (PartyCore), driven directly (no Party wire needed here).
+    static bool PartyUp(uint32_t leaderSid, uint32_t memberSid)
+    {
+        const int64_t l = PlayerManager::GetInstance().GetPlayer(leaderSid)->characterDbId;
+        const int64_t m = PlayerManager::GetInstance().GetPlayer(memberSid)->characterDbId;
+        const int64_t now = (int64_t)mmo::platform::NowMs();
+        const auto inv = gs().parties.Invite(l, m, now);
+        gs().parties.Accept(m, inv.inviteId, now);
+        return gs().parties.PartyOf(l) != 0 && gs().parties.PartyOf(l) == gs().parties.PartyOf(m);
+    }
+    static bool PartyLeave(uint32_t sid)
+    {
+        const int64_t c = PlayerManager::GetInstance().GetPlayer(sid)->characterDbId;
+        gs().parties.Leave(c);
+        return gs().parties.PartyOf(c) == 0;
+    }
 };
 using P = GameServerTestPeer;
 
@@ -343,7 +362,7 @@ static MonsterEntity* Alive()
 static void RunBuild2()
 {
     const uint32_t a = Join("hit_a", "HitA");
-    const uint32_t b = Join("hit_b", "HitB");  // near observer
+    const uint32_t b = Join("hit_b", "HitB");  // near observer: stranger first, later a party member
     const uint32_t c = Join("hit_c", "HitC");  // far player
     CHECK(Player(a) && Player(b) && Player(c));
     if (!Player(a) || !Player(b) || !Player(c)) return;
@@ -358,7 +377,8 @@ static void RunBuild2()
     P::Place(c, farX, farY);
     P::FlushWorld();
 
-    // 1) Basic attack: attacker + near observer get one 1049 matching the S2C_DamageResult; far player none.
+    // 1) Basic attack: the attacker gets one 1049 matching the S2C_DamageResult; the near stranger b (not in a party
+    //    with a) and the far player get none (hitparty: strangers never see another player's damage).
     //    Repeated (bounded) until a critical is observed: flags bit0 must follow DamageResult.isCritical every time.
     bool sawCrit = false, sawNormal = false;
     for (int i = 0; i < 400 && !(sawCrit && sawNormal); ++i) {
@@ -380,8 +400,7 @@ static void RunBuild2()
         CHECK(h.damage == (std::max)(1, d.damage - m->defense / 2));
         CHECK((h.flags & HitEventRules::Skill) == 0);
         CHECK(((h.flags & HitEventRules::Critical) != 0) == (d.isCritical != 0));
-        const S2C_HitEvent hb = One(ev, b);
-        CHECK(std::memcmp(&hb, &h, sizeof(h)) == 0);
+        CHECK(Of(ev, b, PacketType::S2C_HitEvent).empty());
         CHECK(Of(ev, c, PacketType::S2C_HitEvent).empty());
         CHECK(!Disconnected(ev));
         (d.isCritical ? sawCrit : sawNormal) = true;
@@ -408,12 +427,13 @@ static void RunBuild2()
             CHECK(h.damage == (std::max)(1, (int32_t)d.damage - m->defense / 2));
             CHECK((h.flags & HitEventRules::Skill) != 0);
             CHECK(((h.flags & HitEventRules::Critical) != 0) == (d.isCritical != 0));
-            CHECK(One(ev, b).flags == h.flags);
+            CHECK(Of(ev, b, PacketType::S2C_HitEvent).empty());
             CHECK(Of(ev, c, PacketType::S2C_HitEvent).empty());
         } else CHECK(false);
     }
 
-    // 3) Monster hits the player: targetKind Player, attacker the monster, damage = HP actually removed.
+    // 3) Monster hits the player (user check (a): my own damage is shown): the target gets exactly one 1049 with
+    //    targetKind Player, its own id, attacker the monster, damage = HP actually removed. Stranger b sees nothing.
     {
         PlayerEntity* p = Player(a);
         const int32_t hp0 = p->vitals.hp;
@@ -426,7 +446,40 @@ static void RunBuild2()
         CHECK(h.targetId == a && h.targetKind == (uint8_t)HitEntityKind::Player);
         CHECK(h.damage == hp0 - p->vitals.hp && h.damage > 0);
         CHECK(h.flags == 0);
-        CHECK(One(ev, b).damage == h.damage);
+        CHECK(Of(ev, b, PacketType::S2C_HitEvent).empty());
+        CHECK(Of(ev, c, PacketType::S2C_HitEvent).empty());
+    }
+
+    // 3b) hitparty: a and b form a party (b still near, c far and partyless). b now gets the same 1049 for a's hit on
+    //     the monster and for the monster's hit on a; c still none.
+    CHECK(P::PartyUp(a, b));
+    {
+        m->hp = m->maxHp;
+        pa->lastAttackTime = 0;
+        bool got = false;
+        for (int i = 0; i < 50 && !got; ++i) {
+            m->hp = m->maxHp;
+            pa->lastAttackTime = 0;
+            const size_t mk = g_net.Mark();
+            Attack(a, m->id);
+            const auto ev = g_net.Since(mk);
+            const auto dr = Of(ev, a, PacketType::S2C_DamageResult);
+            if (dr.size() != 1 || As<S2C_DamageResult>(dr[0]).damage <= 0) continue;
+            const S2C_HitEvent h = One(ev, a);
+            const S2C_HitEvent hb = One(ev, b);
+            CHECK(std::memcmp(&hb, &h, sizeof(h)) == 0);
+            CHECK(Of(ev, c, PacketType::S2C_HitEvent).empty());
+            got = true;
+        }
+        CHECK(got);
+        const int32_t hp0 = pa->vitals.hp;
+        const size_t mk = g_net.Mark();
+        P::MonsterHit(a, 7, m->id);
+        const auto ev = g_net.Since(mk);
+        const S2C_HitEvent h = One(ev, a);
+        CHECK(h.targetId == a && h.targetKind == (uint8_t)HitEntityKind::Player && h.damage == hp0 - pa->vitals.hp);
+        const S2C_HitEvent hb = One(ev, b);
+        CHECK(std::memcmp(&hb, &h, sizeof(h)) == 0);
         CHECK(Of(ev, c, PacketType::S2C_HitEvent).empty());
     }
 
@@ -468,6 +521,37 @@ static void RunBuild2()
         }
     }
     P::Settle();
+
+    // 6) hitparty: after b leaves the party, b (still near) gets no 1049 for a's fights; a still gets its own.
+    CHECK(P::PartyLeave(b));
+    {
+        MonsterEntity* m2 = Alive();
+        CHECK(m2 != nullptr);
+        if (!m2) return;
+        P::Place(a, m2->x, m2->y);
+        P::Place(b, m2->x, m2->y);
+        P::FlushWorld();
+        const int32_t hp0 = pa->vitals.hp;
+        size_t mk = g_net.Mark();
+        P::MonsterHit(a, 7, m2->id);
+        auto ev = g_net.Since(mk);
+        CHECK(One(ev, a).damage == hp0 - pa->vitals.hp);
+        CHECK(Of(ev, b, PacketType::S2C_HitEvent).empty());
+        bool got = false;
+        for (int i = 0; i < 50 && !got; ++i) {
+            m2->hp = m2->maxHp;
+            pa->lastAttackTime = 0;
+            mk = g_net.Mark();
+            Attack(a, m2->id);
+            ev = g_net.Since(mk);
+            const auto dr = Of(ev, a, PacketType::S2C_DamageResult);
+            if (dr.size() != 1 || As<S2C_DamageResult>(dr[0]).damage <= 0) continue;
+            One(ev, a);
+            CHECK(Of(ev, b, PacketType::S2C_HitEvent).empty());
+            got = true;
+        }
+        CHECK(got);
+    }
 }
 
 static void RunBuild1()
