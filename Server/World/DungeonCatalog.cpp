@@ -140,6 +140,20 @@ CatalogLoadResult LoadCatalogText(const std::string& text, const CatalogOptions&
                 if (r.first.templateMap == g.templateMap) return fail(CatalogError::DuplicateKey, lineNo);
 #endif
             rows.emplace_back(g, lineNo);
+        } else if (d == "instance") {
+            if (t.size() != 7) return fail(CatalogError::Syntax, lineNo);
+            std::uint32_t tm = 0;
+            if (!ParseU32(t[1], kMaxCatalogMapId, tm) || tm == 0) return fail(CatalogError::BadMapId, lineNo);
+            CatalogDungeon* g = nullptr;
+            for (auto& r : rows)  // bounded by line cap
+                if (r.first.templateMap == tm) g = &r.first;
+            if (!g) return fail(CatalogError::BadMapId, lineNo);  // its `dungeon` line must come first
+            if (g->hasInstance) return fail(CatalogError::DuplicateDirective, lineNo);
+            if (!ParseU32(t[2], 0x7FFFFFFFu, g->world) || g->world == 0 || !ParseU32(t[3], 0x7FFFFFFFu, g->region) ||
+                g->region == 0 || !ParseU32(t[4], kMaxEntranceCoord, g->spawnX) ||
+                !ParseU32(t[5], kMaxEntranceCoord, g->spawnY) || !ParseU32(t[6], 255, g->bossType))
+                return fail(CatalogError::BadNumber, lineNo);
+            g->hasInstance = true;
         } else {
             return fail(CatalogError::UnknownDirective, lineNo);
         }

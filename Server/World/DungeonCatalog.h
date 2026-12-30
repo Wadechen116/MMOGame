@@ -10,6 +10,11 @@
 //   dungeon <templateMap> <entranceMap> <x> <y> <radius>
 //                                          (lane dadmit: optional entrance zone, world units; x,y 0..65535,
 //                                           radius 1..1024; a player must be within radius of (x,y) on entranceMap)
+//   instance <templateMap> <world> <region> <spawnX> <spawnY> <bossType>
+//                                          (lane dxfer, optional, at most once per dungeon, after its `dungeon` line:
+//                                           transfer target {world, templateMap, region} + arrival spawn (0..65535)
+//                                           and the boss MonsterType id (0..255). A dungeon without it is never
+//                                           transferred into (1063 ServerBusy, fail closed) and has no boss.)
 // Startup refuses on any error (explicit code + line). Nothing is ever truncated.
 #pragma once
 #include "DungeonInstance.h"
@@ -49,6 +54,9 @@ struct CatalogDungeon {
     std::uint32_t entranceMap = 0;
     bool hasZone = false;          // false: the whole entranceMap is the entrance (pre-dadmit catalogs)
     std::uint32_t zoneX = 0, zoneY = 0, zoneRadius = 0;
+    // Lane dxfer: `instance` directive. hasInstance false = no transfer target (admission stays fail-closed).
+    bool hasInstance = false;
+    std::uint32_t world = 0, region = 0, spawnX = 0, spawnY = 0, bossType = 0;
     // Entrance zone check (closed disc). Coordinates are the server's authoritative world position.
     bool InEntranceZone(float x, float y) const
     {

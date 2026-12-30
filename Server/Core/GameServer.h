@@ -4351,7 +4351,24 @@ private:
     static constexpr int64_t kDungeonPurgeIntervalMs = 60000;
     struct DungeonCounterStats {
         uint64_t refusedDetached = 0, seqRefused = 0, entryRefused = 0, incrementFailed = 0, purged = 0, purgeFailed = 0;
+        uint64_t quotaRefused = 0, clearFailed = 0;  // lane dxfer: persisted daily quota / clears increment
     } dungeonCounterStats;
+    // Lane dxfer (2026-12-30), DevelopmentDungeonV1 only: transfer into an Open instance over the portal path
+    // (StartPortal: freeze, issue ticket, RTT/dungeon episode resets) and the return to the entrance.
+    struct DungeonXferStats {
+        uint64_t started = 0, refused = 0, noTarget = 0, failedUndone = 0, returnsStarted = 0, bossKills = 0, clears = 0;
+    } dungeonXferStats;
+    uint64_t dungeonNextTicket = 1;
+    std::unordered_map<int64_t, uint32_t> dungeonInbound;  // character -> instance seq of a started transfer
+    struct DungeonPendingXfer { uint32_t sid = 0, seq = 0; int64_t charId = 0; };
+    std::vector<DungeonPendingXfer> dungeonPendingXfer;   // started after the 1063 is queued (StartPortal ends the context)
+    bool DungeonXferOn() const { return dungeonEnabled && DungeonDevProfile::Enabled(dungeonProfile); }
+    const mmo::world::dungeon::CatalogDungeon* DungeonCatalogOf(uint32_t templateMap) const
+    {
+        for (const auto& d : dungeonCatalog.dungeons)
+            if (d.templateMap == templateMap) return &d;
+        return nullptr;
+    }
 #ifdef MMO_GAMESERVER_TEST_SEAM
     bool dungeonTestProfileAllows = false;  // stands in for a future framer profile that admits 56/57/58
 #endif
@@ -4440,20 +4457,44 @@ private:
         else out.push_back((uint64_t)charId);
         return out;
     }
-    // Pre-check (no write): every admitted character can take one more entry (the store refuses overflow).
-    bool DungeonEntriesFit(const std::vector<uint64_t>& who, uint32_t templateMap, mmo::world::dungeon::Difficulty diff,
-                           uint32_t day)
+    // Pre-check (no write): every admitted character can take one more entry. Lane dxfer: the daily quota is read
+    // back from the persisted dungeon_entry_counters row of the UTC day (catalog quota; 0 = unlimited).
+    enum class DungeonFit { Fit, DailyLimit, Error };
+    DungeonFit DungeonEntriesFit(const std::vector<uint64_t>& who, uint32_t templateMap, mmo::world::dungeon::Difficulty diff,
+                                 uint32_t day)
     {
         namespace pd = mmo::persistence::dungeon;
+        const uint32_t limit = dungeonCatalog.config.dailyEntries[(size_t)diff % dungeonCatalog.config.dailyEntries.size()];
         for (uint64_t c : who)
         {
             pd::EntryCounterKey k{c, templateMap, (uint8_t)diff, day};
-            if (!pd::ValidKey(k)) return false;
+            if (!pd::ValidKey(k)) return DungeonFit::Error;
             pd::EntryCounterRow row;
             bool found = false;
-            if (dungeonCounters.LoadCounter(k, row, found) != pd::DcStatus::Ok) return false;
-            if (found && row.entries >= pd::kMaxCounterValue) return false;
+            if (dungeonCounters.LoadCounter(k, row, found) != pd::DcStatus::Ok) return DungeonFit::Error;
+            if (found && row.entries >= pd::kMaxCounterValue) return DungeonFit::Error;
+#ifndef DXFER_MUTANT_NO_QUOTA_READ
+            if (limit != 0 && found && row.entries >= limit) return DungeonFit::DailyLimit;
+#endif
         }
+        return DungeonFit::Fit;
+    }
+    // Persisted entries left for one character (wire 255 = unlimited); false = store refused (fail closed).
+    bool DungeonPersistedEntriesLeft(uint64_t c, uint32_t templateMap, mmo::world::dungeon::Difficulty diff, uint8_t& left)
+    {
+        namespace pd = mmo::persistence::dungeon;
+        const uint32_t limit = dungeonCatalog.config.dailyEntries[(size_t)diff % dungeonCatalog.config.dailyEntries.size()];
+        if (limit == 0) { left = 255; return true; }
+        uint32_t day = 0;
+        int64_t utc = 0;
+        if (!DungeonUtcDay(day, utc)) return false;
+        pd::EntryCounterKey k{c, templateMap, (uint8_t)diff, day};
+        if (!pd::ValidKey(k)) return false;
+        pd::EntryCounterRow row;
+        bool found = false;
+        if (dungeonCounters.LoadCounter(k, row, found) != pd::DcStatus::Ok) return false;
+        const uint32_t used = found ? row.entries : 0;
+        left = used >= limit ? 0 : (uint8_t)(limit - used);
         return true;
     }
     void DungeonCountEntries(const std::vector<uint64_t>& who, uint32_t templateMap, mmo::world::dungeon::Difficulty diff,
@@ -4652,6 +4693,7 @@ private:
         else result = DungeonSeqOp(p, op, seqReq, base);
         c.ctx->Complete(requestId, result);
         DungeonQueue(c, kResultOpcode, result);
+        DungeonRunPendingTransfers();  // `c` may be retired from here on
     }
     static mmo::world::dungeon::Difficulty DungeonDifficulty(std::uint8_t d)
     {
@@ -4723,6 +4765,11 @@ private:
         if (!inCatalog) return finish(Status::BadRequest);
         if ((dungeonCatalog.config.enabledDifficultyMask & (1u << q.difficulty)) == 0) return finish(Status::DifficultyDisabled);
         r.entriesLeft = dungeonMgr->EntriesLeft((std::uint64_t)charId, q.templateMap, diff);
+        if (DungeonCountersReady() && !DungeonPersistedEntriesLeft((uint64_t)charId, q.templateMap, diff, r.entriesLeft))
+        {
+            dungeonCounterStats.entryRefused++;
+            return finish(Status::ServerBusy);  // lane dxfer: the persisted counter is the quota authority; unreadable -> closed
+        }
         // 3. expected context (optimistic; identity is always derived server-side).
         const mmo::core::party::PartyId pid = parties.PartyOf(charId);
         if (q.expectedPartyId != (std::uint64_t)pid || q.expectedPartyGen != 0) return finish(Status::ContextChanged);
@@ -4766,7 +4813,15 @@ private:
                 // a seq burned by a refused Create below is simply skipped). Any refusal fails closed.
                 namespace pd = mmo::persistence::dungeon;
                 admitted = DungeonAdmitted(pid, charId);
-                if (!DungeonUtcDay(day, utcMs) || !DungeonEntriesFit(admitted, q.templateMap, diff, day))
+                const DungeonFit fit = DungeonUtcDay(day, utcMs) ? DungeonEntriesFit(admitted, q.templateMap, diff, day)
+                                                                 : DungeonFit::Error;
+                if (fit == DungeonFit::DailyLimit)
+                {
+                    dungeonCounterStats.quotaRefused++;  // persisted quota of the UTC day: survives a restart
+                    r.entriesLeft = 0;
+                    return finish(DungeonMapStatus(dg::Status::DailyLimit));
+                }
+                if (fit != DungeonFit::Fit)
                 {
                     dungeonCounterStats.entryRefused++;
                     return finish(Status::ServerBusy);
@@ -4803,7 +4858,27 @@ private:
             if (reg != DungeonReq::Register::Registered) return finish(Status::ServerBusy);
             return finish(Status::Pending);
         }
-        // 6. Open: IssueTicket + transfer into the instance map is not wired in this lane. Fail closed (non-terminal).
+        // 6. Open. Lane dxfer (DevelopmentDungeonV1 only): admission ticket + model Enter, 1064 Entered, then the
+        // existing portal path to {world, templateMap, region} at the catalog spawn (started by DungeonHandle once the
+        // 1063 is queued, because StartPortal ends this dungeon context). No `instance` row: fail closed as before.
+#ifndef DXFER_MUTANT_NO_TRANSFER
+        if (DungeonXferOn())
+        {
+            const auto* cd = DungeonCatalogOf(in->templateMap);
+            if (!cd || !cd->hasInstance) { dungeonXferStats.noTarget++; return finish(Status::ServerBusy); }
+            const uint64_t ticket = dungeonNextTicket++;
+            dg::Status st = dungeonMgr->IssueTicket(seq, (std::uint64_t)charId, ticket);
+            if (st == dg::Status::Ok) st = dungeonMgr->Enter(seq, ticket, 1, (std::uint64_t)charId);
+            if (st != dg::Status::Ok) return finish(DungeonMapStatus(st));
+            DungeonNoteMemberChange(seq);
+            dungeonInbound[charId] = seq;
+            dungeonPendingXfer.push_back({ c.ctx->Sid(), seq, charId });
+            // First delivery of a subscription must be full state (§4.6.1): Entered for an observer of this seq,
+            // otherwise a Snapshot that already shows the admission.
+            DungeonSendEvent(c, seq, DungeonReq::Event::Entered);
+            return finish(Status::Ok);
+        }
+#endif
         dungeonStats.transferUnwired++;
         printf("[DUNGEON] session %u: instance %u is Open but the instance transfer is not wired: ServerBusy\n",
             c.ctx->Sid(), seq);
@@ -4822,6 +4897,7 @@ private:
             r.entriesLeft = dungeonMgr->EntriesLeft(charId, in->templateMap, in->difficulty);
         }
         DungeonNoteChanges();  // Reset -> Closing / Leave -> member change: new sourceRevision
+        if (st == dg::Status::Ok && op == DungeonReq::Op::Leave) DungeonNoteMemberChange(q.instanceSeq);
         r.status = DungeonMapStatus(st);
         r.retryAfterMs = DungeonWire::RetryAfterMs(r.status);
         return DungeonWire::EncodeResult(r);
@@ -4984,11 +5060,157 @@ private:
             ++it;
         }
     }
+    // ---- lane dxfer: transfer in / return / boss kill (DevelopmentDungeonV1 only) ----
+    // An event 1064; when it cannot be the first delivery of this subscription (§4.6.1 full state first), a Snapshot
+    // (full current state, which already reflects the event) goes instead.
+    bool DungeonSendEvent(DungeonConn& c, uint32_t seq, DungeonReq::Event ev)
+    {
+        return DungeonSendState(c, seq, ev) || DungeonSendState(c, seq, DungeonReq::Event::Snapshot);
+    }
+    void DungeonNoteMemberChange(uint32_t seq)
+    {
+        if (auto m = dungeonInst.find(seq); m != dungeonInst.end() && m->second.revision < 0xFFFFFFFFu) m->second.revision++;
+    }
+    // Undo a model admission whose transfer did not happen (the character is still here).
+    void DungeonUndoAdmission(int64_t charId)
+    {
+        auto it = dungeonInbound.find(charId);
+        if (it == dungeonInbound.end()) return;
+        const uint32_t seq = it->second;
+        dungeonInbound.erase(it);
+        if (!dungeonMgr) return;
+        if (dungeonMgr->Leave(seq, (std::uint64_t)charId) == mmo::world::dungeon::Status::Ok &&
+            dungeonMgr->ReturnCompleted(seq, (std::uint64_t)charId) == mmo::world::dungeon::Status::Ok)
+        {
+            DungeonNoteMemberChange(seq);
+            dungeonXferStats.failedUndone++;
+        }
+    }
+    void DungeonRunPendingTransfers()
+    {
+        std::vector<DungeonPendingXfer> work;
+        work.swap(dungeonPendingXfer);
+        for (const auto& x : work)  // bounded: one per accepted 56 of this dispatch
+        {
+            const auto* in = dungeonMgr ? dungeonMgr->Find(x.seq) : nullptr;
+            const auto* cd = in ? DungeonCatalogOf(in->templateMap) : nullptr;
+            PortalStart st = PortalStart::Refused;
+            if (cd && cd->hasInstance)
+            {
+                mmo::core::PortalDef def;
+                def.id = 0;  // dungeon transfer (no portal table row)
+                def.srcMap = mapContext.mapId;
+                def.world = cd->world;
+                def.map = cd->templateMap;
+                def.region = cd->region;
+                def.tx = (float)cd->spawnX;
+                def.ty = (float)cd->spawnY;
+                st = StartPortal(x.sid, def, mmo::platform::NowMs());
+            }
+            if (st == PortalStart::Started) { dungeonXferStats.started++; continue; }
+            dungeonXferStats.refused++;
+            printf("[DUNGEON] character %lld: transfer into instance %u not started (%d): admission undone\n",
+                (long long)x.charId, x.seq, (int)st);
+            DungeonUndoAdmission(x.charId);
+            if (auto c = dungeonConns.find(x.sid); c != dungeonConns.end()) DungeonSendEvent(c->second, x.seq, DungeonReq::Event::Returned);
+        }
+    }
+    // Return to the entrance (entrance map, zone centre, static region 1) over the same portal path. Runs for members
+    // that are on THIS node: instance Complete (cleared), Expire / Reset (not Open), Leave (returning) or a due evict.
+    void DungeonPumpReturns()
+    {
+        namespace dg = mmo::world::dungeon;
+        if (!DungeonXferOn() || !dungeonMgr) return;
+        const int64_t now = DungeonNow();
+        for (const auto& kv : dungeonInst)  // bounded: <= pool cap instances x kMaxMembers
+        {
+            const uint32_t seq = kv.first;
+            const dg::DungeonInstance* in = dungeonMgr->Find(seq);
+            if (!in) continue;
+            const auto* cd = DungeonCatalogOf(in->templateMap);
+            if (!cd) continue;
+            std::vector<uint64_t> due;
+            for (int i = 0; i < in->memberCount; ++i)
+            {
+                const auto& m = in->members[(size_t)i];
+                const bool complete = in->clearedAt > 0, expired = in->state != dg::State::Open;
+                const bool evict = m.evictAt > 0 && now >= m.evictAt;
+                if (complete || expired || m.returning || evict) due.push_back(m.characterId);
+            }
+            for (uint64_t c : due)
+            {
+                uint32_t sid = 0;
+                if (!FindOnlineCharacter((int64_t)c, sid) || portalCommitted.count(sid) || portalFrozen.count(sid)) continue;
+                const dg::Status ls = dungeonMgr->Leave(seq, c);
+                if (ls != dg::Status::Ok) continue;
+                mmo::core::PortalDef def;
+                def.id = 0;
+                def.srcMap = mapContext.mapId;
+                def.world = cd->hasInstance ? cd->world : 1;
+                def.map = cd->entranceMap;
+                def.region = 1;  // static region (§2.3)
+                def.tx = (float)cd->zoneX;
+                def.ty = (float)cd->zoneY;
+                if (auto cc = dungeonConns.find(sid); cc != dungeonConns.end())
+                    DungeonSendEvent(cc->second, seq, DungeonReq::Event::Returned);
+                if (StartPortal(sid, def, mmo::platform::NowMs()) != PortalStart::Started) continue;  // retried next tick
+                dungeonMgr->ReturnCompleted(seq, c);  // the source cannot observe the destination finalize
+                dungeonInbound.erase((int64_t)c);
+                DungeonNoteMemberChange(seq);
+                dungeonXferStats.returnsStarted++;
+            }
+        }
+    }
+    // Monster death hook: the catalog boss of the killer's Open instance -> BossKilled + clears for members present.
+    void DungeonOnMonsterKilled(const PlayerEntity& killer, const MonsterEntity& monster)
+    {
+        namespace dg = mmo::world::dungeon;
+        namespace pd = mmo::persistence::dungeon;
+        if (!DungeonXferOn() || !dungeonMgr || killer.characterDbId <= 0) return;
+        for (const auto& kv : dungeonInst)
+        {
+            const dg::DungeonInstance* in = dungeonMgr->Find(kv.first);
+            if (!in || in->state != dg::State::Open || in->clearedAt > 0) continue;
+            if (in->FindMember((std::uint64_t)killer.characterDbId) < 0) continue;
+            const auto* cd = DungeonCatalogOf(in->templateMap);
+            if (!cd || !cd->hasInstance || (uint32_t)monster.type != cd->bossType) return;
+            std::vector<uint64_t> present;
+            for (int i = 0; i < in->memberCount; ++i)
+                if (in->members[(size_t)i].online && !in->members[(size_t)i].returning) present.push_back(in->members[(size_t)i].characterId);
+            const uint32_t seq = kv.first;
+#ifndef DXFER_MUTANT_NO_CLEAR
+            if (dungeonMgr->BossKilled(seq) != dg::Status::Ok) return;
+#else
+            return;
+#endif
+            dungeonXferStats.bossKills++;
+            DungeonNoteMemberChange(seq);
+            uint32_t day = 0;
+            int64_t utc = 0;
+            if (DungeonCountersReady() && DungeonUtcDay(day, utc))
+                for (uint64_t c : present)
+                {
+                    pd::EntryCounterRow out;
+                    const auto st = dungeonCounters.Increment(pd::EntryCounterKey{ c, in->templateMap, (uint8_t)in->difficulty, day }, 0, 1, utc, out);
+                    if (st == pd::DcStatus::Ok) dungeonXferStats.clears++;
+                    else { dungeonCounterStats.clearFailed++; printf("[DUNGEON] counters: clear increment refused (%s)\n", pd::DcStatusText(st)); }
+                }
+            for (uint64_t c : present)
+            {
+                uint32_t sid = 0;
+                if (FindOnlineCharacter((int64_t)c, sid))
+                    if (auto cc = dungeonConns.find(sid); cc != dungeonConns.end()) DungeonSendEvent(cc->second, seq, DungeonReq::Event::Cleared);
+            }
+            DungeonPumpReturns();  // Complete: everyone present returns to the entrance
+            return;
+        }
+    }
     void DungeonTick()
     {
         if (!dungeonMgr) return;
         dungeonMgr->Tick();
         DungeonNoteChanges();
+        DungeonPumpReturns();  // lane dxfer: profile OFF -> returns at once
         DungeonPurgeCounters();
         auto stateOf = [this](uint32_t seq) {
             const auto* in = dungeonMgr->Find(seq);
@@ -5674,6 +5896,12 @@ private:
 
     void BroadcastMonsterDie(uint32_t wire, uint32_t killerSession, uint64_t exp, uint32_t gold)
     {
+        if (killerSession != 0 && DungeonXferOn())  // lane dxfer: every death with a killer passes here (boss -> clear)
+        {
+            const PlayerEntity* killer = PlayerManager::GetInstance().GetPlayer(killerSession);
+            const MonsterEntity* dead = MonsterManager::GetInstance().GetMonster(wire);
+            if (killer && dead) DungeonOnMonsterKilled(*killer, *dead);
+        }
         if (expProfile == mmo::store::ExperienceProfile::Exp16) { BroadcastMonsterDeath64(wire, killerSession, exp, gold); return; }
         S2C_MonsterDie diePacket;
         diePacket.monsterId = wire;
@@ -10386,6 +10614,7 @@ private:
     // without saving; the DB row / ticket decide, the player re-authenticates). Otherwise the lease is still held.
     void ApplyPortalFailure(int64_t id, uint32_t sid, int64_t accountId, mmo::persist::Error err, bool leaseGone)
     {
+        if (DungeonXferOn()) DungeonUndoAdmission(id);  // lane dxfer: a failed dungeon transfer leaves the instance
         if (err == mmo::persist::Error::NotOwner || err == mmo::persist::Error::LeaseExpired || err == mmo::persist::Error::Io)
             leaseGone = true;
         uint32_t onlineSid = 0;
