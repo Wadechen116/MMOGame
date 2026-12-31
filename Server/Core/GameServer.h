@@ -2283,6 +2283,7 @@ private:
         // OnConnect) never sees this entry's state: it is dropped and that instance is closed.
         if (hs.session.lock().get() != session.get())
         {
+            printf("[NETCLOSE] session %u reason=hello-stale-instance\n", session->sessionId);
             session->Disconnect();
             return false;
         }
@@ -2390,7 +2391,7 @@ private:
             if (hs.phase == HelloPhase::Closing && (QueuedBytesImpl(*session, 0) == 0 || now >= hs.deadlineMs))
                 close.push_back(session);
         }
-        for (auto& s : close) s->Disconnect();
+        for (auto& s : close) { printf("[NETCLOSE] session %u reason=hello-refused-drained\n", s->sessionId); s->Disconnect(); }
     }
 
     void OnConnect(std::shared_ptr<NetworkSession> session)
@@ -2538,6 +2539,7 @@ private:
             HandleHeartbeat(session, payload, size);
             break;
         case PacketType::C2S_Logout:
+            printf("[NETCLOSE] session %u reason=client-logout\n", session->sessionId);
             HandleLogout(session, payload, size);
             break;
         case PacketType::C2S_MotionCapabilities:
@@ -9518,6 +9520,7 @@ private:
             }
             if (!tsession) return { false, "refused:unknown-name", "No such character online on this map" };
             if (tsession->IsLive()) GmReply(tsession, "You were disconnected by a GM");
+            printf("[NETCLOSE] session %u reason=gm-kick\n", tsession->sessionId);
             HandleLogout(tsession, nullptr, 0);  // normal logout: final save, lease release, disconnect
             return { true, "ok", "Kicked " + tname };
         }
@@ -11464,6 +11467,7 @@ private:
                     if (auto s = NetworkManager::GetInstance().GetSession(o.sessionId))
                     {
                         SendError(s, 410, "Character moved to another map, sign in again");
+                        printf("[NETCLOSE] session %u reason=transfer-committed character %lld\n", o.sessionId, (long long)o.characterId);
                         HandleLogout(s, nullptr, 0);
                     }
                 }
@@ -12134,7 +12138,10 @@ private:
         for (uint32_t sid : due)
         {
             portalClosing.erase(sid);
-            if (auto session = NetworkManager::GetInstance().GetSession(sid)) HandleLogout(session, nullptr, 0);
+            if (auto session = NetworkManager::GetInstance().GetSession(sid)) {
+                printf("[NETCLOSE] session %u reason=portal-closing-drained\n", sid);
+                HandleLogout(session, nullptr, 0);
+            }
         }
     }
 

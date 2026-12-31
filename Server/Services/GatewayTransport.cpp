@@ -1,6 +1,7 @@
 #ifndef ASIO_STANDALONE
 #define ASIO_STANDALONE
 #endif
+#include <cstdio>
 #include "GatewayTransport.h"
 #include "RouteOpenCodec.h"
 #include "RoutePrefaceCodec.h"
@@ -164,7 +165,7 @@ struct GatewayTransport::Impl::Bridge : std::enable_shared_from_this<Bridge> {
         auto current = owner->Route(&attempted.region);
         if (!current || !SameOwner(*current, attempted)) {
             owner->Update([](auto& s) { Increment(s.routeClosures); });
-            Close(); return false;
+            Close(current ? "route-owner-changed" : "route-expired"); return false;
         }
         return true;
     }
@@ -173,9 +174,12 @@ struct GatewayTransport::Impl::Bridge : std::enable_shared_from_this<Bridge> {
         connecting = false;
         owner->Update([](auto& s) { --s.connecting; });
     }
-    void Close() {
+    // R-65: one bounded line per bridge (the closed latch) naming why the gateway closed it.
+    void Close(const char* reason = "unspecified") {
         if (closed) return;
         closed = true;
+        std::printf("[GWCLOSE] bridge %llu reason=%s map=%u forwarding=%d\n", static_cast<unsigned long long>(id),
+            reason, static_cast<unsigned>(attempted.region.map), connecting ? 0 : 1);
         // A cancelled connect keeps its connecting slot until its completion handler drains.
         if (pending == 0) FinishConnecting();
         asio::error_code ignored;
@@ -238,17 +242,17 @@ struct GatewayTransport::Impl::Bridge : std::enable_shared_from_this<Bridge> {
     }
     void SendSelectionResult(route_preface::Status status) {
         if (closed || resultWriting) return;
-        if (Now() >= setupDeadline) { Close(); return; }
+        if (Now() >= setupDeadline) { Close("setup-deadline"); return; }
         const uint32_t delay = status == route_preface::Status::RetryLater ||
             status == route_preface::Status::Overloaded ? 1000 : 0;
-        if (!route_preface::EncodeResult({status, delay}, selectionResult)) { Close(); return; }
+        if (!route_preface::EncodeResult({status, delay}, selectionResult)) { Close("preface-encode"); return; }
         resultWriting = true;
         StartSetup([&] { asio::async_write(*frontend, asio::buffer(selectionResult),
             [self = shared_from_this(), status](const asio::error_code& error, size_t count) {
                 self->resultWriting = false;
                 if (!self->closed) {
                     if (error || count != self->selectionResult.size() || status != route_preface::Status::Ok)
-                        self->Close();
+                        self->Close("preface-result-not-ok");
                     else self->BeginForwarding();
                 }
                 self->Done();
@@ -275,13 +279,13 @@ struct GatewayTransport::Impl::Bridge : std::enable_shared_from_this<Bridge> {
     }
     void FailSetup(route_preface::Status status = route_preface::Status::Unavailable) {
         if (closed) return;
-        if (setupFailed) { Close(); return; }
+        if (setupFailed) { Close("setup-failed"); return; }
         setupFailed = true;
         owner->Update([](auto& s) { Increment(s.connectFailures); });
         if (upstreamStarted && !upstreamApproved) owner->Failed(attempted);
         if (owner->config.routePreface && frontendVerified && routeSelected && !resultWriting && Now() < setupDeadline)
             SendSelectionResult(status);
-        else Close();
+        else Close("setup-failed");
     }
     bool SetupCurrent() {
         if (closed || !Current()) return false;
@@ -371,13 +375,13 @@ struct GatewayTransport::Impl::Bridge : std::enable_shared_from_this<Bridge> {
         // writes and drain reverse data; secure ingress uses explicit logout.
         // Raw mode continues to provide transparent TCP half-close semantics.
         if ((direction == 1 && !frontend) || (direction == 0 && !tls)) To(direction).shutdown(Tcp::socket::shutdown_send, ignored);
-        if (eof[0] && eof[1]) { Close(); return; }
+        if (eof[0] && eof[1]) { Close("both-eof"); return; }
         if (!drainStarted) {
             drainStarted = true;
             drainTimer.expires_after(std::chrono::milliseconds(owner->config.drainTimeoutMs));
             Begin();
             drainTimer.async_wait([self = shared_from_this()](const asio::error_code& error) {
-                if (!error) self->Close();
+                if (!error) self->Close("drain-timeout");
                 self->Done();
             });
         }
@@ -389,9 +393,14 @@ struct GatewayTransport::Impl::Bridge : std::enable_shared_from_this<Bridge> {
                 if (!self->closed) {
                     if (count && (!error || error == asio::error::eof)) self->Write(direction, count, error == asio::error::eof);
                     else if (error == asio::error::eof) self->End(direction);
-                    else {
+                    else if (direction == 1 && self->tls && error == asio::ssl::error::stream_truncated) {
+                        // R-65: the Map closed this one player's stream (logout, portal hand-off, kick) without a
+                        // TLS close_notify. That is a per-stream end, not a transport failure: reporting it would
+                        // invalidate the shared region route and close every other live stream to the same Map.
+                        self->Close("upstream-closed");
+                    } else {
                         if (direction == 1) self->owner->Failed(self->attempted);
-                        self->Close();
+                        self->Close(direction == 0 ? "client-read-error" : "upstream-read-error");
                     }
                 }
                 self->Done();
@@ -412,7 +421,7 @@ struct GatewayTransport::Impl::Bridge : std::enable_shared_from_this<Bridge> {
             if (!error && !self->closed && self->writing[direction] && self->writeSerial[direction] == serial) {
                 self->owner->Update([](auto& s) { Increment(s.writeTimeouts); });
                 if (direction == 0) self->owner->Failed(self->attempted);
-                self->Close();
+                self->Close(direction == 0 ? "upstream-write-timeout" : "client-write-timeout");
             }
             self->Done();
         });
@@ -423,7 +432,7 @@ struct GatewayTransport::Impl::Bridge : std::enable_shared_from_this<Bridge> {
                 if (!self->closed) {
                     if (error) {
                         if (direction == 0) self->owner->Failed(self->attempted);
-                        self->Close();
+                        self->Close(direction == 0 ? "upstream-write-error" : "client-write-error");
                     } else {
                         self->lastActivity = Now();
                         self->owner->Update([&](auto& s) { Increment(direction == 0 ? s.clientToUpstreamBytes : s.upstreamToClientBytes, written); });
@@ -439,7 +448,7 @@ struct GatewayTransport::Impl::Bridge : std::enable_shared_from_this<Bridge> {
     void Check() {
         if (closed || !Current()) return;
         const auto now = Now();
-        if (!connecting && now - lastActivity >= owner->config.idleTimeoutMs) Close();
+        if (!connecting && now - lastActivity >= owner->config.idleTimeoutMs) Close("idle-timeout");
     }
 };
 
@@ -498,7 +507,7 @@ void GatewayTransport::Impl::StopOnOwner() {
     });
     if (source) { try { source->RequestStop(); } catch (...) {} }
     asio::error_code ignored; acceptor.cancel(ignored); acceptor.close(ignored); Cancel(polling);
-    for (auto it = bridges.begin(); it != bridges.end();) { auto bridge = (it++)->second; bridge->Close(); }
+    for (auto it = bridges.begin(); it != bridges.end();) { auto bridge = (it++)->second; bridge->Close("shutdown"); }
 }
 GatewayTransport::GatewayTransport(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
 std::unique_ptr<GatewayTransport> GatewayTransport::Start(GatewayTransportConfig config, std::string& error) {

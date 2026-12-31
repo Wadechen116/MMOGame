@@ -419,6 +419,7 @@ struct TlsTarget {
         });
     }
     void Permit() { asio::post(io, [this] { released = true; for (const auto& session : sessions) session->Reply(); }); }
+    void CloseSessions() { asio::post(io, [this] { for (const auto& session : sessions) session->Close(); }); }
     ~TlsTarget() {
         asio::post(io, [this] {
             stopped = true; asio::error_code ignored; acceptor.cancel(ignored); acceptor.close(ignored);
@@ -464,6 +465,23 @@ void AuthenticatedUpstream() {
         Check(Closed(client), "secure stream survived owner epoch replacement");
         gateway->Stop();
         Check(gateway->Stats().active == 0 && gateway->Stats().connecting == 0, "secure stream Stop retained slots");
+    }
+    {
+        // R-65 regression: a Map closing one established player stream without TLS close_notify (its normal
+        // logout / portal hand-off close) must end only that stream. It must not be reported as a transport
+        // failure, which would invalidate the shared route and close every other stream to that Map.
+        TlsTarget target(fixture, TlsTarget::Echo); auto state = State(target.port); auto gateway = Start(SecureConfig(state, fixture));
+        asio::io_context io; auto client = Connect(io, gateway->BoundPort());
+        const std::array<uint8_t, 4> bytes{{5,6,7,8}};
+        Write(client, bytes.data(), bytes.size());
+        std::array<uint8_t, 4> received{}; size_t used = 0;
+        Check(Wait([&] { asio::error_code error; used += client.read_some(asio::buffer(received.data()+used, received.size()-used), error); return used == received.size(); }),
+              "R-65 fixture stream did not forward");
+        target.CloseSessions();
+        Check(Closed(client), "Map-side stream close did not end the player stream");
+        Check(Wait([&] { return gateway->Stats().active == 0; }), "Map-side stream close retained slot");
+        Check(state->failures == 0, "Map-side per-stream close was reported as a route transport failure (R-65)");
+        gateway->Stop();
     }
     for (const auto mode : {TlsTarget::Refuse,TlsTarget::WrongNonce,TlsTarget::WrongBoot,TlsTarget::WrongEpoch}) {
         TlsTarget target(fixture, mode); auto state = State(target.port); auto gateway = Start(SecureConfig(state,fixture));

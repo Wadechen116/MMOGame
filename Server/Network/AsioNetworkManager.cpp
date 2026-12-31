@@ -257,7 +257,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
 
     void Admit(const std::shared_ptr<SessionState>& state)
     {
-        if (state->closed || !running) { Close(state); return; }
+        if (state->closed || !running) { Close(state, "admit-stopped"); return; }
         if (state->admitted) return;
         if (state->ingressPending) { state->ingressPending = false; --handshakes; }
         state->admitted = true;
@@ -310,17 +310,17 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
             const auto self = weak.lock();
             if (!self) return;
             if (state->closed || !self->running || error ||
-                SSL_get_verify_result(state->tls->native_handle()) != X509_V_OK) { self->Close(state); return; }
+                SSL_get_verify_result(state->tls->native_handle()) != X509_V_OK) { self->Close(state, "tls-handshake"); return; }
             std::unique_ptr<X509, decltype(&X509_free)> certificate(
                 SSL_get1_peer_certificate(state->tls->native_handle()), X509_free);
-            if (!certificate) { self->Close(state); return; }
+            if (!certificate) { self->Close(state, "tls-no-cert"); return; }
             for (const auto& peer : self->ingress->allowedGateways) {
                 const auto name = NodeName(peer.node);
                 const int matched = X509_check_host(certificate.get(), name.c_str(), name.size(), GatewayHostFlags, nullptr);
-                if (matched < 0 || (matched == 1 && state->peerNode)) { self->Close(state); return; }
+                if (matched < 0 || (matched == 1 && state->peerNode)) { self->Close(state, "tls-cert-match"); return; }
                 if (matched == 1) state->peerNode = peer.node;
             }
-            if (!state->peerNode) { self->Close(state); return; }
+            if (!state->peerNode) { self->Close(state, "tls-unknown-gateway"); return; }
             self->ReadGateway(state);
         });
     }
@@ -334,7 +334,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
                 const auto self = weak.lock();
                 if (!self) return;
                 if (state->closed || !self->running || error ||
-                    !DecodeRouteOpenRequest(state->routeInput, state->route)) { self->Close(state); return; }
+                    !DecodeRouteOpenRequest(state->routeInput, state->route)) { self->Close(state, "route-open-read"); return; }
                 const auto status = self->CheckGateway(state);
                 state->routeOutput = EncodeRouteOpenReply(RouteOpenReply{state->route, status});
                 asio::async_write(*state->tls, asio::buffer(state->routeOutput),
@@ -343,7 +343,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
                         if (!owner) return;
                         // Recheck after the potentially blocked final write, before callbacks or player bytes.
                         if (state->closed || !owner->running || writeError || status != RouteOpenStatus::Ok ||
-                            owner->CheckGateway(state) != RouteOpenStatus::Ok) { owner->Close(state); return; }
+                            owner->CheckGateway(state) != RouteOpenStatus::Ok) { owner->Close(state, "route-open-refused"); return; }
                         owner->Admit(state);
                     });
             });
@@ -353,8 +353,19 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
     bool AuthorityCurrent(const std::shared_ptr<SessionState>& state)
     {
 #ifdef MMO_HAS_GATEWAY_INGRESS
-        if (state->tls && state->admitted && CheckGateway(state) != mmo::services::RouteOpenStatus::Ok) {
-            Close(state); return false;
+        if (state->tls && state->admitted) {
+            const auto status = CheckGateway(state);
+            if (status == mmo::services::RouteOpenStatus::Ok) return true;
+            uint64_t validUntil = 0; bool ready = false;
+            {
+                std::lock_guard<std::mutex> lock(authority->mutex);
+                validUntil = authority->snapshot.validUntilMs; ready = authority->snapshot.ready;
+            }
+            if (!state->closed)
+                std::printf("[NETCLOSE] authority detail session %u status=%d ready=%d now=%llu validUntil=%llu\n",
+                    state->session->sessionId, static_cast<int>(status), ready ? 1 : 0,
+                    static_cast<unsigned long long>(mmo::platform::NowMs()), static_cast<unsigned long long>(validUntil));
+            Close(state, "authority-lapsed"); return false;
         }
 #else
         static_cast<void>(state);
@@ -396,12 +407,12 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
 
     void Read(const std::shared_ptr<SessionState>& state)
     {
-        if (state->closed || !running || !state->session->IsLive() || !AuthorityCurrent(state)) { Close(state); return; }
+        if (state->closed || !running || !state->session->IsLive() || !AuthorityCurrent(state)) { Close(state, state->session->IsLive() ? "read-stopped" : "session-not-live"); return; }
         const auto weak = weak_from_this();
         auto complete = [weak, state](const asio::error_code& error, size_t count) {
                 const auto self = weak.lock();
                 if (!self) return;
-                if (state->closed || !self->running || !state->session->IsLive() || !self->AuthorityCurrent(state)) { self->Close(state); return; }
+                if (state->closed || !self->running || !state->session->IsLive() || !self->AuthorityCurrent(state)) { self->Close(state, state->session->IsLive() ? "read-stopped" : "session-not-live"); return; }
                 if (count)
                 {
                     state->partial.insert(state->partial.end(), state->readBuffer.data(), state->readBuffer.data() + count);
@@ -412,12 +423,12 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
                         const auto status = mmo::net::InspectIngress(state->partial.data() + consumed,
                             state->partial.size() - consumed, header, self->devProfile, self->dungeonProfile, self->townProfile,
                             self->townAdvProfile);
-                        if (status == PacketValidation::FrameStatus::Invalid) { self->Close(state); return; }
+                        if (status == PacketValidation::FrameStatus::Invalid) { self->Close(state, "invalid-frame"); return; }
                         if (status == PacketValidation::FrameStatus::Incomplete) break;
                         if (!self->EnqueuePacket(state->session, header.type,
                             state->partial.data() + consumed + sizeof(header), header.size))
                         {
-                            self->Close(state); // bounded packet queue, no control event slot needed
+                            self->Close(state, "event-queue-full"); // bounded packet queue, no control event slot needed
                             return;
                         }
                         state->session->lastHeartbeat = mmo::platform::NowMs();
@@ -438,7 +449,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
                         state->session->data_->peerReadEnded = true; // Update dispatches preceding packets before FIN
                         self->SignalActivity();
                     }
-                    else self->Close(state);
+                    else self->Close(state, error == asio::error::eof ? "peer-eof-partial" : "read-error");
                     return;
                 }
                 self->Read(state);
@@ -452,7 +463,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
 
     void Write(const std::shared_ptr<SessionState>& state)
     {
-        if (state->closed || !state->session->IsLive() || !AuthorityCurrent(state)) { Close(state); return; }
+        if (state->closed || !state->session->IsLive() || !AuthorityCurrent(state)) { Close(state, state->session->IsLive() ? "write-stopped" : "session-not-live"); return; }
         if (state->writing) return;
         struct Batch
         {
@@ -492,7 +503,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
                 state->writing = false;
                 if (const auto self = weak.lock())
                 {
-                    if (error || !self->running) self->Close(state);
+                    if (error || !self->running) self->Close(state, error ? "write-error" : "write-stopped");
                     else self->Write(state);
                 }
             };
@@ -513,15 +524,23 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
             data->wakeScheduled = false;
             const auto it = self->states.find(id);
             if (it == self->states.end()) return;
-            if (!it->second->session->IsLive()) self->Close(it->second);
+            if (!it->second->session->IsLive()) self->Close(it->second, "session-not-live");
             else self->Write(it->second);
         });
     }
 
-    void Close(const std::shared_ptr<SessionState>& state)
+    // R-65: every server-initiated close logs one bounded line (once per session: the closed latch).
+    void Close(const std::shared_ptr<SessionState>& state, const char* reason = "unspecified")
     {
         if (state->closed) return;
         state->closed = true;
+#ifdef MMO_HAS_GATEWAY_INGRESS
+        const int viaGateway = state->tls ? 1 : 0;
+#else
+        const int viaGateway = 0;
+#endif
+        std::printf("[NETCLOSE] session %u reason=%s admitted=%d gateway=%d\n", state->session->sessionId,
+            reason, state->admitted ? 1 : 0, viaGateway);
         if (state->ingressPending) { state->ingressPending = false; --handshakes; }
         state->session->isConnected = false;
         state->session->closeRequested = true;
@@ -545,7 +564,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
             const auto it = self->states.find(id);
             if (it != self->states.end())
             {
-                self->Close(it->second);
+                self->Close(it->second, "retired");
                 self->states.erase(it);
             }
             std::lock_guard<std::mutex> sessionLock(self->sessionsMutex);
@@ -568,12 +587,16 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
                 if (state->closed) { if (!state->admitted) retired.push_back(entry.first); continue; }
                 if (!self->AuthorityCurrent(state)) continue;
                 const auto& session = state->session;
-                const bool expired =
-                    (state->ingressPending && NetworkPolicy::DeadlineElapsed(now, state->acceptedAt, self->ingress->handshakeTimeoutMs)) ||
-                    (!session->data_->authenticated && NetworkPolicy::DeadlineElapsed(now, state->acceptedAt, self->config.loginTimeoutMs)) ||
-                    NetworkPolicy::DeadlineElapsed(now, session->lastHeartbeat.load(), self->config.idleTimeoutMs) ||
-                    (state->hasPartialFrame && NetworkPolicy::DeadlineElapsed(now, state->partialStartedAt, self->config.partialFrameTimeoutMs));
-                if (!session->IsLive() || expired) self->Close(state);
+                const char* expired = nullptr;
+                if (state->ingressPending && NetworkPolicy::DeadlineElapsed(now, state->acceptedAt, self->ingress->handshakeTimeoutMs))
+                    expired = "timeout-handshake";
+                else if (!session->data_->authenticated && NetworkPolicy::DeadlineElapsed(now, state->acceptedAt, self->config.loginTimeoutMs))
+                    expired = "timeout-login";
+                else if (NetworkPolicy::DeadlineElapsed(now, session->lastHeartbeat.load(), self->config.idleTimeoutMs))
+                    expired = "timeout-idle";
+                else if (state->hasPartialFrame && NetworkPolicy::DeadlineElapsed(now, state->partialStartedAt, self->config.partialFrameTimeoutMs))
+                    expired = "timeout-partial-frame";
+                if (!session->IsLive() || expired) self->Close(state, !session->IsLive() ? "session-not-live" : expired);
             }
             for (const auto id : retired) self->states.erase(id);
             self->Tick();
@@ -615,7 +638,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
         acceptor.cancel(ignored);
         acceptor.close(ignored);
         timer.cancel();
-        for (const auto& entry : states) Close(entry.second);
+        for (const auto& entry : states) Close(entry.second, "shutdown");
         states.clear();
         {
             std::lock_guard<std::mutex> lock(sessionsMutex);
@@ -864,7 +887,10 @@ void AsioNetworkManager::Update()
         impl_->observedEventEpoch = core->eventEpoch;
     }
     auto notifyConnect = [&](const std::shared_ptr<AsioNetworkSession>& session) {
-        if (!core->CanDispatch(session)) { session->Disconnect(); return; }
+        if (!core->CanDispatch(session)) {
+            if (session->IsLive()) std::printf("[NETCLOSE] session %u reason=dispatch-authority-lapsed\n", session->sessionId);
+            session->Disconnect(); return;
+        }
         if (session->IsLive() && !session->data_->connectNotified)
         {
             session->data_->connectNotified = true;
@@ -872,7 +898,10 @@ void AsioNetworkManager::Update()
         }
     };
     auto finish = [&](const std::shared_ptr<AsioNetworkSession>& session) {
-        if (session->data_->peerReadEnded && core->SessionEventCount(session) == 0) session->Disconnect();
+        if (session->data_->peerReadEnded && core->SessionEventCount(session) == 0) {
+            if (session->IsLive()) std::printf("[NETCLOSE] session %u reason=peer-eof\n", session->sessionId);
+            session->Disconnect();
+        }
         if (!session->IsLive() && !session->data_->disconnectNotified)
         {
             session->Disconnect();
