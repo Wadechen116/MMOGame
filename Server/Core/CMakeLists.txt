@@ -1625,3 +1625,35 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   endforeach()
 endif()
 # ---- end lane catuse ----
+
+# ---- lane equipauth ----
+# Town catalog equip authority (town ON only): catalog levelReq, 2H auto-unequips the off-hand into the bag (refused
+# when the bag is full, nothing changed), shield refused onto a 2H main hand. Mutant (WILL_FAIL):
+# EQUIPAUTH_MUTANT_NO_LEVEL (levelReq not enforced).
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  foreach(_ea_variant IN ITEMS "" "NO_LEVEL")
+    if(_ea_variant STREQUAL "")
+      set(_ea_target gameserver_equipauth_tests)
+    else()
+      string(TOLOWER "${_ea_variant}" _ea_lower)
+      set(_ea_target gameserver_equipauth_mutant_${_ea_lower}_tests)
+    endif()
+    add_executable(${_ea_target} ${MMO_ROOT}/tests/equipauth/gameserver_equipauth_tests.cpp)
+    target_include_directories(${_ea_target} PRIVATE ${MMO_ROOT}/Shared)
+    target_compile_definitions(${_ea_target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(${_ea_target} PRIVATE mmo_core mmo_sqlite)
+    if(NOT _ea_variant STREQUAL "")
+      target_compile_definitions(${_ea_target} PRIVATE EQUIPAUTH_MUTANT_${_ea_variant})
+    endif()
+    if(MSVC)
+      target_compile_options(${_ea_target} PRIVATE /utf-8 /bigobj)
+    endif()
+    add_test(NAME ${_ea_target} COMMAND ${_ea_target} ${CMAKE_CURRENT_BINARY_DIR}/${_ea_target}_scratch
+      ${MMO_ROOT}/Server/Data)
+    set_tests_properties(${_ea_target} PROPERTIES TIMEOUT 300)
+    if(NOT _ea_variant STREQUAL "")
+      set_tests_properties(${_ea_target} PROPERTIES WILL_FAIL TRUE)
+    endif()
+  endforeach()
+endif()
+# ---- end lane equipauth ----

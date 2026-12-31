@@ -4742,9 +4742,15 @@ private:
     // Town ON only: a town-catalog item (ids 2001+, unknown to the legacy ItemDatabase) is equipped through the
     // legacy 4-slot path after the EquipLayout class mask allows the player's class (guns: Sniper only).
     // Returns 0 = not a catalog item (legacy path), 1 = refused (handled), 2 = equip with `out`.
+    // Lane equipauth: also enforces the catalog levelReq and the EquipLayout two-hand / off-hand rule (design doc
+    // §3.1): a 2H weapon auto-unequips the off-hand item (legacy slot 3) into the bag, refused (403, nothing changed)
+    // when the bag cannot take it; a shield onto a catalog 2H main hand is refused (403), never swapped.
+    // `unequipOffHand` is set when the caller must move slot 3 to the bag after the equip succeeded (bag space and
+    // ownership are already proven here, so the equip + move cannot half-apply).
     int TownCatalogEquipCheck(const std::shared_ptr<NetworkSession>& session, const PlayerEntity& player, uint32_t itemId,
-                              ItemData& out)
+                              ItemData& out, bool& unequipOffHand)
     {
+        unequipOffHand = false;
         if (!TownDevProfile::Enabled(townProfile) || !townSvc.Configured()) return 0;
         const mmo::items::Catalog* cat = townSvc.OwnedCatalog();
         const mmo::items::CatalogItem* ci = cat ? cat->Find(itemId) : nullptr;
@@ -4766,6 +4772,41 @@ private:
         default:
             if (!mmo::items::IsWeapon(ci->subtype)) return 1;  // no legacy slot for it: refused silently
             legacy = ItemType::Weapon;
+        }
+#ifndef EQUIPAUTH_MUTANT_NO_LEVEL
+        if (player.level < ci->levelReq)
+        {
+            SendError(session, 403, "Level too low for this item");
+            return 1;
+        }
+#endif
+        const int source = ItemRules::FindOwned(itemId, player.inventory);
+        if (source < 0) return 1;  // not owned: the legacy Equip would refuse silently too
+        if (legacy == ItemType::Shield)
+        {
+            const mmo::items::CatalogItem* main = cat->Find(player.equipment[0].itemId);
+            if (main && mmo::items::IsTwoHanded(main->subtype))
+            {
+                SendError(session, 403, "A two-handed weapon is equipped");
+                return 1;
+            }
+        }
+        if (mmo::items::IsTwoHanded(ci->subtype) && player.equipment[3].itemId != 0)
+        {
+            // Free bag slots needed: one for the off-hand item, plus one for the displaced main-hand weapon unless
+            // the equipped stack (quantity 1) frees its own source slot.
+            int need = 1;
+            if (player.equipment[0].itemId != 0 && player.inventory[source].quantity != 1) need++;
+            if (player.inventory[source].quantity == 1 && player.equipment[0].itemId == 0) need--;  // source frees
+            int freeSlots = 0;
+            for (int i = 0; i < MAX_INVENTORY_SLOTS; i++)
+                if (player.inventory[i].itemId == 0 && player.inventory[i].quantity == 0) freeSlots++;
+            if (freeSlots < need)
+            {
+                SendError(session, 403, "Inventory full: cannot unequip the off-hand item");
+                return 1;
+            }
+            unequipOffHand = true;
         }
         out = ItemData{};
         out.id = itemId;
@@ -8575,6 +8616,28 @@ private:
         SendPlayerUpdateIfChanged(session, player);
     }
 
+    // Lane equipauth: moves the legacy off-hand (slot 3) item to the first free bag slot and publishes both changes
+    // (1017 bag slot, 1018 slot 3 now empty). Bag space was proven by TownCatalogEquipCheck before any change.
+    void TownAutoUnequipOffHand(const std::shared_ptr<NetworkSession>& session, PlayerEntity& player)
+    {
+        const uint32_t off = player.equipment[3].itemId;
+        if (off == 0) return;
+        for (int i = 0; i < MAX_INVENTORY_SLOTS; i++)
+        {
+            if (player.inventory[i].itemId != 0 || player.inventory[i].quantity != 0) continue;
+            player.inventory[i].itemId = off;
+            player.inventory[i].quantity = 1;
+            player.equipment[3] = EquipSlot();
+            SendInventorySlot(session, player, i);
+            S2C_EquipUpdate cleared{};
+            cleared.playerId = session->sessionId;
+            cleared.slotIndex = 3;
+            cleared.itemId = 0;
+            SendToSubjectAndObservers(session->sessionId, PacketType::S2C_EquipUpdate, &cleared, sizeof(cleared));
+            return;
+        }
+    }
+
     void HandleEquipItem(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
     {
         C2S_EquipItem* equip = (C2S_EquipItem*)data;
@@ -8583,7 +8646,8 @@ private:
         if (RefuseIfWorldGrantBusy(session, *player)) return;
 
         ItemData itemData;
-        const int townEquip = TownCatalogEquipCheck(session, *player, equip->itemId, itemData);  // 0 when town OFF
+        bool townUnequipOff = false;
+        const int townEquip = TownCatalogEquipCheck(session, *player, equip->itemId, itemData, townUnequipOff);  // 0 when town OFF
         if (townEquip == 1) return;
         if (townEquip == 0 && !ItemDatabase::GetInstance().GetItemData(equip->itemId, itemData)) return;
 
@@ -8599,6 +8663,7 @@ private:
 
         const auto result = ItemRules::Equip(equip->itemId, slotIndex, player->inventory, player->equipment);
         if (result.source < 0) return;
+        if (townUnequipOff) TownAutoUnequipOffHand(session, *player);  // lane equipauth (town ON, 2H weapon)
         player->RecalculateStats();
         SyncMaxVitals(session->sessionId, *player);
         SendInventorySlot(session, *player, result.source);
