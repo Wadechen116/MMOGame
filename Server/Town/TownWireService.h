@@ -129,6 +129,14 @@ public:
     void Sell(uint32_t sid, const PlayerView& v, InventoryPort& inv, uint32_t& legacyGold, const void* body, size_t size,
               OutFrames& out, std::vector<int>& changedSlots);
 
+    // Lane server6: DevelopmentTownV2 (protocol 1, build 6) session. Goddess / PetShop NPCs are published to such a
+    // session only, as 1111 NpcSpawnV2 / 1112 DialogOpenV2 (Shared/TownAdvancedWire.h); every other frame keeps its V1
+    // body. Default false: a V1 session's output is byte-identical to before.
+    void SetAdvanced(uint32_t sid, bool advanced);
+    // Lane server6: re-reads the store wallet (points) after an out-of-band commit (pet purchase); bumps the wallet
+    // revision when the balance changed. false = no session / store unavailable.
+    bool ReloadWallet(uint32_t sid, uint32_t legacyGold, Wallet& out, uint64_t& revision);
+
     const TownStats& Stats() const { return stats_; }
     // Test introspection.
     uint64_t OpenContext(uint32_t sid) const;
@@ -150,6 +158,7 @@ private:
         std::array<uint64_t, tw::kInventorySlots> uid{};
         std::array<SlotValue, tw::kInventorySlots> known{};
         std::deque<Cached> recent;
+        bool advanced = false;  // lane server6 (DevelopmentTownV2 session)
     };
     enum class Dedupe { Fresh, Replayed, Conflict };
     Dedupe CheckDedupe(Sess& s, uint16_t opcode, uint64_t requestId, const void* body, size_t size, OutFrames& out);

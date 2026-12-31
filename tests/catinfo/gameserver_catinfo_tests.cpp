@@ -482,7 +482,7 @@ int main(int argc, char** argv)
     {
         if (!P::gs().Initialize(P::Opts(db, true))) { std::printf("FAIL: Initialize (on)\n"); return 1; }
         CHECK(P::TownConfigured());
-        CHECK(P::NpcCount() == 11);
+        CHECK(P::NpcCount() == 12);  // lane server6: + PetShop 1012
         const mmo::world::NpcDef* g = P::Npc(1011);
         CHECK(g && g->kind == mmo::world::NpcKind::Goddess && g->map == 3);
         const uint32_t a = Join("cion", kWarrior);

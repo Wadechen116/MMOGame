@@ -367,6 +367,13 @@ public:
         townProfile = profile;
         return true;
     }
+    // DevelopmentTownV2 receive syntax (Server/Net/TownAdvDevProfile.h, lane server6); same lifetime rule.
+    bool ConfigureTownAdvProfile(TownAdvDevProfile::Profile profile)
+    {
+        if (listenSocket != INVALID_SOCKET || acceptThread.joinable()) return false;
+        townAdvProfile = profile;
+        return true;
+    }
     // Listener port (Initialize(0) picks an ephemeral one); 0 when not listening.
     uint16_t BoundPort() const
     {
@@ -385,6 +392,7 @@ private:
     DevelopmentFeatureProfile::Profile devProfile = DevelopmentFeatureProfile::Profile::Disabled;
     DungeonDevProfile::Profile dungeonProfile = DungeonDevProfile::Profile::Disabled;
     TownDevProfile::Profile townProfile = TownDevProfile::Profile::Disabled;
+    TownAdvDevProfile::Profile townAdvProfile = TownAdvDevProfile::Profile::Disabled;
     SOCKET listenSocket;
     bool winsockInitialized;
     std::unordered_map<uint32_t, std::shared_ptr<NetworkSession>> sessions;
@@ -482,7 +490,8 @@ private:
             {
                 PacketHeader header{};
                 const auto status = mmo::net::InspectIngress(
-                    session->recvBuffer.data() + consumed, session->recvBuffer.size() - consumed, header, devProfile, dungeonProfile, townProfile);
+                    session->recvBuffer.data() + consumed, session->recvBuffer.size() - consumed, header, devProfile, dungeonProfile, townProfile,
+                    townAdvProfile);
                 if (status == PacketValidation::FrameStatus::Invalid)
                 {
                     printf("[NET ERROR] Session %u: invalid client packet, disconnecting\n", session->sessionId);

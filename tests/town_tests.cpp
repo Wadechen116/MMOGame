@@ -105,7 +105,7 @@ void DataFiles(const std::string& root, NpcRegistry& npcs, mmo::core::PortalTabl
     CHECK(pr.ok() && portals.Size() == 6);
     const auto nr = npcs.LoadFile(root + "/Server/Data/town_npcs.txt", TownCfg());
     if (!nr.ok()) std::fprintf(stderr, "town_npcs: %s\n", nr.Describe().c_str());
-    CHECK(nr.ok() && npcs.Size() == 11 && npcs.OnMap(town::kTownMapId).size() == 11);
+    CHECK(nr.ok() && npcs.Size() == 12 && npcs.OnMap(town::kTownMapId).size() == 12);
     bool kinds[11] = {};
     for (const auto& d : npcs.All()) {
         kinds[(int)d.kind] = true;

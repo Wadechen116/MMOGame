@@ -1,6 +1,7 @@
 #include "TownWireService.h"
 #include "ShopService.h"
 #include "SharedTownAdapter.h"
+#include <TownAdvancedWire.h>
 
 #include <algorithm>
 #include <cinttypes>
@@ -74,7 +75,11 @@ private:
 // The DevelopmentTownV1 NpcSpawn / DialogOpen frames require a non-zero known service mask, so such an NPC is
 // accepted by Configure but kept OFF the wire: no NpcSpawn, and Interact answers the existing NoService refusal.
 // Any other kind without a service bit still refuses Configure.
-static bool UnpublishedKnownKind(const NpcDef& d) { return d.kind == NpcKind::Goddess; }
+// Lane server6: PetShop (11) is the same kind of NPC. Both are published ONLY to a DevelopmentTownV2 session, through
+// the V2 frames (AdvancedKind); a V1 session never sees them.
+static bool UnpublishedKnownKind(const NpcDef& d) { return d.kind == NpcKind::Goddess || d.kind == NpcKind::PetShop; }
+static bool AdvancedKind(const NpcDef& d) { return d.kind == NpcKind::Goddess || d.kind == NpcKind::PetShop; }
+namespace taw = TownAdvancedWire;
 
 TownWireService::TownWireService() = default;
 TownWireService::~TownWireService() = default;
@@ -202,7 +207,7 @@ void TownWireService::Observe(uint32_t sid, const PlayerView& v, OutFrames& out)
     if (v.map == map_ && std::isfinite(v.x) && std::isfinite(v.y)) {
         const long pcx = (long)std::floor(v.x / cell_), pcy = (long)std::floor(v.y / cell_);
         for (const NpcDef* d : npcs_->OnMap(map_)) {
-            if (UnpublishedKnownKind(*d)) continue;
+            if (UnpublishedKnownKind(*d) && !(s.advanced && AdvancedKind(*d))) continue;
             const long cx = (long)std::floor(d->x / cell_), cy = (long)std::floor(d->y / cell_);
             if (std::labs(cx - pcx) <= 1 && std::labs(cy - pcy) <= 1) now.insert(d->id);
         }
@@ -215,6 +220,15 @@ void TownWireService::Observe(uint32_t sid, const PlayerView& v, OutFrames& out)
     for (const uint32_t id : now) {
         if (s.visible.count(id)) continue;
         const NpcDef* d = npcs_->ById(id);
+        if (s.advanced && AdvancedKind(*d)) {  // lane server6: 1111 NpcSpawnV2 (Goddess 64 / Pet 128, table 0)
+            taw::NpcSpawnV2 v2{};
+            v2.npcId = d->id; v2.mapId = d->map; v2.x = d->x; v2.y = d->y;
+            v2.services = taw::ServicesFromNpcKind((uint32_t)d->kind); v2.shopTableId = 0;
+            v2.facing = d->facing; v2.radius = d->radius;
+            taw::NpcSpawnV2Body b2{};
+            if (taw::MakeName(d->name, v2.name) && taw::Encode(v2, b2)) { Push(out, taw::kNpcSpawnV2Opcode, b2.data(), b2.size()); stats_.spawns++; }
+            continue;
+        }
         tw::NpcSpawn sp{};
         sp.npcId = d->id; sp.mapId = d->map; sp.x = d->x; sp.y = d->y;
         sp.services = tw::ServicesFromNpcKind((uint32_t)d->kind); sp.shopTableId = TableOf(*d);
@@ -279,6 +293,22 @@ InteractOutcome TownWireService::Interact(uint32_t sid, const PlayerView& v, con
     if (!npc || npc->map != v.map || v.map != map_) { stats_.interactRefused++; return InteractOutcome::UnknownNpc; }
     if (!v.alive) { stats_.interactRefused++; return InteractOutcome::Dead; }
     if (!InRange(v, req.npcId)) { stats_.interactRefused++; return InteractOutcome::OutOfRange; }
+    if (s.advanced && AdvancedKind(*npc)) {  // lane server6: 1112 DialogOpenV2, no shop list / wallet
+        taw::DialogOpenV2 o2{};
+        o2.requestId = req.requestId; o2.npcId = npc->id; o2.contextId = nextContext_;
+        o2.services = taw::ServicesFromNpcKind((uint32_t)npc->kind); o2.shopTableId = 0;
+        taw::DialogOpenV2Body b2{};
+        if (!taw::Encode(o2, b2)) { stats_.interactRefused++; return InteractOutcome::NoService; }
+        CloseDialog(s, tw::CloseReason::Replaced, &reply);
+        nextContext_++;
+        s.dialogNpc = npc->id;
+        s.dialogContext = o2.contextId;
+        Push(reply, taw::kDialogOpenV2Opcode, b2.data(), b2.size());
+        Remember(s, tw::kInteractOpcode, body, size, reply);
+        out.insert(out.end(), reply.begin(), reply.end());
+        stats_.interactOpened++;
+        return InteractOutcome::Opened;
+    }
     if (UnpublishedKnownKind(*npc)) { stats_.interactRefused++; return InteractOutcome::NoService; }
     tw::DialogOpen open{};
     open.requestId = req.requestId; open.npcId = npc->id; open.contextId = nextContext_;
@@ -570,6 +600,22 @@ uint32_t TownWireService::OpenNpc(uint32_t sid) const
 { auto it = sessions_.find(sid); return it == sessions_.end() ? 0 : it->second.dialogNpc; }
 uint64_t TownWireService::SlotUid(uint32_t sid, size_t slot) const
 { auto it = sessions_.find(sid); return it == sessions_.end() || slot >= it->second.uid.size() ? 0 : it->second.uid[slot]; }
+void TownWireService::SetAdvanced(uint32_t sid, bool advanced)
+{ auto it = sessions_.find(sid); if (it != sessions_.end()) it->second.advanced = advanced; }
+bool TownWireService::ReloadWallet(uint32_t sid, uint32_t legacyGold, Wallet& out, uint64_t& revision)
+{
+    auto it = sessions_.find(sid);
+    if (it == sessions_.end() || !store_) return false;
+    Sess& s = it->second;
+    Wallet w{};
+    if (!store_->Load(s.characterId, legacyGold, w)) { s.walletOk = false; return false; }
+    if (!s.walletOk || w.gold != s.wallet.gold || w.points != s.wallet.points) s.walletRevision++;
+    s.wallet = w;
+    s.walletOk = true;
+    out = w;
+    revision = s.walletRevision;
+    return true;
+}
 bool TownWireService::WalletOf(uint32_t sid, Wallet& out) const
 { auto it = sessions_.find(sid); if (it == sessions_.end()) return false; out = it->second.wallet; return true; }
 const std::set<uint32_t>* TownWireService::Visible(uint32_t sid) const

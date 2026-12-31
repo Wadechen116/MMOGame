@@ -37,7 +37,9 @@ enum class NpcKind : uint8_t {
     WeaponShop = 1, ArmorShop, AccessoryShop, Potion, Enhance, Socket, Mount, Teleporter, Storage,
     // Lane comp 2026-12-31: appended at the END (existing values never renumbered). Blessing Goddess: restores HP / MP /
     // cleansable ailments (Server/Town/GoddessService.h). Not a shop table and not a service bit.
-    Goddess = 10
+    Goddess = 10,
+    // Lane server6 2026-12-31: pet shop (DevelopmentTownV2 service bit Pet = 128; TownAdvancedWire). Appended.
+    PetShop = 11
 };
 const char* NpcKindName(NpcKind k);
 bool ParseNpcKind(const std::string& s, NpcKind& out);

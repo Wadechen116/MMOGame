@@ -99,6 +99,8 @@ public:
     bool ConfigureDungeonProfile(DungeonDevProfile::Profile profile);
     // DevelopmentTownV1 receive syntax (Server/Net/TownDevProfile.h), same rule. Default Disabled.
     bool ConfigureTownProfile(TownDevProfile::Profile profile);
+    // DevelopmentTownV2 receive syntax (Server/Net/TownAdvDevProfile.h, lane server6), same rule. Default Disabled.
+    bool ConfigureTownAdvProfile(TownAdvDevProfile::Profile profile);
     void PublishGatewayAuthority(const mmo::net::GatewayAuthoritySnapshot& snapshot);
     void ClearGatewayAuthority();
     void Update();

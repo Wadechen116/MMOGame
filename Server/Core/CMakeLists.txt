@@ -1688,3 +1688,48 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   endforeach()
 endif()
 # ---- end lane eqsnap ----
+
+# ---- lane server6 ----
+# DevelopmentTownV2 (protocol 1 / build 6, default OFF, --net-dev-town-v2): Goddess restore + pets on Codex's advanced
+# town wire (Shared/TownAdvancedWire.h / TownAdvancedProfile.h, imported unchanged). Pets are POINTS ONLY (the legacy
+# character gold stays the only gold authority; see Server/Town/TownAdvancedService.h). Mutant (WILL_FAIL):
+# SERVER6_MUTANT_BUILD5_SEES_GODDESS (a build-5 session is treated as build 6 and receives the V2 frames).
+add_library(mmo_server6_town STATIC
+  ${MMO_ROOT}/Server/Town/TownAdvancedService.cpp ${MMO_ROOT}/Server/Town/GoddessService.cpp
+  ${MMO_ROOT}/Server/Items/Companions.cpp ${MMO_ROOT}/Server/Items/Mounts.cpp)
+target_compile_features(mmo_server6_town PUBLIC cxx_std_17)
+target_include_directories(mmo_server6_town PUBLIC ${MMO_ROOT}/Shared ${MMO_ROOT}/Server ${MMO_ROOT}/Server/Items
+  ${MMO_ROOT}/Server/Town)
+target_link_libraries(mmo_server6_town PUBLIC mmo_town mmo_town_wire mmo_town_items_store)
+if(MSVC)
+  target_compile_options(mmo_server6_town PRIVATE /W4 /WX /utf-8)
+endif()
+target_link_libraries(mmo_core PUBLIC mmo_server6_town)
+
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  foreach(_s6_variant IN ITEMS "" "BUILD5_SEES_GODDESS")
+    if(_s6_variant STREQUAL "")
+      set(_s6_target gameserver_server6_tests)
+    else()
+      string(TOLOWER "${_s6_variant}" _s6_lower)
+      set(_s6_target gameserver_server6_mutant_${_s6_lower}_tests)
+    endif()
+    add_executable(${_s6_target} ${MMO_ROOT}/tests/server6/gameserver_server6_tests.cpp)
+    target_include_directories(${_s6_target} PRIVATE ${MMO_ROOT}/Shared)
+    target_compile_definitions(${_s6_target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(${_s6_target} PRIVATE mmo_core mmo_sqlite)
+    if(NOT _s6_variant STREQUAL "")
+      target_compile_definitions(${_s6_target} PRIVATE SERVER6_MUTANT_${_s6_variant})
+    endif()
+    if(MSVC)
+      target_compile_options(${_s6_target} PRIVATE /utf-8 /bigobj)
+    endif()
+    add_test(NAME ${_s6_target} COMMAND ${_s6_target} ${CMAKE_CURRENT_BINARY_DIR}/${_s6_target}_scratch
+      ${MMO_ROOT}/Server/Data)
+    set_tests_properties(${_s6_target} PROPERTIES TIMEOUT 300)
+    if(NOT _s6_variant STREQUAL "")
+      set_tests_properties(${_s6_target} PROPERTIES WILL_FAIL TRUE)
+    endif()
+  endforeach()
+endif()
+# ---- end lane server6 ----

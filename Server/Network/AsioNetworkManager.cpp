@@ -132,6 +132,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
     DevelopmentFeatureProfile::Profile devProfile = DevelopmentFeatureProfile::Profile::Disabled;
     DungeonDevProfile::Profile dungeonProfile = DungeonDevProfile::Profile::Disabled;  // same write-once rule
     TownDevProfile::Profile townProfile = TownDevProfile::Profile::Disabled;           // same write-once rule
+    TownAdvDevProfile::Profile townAdvProfile = TownAdvDevProfile::Profile::Disabled;  // lane server6, same rule
     std::string boundAddress;
     uint64_t nextSessionId = 1;
     bool stopping = false; // IO thread only
@@ -409,7 +410,8 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
                     {
                         PacketHeader header{};
                         const auto status = mmo::net::InspectIngress(state->partial.data() + consumed,
-                            state->partial.size() - consumed, header, self->devProfile, self->dungeonProfile, self->townProfile);
+                            state->partial.size() - consumed, header, self->devProfile, self->dungeonProfile, self->townProfile,
+                            self->townAdvProfile);
                         if (status == PacketValidation::FrameStatus::Invalid) { self->Close(state); return; }
                         if (status == PacketValidation::FrameStatus::Incomplete) break;
                         if (!self->EnqueuePacket(state->session, header.type,
@@ -739,6 +741,7 @@ struct AsioNetworkManager::Impl
     DevelopmentFeatureProfile::Profile devProfile = DevelopmentFeatureProfile::Profile::Disabled;
     DungeonDevProfile::Profile dungeonProfile = DungeonDevProfile::Profile::Disabled;
     TownDevProfile::Profile townProfile = TownDevProfile::Profile::Disabled;
+    TownAdvDevProfile::Profile townAdvProfile = TownAdvDevProfile::Profile::Disabled;
 };
 
 AsioNetworkManager& AsioNetworkManager::GetInstance()
@@ -764,6 +767,7 @@ bool AsioNetworkManager::Initialize(uint16_t port, const std::string& bindAddres
     core->devProfile = impl_->devProfile;  // before any socket / IO thread exists
     core->dungeonProfile = impl_->dungeonProfile;
     core->townProfile = impl_->townProfile;
+    core->townAdvProfile = impl_->townAdvProfile;
     if (!core->Open(port, bindAddr)) return false;
     core->running = true;
     core->Accept();
@@ -822,6 +826,13 @@ bool AsioNetworkManager::ConfigureTownProfile(TownDevProfile::Profile profile)
 {
     if (impl_->core || impl_->thread.joinable()) return false;  // fixed for the listener's lifetime
     impl_->townProfile = profile;
+    return true;
+}
+
+bool AsioNetworkManager::ConfigureTownAdvProfile(TownAdvDevProfile::Profile profile)
+{
+    if (impl_->core || impl_->thread.joinable()) return false;  // fixed for the listener's lifetime
+    impl_->townAdvProfile = profile;
     return true;
 }
 

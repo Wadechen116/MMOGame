@@ -9,6 +9,7 @@
 // game-thread dispatch.
 #include "../Net/DungeonDevProfile.h"  // DevelopmentDungeonV1 (lane dadmit, default Disabled)
 #include "../Net/TownDevProfile.h"     // DevelopmentTownV1 (lane twire, default Disabled)
+#include "../Net/TownAdvDevProfile.h"  // DevelopmentTownV2 (lane server6, default Disabled)
 #include <DevelopmentFeatureFraming.h>
 #include <DevelopmentFeatureProfile.h>
 #include <PacketValidation.h>
@@ -55,11 +56,31 @@ inline bool InspectTownIngress(const char* bytes, std::size_t available, PacketH
     return true;
 }
 
+// DevelopmentTownV2 receive syntax (lane server6; default Disabled = nothing changes): C2S 85/21, 86/27, 87/25, 88/25 B
+// exactly; any other size of those opcodes is Invalid.
+inline bool InspectTownAdvIngress(const char* bytes, std::size_t available, PacketHeader& header,
+                                  TownAdvDevProfile::Profile adv, PacketValidation::FrameStatus& out)
+{
+    if (!TownAdvDevProfile::Enabled(adv) || available < sizeof(PacketHeader) || !bytes) return false;
+    PacketHeader h{};
+    std::memcpy(&h, bytes, sizeof(h));
+    const auto op = static_cast<std::uint16_t>(h.type);
+    if (!TownAdvDevProfile::OwnsClientOpcode(adv, op)) return false;
+    header = h;
+    if (!TownAdvDevProfile::AllowsClientFrame(adv, op, h.size)) { out = PacketValidation::FrameStatus::Invalid; return true; }
+    out = available - sizeof(PacketHeader) < h.size ? PacketValidation::FrameStatus::Incomplete
+                                                    : PacketValidation::FrameStatus::Ready;
+    return true;
+}
+
 inline PacketValidation::FrameStatus InspectIngress(const char* bytes, std::size_t available, PacketHeader& header,
                                                     DevelopmentFeatureProfile::Profile profile,
                                                     DungeonDevProfile::Profile dungeon = DungeonDevProfile::Profile::Disabled,
-                                                    TownDevProfile::Profile town = TownDevProfile::Profile::Disabled)
+                                                    TownDevProfile::Profile town = TownDevProfile::Profile::Disabled,
+                                                    TownAdvDevProfile::Profile townAdv = TownAdvDevProfile::Profile::Disabled)
 {
+    // 85..88 belong to no other profile (lane server6).
+    if (PacketValidation::FrameStatus as{}; InspectTownAdvIngress(bytes, available, header, townAdv, as)) return as;
     // 81..84 belong to no other profile.
     if (PacketValidation::FrameStatus ts{}; InspectTownIngress(bytes, available, header, town, ts)) return ts;
     // C2S 55 belongs to both profiles with the same exact 5 B rule, so the order between them changes nothing.

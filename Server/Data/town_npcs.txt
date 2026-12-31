@@ -1,7 +1,7 @@
 # Town NPC registry (lane p1town). Map 3 = safe town, 200x200, plaza / spawn at (50, 50).
 # Format: npc <id> <map> <x> <y> <facing> <kind> <radius> <name...>
 #   id 1..65535 unique; map 1..65535; x/y tile coords inside the map; facing 0..359 degrees (0 = +x, 90 = +y);
-#   kind: WeaponShop ArmorShop AccessoryShop Potion Enhance Socket Mount Teleporter Storage;
+#   kind: WeaponShop ArmorShop AccessoryShop Potion Enhance Socket Mount Teleporter Storage Goddess PetShop;
 #   radius: interaction radius in tiles, 1..8; name: rest of the line, 1..32 printable ASCII chars.
 # Names are original to this project.
 
@@ -22,3 +22,6 @@ npc 1010 3 32 54 0 Teleporter 3 Ferryman Corvald
 # Blessing Goddess (NpcKind Goddess = 10; lane comp, merged by lane catinfo). No shop table and no service bit yet:
 # TownWireService accepts her but keeps her off the DevelopmentTownV1 wire (no NpcSpawn; Interact -> NoService).
 npc 1011 3 50 44 90 Goddess 3 Blessing Goddess Aurelia
+# Pet shop (NpcKind PetShop = 11; lane server6). Plaza road tile (50, 56) is Path in EdinburghCityLayout v1.
+# Published only to DevelopmentTownV2 (protocol 1, build 6) sessions; DevelopmentTownV1 never sees it.
+npc 1012 3 50 56 270 PetShop 3 Petkeeper Wren

@@ -99,6 +99,9 @@ static bool IsDottedIPv4(const std::string& t)
 //   --net-dev-town-v1  net.dev_town_v1.enabled (default off): DevelopmentTownV1. Hello accepts ONLY protocol 1 build 5
 //                (every other tuple: UpdateRequired, build 5); C2S 81/13B 82/21B 83/30B 84/35B (town NPC / shop).
 //                Requires --npcs FILE and --town-catalog FILE (exit 2 otherwise).
+//   --net-dev-town-v2  net.dev_town_v2.enabled (default off, lane server6): DevelopmentTownV2. Needs --net-dev-town-v1
+//                and --companion-catalog FILE. Hello also accepts exactly protocol 1 build 6; C2S 85..88 (Goddess /
+//                pets, points only). Build 5 output unchanged.
 //   --npcs FILE  town NPC table (Server/Data/town_npcs.txt format). Any parse error: exit 2.
 //   --town-catalog FILE  town shop catalog (Server/Data/item_catalog_town.txt format). Invalid: exit 2.
 //   --dungeon-catalog FILE  dungeon V1 catalog (Server/World/DungeonCatalog.h). Unset or "enabled 0": OFF. Invalid: exit 2.
@@ -322,6 +325,8 @@ int main(int argc, char** argv)
     RttProbe::LagCompMode lagCompMode = RttProbe::LagCompMode::Off;            // --lag-comp off|probe|on
     bool netDevDungeonV1 = false;                                               // --net-dev-dungeon-v1
     bool netDevTownV1 = false;                                                  // --net-dev-town-v1
+    bool netDevTownV2 = false;                                                  // --net-dev-town-v2 (lane server6)
+    std::string companionCatalogPath;                                           // --companion-catalog FILE
     std::string npcsPath, townCatalogPath;                                      // --npcs FILE, --town-catalog FILE
     bool netDevFeaturesV1 = false;                                              // --net-dev-features-v1
     GameServer::Options::MapValidate mapValidate = GameServer::Options::MapValidate::Warn;  // --map-validate off|warn|strict
@@ -417,6 +422,8 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--net-dev-features-v1")) netDevFeaturesV1 = true;
         else if (!strcmp(argv[i], "--net-dev-dungeon-v1")) netDevDungeonV1 = true;
         else if (!strcmp(argv[i], "--net-dev-town-v1")) netDevTownV1 = true;
+        else if (!strcmp(argv[i], "--net-dev-town-v2")) netDevTownV2 = true;
+        else if (!strcmp(argv[i], "--companion-catalog") && hasValue && argv[i + 1][0]) companionCatalogPath = argv[++i];
         else if (!strcmp(argv[i], "--npcs") && hasValue && argv[i + 1][0]) npcsPath = argv[++i];
         else if (!strcmp(argv[i], "--town-catalog") && hasValue && argv[i + 1][0]) townCatalogPath = argv[++i];
         else if (!strcmp(argv[i], "--lag-comp") && hasValue && RttProbe::ParseLagCompMode(argv[i + 1], lagCompMode)) i++;
@@ -558,6 +565,8 @@ int main(int argc, char** argv)
     opt.netDevFeaturesV1 = netDevFeaturesV1;
     opt.netDevDungeonV1 = netDevDungeonV1;
     opt.netDevTownV1 = netDevTownV1;
+    opt.netDevTownV2 = netDevTownV2;
+    opt.companionCatalogPath = companionCatalogPath;
     opt.npcsPath = npcsPath;
     opt.townCatalogPath = townCatalogPath;
     opt.mapValidate = mapValidate;
