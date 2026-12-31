@@ -152,7 +152,7 @@ private slots:
         const auto after = Render(view);
         // Local=(400,300), monster=(560,300), remote=(272,396).
         // Regions intentionally exclude model HP bars and names.
-        QVERIFY2(ColoredChanges(before,after,QRect(485,205,150,55),true) > 6,"Expected red damage above the monster");
+        QVERIFY2(ColoredChanges(before,after,QRect(485,180,150,50),true) > 6,"Expected red damage above the monster");
         QVERIFY2(ColoredChanges(before,after,QRect(418,265,150,60),false) > 6,"Expected gray damage beside the local player");
         QVERIFY2(ColoredChanges(before,after,QRect(290,361,150,60),false) > 6,"Expected gray critical damage beside the remote player");
         const auto preview = qEnvironmentVariable("MMO_QT_HIT_PREVIEW");
@@ -178,25 +178,26 @@ private slots:
         QTRY_VERIFY(!session.monsters.contains(SharedId));
         QCOMPARE(session.floatingDamage.Entries().size(),std::size_t(1));
         const auto killingBlow = Render(view);
-        QVERIFY2(ColoredChanges(noHit,killingBlow,QRect(485,205,150,55),true) > 6,
+        QVERIFY2(ColoredChanges(noHit,killingBlow,QRect(485,180,150,50),true) > 6,
                  "Killing-blow red label must remain painted after MonsterDie removes metadata");
         QCOMPARE(session.floatingDamage.Entries().size(),std::size_t(1));
         QTest::qWait(int(mmo::client::FloatingDamageQueue::LifetimeMs)+30);
         const auto expired = Render(view); QVERIFY(session.floatingDamage.Entries().empty());
-        QCOMPARE(ColoredChanges(noHit,expired,QRect(485,205,150,55),true),0);
+        QCOMPARE(ColoredChanges(noHit,expired,QRect(485,180,150,50),true),0);
         QVERIFY(!server.invalid); session.logout();
     }
 
     void largeBodySelectionAndKillingPopupKeepTheirScale()
     {
         HitServer server; QVERIFY(server.listening);
-        GameSession session; WorldView view(session); view.resize(800,600); view.show();
+        // Planted-foot boss artwork grows fully upward; retain room for its head popup.
+        GameSession session; WorldView view(session); view.resize(800,1200); view.show();
         QVERIFY(session.login(server.Request()));
         QTRY_VERIFY(session.motionReady && session.monsters.contains(SharedId));
         server.Send(PacketType::S2C_MonsterSpawn,S2C_MonsterSpawn{SharedId,6,55,50,80,5000,5000});
         QTRY_COMPARE(session.monsters[SharedId].type,uint8_t(6));
-        // Boss full body is 10 tiles. A click 3.75 tiles below its centre
-        // is on its body, unlike the former uniform one-tile placeholder.
+        // Boss ground selection footprint retains its existing 10-tile extent.
+        // This selects the world footprint, independently of feet-anchored artwork.
         QTest::mouseClick(&view,Qt::LeftButton,Qt::NoModifier,view.projectWorld(session.presentedPosition(2,SharedId,session.monsters[SharedId].position)+QPointF(0,3.75)).toPoint());
         QCOMPARE(view.selectedMonster(),SharedId);
         const auto before = Render(view);
@@ -218,7 +219,7 @@ private slots:
         server.Send(PacketType::S2C_MonsterDie,S2C_MonsterDie{SharedId,LocalId,0,0});
         QTRY_VERIFY(!session.monsters.contains(SharedId));
         QCOMPARE(session.floatingDamage.Entries().front().bodyLength,10.0);
-        QVERIFY2(ColoredChanges(before,Render(view),QRect(485,70,150,72),true) > 6,
+        QVERIFY2(ColoredChanges(before,Render(view),QRect(485,140,150,80),true) > 6,
                  "Boss killing popup must retain its full-body head offset after metadata leaves");
         session.logout(); QVERIFY(session.floatingDamage.Entries().empty());
         QVERIFY(!server.invalid);

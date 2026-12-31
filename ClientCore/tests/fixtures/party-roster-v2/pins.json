@@ -1,0 +1,14 @@
+{
+  "no-party": {
+    "bytes": 50,
+    "sha256": "f983a3b6ff6a7cba5e478b1be902da1df83d9543bc0dbc03493d74ca867646d5"
+  },
+  "offline-leader": {
+    "bytes": 147,
+    "sha256": "8931acf0ed72bee8d88fb1b40859b3bdd398bd269101284eb6806ba2d649a32b"
+  },
+  "maximum": {
+    "bytes": 575,
+    "sha256": "084916b67534ef6950288478d324165258b3bc864eb2bcb9c63ea03264d7699f"
+  }
+}

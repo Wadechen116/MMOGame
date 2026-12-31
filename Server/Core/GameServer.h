@@ -68,6 +68,8 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include <tuple>
 #include "TickMetrics.h"
 #include "../World/CollisionShadow.h"  // terrain collision shadow mode (diagnostic only)
+#include <EdinburghOutskirtsProfile.h>
+#include <EdinburghOutskirtsLayout.h>
 #include "../World/TownTerrainGate.h"  // lane terrain: authoritative terrain on the town map (town ON only)
 #include "../Net/LagCompWiring.h"
 #include "../Net/FeatureCapsLatch.h"
@@ -269,6 +271,7 @@ public:
         // nothing changes. true (requires netDevTownV1 + --companion-catalog): Hello ALSO accepts exactly (protocol 1,
         // build 6); such a session additionally sees the Goddess / PetShop (1111/1112) and may send C2S 85..88.
         bool netDevTownV2 = false;
+        bool edinburghOutskirts = false; // exact build7, map3/600, beginnerfield; requires townV1
         std::string companionCatalogPath;  // --companion-catalog FILE (companion_catalog.txt format)
         std::string npcsPath;         // --npcs FILE: NpcRegistry table; a parse error refuses startup (code 2)
         std::string townCatalogPath;  // --town-catalog FILE: shop catalog (item_catalog_town.txt format)
@@ -369,6 +372,18 @@ public:
 
     bool Initialize(const Options& opt)
     {
+        edinburghOutskirtsEnabled = false;
+        mmo::world::g_edinburghOutskirtsEnabled = false;
+        MonsterManager::edinburghBeginnerMode = false;
+        if (opt.edinburghOutskirts && (!opt.netDevTownV1 ||
+            !EdinburghOutskirtsLayout::IsExpanded(opt.mapId,opt.mapSize,opt.mapSize) ||
+            opt.expProfile != mmo::store::ExperienceProfile::Legacy)) {
+            printf("[OUTSKIRTS] requires townV1, map3, map-size600 and legacy EXP profile\n");
+            startupFailureCode = 2; return false;
+        }
+        edinburghOutskirtsEnabled = opt.edinburghOutskirts;
+        mmo::world::g_edinburghOutskirtsEnabled = edinburghOutskirtsEnabled;
+        MonsterManager::edinburghBeginnerMode = edinburghOutskirtsEnabled;
         const uint16_t port = opt.port;
         dbPath = opt.dbPath;
         const uint32_t kdfIterations = opt.kdfIterations;
@@ -444,7 +459,7 @@ public:
             startupFailureCode = 2;
             return false;
         }
-        requiredClientBuild = opt.requiredClientBuild;
+        requiredClientBuild = edinburghOutskirtsEnabled ? EdinburghOutskirtsProfile::kClientBuild : opt.requiredClientBuild;
         // Schema16 E1 (Codex 055): the Exp16 network server refuses BEFORE registration, any store open, the world
         // authority, the Hello gate or the listener: the wide Build2 wire (1050/1051/1052) is not implemented.
         if (const char* why = mmo::core::exp16::RequiredBuildRefusal(opt.expProfile, opt.requiredClientBuild))
@@ -651,7 +666,7 @@ public:
             }
             printf("[FIXTURE] fixture_drop_item=%u (every kill drops this item through CommitKill)\n", fixtureDropItem);
         }
-        MonsterManager::wholeMapSafe = mmo::world::town::IsSafeMap(opt.mapId);  // lane p1town: safe town map
+        MonsterManager::wholeMapSafe = mmo::world::town::IsSafeMap(opt.mapId) && !edinburghOutskirtsEnabled;  // lane p1town: safe town map
         if (MonsterManager::wholeMapSafe) printf("[TOWN] map %u is a safe map: no monsters, no PvP\n", opt.mapId);
         MonsterManager::GetInstance().Initialize(opt.monsters);
         if (!ValidateMapPlacement(opt)) { startupFailureCode = 2; return false; }
@@ -720,8 +735,10 @@ public:
                    TownAdvDevProfile::kReleaseProtocolVersion, TownAdvDevProfile::kClientBuild);
         if (TownDevProfile::Enabled(townProfile))
             printf("[TOWN] net.dev_town_v1.enabled=true: Hello accepts ONLY protocol %u build %u (others UpdateRequired); "
-                   "C2S 81/13B 82/21B 83/30B 84/35B; npcs=%zu on map %u\n", TownDevProfile::kReleaseProtocolVersion,
-                   TownDevProfile::kClientBuild, townNpcs.OnMap(mapContext.mapId).size(), mapContext.mapId);
+                   "C2S 81/13B 82/21B 83/30B 84/35B; npcs=%zu on map %u\n",
+                   edinburghOutskirtsEnabled ? EdinburghOutskirtsProfile::kReleaseProtocolVersion : TownDevProfile::kReleaseProtocolVersion,
+                   edinburghOutskirtsEnabled ? EdinburghOutskirtsProfile::kClientBuild : TownDevProfile::kClientBuild,
+                   townNpcs.OnMap(mapContext.mapId).size(), mapContext.mapId);
         if (DungeonDevProfile::Enabled(dungeonProfile))
             printf("[DUNGEON] net.dev_dungeon_v1.enabled=true: Hello also accepts protocol %u build %u (exact); "
                    "C2S 55/5B, 56/24B; catalog enabled=%d\n", DungeonDevProfile::kReleaseProtocolVersion,
@@ -1105,6 +1122,7 @@ private:
     TownDevProfile::Profile townProfile = TownDevProfile::Profile::Disabled;
     // lane server6: DevelopmentTownV2 (Options::netDevTownV2). Disabled = nothing of lane server6 runs.
     TownAdvDevProfile::Profile townAdvProfile = TownAdvDevProfile::Profile::Disabled;
+    bool edinburghOutskirtsEnabled = false;
     mmo::items::companions::CompanionCatalog townCompanions;  // --companion-catalog (V2 only)
     mmo::town::TownAdvancedService townAdv;
     mmo::world::NpcRegistry townNpcs;          // --npcs (loaded whenever given; published only under the profile)
@@ -2336,6 +2354,13 @@ private:
                     if (!devAccepted)
                         r = S2C_HelloResult{ uint8_t(ClientHelloResultCode::UpdateRequired),
                                              TownDevProfile::kReleaseProtocolVersion, TownDevProfile::kClientBuild };
+                }
+                if (edinburghOutskirtsEnabled && ClientReleaseRules::Valid(hello)) {
+                    devAccepted = EdinburghOutskirtsProfile::SessionAccepted(
+                        EdinburghOutskirtsProfile::Profile::DevelopmentEdinburghV1,EdinburghOutskirtsProfile::kClientBuild,
+                        hello.releaseProtocolVersion,hello.clientBuild);
+                    r = S2C_HelloResult{uint8_t(devAccepted ? ClientHelloResultCode::Ok : ClientHelloResultCode::UpdateRequired),
+                        EdinburghOutskirtsProfile::kReleaseProtocolVersion,EdinburghOutskirtsProfile::kClientBuild};
                 }
                 if (devAccepted && r.result != uint8_t(ClientHelloResultCode::Ok))
                     r = S2C_HelloResult{ uint8_t(ClientHelloResultCode::Ok), ClientReleaseRules::kReleaseProtocolVersion,
@@ -3705,6 +3730,7 @@ private:
             p.inventory[s.slot].quantity = (uint32_t)s.count;
         }
         for (const auto& e : r.equipment) p.equipment[e.equipSlot].itemId = (uint32_t)e.itemId;
+        if (created && edinburghOutskirtsEnabled) { p.x = respawnPointX; p.y = respawnPointY; }
         if (!created)
         {
             // Keep restored positions inside the walkable map area.
@@ -4886,6 +4912,12 @@ private:
                 printf("[TOWN] --npcs %s refused: %s\n", opt.npcsPath.c_str(), r.Describe().c_str());
                 return false;
             }
+            if (edinburghOutskirtsEnabled) for (const auto& npc : townNpcs.All()) {
+                if (npc.map == EdinburghOutskirtsLayout::MapId && npc.id >= 1001 && npc.id <= 1012 &&
+                    !EdinburghOutskirtsLayout::SafePosition(npc.x,npc.y)) {
+                    printf("[OUTSKIRTS] use the translated town_npcs_outskirts.txt table\n"); return false;
+                }
+            }
             printf("[TOWN] npcs loaded: %zu (map %u: %zu)\n", townNpcs.Size(), mapContext.mapId,
                    townNpcs.OnMap(mapContext.mapId).size());
         }
@@ -4986,13 +5018,22 @@ private:
         townItems.Detach();
         townDbConn.reset();
     }
+    bool OutskirtsSessionAccepted(const std::shared_ptr<NetworkSession>& session) const
+    {
+        if (!edinburghOutskirtsEnabled || !session) return false;
+        const auto it = helloStates.find(session->sessionId);
+        return it != helloStates.end() && it->second.phase == HelloPhase::Accepted &&
+            it->second.session.lock().get() == session.get() &&
+            EdinburghOutskirtsProfile::SessionAccepted(EdinburghOutskirtsProfile::Profile::DevelopmentEdinburghV1,
+                EdinburghOutskirtsProfile::kClientBuild,it->second.acceptedProtocol,it->second.acceptedClientBuild);
+    }
     bool TownSessionAccepted(const std::shared_ptr<NetworkSession>& session) const
     {
         if (!session || !TownDevProfile::Enabled(townProfile)) return false;
         const auto it = helloStates.find(session->sessionId);
         return it != helloStates.end() && it->second.phase == HelloPhase::Accepted &&
             it->second.session.lock().get() == session.get() &&
-            (TownDevProfile::SessionAccepted(townProfile, it->second.acceptedProtocol, it->second.acceptedClientBuild) ||
+            (OutskirtsSessionAccepted(session) || TownDevProfile::SessionAccepted(townProfile, it->second.acceptedProtocol, it->second.acceptedClientBuild) ||
              TownAdvDevProfile::SessionAccepted(townAdvProfile, it->second.acceptedProtocol, it->second.acceptedClientBuild));
     }
     // lane server6: the session's Hello was accepted with the exact DevelopmentTownV2 tuple (protocol 1, build 6).
@@ -5005,7 +5046,8 @@ private:
 #ifdef SERVER6_MUTANT_BUILD5_SEES_GODDESS
         return TownSessionAccepted(session);  // mutant: any town session (build 5 too) is treated as build 6
 #else
-        return TownAdvDevProfile::SessionAccepted(townAdvProfile, it->second.acceptedProtocol, it->second.acceptedClientBuild);
+        return OutskirtsSessionAccepted(session) ||
+            TownAdvDevProfile::SessionAccepted(townAdvProfile, it->second.acceptedProtocol, it->second.acceptedClientBuild);
 #endif
     }
     static mmo::town::PlayerView TownView(const PlayerEntity& p)
@@ -6166,6 +6208,7 @@ private:
         {
             const w::MonsterLife& life = plan.monsters[i];
             MonsterEntity& m = monsters[i];
+            const float configuredX = m.x, configuredY = m.y;
             if (life.generation == 0) { monsterMoveThrottle.Note(i, m.x, m.y); continue; }  // new: persisted below
             if (life.hasState && life.state.x > 0 && life.state.y > 0 && life.state.x < world::W() && life.state.y < world::H())
             {
@@ -6179,6 +6222,14 @@ private:
                 // Durable position checkpoint (schema v11): resume where this life was, patrol anchored there.
                 m.x = m.patrolX = cx;
                 m.y = m.patrolY = cy;
+            }
+            if (m.edinburghBeginner) {
+                const bool finiteField = std::isfinite(m.x) && std::isfinite(m.y) && m.x >= 0 && m.y >= 0 &&
+                    m.x < float(EdinburghOutskirtsLayout::Width) && m.y < float(EdinburghOutskirtsLayout::Height) &&
+                    EdinburghOutskirtsLayout::IsBeginnerField(int(std::floor(m.x)),int(std::floor(m.y)));
+                if (!finiteField || !mmo::world::StandableHere(m.x,m.y,TerrainCollision::kMonster)) {
+                    m.x = m.patrolX = configuredX; m.y = m.patrolY = configuredY;
+                }
             }
             if (life.hasState || life.alive)
             {
@@ -7881,8 +7932,14 @@ private:
             c.cooldownRemainMs = (std::max)(1u, RemainMs(c.now, player.lastAttackTime, (uint64_t)PLAYER_ATTACK_COOLDOWN_MS));
             return c;
         }
+        if (edinburghOutskirtsEnabled && EdinburghOutskirtsLayout::SafePosition(player.x,player.y)) {
+            c.code = ActionCode::Target; return c;
+        }
         c.monster = MonsterManager::GetInstance().GetMonster(targetId);
         if (!c.monster || !c.monster->isAlive) { c.monster = nullptr; c.code = ActionCode::Target; return c; }
+        if (edinburghOutskirtsEnabled && EdinburghOutskirtsLayout::SafePosition(c.monster->x,c.monster->y)) {
+            c.monster = nullptr; c.code = ActionCode::Target; return c;
+        }
         const float dx = c.monster->x - player.x;
         const float dy = c.monster->y - player.y;
         if (!lagComp)
@@ -7947,8 +8004,14 @@ private:
         c.damage = c.data.type == (uint8_t)SkillType::Attack || c.data.type == (uint8_t)SkillType::Ultimate;
         if (c.damage)
         {
+            if (edinburghOutskirtsEnabled && EdinburghOutskirtsLayout::SafePosition(player.x,player.y)) {
+                c.code = ActionCode::Target; return c;
+            }
             c.monster = MonsterManager::GetInstance().GetMonster(targetId);
             if (!c.monster || !c.monster->isAlive) { c.monster = nullptr; c.code = ActionCode::Target; return c; }
+            if (edinburghOutskirtsEnabled && EdinburghOutskirtsLayout::SafePosition(c.monster->x,c.monster->y)) {
+                c.monster = nullptr; c.code = ActionCode::Target; return c;
+            }
             const float dx = c.monster->x - player.x;
             const float dy = c.monster->y - player.y;
             if (!lagComp)
@@ -8156,8 +8219,10 @@ private:
     // Configured respawn point (before the placement rule): the safe-zone centre (town), kept inside the map.
     static void ConfiguredRespawnPoint(float& x, float& y)
     {
-        x = (std::min)((std::max)(MonsterManager::SAFE_ZONE_X, 0.5f), world::W() - 0.5f);
-        y = (std::min)((std::max)(MonsterManager::SAFE_ZONE_Y, 0.5f), world::H() - 0.5f);
+        const float sx = MonsterManager::edinburghBeginnerMode ? float(EdinburghOutskirtsLayout::Plaza.x) : MonsterManager::SAFE_ZONE_X;
+        const float sy = MonsterManager::edinburghBeginnerMode ? float(EdinburghOutskirtsLayout::Plaza.y) : MonsterManager::SAFE_ZONE_Y;
+        x = (std::min)((std::max)(sx,0.5f),world::W()-0.5f);
+        y = (std::min)((std::max)(sy,0.5f),world::H()-0.5f);
     }
     // Resolved once at startup (InitPlacementGrid); equals the configured point unless that is not standable.
     float respawnPointX = 0.f, respawnPointY = 0.f;
@@ -12222,7 +12287,9 @@ private:
         mapHeader.height = H;
         // The legacy protocol ships the whole map as one packet. Large load-test worlds would exceed the per-session
         // outbound budget, so they send the header only (tileCount 0); chunked/procedural map transfer is protocol v2.
-        const bool dump = (size_t)W * (size_t)H <= LEGACY_TILE_DUMP_MAX;
+        const bool expandedDump = edinburghOutskirtsEnabled && OutskirtsSessionAccepted(session) &&
+            EdinburghOutskirtsLayout::IsExpanded(mapContext.mapId,W,H);
+        const bool dump = expandedDump || (size_t)W * (size_t)H <= LEGACY_TILE_DUMP_MAX;
         mapHeader.tileCount = dump ? W * H : 0;
         SendPacket(session, PacketType::S2C_MapData, &mapHeader, sizeof(mapHeader));
         if (!dump) return;

@@ -235,3 +235,31 @@ Build 1 的 framing 不接受新 opcode，故須搭配精確 Hello Build 2 與�
 怪物身長使用共用的地圖格數設定：史萊姆 2、哥布林 3、骷髏 3、獸人 4、惡魔 5、巨龍 8、首領 10。Build 2 的暫用怪物圖形、選取範圍、生命條與傷害文字位置會按此尺寸縮放；伺服器的攻擊射程仍由權威資料計算，前端尺寸不會授予命中。怪物攻擊規則為中心前方 120 度且距離不超過半個身長，須等伺服器完成整合才能宣稱實際多人命中流程已驗收。
 
 The angled QPainter scene is a 2.5D presentation with original figures, not a full 3D model/animation engine. Running uses the existing server speed ceiling; walking is slower. Camera controls never send movement by themselves.
+
+`--interpolate-remote-facing` separately opts into remote-player visual facing
+interpolation on the same complete Motion v1 snapshot timeline as position.
+It derives cardinal facing from accepted displacement, holds facing while idle,
+and never treats it as authoritative aim or combat state. Local-player facing,
+legacy movement and the default rendering path keep their existing behavior.
+Position and facing both snap on relocation or a snapshot gap above 2000 ms;
+leave/re-entry, respawn, map/connection changes and missing keyframe actors retire
+the optional history. This is presentation only and adds no wire capability.
+
+
+The optional `MMO_BUILD_PARTY_ROSTER_PANEL_V2=ON` CMake target builds a standalone
+next-profile roster component and its fake-data tests. It does not replace or
+activate the legacy GameWindow party UI, negotiate a capability, assign an opcode
+or send requests. The roster codec's inner version2 is a separate concept from
+legacy party-version2 and any future paired profile.
+
+The component copies typed Core state; it shows stored leader identity even
+while offline, preserves stable character selections, greys unavailable cached
+rows and leaves HP unknown for offline/stale bindings. Grace0 only shows waiting
+for sync. Mutating controls use Core-computed permissions; read-only Refresh
+separately uses CanQuery so a ready unavailable/NoParty view can recover. Every
+signal is a rendered-copy intent: the host must revalidate current Core, profile
+and binding before dispatch. Sync uses current paired readiness/CanQuery and
+BeginQuery's single-pending/ID/deadline gate, without requiring Usable or equating
+the unavailable control serial with the old cached roster serial. Management
+requires Usable, the current roster tuple/permissions and exact current target
+identity. Invite/Loot signals only ask the host to open dialogs.

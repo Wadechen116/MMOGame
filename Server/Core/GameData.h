@@ -15,6 +15,7 @@
 #include <GameTypes.h>
 #include <Constants.h>
 #include <MovementRules.h>
+#include <EdinburghOutskirtsLayout.h>
 #include <ExperienceProgressionRules.h>
 #include "VitalsCore.h"
 #include <SpawnPlacement.h>  // Server/World: shared standable-placement rule (lane spawn-placement)
@@ -276,6 +277,9 @@ struct MonsterEntity
     float patrolX;
     float patrolY;
     uint64_t lastMoveTime;
+    // Only explicit Edinburgh field spawns use this policy; GM/legacy monsters
+    // keep their existing AI even when the expanded map is enabled.
+    bool edinburghBeginner = false;
 
     MonsterEntity()
         : id(0), type(MonsterType::Slime), x(0), y(0), level(1)
@@ -288,7 +292,7 @@ struct MonsterEntity
 
     bool CanAttack() const
     {
-        return (mmo::platform::NowMs() - lastAttackTime) >= MONSTER_ATTACK_COOLDOWN_MS;
+        return !edinburghBeginner && (mmo::platform::NowMs() - lastAttackTime) >= MONSTER_ATTACK_COOLDOWN_MS;
     }
 
     void Reset(uint32_t newId)
@@ -467,6 +471,11 @@ public:
     // Lane p1town: set (before Initialize) when this process serves a safe map (mmo::world::town::IsSafeMap): no
     // monster spawns, and every player on the map is untargetable (no aggro, chase or monster attack).
     static inline bool wholeMapSafe = false;
+    // Explicit startup opt-in only. GameServer binds this to town/map3/600x600.
+    static inline bool edinburghBeginnerMode = false;
+    static constexpr std::size_t EdinburghBeginnerCount = 512;
+    static bool CanAggro(const MonsterEntity& monster)
+    { return !wholeMapSafe && !monster.edinburghBeginner; }
 
     void Initialize(int maxMonsters = -1)
     {
@@ -491,6 +500,8 @@ public:
 
     static bool InSafeZone(float x, float y)
     {
+        if (edinburghBeginnerMode)
+            return wholeMapSafe || EdinburghOutskirtsLayout::SafePosition(x, y);
         float dx = x - SAFE_ZONE_X, dy = y - SAFE_ZONE_Y;
         return dx * dx + dy * dy < SAFE_ZONE_RADIUS * SAFE_ZONE_RADIUS;
     }
@@ -563,6 +574,51 @@ public:
         return spawns;
     }
 
+    struct BeginnerSpawnAnchor { float x, y; };
+    // Deterministic, bounded field anchors. The first16 form small clusters
+    // beyond the four peaceful bridge approaches; the rest sample the whole
+    // 600x600 field evenly. No random draw or replacement inside the city.
+    static std::vector<BeginnerSpawnAnchor> BeginnerSpawnAnchors()
+    {
+        namespace layout = EdinburghOutskirtsLayout;
+        std::vector<BeginnerSpawnAnchor> anchors;
+        anchors.reserve(EdinburghBeginnerCount);
+        const auto eligible = [](float x, float y) {
+            if (!std::isfinite(x) || !std::isfinite(y) || x < 0 || y < 0 ||
+                x >= float(layout::Width) || y >= float(layout::Height)) return false;
+            return layout::IsBeginnerField(int(std::floor(x)), int(std::floor(y))) &&
+                mmo::world::StandableHere(x, y, TerrainCollision::kMonster);
+        };
+        const auto add = [&](float x, float y) {
+            if (!eligible(x, y)) return;
+            for (const auto& point : anchors) if (point.x == x && point.y == y) return;
+            anchors.push_back({x, y});
+        };
+        for (const int offset : {-6, -2, 2, 6})
+            {
+                constexpr int depth = 4;
+                add(float(layout::SafeArea.left - depth) + 0.5f, float(layout::Plaza.y + offset) + 0.5f);
+                add(float(layout::SafeArea.right + depth) + 0.5f, float(layout::Plaza.y + offset) + 0.5f);
+                add(float(layout::Plaza.x + offset) + 0.5f, float(layout::SafeArea.top - depth) + 0.5f);
+                add(float(layout::Plaza.x + offset) + 0.5f, float(layout::SafeArea.bottom + depth) + 0.5f);
+            }
+        std::vector<BeginnerSpawnAnchor> candidates;
+        for (int y = 0; y < 30; ++y)
+            for (int x = 0; x < 30; ++x)
+            {
+                const float px = 9.5f + 20.0f * float(x), py = 9.5f + 20.0f * float(y);
+                if (eligible(px, py)) candidates.push_back({px, py});
+            }
+        const std::size_t remaining = EdinburghBeginnerCount - anchors.size();
+        const std::size_t count = (std::min)(remaining, candidates.size());
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            const auto& point = candidates[i * candidates.size() / count];
+            add(point.x, point.y);
+        }
+        return anchors;
+    }
+
     void Update()
     {
         uint64_t now = mmo::platform::NowMs();
@@ -629,7 +685,7 @@ public:
             {
                 int32_t actualDamage = std::max(1, damage - monster.defense / 2);
                 monster.hp -= actualDamage;
-                monster.aggroTarget = attackerId;
+                monster.aggroTarget = CanAggro(monster) ? attackerId : 0;
 
                 if (monster.hp <= 0)
                 {
@@ -673,6 +729,25 @@ private:
 
     void SpawnInitialMonsters(int maxMonsters)
     {
+        if (edinburghBeginnerMode)
+        {
+            const auto& weakest = SpawnTable().front();
+            for (const auto& point : BeginnerSpawnAnchors())
+            {
+                if (maxMonsters >= 0 && (int)monsters.size() >= maxMonsters) return;
+                MonsterEntity monster;
+                monster.id = nextMonsterId++;
+                monster.type = weakest.type; monster.level = weakest.level;
+                monster.hp = monster.maxHp = weakest.hp;
+                monster.attack = weakest.attack; monster.defense = weakest.defense;
+                monster.expReward = weakest.exp; monster.goldReward = weakest.gold;
+                monster.x = monster.patrolX = point.x;
+                monster.y = monster.patrolY = point.y;
+                monster.edinburghBeginner = true;
+                monsters.push_back(monster);
+            }
+            return;
+        }
         for (auto& spawn : SpawnTable())
         {
             for (int i = 0; i < spawn.count; i++)
@@ -715,6 +790,13 @@ private:
 #endif
     void UpdateMonsterAI(MonsterEntity& monster, uint64_t now, float dt)
     {
+        if (monster.edinburghBeginner)
+        {
+            // Stationary beginner targets never acquire, follow or attack a
+            // player, even when an external combat path forced a target ID.
+            monster.aggroTarget = 0;
+            return;
+        }
         if (monster.aggroTarget > 0)
         {
             auto player = PlayerManager::GetInstance().GetPlayer(monster.aggroTarget);
@@ -1013,6 +1095,8 @@ public:
 
     uint32_t RollDrop(const MonsterEntity& monster)
     {
+        (void)monster;  // the existing drop table does not scale by monster type
+
         float roll = (float)rand() / RAND_MAX;
         float dropChance = 0.3f;
 

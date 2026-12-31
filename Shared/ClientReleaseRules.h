@@ -8,7 +8,13 @@
 namespace ClientReleaseRules {
 // The compatibility gate. Change once per incompatible player-protocol release.
 inline constexpr uint32_t kReleaseProtocolVersion = 1;
-inline constexpr uint32_t kClientBuildId = 2; // packaging manifest build; must equal the server's latest required build
+// The existing Root development client keeps Build2. The owner integration
+// export defaults to Build1 and enables this define only on client targets.
+#ifndef MMO_CLIENT_BUILD_ID
+#define MMO_CLIENT_BUILD_ID 2
+#endif
+static_assert(MMO_CLIENT_BUILD_ID > 0, "client build must be nonzero");
+inline constexpr uint32_t kClientBuildId = MMO_CLIENT_BUILD_ID;
 // Development successor: build-1 framing rejects the new opcode.
 inline constexpr uint32_t kHitEventBuildId = HitEventReleaseRules::kBuildId;
 inline constexpr bool SupportsHitEvents(uint32_t acceptedClientBuild)

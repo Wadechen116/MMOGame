@@ -27,7 +27,7 @@ namespace mmo::world {
 // Non-null only for the town map with the town profile ON.
 inline std::shared_ptr<const TerrainCollision::CollisionGrid> BuildTownTerrainGrid(bool townOn, std::uint32_t mapId, int W, int H)
 {
-    if (!townOn || !UsesEdinburghLayout(mapId, W, H)) return {};
+    if (!townOn || (!UsesEdinburghLayout(mapId,W,H) && !UsesEdinburghOutskirtsLayout(mapId,W,H))) return {};
     return BuildFormulaGrid(mapId, W, H);
 }
 

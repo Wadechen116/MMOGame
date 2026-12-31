@@ -250,7 +250,7 @@ private slots:
             bytes = Native(PacketType::S2C_LeaderboardData,S2C_LeaderboardData{1})+Frame(PacketType::S2C_LeaderboardEntry64,body);
         }
         server.socket->write(bytes);
-        QTRY_VERIFY(!session.wire.isConnected()); QTRY_VERIFY(errors > 0); QCOMPARE(session.exp,uint64_t(123));
+        QTRY_VERIFY(!session.wire.isConnected()); QVERIFY(errors > 0); QCOMPARE(session.exp,uint64_t(123));
     }
     void beforeAdmission_data()
     {

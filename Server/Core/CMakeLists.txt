@@ -1342,6 +1342,19 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
       set_tests_properties(${_twg_target} PROPERTIES WILL_FAIL TRUE)
     endif()
   endforeach()
+  # lane outskirts: Build-7 Hello gate; off = pre-outskirts bytes for builds 2/5/6/7, on = 2/5/6/8 refused, 7 Ok.
+  add_executable(gameserver_outskirts_hello_tests ${MMO_ROOT}/tests/persistence/gameserver_outskirts_hello_tests.cpp)
+  target_include_directories(gameserver_outskirts_hello_tests PRIVATE ${MMO_ROOT}/Shared)
+  target_compile_definitions(gameserver_outskirts_hello_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_link_libraries(gameserver_outskirts_hello_tests PRIVATE mmo_core mmo_sqlite)
+  if(MSVC)
+    target_compile_options(gameserver_outskirts_hello_tests PRIVATE /utf-8 /bigobj)
+  endif()
+  foreach(_osk_mode IN ITEMS off on)
+    add_test(NAME gameserver_outskirts_hello_${_osk_mode}_tests
+             COMMAND gameserver_outskirts_hello_tests ${CMAKE_CURRENT_BINARY_DIR} ${MMO_ROOT}/Server/Data ${_osk_mode})
+    set_tests_properties(gameserver_outskirts_hello_${_osk_mode}_tests PROPERTIES TIMEOUT 180)
+  endforeach()
 endif()
 # ---- end lane twire ----
 

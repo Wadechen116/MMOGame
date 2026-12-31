@@ -69,8 +69,7 @@ private slots:
         QTest::newRow("update")<<1<<release<<build; QTest::newRow("malformed")<<2<<release<<build;
         QTest::newRow("false-ok-release")<<0<<(release+1)<<build;
         QTest::newRow("false-ok-build")<<0<<release<<(build+1);
-        if constexpr (build > 1) QTest::newRow("old-build")<<0<<release<<(build-1);
-        else QTest::newRow("newer-build")<<0<<release<<(build+2);
+        QTest::newRow("old-build")<<0<<release<<1u;
         QTest::newRow("zero-release")<<0<<0u<<build; QTest::newRow("zero-build")<<0<<release<<0u;
         QTest::newRow("unknown-status")<<3<<release<<build;
     }

@@ -325,6 +325,7 @@ int main(int argc, char** argv)
     RttProbe::LagCompMode lagCompMode = RttProbe::LagCompMode::Off;            // --lag-comp off|probe|on
     bool netDevDungeonV1 = false;                                               // --net-dev-dungeon-v1
     bool netDevTownV1 = false;                                                  // --net-dev-town-v1
+    bool edinburghOutskirts = false; // --edinburgh-outskirts, independent exact build7 realm
     bool netDevTownV2 = false;                                                  // --net-dev-town-v2 (lane server6)
     std::string companionCatalogPath;                                           // --companion-catalog FILE
     std::string npcsPath, townCatalogPath;                                      // --npcs FILE, --town-catalog FILE
@@ -422,6 +423,7 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--net-dev-features-v1")) netDevFeaturesV1 = true;
         else if (!strcmp(argv[i], "--net-dev-dungeon-v1")) netDevDungeonV1 = true;
         else if (!strcmp(argv[i], "--net-dev-town-v1")) netDevTownV1 = true;
+        else if (!strcmp(argv[i], "--edinburgh-outskirts")) edinburghOutskirts = true;
         else if (!strcmp(argv[i], "--net-dev-town-v2")) netDevTownV2 = true;
         else if (!strcmp(argv[i], "--companion-catalog") && hasValue && argv[i + 1][0]) companionCatalogPath = argv[++i];
         else if (!strcmp(argv[i], "--npcs") && hasValue && argv[i + 1][0]) npcsPath = argv[++i];
@@ -431,7 +433,7 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "aoi")) { chatScope = GameServer::Options::ChatScope::Aoi; i++; }
         else
         {
-            printf("Usage: %s [--db PATH] [--bind IPv4-only a.b.c.d, default 0.0.0.0] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--fixture-monster-respawn-ms 1000-600000] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--collision off|shadow] [--lag-comp off|probe|on] [--net-dev-features-v1] [--map-validate off|warn|strict] [--exp-profile legacy|exp16] [--db-instance-id ID] [--party-awards] [--party-reward-feedback] [--guild-invite-only] [--gm-commands] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--dungeon-catalog FILE] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
+            printf("Usage: %s [--db PATH] [--bind IPv4-only a.b.c.d, default 0.0.0.0] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--fixture-monster-respawn-ms 1000-600000] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--collision off|shadow] [--lag-comp off|probe|on] [--net-dev-features-v1] [--edinburgh-outskirts] [--map-validate off|warn|strict] [--exp-profile legacy|exp16] [--db-instance-id ID] [--party-awards] [--party-reward-feedback] [--guild-invite-only] [--gm-commands] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--dungeon-catalog FILE] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
             return 2;
         }
     }
@@ -566,6 +568,7 @@ int main(int argc, char** argv)
     opt.netDevDungeonV1 = netDevDungeonV1;
     opt.netDevTownV1 = netDevTownV1;
     opt.netDevTownV2 = netDevTownV2;
+    opt.edinburghOutskirts = edinburghOutskirts;
     opt.companionCatalogPath = companionCatalogPath;
     opt.npcsPath = npcsPath;
     opt.townCatalogPath = townCatalogPath;

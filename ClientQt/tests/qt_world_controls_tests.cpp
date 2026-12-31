@@ -101,6 +101,31 @@ private slots:
         }
         QVERIFY(moves>0);s.wire.close();
     }
+    void localPlayerParticipatesInDepthInsteadOfAlwaysLast() {
+        GameSession s; scene(s); s.monsters.clear();
+        Player remote = s.local; remote.id = 18; remote.name.clear();
+        s.local.name.clear(); s.players.insert(remote.id,remote);
+        // Even if an accidental local copy exists, it must not draw twice.
+        Player duplicate = s.local; duplicate.name.clear(); s.players.insert(s.sessionId,duplicate);
+        WorldView v(s); v.resize(900,650); v.show();
+        QImage image(v.size(),QImage::Format_ARGB32); image.fill(Qt::transparent); v.render(&image);
+        const auto foot = v.projectWorld(s.local.position).toPoint();
+        const auto armor = image.pixelColor(foot+QPoint(0,-18));
+        QVERIFY2(armor.red()>armor.green(),"same-foot larger-ID remote armor must cover local armor");
+        s.players.remove(18); image.fill(Qt::transparent); v.render(&image);
+        const auto localArmor = image.pixelColor(foot+QPoint(0,-18));
+        QVERIFY2(localArmor.green()>localArmor.red(),"local armor remains visible without the front actor");
+    }
+    void explicitPresentationInstantKeepsLegacyFallbacks() {
+        GameSession s; scene(s);
+        const uint64_t instant = s.now();
+        QCOMPARE(s.presentedPositionAt(1,s.sessionId,s.local.position,instant),s.local.position);
+        QCOMPARE(s.presentedPositionAt(2,5,s.monsters[5].position,instant),s.monsters[5].position);
+        s.motionReady=true; // no accepted snapshot/track: still the supplied fallback
+        QCOMPARE(s.presentedPositionAt(2,5,{22,23},instant),QPointF(22,23));
+        s.local.hp=0;
+        QCOMPARE(s.presentedPositionAt(1,s.sessionId,{24,25},instant),QPointF(24,25));
+    }
     void renderedOriginalCharacterAndScene() {
         GameSession s;scene(s);WorldView v(s);v.resize(900,650);v.show();drag(v,{350,300},{470,250});QTest::qWait(30);
         QImage image(v.size(),QImage::Format_ARGB32);image.fill(Qt::transparent);v.render(&image);

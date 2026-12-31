@@ -16,6 +16,7 @@
 #pragma once
 
 #include <CollisionMovement.h>  // Shared (Codex): TerrainCollision + CollisionMovement
+#include <EdinburghOutskirtsLayout.h>
 #include <EdinburghCityLayout.h>  // Shared (Codex): canonical map-3 terrain (lane edin)
 #include <GameTypes.h>
 #include "TerrainPathfinder.h"
@@ -34,6 +35,11 @@
 #include <vector>
 
 namespace mmo::world {
+
+// Startup-only opt-in; configured before any grid or listener exists.
+inline bool g_edinburghOutskirtsEnabled = false;
+inline bool UsesEdinburghOutskirtsLayout(std::uint32_t mapId,int W,int H)
+{ return g_edinburghOutskirtsEnabled && EdinburghOutskirtsLayout::IsExpanded(mapId,W,H); }
 
 enum class CollisionMode : std::uint8_t { Off, Shadow };
 
@@ -72,6 +78,7 @@ inline bool UsesEdinburghLayout(std::uint32_t mapId, int W, int H)
 }
 inline std::uint8_t MapTile(std::uint32_t mapId, int x, int y, int W, int H)
 {
+    if (UsesEdinburghOutskirtsLayout(mapId,W,H)) return (std::uint8_t)EdinburghOutskirtsLayout::TileAt(x,y);
     return UsesEdinburghLayout(mapId, W, H) ? (std::uint8_t)EdinburghCityLayout::TileAt(x, y) : FormulaTile(x, y, W, H);
 }
 

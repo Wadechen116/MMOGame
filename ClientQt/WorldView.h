@@ -10,6 +10,8 @@ class WorldView : public QWidget {
 public:
     explicit WorldView(GameSession& session,QWidget* parent = nullptr);
     uint32_t selectedMonster() const { return selected_; }
+    uint32_t selectedTownNpc() const;
+    bool approachTownNpc(uint32_t npcId);
     QPointF selectedPosition() const;
     void attack();
     void skill(unsigned slot);
@@ -22,6 +24,7 @@ public:
     bool isRunning() const { return running_; }
     qreal facingAngle() const { return facing_; }
     bool hasMoveDestination() const { return walking_; }
+    QString mapTitle() const;
 protected:
     void paintEvent(QPaintEvent*) override;
     void keyPressEvent(QKeyEvent*) override;
@@ -34,7 +37,9 @@ protected:
     void wheelEvent(QWheelEvent*) override;
 private:
     QPointF screen(QPointF) const;
+    QPointF screen(QPointF point,QPointF camera) const;
     QPointF world(QPointF) const;
+    QPointF world(QPointF point,QPointF camera) const;
     QRectF nearbyBounds() const;
     void tick();
     GameSession& session_;
@@ -43,6 +48,9 @@ private:
     QSet<int> keys_;
     qint64 lastMove_ = 0,lastAttack_ = -1000;
     uint32_t selected_ = 0;
+    uint32_t selectedNpc_ = 0;
+    uint32_t navigationNpc_ = 0;
+    QVector<QPointF> npcRoute_;
     uint32_t facingSession_ = 0;
     QPointF destination_;
     bool walking_ = false;
@@ -54,5 +62,6 @@ private:
     QPointF progressOrigin_;
     qint64 lastProgress_ = 0;
     void setDestination(QPointF);
+    bool cityStepAllowed(QPointF from,QPointF to) const;
 };
 } // namespace mmo::qtclient

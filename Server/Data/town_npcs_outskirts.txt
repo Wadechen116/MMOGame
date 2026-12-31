@@ -1,0 +1,13 @@
+# Edinburgh outskirts v2: centered600map, Plaza300,300; original identities retained.
+npc 1001 3 290 288 90 WeaponShop 3 Armsmaster Kael
+npc 1002 3 300 288 90 ArmorShop 3 Plate-Warden Odessa
+npc 1003 3 310 288 90 AccessoryShop 3 Trinketeer Lyss
+npc 1004 3 316 296 180 Enhance 3 Forgemaster Brannoch
+npc 1005 3 316 304 180 Socket 3 Gemcutter Ilvane
+npc 1006 3 290 312 270 Potion 3 Herbalist Mirelle
+npc 1007 3 300 312 270 Storage 3 Vaultkeeper Dorran
+npc 1008 3 310 312 270 Mount 4 Stablemaster Teodric
+npc 1009 3 282 296 0 Teleporter 3 Waygate Keeper Sefa
+npc 1010 3 282 304 0 Teleporter 3 Ferryman Corvald
+npc 1011 3 300 294 90 Goddess 3 Blessing Goddess Aurelia
+npc 1012 3 300 306 270 PetShop 3 Petkeeper Wren

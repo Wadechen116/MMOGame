@@ -50,6 +50,7 @@ enum class PacketType : uint16_t
     C2S_PartyDelegate = 42,
     C2S_PartyLootMode = 43,
     C2S_ClientHello = 44,
+    C2S_ServerProbePong = 59, // Existing Root development codec; independent town gate.
     C2S_GuildCapabilities = 53,
     C2S_GuildInviteReply = 54,
     C2S_PartyRewardCapabilities = 52, // isolated draft, opt-in only
@@ -115,6 +116,7 @@ enum class PacketType : uint16_t
     S2C_MonsterDie64 = 1051,
     S2C_LeaderboardEntry64 = 1052,
     S2C_MonsterSpawnV2 = 1053, // reserved, still disabled
+    S2C_ServerProbePing = 1060, // Existing Root development codec; independent town gate.
     S2C_PartyRewardHint = 1054,
     S2C_PartyRewardReady = 1055,
     S2C_GuildReady = 1056,

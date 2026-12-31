@@ -13,7 +13,21 @@
 #include <QRegularExpression>
 #include <QTabWidget>
 #include <cstdio>
+#include <cmath>
 #include <memory>
+
+namespace {
+struct TownSmokeEquip {
+    bool sent=false,verified=false;
+    std::uint64_t serial=0,statsSequence=0,beforeQuantity=0,expectedQuantity=0;
+    std::int32_t beforeAttack=0,beforeDefense=0,beforeMaxHp=0;
+    std::uint8_t slot=255;
+};
+struct TownSmokeBuy {
+    bool sent=false,verified=false;
+    std::uint64_t beforeGold=0,price=0,beforeWalletRevision=0,beforeInventoryRevision=0,requestId=0,instanceUid=0;
+};
+}
 
 int main(int argc,char** argv)
 {
@@ -29,6 +43,17 @@ int main(int argc,char** argv)
     mmo::qtclient::configureOffscreenFonts();
     QCommandLineParser parser; parser.setApplicationDescription(QStringLiteral("Cross-platform MMOGame client")); parser.addHelpOption(); parser.addVersionOption();
     parser.addOptions({
+        {QStringLiteral("edinburgh-outskirts"),QStringLiteral("Enable the paired Edinburgh beginner outskirts client (release1/build7)")},
+        {QStringLiteral("town-advanced-development"),QStringLiteral("Enable the paired DevelopmentTownV2 Goddess/Pet client (exact release 1/build 6)")},
+        {QStringLiteral("town-development"),QStringLiteral("Enable the paired DevelopmentTownV1 town client")},
+        {QStringLiteral("require-town"),QStringLiteral("Require the accepted Edinburgh city grid and visible NPCs during smoke")},
+        {QStringLiteral("town-shop-npc"),QStringLiteral("Authoritative shop NPC id to approach during the owned town smoke"),QStringLiteral("npc-id")},
+        {QStringLiteral("require-town-equip"),QStringLiteral("Equip the bought item and require authoritative equipment/stat replies during owned smoke"),QStringLiteral("item-id")},
+        {QStringLiteral("expect-town-attack"),QStringLiteral("Expected authoritative attack after smoke equip"),QStringLiteral("value")},
+        {QStringLiteral("expect-town-defense"),QStringLiteral("Expected authoritative defense after smoke equip"),QStringLiteral("value")},
+        {QStringLiteral("expect-town-max-hp"),QStringLiteral("Expected authoritative HP maximum after smoke equip"),QStringLiteral("value")},
+        {QStringLiteral("require-town-buy"),QStringLiteral("Buy one catalog item with Gold in the owned town smoke fixture"),QStringLiteral("item-id")},
+        {QStringLiteral("require-town-shop"),QStringLiteral("Require an authoritative nearby NPC shop during smoke, without buying")},
         {QStringLiteral("language"),QStringLiteral("UI language: zh-TW (default) or en"),QStringLiteral("language"),QStringLiteral("zh-TW")},
         {QStringLiteral("host"),QStringLiteral("Server address"),QStringLiteral("address"),QStringLiteral("127.0.0.1")},
         {QStringLiteral("port"),QStringLiteral("Server port"),QStringLiteral("port"),QStringLiteral("9000")},
@@ -43,8 +68,8 @@ int main(int argc,char** argv)
         {QStringLiteral("password-env"),QStringLiteral("Environment variable containing the password"),QStringLiteral("variable")},
         {QStringLiteral("register"),QStringLiteral("Create the account before signing in")},
         {QStringLiteral("connect"),QStringLiteral("Connect using the supplied fields")},
-        {QStringLiteral("party-reward-feedback"),QStringLiteral("Opt in to draft schema17 party reward hints (matching backend only)")},
         {QStringLiteral("adaptive-interpolation"),QStringLiteral("Use experimental bounded snapshot timing for remote entities")},
+        {QStringLiteral("interpolate-remote-facing"),QStringLiteral("Interpolate remote-player visual facing derived from Motion v1 movement")},
         {QStringLiteral("party-version"),QStringLiteral("Party protocol version (1, 2 or 3; 3 requires server loot support)"),QStringLiteral("version"),QStringLiteral("2")},
         {QStringLiteral("smoke"),QStringLiteral("Run an offscreen real-server connection/chat check, then exit")},
         {QStringLiteral("require-motion"),QStringLiteral("Require a real Motion v1 snapshot and movement acknowledgement during smoke")},
@@ -70,7 +95,7 @@ int main(int argc,char** argv)
     if (!validPort || !port || port > 65535) return 2;
     mmo::qtclient::LoginRequest request; request.host = parser.value(QStringLiteral("host")); request.port = quint16(port);
     request.adaptiveInterpolation = parser.isSet(QStringLiteral("adaptive-interpolation"));
-    request.partyRewardFeedback = parser.isSet(QStringLiteral("party-reward-feedback"));
+    request.interpolateRemoteFacing = parser.isSet(QStringLiteral("interpolate-remote-facing"));
     bool partyVersionOk = false;
     const auto partyVersion = parser.value(QStringLiteral("party-version")).toUInt(&partyVersionOk);
     if (!partyVersionOk || partyVersion > UINT16_MAX || !PartyRules::SupportedVersion(uint16_t(partyVersion))) return 2;
@@ -106,7 +131,35 @@ int main(int argc,char** argv)
         if (!QRegularExpression(QStringLiteral("^[A-Za-z_][A-Za-z0-9_]*$")).match(environment).hasMatch()) return 2;
         request.password = QString::fromUtf8(qgetenv(environment.toLatin1().constData()));
     }
-    mmo::qtclient::GameWindow window; window.setLoginRequest(request); window.show();
+    const bool outskirtsDevelopment=parser.isSet(QStringLiteral("edinburgh-outskirts")) || ClientReleaseRules::kClientBuildId==EdinburghOutskirtsProfile::kClientBuild;
+    if (outskirtsDevelopment && (parser.isSet(QStringLiteral("town-development")) || parser.isSet(QStringLiteral("town-advanced-development")))) return 2;
+    const bool advancedTownDevelopment=outskirtsDevelopment || parser.isSet(QStringLiteral("town-advanced-development")) || ClientReleaseRules::kClientBuildId==TownAdvancedProfile::kClientBuild;
+    if (advancedTownDevelopment && parser.isSet(QStringLiteral("town-development"))) return 2;
+    const bool townDevelopment=advancedTownDevelopment || parser.isSet(QStringLiteral("town-development")) || ClientReleaseRules::kClientBuildId==TownFeatureProfile::kClientBuild;
+    const bool requireTownBuy=parser.isSet(QStringLiteral("require-town-buy"));
+    bool validTownBuy=false;const auto townBuyItem=parser.value(QStringLiteral("require-town-buy")).toUInt(&validTownBuy);
+    if (requireTownBuy && (!validTownBuy || !townBuyItem)) return 2;
+    const bool requireTownEquip=parser.isSet(QStringLiteral("require-town-equip"));
+    bool validEquip=false,validAttack=false,validDefense=false,validMaxHp=false;
+    const auto townEquipItem=parser.value(QStringLiteral("require-town-equip")).toUInt(&validEquip);
+    const auto expectedAttack=parser.value(QStringLiteral("expect-town-attack")).toInt(&validAttack);
+    const auto expectedDefense=parser.value(QStringLiteral("expect-town-defense")).toInt(&validDefense);
+    const auto expectedMaxHp=parser.value(QStringLiteral("expect-town-max-hp")).toInt(&validMaxHp);
+    if (requireTownEquip && (!requireTownBuy || !validEquip || townEquipItem!=townBuyItem ||
+        !validAttack || expectedAttack<=0 || !validDefense || expectedDefense<0 || !validMaxHp || expectedMaxHp<=0)) return 2;
+    if (!requireTownEquip && (parser.isSet(QStringLiteral("expect-town-attack")) || parser.isSet(QStringLiteral("expect-town-defense")) ||
+        parser.isSet(QStringLiteral("expect-town-max-hp")))) return 2;
+    const bool requireTownShop=parser.isSet(QStringLiteral("require-town-shop")) || requireTownBuy;
+    const bool requireTown=parser.isSet(QStringLiteral("require-town")) || requireTownShop;
+    bool validTownNpc=false;const auto townShopNpc=parser.value(QStringLiteral("town-shop-npc")).toUInt(&validTownNpc);
+    if (parser.isSet(QStringLiteral("town-shop-npc")) && (!requireTownShop || !validTownNpc || !townShopNpc || townShopNpc>65535)) return 2;
+    if (requireTown && (!smoke || !townDevelopment)) return 2;
+    std::unique_ptr<mmo::qtclient::GameWindow> ownedWindow;
+    if (outskirtsDevelopment) ownedWindow=std::make_unique<mmo::qtclient::GameWindow>(EdinburghOutskirtsProfile::Profile::DevelopmentEdinburghV1);
+    else if (advancedTownDevelopment) ownedWindow=std::make_unique<mmo::qtclient::GameWindow>(TownAdvancedProfile::Profile::DevelopmentTownV2);
+    else ownedWindow=std::make_unique<mmo::qtclient::GameWindow>(townDevelopment ? TownFeatureProfile::Profile::DevelopmentTownV1 : TownFeatureProfile::Profile::Disabled);
+    auto& window=*ownedWindow;
+    window.setLoginRequest(request);window.show();
     if (smoke) {
         bool validTimeout = false; const int timeout = parser.value(QStringLiteral("timeout-ms")).toInt(&validTimeout);
         if (!validTimeout || timeout < 1000 || timeout > 120000 || request.password.isEmpty()) return 2;
@@ -115,10 +168,13 @@ int main(int argc,char** argv)
         auto finished = std::make_shared<bool>(false); auto sentChat = std::make_shared<bool>(false);
         auto sentMove = std::make_shared<bool>(false); auto moveStart = std::make_shared<QPointF>();
         auto sentAction = std::make_shared<bool>(false);
+        auto townRequested = std::make_shared<bool>(false);
+        auto townBuyProof = std::make_shared<TownSmokeBuy>();
+        auto townEquipProof = std::make_shared<TownSmokeEquip>();
         auto portalLastMove = std::make_shared<quint64>(0);
         auto portalRequested = std::make_shared<bool>(false);
         auto partyRequested = std::make_shared<bool>(false);
-        const auto report = [&window,&app,&parser,poll,deadline,finished,requirePortal,portalMap](bool ok) {
+        const auto report = [&window,&app,&parser,poll,deadline,finished,requirePortal,portalMap,townBuyProof,townBuyItem,townEquipProof,townEquipItem](bool ok) {
             if (*finished) return;
             *finished = true; poll->stop(); deadline->stop();
             const auto& session = window.session();
@@ -130,12 +186,47 @@ int main(int argc,char** argv)
                 {QStringLiteral("actionResults"),qint64(session.actionResults)}};
             auto summary = result;
             summary.insert(QStringLiteral("adaptiveInterpolation"),parser.isSet(QStringLiteral("adaptive-interpolation")));
+            summary.insert(QStringLiteral("remoteFacingInterpolation"),parser.isSet(QStringLiteral("interpolate-remote-facing")));
             summary.insert(QStringLiteral("interpolationDelayMs"),int(session.interpolationDelayMs()));
             summary.insert(QStringLiteral("interpolationCadenceKnown"),session.interpolationCadenceKnown());
+            summary.insert(QStringLiteral("townAccepted"),session.townAccepted());
+            summary.insert(QStringLiteral("edinburghLayoutReady"),session.edinburghCityLayoutReady());
+            summary.insert(QStringLiteral("townNpcCount"),int(session.townNpcs.size()));
+            summary.insert(QStringLiteral("townDialogOpen"),session.townDialogOpen);
+            summary.insert(QStringLiteral("townShopRows"),int(session.townShop.offers.size()));
+            summary.insert(QStringLiteral("townWalletKnown"),session.townWalletKnown);
+            summary.insert(QStringLiteral("townBuyVerified"),townBuyProof->verified);
+            if (townBuyProof->sent) {
+                summary.insert(QStringLiteral("townBuyItem"),int(townBuyItem));
+                summary.insert(QStringLiteral("townBuyRequestId"),QString::number(qulonglong(townBuyProof->requestId)));
+                summary.insert(QStringLiteral("townBuyPrice"),QString::number(qulonglong(townBuyProof->price)));
+                summary.insert(QStringLiteral("townBuyBeforeGold"),QString::number(qulonglong(townBuyProof->beforeGold)));
+                summary.insert(QStringLiteral("townBuyInstanceUid"),QString::number(qulonglong(townBuyProof->instanceUid)));
+            }
+            if (session.townWalletKnown) {
+                summary.insert(QStringLiteral("townGold"),QString::number(qulonglong(session.townWallet.balance.gold)));
+                summary.insert(QStringLiteral("townPoints"),QString::number(qulonglong(session.townWallet.balance.points)));
+            }
             summary.insert(QStringLiteral("socialReady"),session.socialReady);
             summary.insert(QStringLiteral("partyVersion"),int(session.partyVersion));
             summary.insert(QStringLiteral("partyVitalsReady"),session.partyVitalsReady);
             summary.insert(QStringLiteral("partyMembers"),int(session.party.members.size()));
+            summary.insert(QStringLiteral("townEquipVerified"),townEquipProof->verified);
+            if (townEquipProof->sent) {
+                summary.insert(QStringLiteral("townEquipItem"),int(townEquipItem));
+                summary.insert(QStringLiteral("townEquipSlot"),int(townEquipProof->slot));
+                summary.insert(QStringLiteral("townEquipSerial"),QString::number(qulonglong(townEquipProof->serial)));
+                summary.insert(QStringLiteral("townEquipStatsSequenceBefore"),QString::number(qulonglong(townEquipProof->statsSequence)));
+                summary.insert(QStringLiteral("townEquipStatsSequenceAfter"),QString::number(qulonglong(session.equipmentStatsUpdateSequence)));
+                summary.insert(QStringLiteral("townEquipAttackBefore"),townEquipProof->beforeAttack);
+                summary.insert(QStringLiteral("townEquipDefenseBefore"),townEquipProof->beforeDefense);
+                summary.insert(QStringLiteral("townEquipMaxHpBefore"),townEquipProof->beforeMaxHp);
+                summary.insert(QStringLiteral("townEquipInventoryBefore"),QString::number(qulonglong(townEquipProof->beforeQuantity)));
+                summary.insert(QStringLiteral("townEquipInventoryExpected"),QString::number(qulonglong(townEquipProof->expectedQuantity)));
+            }
+            summary.insert(QStringLiteral("localAttack"),session.local.attack);
+            summary.insert(QStringLiteral("localDefense"),session.local.defense);
+            summary.insert(QStringLiteral("localMaxHp"),session.local.maxHp);
             summary.insert(QStringLiteral("localHp"),session.local.hp);
             for (const auto& member : session.party.members) if (member.alias == session.sessionId) {
                 summary.insert(QStringLiteral("partySelfHp"),member.hp);
@@ -154,9 +245,84 @@ int main(int argc,char** argv)
         };
         QObject::connect(deadline,&QTimer::timeout,&app,[report] { report(false); });
         QObject::connect(poll,&QTimer::timeout,&app,[&window,&parser,sentChat,sentMove,moveStart,sentAction,report,
-            requirePortal,portalMap,portalId,portalLastMove,portalRequested,partyRequested] {
+            requirePortal,portalMap,portalId,portalLastMove,portalRequested,partyRequested,requireTown,requireTownShop,townRequested,requireTownBuy,townBuyItem,townBuyProof,townShopNpc,requireTownEquip,townEquipItem,townEquipProof,expectedAttack,expectedDefense,expectedMaxHp] {
             auto& session = window.session();
             if (!session.inGame || !session.mapId || session.local.hp <= 0 || !session.heartbeatAcks) return;
+            if (requireTown) {
+                if (!session.townAccepted() || !session.edinburghCityLayoutReady() || session.townNpcs.isEmpty()) return;
+                if (!session.monsters.isEmpty()) { report(false);return; }
+                if (requireTownShop) {
+                    if (!*townRequested) {
+                        std::uint32_t nearest=0;qreal distance=0;
+                        for (const auto& npc:session.townNpcs) {
+                            if (!(npc.services&TownServicesWire::Shop) || (townShopNpc && npc.id!=townShopNpc)) continue;
+                            const auto delta=npc.position-session.local.position;
+                            const auto range=std::hypot(delta.x(),delta.y());
+                            if (!nearest || range<distance || (range==distance && npc.id<nearest)) { nearest=npc.id;distance=range; }
+                        }
+                        if (!nearest) return;
+                        auto* world=dynamic_cast<mmo::qtclient::WorldView*>(window.findChild<QWidget*>(QStringLiteral("worldView")));
+                        *townRequested=true;if (!world || !world->approachTownNpc(nearest)) { report(false);return; }
+                        return;
+                    }
+                    if (!session.townDialogOpen || !session.townShop.revision || session.townShop.offers.empty() || !session.townWalletKnown) return;
+                    if (requireTownBuy) {
+                        if (!townBuyProof->sent) {
+                            const auto offer=session.townCatalog.constFind(townBuyItem);
+                            if (offer==session.townCatalog.cend() || !(offer->currencies&1u) || session.townWallet.balance.gold<offer->goldPrice) { report(false);return; }
+                            townBuyProof->beforeGold=session.townWallet.balance.gold;townBuyProof->price=offer->goldPrice;
+                            townBuyProof->beforeWalletRevision=session.townWallet.revision;townBuyProof->beforeInventoryRevision=session.townInventoryRevision;
+                            if (!session.buyTownItem(townBuyItem,1,TownItemRules::Currency::Gold)) { report(false);return; }
+                            townBuyProof->sent=true;townBuyProof->requestId=session.townLastRequestId;return;
+                        }
+                        if (!townBuyProof->verified) {
+                        if (session.townRequestPending()) return;
+                        if (!session.townLastResultKnown || session.townLastResult.requestId!=townBuyProof->requestId ||
+                            session.townLastResult.code!=TownServicesWire::ResultCode::Ok) { report(false);return; }
+                        const auto& result=session.townLastResult;
+                        if (result.inventorySlot>=session.townInventory.size() || !result.item.instanceUid || result.item.itemId!=townBuyItem || !result.item.quantity ||
+                            session.townWallet.revision<=townBuyProof->beforeWalletRevision || session.townInventoryRevision<=townBuyProof->beforeInventoryRevision ||
+                            session.townWallet.balance.gold!=townBuyProof->beforeGold-townBuyProof->price ||
+                            session.townInventory[result.inventorySlot].instanceUid!=result.item.instanceUid) { report(false);return; }
+                        townBuyProof->instanceUid=result.item.instanceUid;townBuyProof->verified=true;
+                        }
+                    }
+                    if (requireTownEquip) {
+                        const auto quantityOf=[&session](std::uint32_t itemId) {
+                            std::uint64_t quantity=0;
+                            for (const auto& item:session.inventory) if (item.itemId==itemId) quantity+=item.quantity;
+                            return quantity;
+                        };
+                        if (!townEquipProof->sent) {
+                            const auto offer=session.townCatalog.constFind(townEquipItem);
+                            if (offer==session.townCatalog.cend()) { report(false);return; }
+                            switch (offer->itemType) {
+                            case ItemType::Weapon:townEquipProof->slot=0;break;
+                            case ItemType::Armor:townEquipProof->slot=1;break;
+                            case ItemType::Helmet:townEquipProof->slot=2;break;
+                            case ItemType::Shield:townEquipProof->slot=3;break;
+                            default:report(false);return;
+                            }
+                            townEquipProof->beforeQuantity=quantityOf(townEquipItem);
+                            if (!townEquipProof->beforeQuantity) { report(false);return; }
+                            const auto oldItem=session.equipment[townEquipProof->slot].itemId;
+                            townEquipProof->expectedQuantity=townEquipProof->beforeQuantity-1+(oldItem==townEquipItem?1u:0u);
+                            townEquipProof->beforeAttack=session.local.attack;townEquipProof->beforeDefense=session.local.defense;
+                            townEquipProof->beforeMaxHp=session.local.maxHp;townEquipProof->statsSequence=session.equipmentStatsUpdateSequence;
+                            if (!session.requestEquipItem(townEquipItem)) { report(false);return; }
+                            townEquipProof->serial=session.equipmentActionSerial;townEquipProof->sent=true;return;
+                        }
+                        if (session.equipmentRequestPending()) return;
+                        if (!session.equipmentLastSuccess || session.equipmentActionSerial!=townEquipProof->serial ||
+                            session.equipmentLastItemId!=townEquipItem || session.equipmentLastSlot!=townEquipProof->slot ||
+                            session.equipment[townEquipProof->slot].itemId!=townEquipItem || quantityOf(townEquipItem)!=townEquipProof->expectedQuantity) { report(false);return; }
+                        if (session.local.attack!=expectedAttack || session.local.defense!=expectedDefense || session.local.maxHp!=expectedMaxHp) return;
+                        const bool statsChange=expectedAttack!=townEquipProof->beforeAttack || expectedDefense!=townEquipProof->beforeDefense || expectedMaxHp!=townEquipProof->beforeMaxHp;
+                        if (statsChange && session.equipmentStatsUpdateSequence<=townEquipProof->statsSequence) return;
+                        townEquipProof->verified=true;
+                    }
+                }
+            }
             if (parser.isSet(QStringLiteral("require-party-vitals"))) {
                 if (!PartyRules::SupportsVitals(session.partyVersion) || !session.partyVitalsReady) return;
                 if (!session.party.id) {

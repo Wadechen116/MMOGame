@@ -5,6 +5,9 @@
 #include <UnsignedRatioRules.h>
 
 #include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QCloseEvent>
 #include <QApplication>
 #include <QAbstractSpinBox>
 #include <QAbstractItemView>
@@ -15,7 +18,6 @@
 #include <QLabel>
 #include <QKeyEvent>
 #include <QLineEdit>
-#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
@@ -62,7 +64,14 @@ QString targetName(uint8_t type)
         uiText("Orc"),uiText("Demon"),uiText("Dragon"),uiText("Boss")}.value(type,uiText("Monster"));
 }
 }
-GameWindow::GameWindow(QWidget* parent) : QMainWindow(parent)
+GameWindow::GameWindow(QWidget* parent) : GameWindow(TownFeatureProfile::Profile::Disabled,parent) {}
+GameWindow::GameWindow(TownFeatureProfile::Profile profile,QWidget* parent) : QMainWindow(parent),session_(profile)
+{ initializeWindow(); }
+GameWindow::GameWindow(TownAdvancedProfile::Profile profile,QWidget* parent) : QMainWindow(parent),session_(profile)
+{ initializeWindow(); }
+GameWindow::GameWindow(EdinburghOutskirtsProfile::Profile profile,QWidget* parent) : QMainWindow(parent),session_(profile)
+{ initializeWindow(); }
+void GameWindow::initializeWindow()
 {
     setWindowTitle(QStringLiteral("MMOGame")); resize(1280,820); setMinimumSize(980,680);
     setStyleSheet(QStringLiteral(
@@ -92,15 +101,15 @@ GameWindow::GameWindow(QWidget* parent) : QMainWindow(parent)
         "QPushButton[combat=true]:disabled{color:#647985;background:#142732;border-color:#2b424e;}"
         "QStatusBar{background:#102028;color:#94b1b9;}"));
     pages_ = new QStackedWidget(this); pages_->addWidget(makeLogin()); pages_->addWidget(makeGame()); setCentralWidget(pages_);
+    makeTownDialog();
     session_.changed = [this](unsigned flags) { refresh(flags); };
     session_.chatAdded = [this](const QString& message) { chat_->appendPlainText(message); };
     session_.error = [this](const QString& message) { error_->setText(message); statusBar()->showMessage(message,7000); };
     session_.loginRequired = [this] { requireDestinationLogin(); };
-    session_.rewardAdded = [this](const QString& message) { statusBar()->showMessage(message,5000); };
     auto* deathTimer = new QTimer(this); deathTimer->setInterval(100);
     connect(deathTimer,&QTimer::timeout,this,[this] { refreshDeath(); refreshCombatHud(); }); deathTimer->start();
     auto* partyTimer = new QTimer(this); partyTimer->setInterval(250);
-    connect(partyTimer,&QTimer::timeout,this,[this] { refreshPartyInvite(); refreshGuildInvite(); }); partyTimer->start();
+    connect(partyTimer,&QTimer::timeout,this,[this] { refreshPartyInvite(); }); partyTimer->start();
     qApp->installEventFilter(this);
     refresh(GameSession::All);
 }
@@ -127,7 +136,7 @@ QWidget* GameWindow::makeLogin()
     character_ = new QLineEdit(card); character_->setMaxLength(15); character_->setObjectName(QStringLiteral("characterName")); form->addRow(tr("Character"),character_);
     characterClass_ = new TownClassSelector(card); form->addRow(tr("Class for new character"),characterClass_);
     layout->addLayout(form);
-    error_ = new QLabel(card); error_->setObjectName(QStringLiteral("loginError")); error_->setTextFormat(Qt::PlainText); error_->setWordWrap(true); error_->setStyleSheet(QStringLiteral("color:#e6aa96;")); layout->addWidget(error_);
+    error_ = new QLabel(card); error_->setObjectName(QStringLiteral("loginError")); error_->setWordWrap(true); error_->setStyleSheet(QStringLiteral("color:#e6aa96;")); layout->addWidget(error_);
     auto* actions = new QHBoxLayout;
     login_ = button(tr("Sign in"),card); login_->setObjectName(QStringLiteral("loginButton"));
     register_ = button(tr("Create account"),card); register_->setObjectName(QStringLiteral("registerButton"));
@@ -178,6 +187,12 @@ QWidget* GameWindow::makeGame()
     chatPage_ = makeChat(); chatPage_->setObjectName(QStringLiteral("chatPage")); tabs->addTab(chatPage_,tr("Chat"));
     partyPage_ = makeParty(); tabs->addTab(partyPage_,tr("Party · P"));
     inventoryPage_ = makeInventory(); inventoryPage_->setObjectName(QStringLiteral("inventoryPage")); tabs->addTab(inventoryPage_,tr("Bag · B"));
+    advancedPetPanel_ = new TownAdvancedPanel(tabs);
+    advancedPetPanel_->setObjectName(QStringLiteral("advancedPetPage"));
+    advancedPetPanel_->setSummonHandler([this](uint64_t uid) { session_.summonTownPet(uid); });
+    advancedPetPanel_->setDismissHandler([this](uint64_t uid) { session_.dismissTownPet(uid); });
+    tabs->addTab(advancedPetPanel_,QStringLiteral("寵物"));
+    tabs->setTabVisible(tabs->indexOf(advancedPetPanel_),false);
     guildPage_ = makeGuild(); guildPage_->setObjectName(QStringLiteral("guildPage")); tabs->addTab(guildPage_,tr("Guild · G")); tabs->addTab(makeRankings(),tr("Rankings"));
     split->addWidget(world_); split->addWidget(tabs); split->setStretchFactor(0,3); split->setStretchFactor(1,1); split->setSizes({900,360}); layout->addWidget(split,1);
     gameplayActions_ = new QFrame(page); gameplayActions_->setObjectName(QStringLiteral("combatDock"));
@@ -219,27 +234,32 @@ QWidget* GameWindow::makeInventory()
 {
     auto* page = new QWidget(this); auto* layout = new QVBoxLayout(page);
     equipment_ = new QLabel(page); equipment_->setWordWrap(true); equipment_->setStyleSheet(QStringLiteral("color:#a9c6cb;")); layout->addWidget(equipment_);
-    inventory_ = table({tr("Slot"),tr("Item"),tr("Qty"),tr("Type")},page); layout->addWidget(inventory_,1);
-    auto* actions = new QHBoxLayout; auto* use = button(tr("Use selected"),page); auto* equip = button(tr("Equip selected"),page);
-    connect(use,&QPushButton::clicked,this,[this] { session_.useItem(selectedItem()); }); connect(equip,&QPushButton::clicked,this,[this] { session_.equipItem(selectedItem()); });
-    actions->addWidget(use); actions->addWidget(equip); layout->addLayout(actions); return page;
+    equipmentStatsSummary_ = new QLabel(page); equipmentStatsSummary_->setObjectName(QStringLiteral("equipmentStatsSummary"));
+    equipmentStatsSummary_->setWordWrap(true); layout->addWidget(equipmentStatsSummary_);
+    inventory_ = table({tr("Slot"),tr("Item"),tr("Qty"),tr("Type")},page); inventory_->setObjectName(QStringLiteral("inventoryItems")); layout->addWidget(inventory_,1);
+    inventoryActionStatus_ = new QLabel(page); inventoryActionStatus_->setObjectName(QStringLiteral("inventoryActionStatus"));
+    inventoryActionStatus_->setWordWrap(true); layout->addWidget(inventoryActionStatus_);
+    auto* actions = new QHBoxLayout;
+    inventoryUse_ = button(tr("Use selected"),page); inventoryUse_->setObjectName(QStringLiteral("inventoryUse"));
+    inventoryEquip_ = button(tr("Equip selected"),page); inventoryEquip_->setObjectName(QStringLiteral("inventoryEquip"));
+    connect(inventoryUse_,&QPushButton::clicked,this,[this] { session_.useItem(selectedItem()); });
+    connect(inventoryEquip_,&QPushButton::clicked,this,[this] { session_.equipItem(selectedItem()); });
+    connect(inventory_,&QTableWidget::itemSelectionChanged,this,[this] { refreshInventoryActions(); });
+    actions->addWidget(inventoryUse_); actions->addWidget(inventoryEquip_); layout->addLayout(actions); return page;
 }
 QWidget* GameWindow::makeGuild()
 {
     auto* page = new QWidget(this); auto* layout = new QVBoxLayout(page);
     guildInfo_ = new QLabel(page); guildInfo_->setWordWrap(true); layout->addWidget(guildInfo_);
-    members_ = table({tr("Member"),tr("Rank")},page); members_->setObjectName(QStringLiteral("guildMembers")); layout->addWidget(members_,1);
+    members_ = table({tr("Member"),tr("Rank")},page); layout->addWidget(members_,1);
     auto* admin = new QHBoxLayout; promote_ = button(tr("Promote"),page); demote_ = button(tr("Demote"),page); transfer_ = button(tr("Transfer leader"),page);
-    kick_ = button(tr("Remove member"),page); kick_->setObjectName(QStringLiteral("guildKickButton"));
-    connect(kick_,&QPushButton::clicked,this,[this] { session_.kickGuildMember(selectedMember()); });
-    admin->addWidget(kick_); admin->addWidget(promote_); admin->addWidget(demote_); admin->addWidget(transfer_); layout->addLayout(admin);
+    admin->addWidget(promote_); admin->addWidget(demote_); admin->addWidget(transfer_); layout->addLayout(admin);
     connect(promote_,&QPushButton::clicked,this,[this] { session_.setGuildRank(selectedMember(),1); });
     connect(demote_,&QPushButton::clicked,this,[this] { session_.setGuildRank(selectedMember(),0); });
     connect(transfer_,&QPushButton::clicked,this,[this] { session_.transferGuild(selectedMember()); });
     connect(members_,&QTableWidget::itemSelectionChanged,this,[this] {
         const bool allowed = session_.guild.leader == session_.sessionId && selectedMember() && selectedMember() != session_.sessionId;
         promote_->setEnabled(allowed); demote_->setEnabled(allowed); transfer_->setEnabled(allowed);
-    kick_->setEnabled(session_.canKickGuildMember(selectedMember()));
     });
     auto* createRow = new QHBoxLayout; guildName_ = new QLineEdit(page); guildName_->setPlaceholderText(tr("New guild name")); guildName_->setMaxLength(31);
     auto* create = button(tr("Create"),page); createRow->addWidget(guildName_,1); createRow->addWidget(create); layout->addLayout(createRow);
@@ -247,23 +267,7 @@ QWidget* GameWindow::makeGuild()
     auto* joinRow = new QHBoxLayout; guildId_ = new QLineEdit(page); guildId_->setPlaceholderText(tr("Guild ID")); guildId_->setMaximumWidth(110);
     auto* join = button(tr("Join"),page); auto* leave = button(tr("Leave"),page); joinRow->addWidget(guildId_); joinRow->addWidget(join); joinRow->addWidget(leave); layout->addLayout(joinRow);
     connect(join,&QPushButton::clicked,this,[this] { bool ok = false; const auto id = guildId_->text().toUInt(&ok); if (ok && id) session_.joinGuild(id); });
-    connect(leave,&QPushButton::clicked,this,[this] { session_.leaveGuild(); });
-    auto* inviteRow = new QHBoxLayout;
-    guildInviteTarget_ = new QComboBox(page); guildInviteTarget_->setObjectName(QStringLiteral("guildInviteTarget"));
-    guildInvite_ = button(tr("Invite to guild"),page); guildInvite_->setObjectName(QStringLiteral("guildInviteButton"));
-    inviteRow->addWidget(guildInviteTarget_,1); inviteRow->addWidget(guildInvite_); layout->addLayout(inviteRow);
-    connect(guildInviteTarget_,qOverload<int>(&QComboBox::currentIndexChanged),this,[this] {
-        guildInvite_->setEnabled(session_.canInviteGuild(guildInviteTarget_->currentData().toUInt()));
-    });
-    connect(guildInvite_,&QPushButton::clicked,this,[this] { session_.inviteGuild(guildInviteTarget_->currentData().toUInt()); });
-    guildInviteInfo_ = new QLabel(page); guildInviteInfo_->setWordWrap(true); guildInviteInfo_->setObjectName(QStringLiteral("guildInvitation")); layout->addWidget(guildInviteInfo_);
-    auto* replyRow = new QHBoxLayout;
-    guildAccept_ = button(tr("Accept"),page); guildAccept_->setObjectName(QStringLiteral("guildInviteAccept"));
-    guildDecline_ = button(tr("Decline"),page); guildDecline_->setObjectName(QStringLiteral("guildInviteDecline"));
-    replyRow->addWidget(guildAccept_); replyRow->addWidget(guildDecline_); layout->addLayout(replyRow);
-    connect(guildAccept_,&QPushButton::clicked,this,[this] { session_.respondGuild(session_.guildInvitation.id,true); });
-    connect(guildDecline_,&QPushButton::clicked,this,[this] { session_.respondGuild(session_.guildInvitation.id,false); });
-    return page;
+    connect(leave,&QPushButton::clicked,this,[this] { session_.leaveGuild(); }); return page;
 }
 QWidget* GameWindow::makeParty()
 {
@@ -352,8 +356,8 @@ void GameWindow::setLoginRequest(const LoginRequest& request)
     destinationLoginRequired_ = false;
     transport_ = request.transport;
     adaptiveInterpolation_ = request.adaptiveInterpolation;
+    interpolateRemoteFacing_ = request.interpolateRemoteFacing;
     partyVersion_ = request.partyVersion;
-    partyRewardFeedback_ = request.partyRewardFeedback;
     host_->setText(request.host); port_->setValue(request.port); username_->setText(request.username);
     password_->setText(request.password); character_->setText(request.character); characterClass_->setCurrentIndex(request.characterClass);
 }
@@ -362,8 +366,8 @@ void GameWindow::startLogin(bool createAccount)
     LoginRequest request; request.host = host_->text(); request.port = quint16(port_->value());
     request.transport = transport_;
     request.adaptiveInterpolation = adaptiveInterpolation_;
+    request.interpolateRemoteFacing = interpolateRemoteFacing_;
     request.partyVersion = partyVersion_;
-    request.partyRewardFeedback = partyRewardFeedback_;
     request.username = username_->text().trimmed(); request.password = password_->text(); request.character = character_->text().trimmed();
     request.characterClass = uint8_t(characterClass_->currentIndex()); request.createAccount = createAccount;
     error_->clear();
@@ -401,6 +405,15 @@ uint32_t GameWindow::selectedPartyMember() const
 { const auto* item = partyMembers_->currentRow() >= 0 ? partyMembers_->item(partyMembers_->currentRow(),0) : nullptr; return item ? item->data(Qt::UserRole).toUInt() : 0; }
 bool GameWindow::eventFilter(QObject* watched,QEvent* event)
 {
+    if (watched == townDialogWindow_ && event->type() == QEvent::KeyPress &&
+        static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape && session_.townRequestPending()) {
+        statusBar()->showMessage(tr("Waiting for the shop response…"),3000);return true;
+    }
+    if (watched == townDialogWindow_ && event->type() == QEvent::Close && session_.townRequestPending()) {
+        static_cast<QCloseEvent*>(event)->ignore();
+        statusBar()->showMessage(tr("Waiting for the shop response…"),3000);
+        return true;
+    }
     if (event->type() == QEvent::KeyPress && session_.inGame && !session_.portalTransitionActive()) {
         auto* key = static_cast<QKeyEvent*>(event); auto* focus = QApplication::focusWidget();
         bool controlOwnsKeys = false;
@@ -441,6 +454,9 @@ bool GameWindow::eventFilter(QObject* watched,QEvent* event)
 void GameWindow::refresh(unsigned flags)
 {
     refreshDeath();
+    if (flags & (GameSession::Stats|GameSession::Connection))
+        equipmentStatsSummary_->setText(tr("Attack %1 / Defense %2 / Max HP %3").arg(session_.local.attack).arg(session_.local.defense).arg(session_.local.maxHp));
+    if (flags & (GameSession::TownChanged|GameSession::World|GameSession::Stats|GameSession::Connection|GameSession::Inventory)) refreshTown();
     if (flags & GameSession::Connection) {
         const bool transitioning = session_.portalTransitionActive();
         const auto status = destinationLoginRequired_ ? tr("Destination saved. Please sign in again.") : session_.status;
@@ -464,13 +480,129 @@ void GameWindow::refresh(unsigned flags)
         xp_->setRange(0,xpSteps); xp_->setValue(xpValue);
         xp_->setFormat(tr("EXP %1 / %2").arg(qulonglong(session_.exp)).arg(qulonglong(session_.requiredExp)));
     }
-    if (flags & GameSession::Inventory) refreshInventory();
-    if (flags & (GameSession::GuildChanged|GameSession::Stats|GameSession::Connection|GameSession::World)) refreshGuild();
+    if (flags & (GameSession::Inventory|GameSession::TownChanged)) refreshInventory();
+    if (flags & (GameSession::Stats|GameSession::World|GameSession::Connection)) refreshInventoryActions();
+    if (flags & GameSession::GuildChanged) refreshGuild();
     if (flags & (GameSession::PartyChanged|GameSession::Connection)) refreshParty();
     if (flags & (GameSession::FollowChanged|GameSession::World|GameSession::Stats|GameSession::Connection)) refreshFollow();
     if (flags & GameSession::Rankings) refreshRankings();
     if (flags & GameSession::World) { world_->update(); refreshPartyTargets(); }
     if (flags & (GameSession::World|GameSession::Stats|GameSession::Connection)) refreshCombatHud();
+}
+void GameWindow::makeTownDialog()
+{
+    townDialogWindow_ = new QDialog(this);
+    townDialogWindow_->setObjectName(QStringLiteral("townServiceDialog"));
+    townDialogWindow_->setWindowTitle(tr("NPC services"));townDialogWindow_->resize(660,720);
+    townDialogWindow_->installEventFilter(this);
+    auto* layout = new QVBoxLayout(townDialogWindow_);
+    townServiceInfo_ = new QLabel(townDialogWindow_);townServiceInfo_->setObjectName(QStringLiteral("townServiceInfo"));
+    townServiceInfo_->setWordWrap(true);townServiceInfo_->setTextFormat(Qt::PlainText);layout->addWidget(townServiceInfo_);
+    townPanel_ = new TownServicesPanel(townDialogWindow_);layout->addWidget(townPanel_,1);
+    if (auto* tabs=townPanel_->findChild<QTabWidget*>(QStringLiteral("townTabs"))) tabs->setTabVisible(1,false);
+    // The current wire supplies purchase quotes only. Do not invent a sale
+    // quote, or hide unknown owned equipment behind an empty validated model.
+    for (const auto* name : {"townInventoryItems","townSellQuantity","townSell"})
+        if (auto* widget=townPanel_->findChild<QWidget*>(QString::fromLatin1(name))) widget->hide();
+    townPanel_->setSellHandler({});
+    townPanel_->setBuyHandler([this](const TownServicesPanel::Request& request) {
+        if (!session_.townDialogOpen || request.requestContext != session_.townDialog.contextId ||
+            request.npcId != session_.townDialog.npcId || request.revision != session_.townShop.revision) return;
+        session_.buyTownItem(request.itemId,request.quantity,request.currency);
+    });
+    advancedTownPanel_ = new TownAdvancedPanel(townDialogWindow_);
+    advancedTownPanel_->setRestoreHandler([this] { session_.restoreAtGoddess(); });
+    advancedTownPanel_->setBuyHandler([this](uint32_t id,CompanionEffects::Tenure tenure,TownItemRules::Currency currency) { session_.buyTownPet(id,tenure,currency); });
+    advancedTownPanel_->setSummonHandler([this](uint64_t uid) { session_.summonTownPet(uid); });
+    advancedTownPanel_->setDismissHandler([this](uint64_t uid) { session_.dismissTownPet(uid); });
+    layout->addWidget(advancedTownPanel_);
+    auto* equipmentGroup=new QGroupBox(tr("Town equipment"),townDialogWindow_);
+    auto* equipmentLayout=new QVBoxLayout(equipmentGroup);
+    townEquipmentTable_=table({tr("Slot"),tr("Item"),tr("Enhancement")},equipmentGroup);
+    townEquipmentTable_->setObjectName(QStringLiteral("townAuthoritativeEquipment"));
+    townEquipmentTable_->setMaximumHeight(190);equipmentLayout->addWidget(townEquipmentTable_);layout->addWidget(equipmentGroup);
+    auto* close = new QDialogButtonBox(QDialogButtonBox::Close,townDialogWindow_);
+    connect(close,&QDialogButtonBox::rejected,townDialogWindow_,&QDialog::close);layout->addWidget(close);
+    connect(townDialogWindow_,&QDialog::rejected,this,[this] {
+        if (!refreshingTown_) session_.closeTownDialog();
+    });
+}
+void GameWindow::refreshTown()
+{
+    if (!townPanel_) return;
+    refreshingTown_ = true;
+    refreshAdvancedTown();
+    const bool ready = session_.inGame && session_.townAccepted() && !session_.portalTransitionActive() && !session_.isDead();
+    // Sniper has an identity but is not in this server's character capability.
+    static_cast<TownClassSelector*>(characterClass_)->setTownAccepted(false);
+    characterClass_->setItemData(4,tr("Sniper is not available in this test version."),Qt::ToolTipRole);
+    townPanel_->setTownAccepted(ready);townPanel_->setConnected(ready);
+    if (!ready || !session_.townDialogOpen) {
+        townPanel_->closeDialog();townDialogWindow_->hide();townEquipmentTable_->setRowCount(0);
+        refreshingTown_ = false;return;
+    }
+    const auto npc = session_.townNpcs.constFind(session_.townDialog.npcId);
+    if (npc == session_.townNpcs.cend()) {
+        townPanel_->closeDialog();townDialogWindow_->hide();refreshingTown_ = false;return;
+    }
+    townDialogWindow_->setWindowTitle(npc->name);
+    const bool shop=(session_.townDialog.services & TownServicesWire::Shop) != 0;
+    townPanel_->setVisible(shop);
+    if (!shop) townServiceInfo_->setText(session_.advancedTownAccepted() &&
+        (session_.townDialog.services & (TownAdvancedWire::Goddess|TownAdvancedWire::Pet)) ?
+        QStringLiteral("選擇女神祝福或寵物服務。") : tr("This service is not available in this test version."));
+    else if (!session_.townWalletKnown || !session_.townShop.revision || session_.townShop.contextId!=session_.townDialog.contextId) {
+        townServiceInfo_->setText(tr("Loading shop…"));townPanel_->setConnected(false);
+    } else {
+        TownServicesPanel::View view;
+        view.requestContext=session_.townDialog.contextId;view.revision=session_.townShop.revision;
+        view.npcId=npc->id;view.shopId=session_.townDialog.shopTableId;view.services=session_.townDialog.services & TownServicesWire::kKnownServices;
+        view.npcName=npc->name;view.characterClass=session_.local.characterClass;
+        view.level=std::uint16_t(session_.local.level);view.wallet=session_.townWallet.balance;
+        for (const auto& offer:session_.townShop.offers) {
+            TownServicesPanel::ShopItem item;
+            item.itemId=offer.itemId;item.name=QString::fromLatin1(offer.name.data());
+            item.metadata={offer.itemType,offer.weaponClass,TownItemRules::ExpectedHands(offer.weaponClass),offer.classMask,offer.requiredLevel};
+            item.currencies=offer.currencies;item.goldPrice=offer.goldPrice;item.pointsPrice=offer.pointPrice;
+            item.maximumQuantity=offer.quantityLimit;view.shop.push_back(item);
+        }
+        const bool displayed=townPanel_->applyAuthoritativeView(view);
+        townPanel_->setEnabled(displayed && !session_.townRequestPending() && !session_.equipmentRequestPending());
+        townServiceInfo_->setText(displayed ? tr("Purchase prices are shown below. Sale quotes are not available yet.") : tr("The shop details are unavailable."));
+    }
+    townEquipmentTable_->setRowCount(int(TownItemRules::kStorageSlots));
+    static const char* names[]={"Main hand","Off hand","Helmet","Chest","Gloves","Legs","Boots","Belt","Necklace",
+        "Earring (left)","Earring (right)","Bracelet (left)","Bracelet (right)","Ring (left)","Ring (right)","Wings","Mount","Reserved","Reserved","Reserved"};
+    for (std::size_t index=0;index<TownItemRules::kStorageSlots;++index) {
+        QString itemName=tr("Not received"),enhancement=QStringLiteral("—");
+        std::uint64_t instanceUid=0;
+        if (session_.townEquipmentKnown) {
+            const auto& item=session_.townEquipment.entries[index];
+            if (TownItemRules::EmptyItemInstance(item)) itemName=QStringLiteral("—");
+            else {
+                const auto offer=session_.townCatalog.constFind(item.itemId);
+                itemName=offer==session_.townCatalog.cend()?tr("Item %1").arg(item.itemId):QString::fromLatin1(offer->name.data());
+                enhancement=QStringLiteral("+%1").arg(item.enhance);instanceUid=item.instanceUid;
+            }
+        } else {
+            // These four values were actually received through the legacy
+            // equipment channel; their instance identity is still unknown.
+            for (std::size_t legacy=0;legacy<4;++legacy) {
+                if (TownItemRules::LegacySlotToTown(uint32_t(legacy)) != static_cast<EquipSlotId>(index) ||
+                    !session_.legacyEquipmentKnown[legacy]) continue;
+                const auto& item=session_.equipment[legacy];
+                itemName=!item.itemId ? QStringLiteral("—") : !item.name.isEmpty() ? item.name : tr("Item %1").arg(item.itemId);
+            }
+        }
+        const QStringList columns{uiText(names[index]),itemName,enhancement};
+        for (int column=0;column<columns.size();++column) {
+            auto* cell=new QTableWidgetItem(columns[column]);cell->setData(Qt::UserRole,QVariant::fromValue(qulonglong(instanceUid)));
+            if (index>=TownItemRules::kActiveSlots) cell->setFlags(Qt::NoItemFlags);
+            townEquipmentTable_->setItem(int(index),column,cell);
+        }
+    }
+    if (!townDialogWindow_->isVisible()) { world_->stopActions();townDialogWindow_->show(); }
+    refreshingTown_ = false;
 }
 void GameWindow::refreshCombatHud()
 {
@@ -490,7 +622,22 @@ void GameWindow::refreshCombatHud()
         const auto delta = item.position-session_.local.position;
         if (std::hypot(delta.x(),delta.y()) <= ATTACK_RANGE) { nearbyItem = true; break; }
     }
-    pickup_->setEnabled(playable && nearbyItem);
+    const auto npc = session_.townNpcs.constFind(world_->selectedTownNpc());
+    const bool npcKnown = playable && session_.townAccepted() && npc != session_.townNpcs.cend();
+    bool npcInRange = false;
+    if (npcKnown) {
+        const auto delta = npc->position-session_.local.position;
+        npcInRange = std::hypot(delta.x(),delta.y()) <= npc->radius;
+    }
+    setTextIfChanged(pickup_,npcKnown ? tr("E\nTalk") : tr("E\nPick up"));
+    setToolTipIfChanged(pickup_,npcKnown ? tr("Talk to the selected NPC when nearby.") : tr("Pick up the nearest item within reach."));
+    pickup_->setEnabled(playable && (npcKnown ? npcInRange : nearbyItem));
+    if (npcKnown) {
+        targetHp_->hide();
+        setTextIfChanged(targetName_,npc->name);
+        setTextIfChanged(targetDetails_,npcInRange ? tr("Click or press E to talk.") : tr("Move closer to talk."));
+        return;
+    }
     targetHp_->setVisible(known);
     if (!known) {
         setTextIfChanged(targetName_,tr("Choose a target")); setTextIfChanged(targetDetails_,tr("Click a monster in the world."));
@@ -523,17 +670,38 @@ void GameWindow::refreshInventory()
     const int selectedSlot = current ? current->data(Qt::UserRole).toInt() : -1;
     const uint32_t selectedId = current ? current->data(Qt::UserRole+1).toUInt() : 0;
     inventory_->setRowCount(0);
-    const QStringList types{tr("Weapon"),tr("Armor"),tr("Helmet"),tr("Shield"),tr("Potion"),tr("Scroll"),tr("Material")};
+    const QStringList types{tr("Weapon"),tr("Armor"),tr("Helmet"),tr("Shield"),tr("Potion"),tr("Scroll"),tr("Material"),
+        tr("Gloves"),tr("Legs"),tr("Boots"),tr("Belt"),tr("Necklace"),tr("Earring"),tr("Bracelet"),tr("Ring"),
+        tr("Wings"),tr("Mount"),tr("Gem"),tr("Drill tool"),tr("Enhancement stone"),tr("Protection charm")};
     for (size_t slot = 0; slot < session_.inventory.size(); ++slot) {
         const auto& item = session_.inventory[slot]; if (!item.itemId || !item.quantity) continue;
         const int row = inventory_->rowCount(); inventory_->insertRow(row);
         auto* index = new QTableWidgetItem(QString::number(slot+1)); index->setData(Qt::UserRole,uint(slot)); index->setData(Qt::UserRole+1,item.itemId); inventory_->setItem(row,0,index);
-        inventory_->setItem(row,1,new QTableWidgetItem(item.name)); inventory_->setItem(row,2,new QTableWidgetItem(QString::number(item.quantity)));
-        inventory_->setItem(row,3,new QTableWidgetItem(types.value(item.type)));
+        const auto catalog=session_.townCatalog.constFind(item.itemId);
+        const auto name=!item.name.isEmpty() ? item.name : catalog!=session_.townCatalog.cend() ? QString::fromLatin1(catalog->name.data()) : tr("Item %1").arg(item.itemId);
+        const auto type=catalog!=session_.townCatalog.cend()?uint8_t(catalog->itemType):item.type;
+        inventory_->setItem(row,1,new QTableWidgetItem(name)); inventory_->setItem(row,2,new QTableWidgetItem(QString::number(item.quantity)));
+        inventory_->setItem(row,3,new QTableWidgetItem(types.value(type,tr("Unknown"))));
         if (int(slot) == selectedSlot && item.itemId == selectedId) inventory_->setCurrentCell(row,0);
     }
     QStringList equipment; for (const auto& item : session_.equipment) if (item.itemId) equipment.push_back(item.name);
-    equipment_->setText(equipment.isEmpty() ? tr("No equipment") : tr("Equipped: %1").arg(equipment.join(QStringLiteral(", "))));
+    equipment_->setText(equipment.isEmpty() ? (session_.townAccepted()?tr("Equipment details not received."):tr("No equipment")) : tr("Equipped: %1").arg(equipment.join(QStringLiteral(", "))));
+    refreshInventoryActions();
+}
+void GameWindow::refreshInventoryActions()
+{
+    if (!inventoryUse_ || !inventoryEquip_ || !inventoryActionStatus_) return;
+    const auto id=selectedItem();
+    const auto equipReason=session_.equipItemUnavailableReason(id),useReason=session_.useItemUnavailableReason(id);
+    inventoryEquip_->setEnabled(equipReason.isEmpty());inventoryEquip_->setToolTip(equipReason);
+    inventoryUse_->setEnabled(useReason.isEmpty());inventoryUse_->setToolTip(useReason);
+    QString status;
+    if (session_.townAccepted() && session_.equipmentRequestPending()) status=tr("Waiting for equipment confirmation…");
+    else if (session_.townAccepted() && id && !equipReason.isEmpty() && !useReason.isEmpty()) {
+        const auto item=std::find_if(session_.inventory.cbegin(),session_.inventory.cend(),[id](const InventoryItem& value){return value.itemId==id&&value.quantity;});
+        status=item!=session_.inventory.cend() && item->type==uint8_t(ItemType::Potion)?useReason:equipReason;
+    }
+    inventoryActionStatus_->setText(status);
 }
 void GameWindow::refreshGuild()
 {
@@ -547,45 +715,6 @@ void GameWindow::refreshGuild()
     }
     const bool allowed = session_.guild.leader == session_.sessionId && selectedMember() && selectedMember() != session_.sessionId;
     promote_->setEnabled(allowed); demote_->setEnabled(allowed); transfer_->setEnabled(allowed);
-    kick_->setEnabled(session_.canKickGuildMember(selectedMember()));
-    const auto selectedTarget = guildInviteTarget_->currentData().toUInt();
-    const QSignalBlocker blocker(guildInviteTarget_);
-    guildInviteTarget_->clear();
-    auto targets = session_.players.values();
-    std::sort(targets.begin(),targets.end(),[](const Player& a,const Player& b) { return a.name < b.name; });
-    for (const auto& player : targets) if (player.id != session_.sessionId && !player.guildId) guildInviteTarget_->addItem(player.name,player.id);
-    const auto index = guildInviteTarget_->findData(selectedTarget); if (index >= 0) guildInviteTarget_->setCurrentIndex(index);
-    guildInvite_->setEnabled(session_.canInviteGuild(guildInviteTarget_->currentData().toUInt()));
-    refreshGuildInvite();
-}
-void GameWindow::refreshGuildInvite()
-{
-    const auto remaining = session_.guildInviteRemainingMs();
-    const bool enabled = session_.inGame && !session_.isDead() && session_.guildInviteReady && remaining &&
-        !session_.guildResponding && !session_.guild.id && !session_.portalTransitionActive();
-    guildAccept_->setEnabled(enabled); guildDecline_->setEnabled(enabled);
-    guildInviteInfo_->setText(remaining ? tr("%1 invited you to guild %2 · %3 s%4").arg(session_.guildInvitation.inviterName)
-        .arg(session_.guildInvitation.guildName).arg((remaining+999)/1000).arg(session_.guildResponding ? tr(" · Waiting for response…") : QString{}) : tr("No pending invitation"));
-    if (guildInviteDialog_ && (!enabled || shownGuildInvite_ != session_.guildInvitation.id || shownGuildGeneration_ != session_.guildInviteGeneration())) {
-        auto* old = guildInviteDialog_.data(); guildInviteDialog_ = nullptr;
-        old->disconnect(this); old->reject(); old->deleteLater();
-    }
-    if (!remaining) { shownGuildInvite_ = 0; return; }
-    if (!enabled || (shownGuildInvite_ == session_.guildInvitation.id && shownGuildGeneration_ == session_.guildInviteGeneration())) return;
-    shownGuildInvite_ = session_.guildInvitation.id; shownGuildGeneration_ = session_.guildInviteGeneration();
-    const auto id = shownGuildInvite_; const auto generation = shownGuildGeneration_;
-    auto* box = new QMessageBox(QMessageBox::Question,tr("Guild invitation"),
-        tr("%1 invited you to guild %2. Accept?").arg(session_.guildInvitation.inviterName).arg(session_.guildInvitation.guildName),
-        QMessageBox::Yes|QMessageBox::No,this);
-    box->setObjectName(QStringLiteral("guildInviteDialog")); box->setTextFormat(Qt::PlainText);
-    box->button(QMessageBox::Yes)->setText(tr("Accept")); box->button(QMessageBox::No)->setText(tr("Decline"));
-    box->setDefaultButton(QMessageBox::No); box->setAttribute(Qt::WA_DeleteOnClose);
-    guildInviteDialog_ = box;
-    connect(box,&QMessageBox::finished,this,[this,id,generation](int result) {
-        if (session_.guildInviteGeneration() == generation && session_.guildInvitation.id == id)
-            session_.respondGuild(id,result == QMessageBox::Yes);
-    });
-    box->setWindowModality(Qt::NonModal); box->show();
 }
 void GameWindow::refreshPartyTargets()
 {

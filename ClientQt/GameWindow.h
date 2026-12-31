@@ -1,11 +1,12 @@
 #pragma once
 
 #include "WorldView.h"
+#include "TownServicesPanel.h"
+#include "TownAdvancedPanel.h"
+#include <TownFeatureProfile.h>
 #include <QMainWindow>
-#include <QPointer>
 #include <array>
 
-class QMessageBox;
 class QStackedWidget;
 class QLineEdit;
 class QSpinBox;
@@ -15,11 +16,15 @@ class QPushButton;
 class QPlainTextEdit;
 class QProgressBar;
 class QTableWidget;
+class QDialog;
 
 namespace mmo::qtclient {
 class GameWindow : public QMainWindow {
 public:
     explicit GameWindow(QWidget* parent = nullptr);
+    explicit GameWindow(TownFeatureProfile::Profile profile,QWidget* parent = nullptr);
+    explicit GameWindow(TownAdvancedProfile::Profile profile,QWidget* parent = nullptr);
+    explicit GameWindow(EdinburghOutskirtsProfile::Profile profile,QWidget* parent = nullptr);
     ~GameWindow() override;
     GameSession& session() { return session_; }
     void setLoginRequest(const LoginRequest&);
@@ -27,6 +32,8 @@ public:
 protected:
     bool eventFilter(QObject*,QEvent*) override;
 private:
+    void initializeWindow();
+    void refreshAdvancedTown();
     QWidget* makeLogin();
     QWidget* makeGame();
     QWidget* makeChat();
@@ -37,16 +44,12 @@ private:
     void refresh(unsigned flags);
     void refreshDeath();
     void refreshCombatHud();
+    void refreshTown();
+    void makeTownDialog();
     void requireDestinationLogin();
     void refreshInventory();
+    void refreshInventoryActions();
     void refreshGuild();
-    void refreshGuildInvite();
-    QPointer<QMessageBox> guildInviteDialog_;
-    uint32_t shownGuildInvite_ = 0;
-    uint64_t shownGuildGeneration_ = 0;
-    QLabel* guildInviteInfo_ = nullptr;
-    QPushButton *guildAccept_ = nullptr,*guildDecline_ = nullptr,*guildInvite_ = nullptr;
-    QComboBox* guildInviteTarget_ = nullptr;
     void refreshParty();
     void refreshPartyInvite();
     void refreshPartyTargets();
@@ -58,8 +61,7 @@ private:
     uint32_t selectedItem() const;
     GameSession session_;
     TransportProfile transport_;
-    bool adaptiveInterpolation_ = false;
-    bool partyRewardFeedback_ = false;
+    bool adaptiveInterpolation_ = false,interpolateRemoteFacing_ = false;
     uint16_t partyVersion_ = 2;
     QStackedWidget* pages_ = nullptr;
     WorldView* world_ = nullptr;
@@ -78,8 +80,10 @@ private:
     QComboBox* chatChannel_ = nullptr;
     QLineEdit *chatText_ = nullptr,*recipient_ = nullptr,*guildName_ = nullptr,*guildId_ = nullptr;
     QPlainTextEdit* chat_ = nullptr;
+    QPushButton *inventoryUse_ = nullptr,*inventoryEquip_ = nullptr;
+    QLabel *inventoryActionStatus_ = nullptr,*equipmentStatsSummary_ = nullptr;
     QTableWidget *inventory_ = nullptr,*members_ = nullptr,*rankings_ = nullptr;
-    QPushButton *promote_ = nullptr,*demote_ = nullptr,*transfer_ = nullptr,*kick_ = nullptr;
+    QPushButton *promote_ = nullptr,*demote_ = nullptr,*transfer_ = nullptr;
     QWidget* partyPage_ = nullptr;
     QLabel *partyInfo_ = nullptr,*partyInviteInfo_ = nullptr;
     QTableWidget* partyMembers_ = nullptr;
@@ -95,6 +99,13 @@ private:
     QWidget* deathPanel_ = nullptr;
     QLabel* deathStatus_ = nullptr;
     QPushButton* respawn_ = nullptr;
+    QDialog* townDialogWindow_ = nullptr;
+    TownServicesPanel* townPanel_ = nullptr;
+    TownAdvancedPanel* advancedTownPanel_ = nullptr;
+    TownAdvancedPanel* advancedPetPanel_ = nullptr;
+    QTableWidget* townEquipmentTable_ = nullptr;
+    QLabel* townServiceInfo_ = nullptr;
+    bool refreshingTown_ = false;
     bool wasInGame_ = false;
     bool destinationLoginRequired_ = false;
 };
