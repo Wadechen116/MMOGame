@@ -14,6 +14,7 @@
 #include <string>
 #include "Core/GameServer.h"
 #include "Core/GatewayFlags.h"
+#include "Core/GameThreadPriority.h"  // lane r67
 #include "SchemaUpgrade.h"
 #include "DeployLock.h"
 #include "StoreFactory.h"
@@ -348,6 +349,7 @@ int main(int argc, char** argv)
     std::string portalsPath;
     std::string dungeonCatalogPath;  // --dungeon-catalog FILE (dungeon V1 catalog; unset = OFF)
     bool enablePortals = false;
+    mmo::core::GameThreadSchedOptions gameSched;  // lane r67
     for (int i = 1; i < argc; i++)
     {
         bool hasValue = i + 1 < argc;
@@ -431,9 +433,12 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--lag-comp") && hasValue && RttProbe::ParseLagCompMode(argv[i + 1], lagCompMode)) i++;
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "legacy")) { chatScope = GameServer::Options::ChatScope::Legacy; i++; }
         else if (!strcmp(argv[i], "--chat-scope") && hasValue && !strcmp(argv[i + 1], "aoi")) { chatScope = GameServer::Options::ChatScope::Aoi; i++; }
+        // lane r67 (R-67): opt-in game-thread scheduling; default = no OS call.
+        else if (!strcmp(argv[i], "--game-thread-priority") && hasValue && mmo::core::ParseGameThreadPriority(argv[i + 1], gameSched.priority)) { gameSched.priorityGiven = true; i++; }
+        else if (!strcmp(argv[i], "--game-thread-affinity") && hasValue && mmo::core::ParseGameThreadAffinity(argv[i + 1], gameSched.affinityCpu)) i++;
         else
         {
-            printf("Usage: %s [--db PATH] [--bind IPv4-only a.b.c.d, default 0.0.0.0] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--fixture-monster-respawn-ms 1000-600000] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--collision off|shadow] [--lag-comp off|probe|on] [--net-dev-features-v1] [--edinburgh-outskirts] [--map-validate off|warn|strict] [--exp-profile legacy|exp16] [--db-instance-id ID] [--party-awards] [--party-reward-feedback] [--guild-invite-only] [--gm-commands] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--dungeon-catalog FILE] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
+            printf("Usage: %s [--db PATH] [--bind IPv4-only a.b.c.d, default 0.0.0.0] [--port 1-65535] [--kdf-iterations 1000-2000000] [--monsters N] [--seed S] [--verbose] [--map-size 100-8192] [--spawn-random] [--map-id 1-65535] [--instance-id [A-Za-z0-9_-]{1,32}] [--node-id 1-9223372036854775807] [--boot-id 1-9223372036854775807] [--fixture-drop-item ITEM_ID] [--fixture-monster-respawn-ms 1000-600000] [--motion-snapshot-interval 1-4] [--required-client-build 1-4294967295] [--chat-scope legacy|aoi] [--game-thread-priority normal|above|high] [--game-thread-affinity 0-63] [--collision off|shadow] [--lag-comp off|probe|on] [--net-dev-features-v1] [--edinburgh-outskirts] [--map-validate off|warn|strict] [--exp-profile legacy|exp16] [--db-instance-id ID] [--party-awards] [--party-reward-feedback] [--guild-invite-only] [--gm-commands] [--auto-respawn-ms 0-600000] [--respawn-min-dead-ms 0-600000] [--portals FILE [--enable-portals]] [--dungeon-catalog FILE] [--standby] [--registry IP:PORT --registry-node-id N --registry-ca F --registry-cert F --registry-key F --advertise-ip IP [--registry-wait-ms 1000-600000]] [--gateway-ca F --gateway-cert F --gateway-key F --gateway-peer NODE@BOOT ...] [--social-ip IPv4 --social-port 1-65535 --social-node-id N --social-boot-id N --social-ca F --social-cert F --social-key F --social-world-id 1-9223372036854775807]\n", argv[0]);
             return 2;
         }
     }
@@ -671,6 +676,11 @@ int main(int argc, char** argv)
         }
     }
 #endif
+    {  // lane r67: this is the game/tick thread (Run() below); log the applied setting once.
+        std::string schedLog;
+        mmo::core::ApplyGameThreadSched(gameSched, schedLog);
+        printf("%s\n", schedLog.c_str());
+    }
     int code = server.Run();  // returns after a stop request, once all characters are saved (0) or quarantined (3)
     SignalShutdownComplete();
     return code;

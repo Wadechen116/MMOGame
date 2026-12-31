@@ -1788,3 +1788,25 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   set_tests_properties(gameserver_outbox_tests PROPERTIES TIMEOUT 300)
 endif()
 # ---- end lane outbox ----
+# ---- lane r67 ----
+# R-67: opt-in game-thread priority/affinity (--game-thread-priority / --game-thread-affinity). Linked into mmo_core so
+# MMOGameServer (which links mmo_core) gets it without touching the root CMakeLists.
+add_library(mmo_game_thread_sched STATIC ${MMO_ROOT}/Server/Core/GameThreadPriority.cpp)
+target_compile_features(mmo_game_thread_sched PUBLIC cxx_std_17)
+target_include_directories(mmo_game_thread_sched PUBLIC ${CMAKE_CURRENT_LIST_DIR})
+if(MSVC)
+  target_compile_options(mmo_game_thread_sched PRIVATE /W4 /WX /utf-8)
+else()
+  target_compile_options(mmo_game_thread_sched PRIVATE -Wall -Wextra -Werror)
+endif()
+target_link_libraries(mmo_core PUBLIC mmo_game_thread_sched)
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  add_executable(game_thread_priority_tests ${MMO_ROOT}/tests/game_thread_priority_tests.cpp)
+  target_link_libraries(game_thread_priority_tests PRIVATE mmo_game_thread_sched)
+  if(MSVC)
+    target_compile_options(game_thread_priority_tests PRIVATE /W4 /WX /utf-8)
+  endif()
+  add_test(NAME game_thread_priority_tests COMMAND game_thread_priority_tests)
+  set_tests_properties(game_thread_priority_tests PROPERTIES TIMEOUT 60)
+endif()
+# ---- end lane r67 ----
