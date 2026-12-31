@@ -713,6 +713,7 @@ python tests/multiplayer_benchmark.py --spawn <exe> --clients 256 --duration 10 
 | R-62 | Medium | 副本計數連線（dungeon counter connection）在遊戲主執行緒（game thread）上執行：若持久化或世界工作者（persistence/world worker）持有 SQLite 寫入鎖（write lock），一次入場可能讓 tick 停頓至忙碌逾時（busy timeout）上限；僅在 DevelopmentDungeonV1 開啟時發生 | Claude | OPEN 2026-12-30：需以機器人負載（bot load）量測入場延遲後，改為非同步（async）或批次寫入再關閉 |
 | R-63 | High | 副本實例主機節點（instance-host node）尚未實作：每個程序只服務一張地圖，副本模型（instance model）位於入口節點；傳送進副本後玩家所在節點不認得該實例，BossKilled／返回入口（return）只在同節點時生效。設計 §2.2/§2.3（selfLocation、region slots）未實作 | Claude | OPEN 2026-12-30：dxfer 僅在 dev profile（DevelopmentDungeonV1）下可用；需實作實例主機節點與跨節點實例狀態後才能關閉 |
 | R-64 | Medium | 城鎮交易崩潰窗口（crash window）：點數與收據（receipt）的提交，和舊路徑的金幣／背包快照（snapshot）是兩個交易（transaction）；兩者之間崩潰會使該筆交付遺失（點數已扣、物品未存），重試回 Conflict 而不重複扣款 | Claude | OPEN 2026-12-31：需 outbox（收據標記已送達、登入時補送）與 TownItemStore 收據列舉 API 後關閉；另 request id 須跨 session 唯一（客戶端契約，Codex） |
+| R-65 | Medium | 閘道（gateway）多節點模式下，會話（session）偶發中途被伺服器關閉，日誌只有 `[LOGOUT]`、無關閉原因（close reason）：portalgw 5 次完整執行中 2 次發生（map 2 行走中、傳送後在城鎮）。已排除租約（lease）遺失與閒置逾時（idle timeout）；候選原因為路由到期（route expiry）時閘道關閉串流、地圖權威（authority）檢查空窗、無效封包（invalid frame）關閉，或 5 個程序共用同一 SQLite 檔 | Claude | OPEN 2026-12-31：證據 build-reports/portalgw/RESULT.md；下一步在 AsioNetworkManager Close 與閘道橋接（gateway bridge）加關閉原因日誌，再做含移動的耐久測試（soak） |
 
 ---
 
