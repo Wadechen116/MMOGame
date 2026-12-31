@@ -86,12 +86,17 @@ IWalletStore::OpCommit DbWalletStore::CommitOp(int64_t characterId, const Wallet
     q.resultCode = 0;  // tw::ResultCode::Ok (only successful ops are recorded)
     q.payload = EncodePayload(tag.fingerprint, slot);
     q.nowMs = clockMs ? clockMs() : SystemMs();
+    q.outbox = true;  // lane outbox: the legacy delivery commits (undelivered) with the receipt
+    q.outboxGoldDelta = tag.goldDelta;
+    q.outboxDelivery = tag.delivery;
     pt::OpResult r;
     bool replayed = false;
     const auto st = store_->ApplyOp(q, r, replayed);
     if (st == pt::TwStatus::Conflict) return OpCommit::Conflict;
     if (st != pt::TwStatus::Ok) return OpCommit::Failed;
-    return replayed ? OpCommit::Replayed : OpCommit::Ok;
+    if (replayed) return OpCommit::Replayed;
+    committedOp_ = tag.opId;
+    return OpCommit::Ok;
 }
 
 }  // namespace mmo::town

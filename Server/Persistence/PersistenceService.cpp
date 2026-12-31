@@ -45,6 +45,13 @@ std::string Canonical(Reply::Kind kind, const CharacterRecord& r, GuildId g, con
     PutU64(o, r.equipment.size());
     for (const auto& it : r.equipment) { PutI(o, it.equipSlot); PutI(o, it.itemId); }
     PutI(o, g); PutS(o, text); PutI(o, a); PutI(o, b);
+    // Lane outbox (R-64): the town marks are part of the write. Appended only when present, so every snapshot without
+    // marks keeps its previous canonical bytes (and fingerprint) unchanged.
+    if (!r.townDeliveredOps.empty()) {
+        PutS(o, "outbox");
+        PutU64(o, r.townDeliveredOps.size());
+        for (const auto& id : r.townDeliveredOps) PutS(o, id);
+    }
     return o;
 }
 } // namespace
@@ -1056,6 +1063,7 @@ Reply PersistenceService::Process(IGameStore& db, Request& r)
         if (LeasesOn() && (rep.error == Error::NotOwner || rep.error == Error::LeaseExpired)) DropLease(r.rec.id);
         rep.character.id = r.rec.id;
         rep.character.name = r.rec.name;
+        if (rep.error == Error::Ok) rep.character.townDeliveredOps = r.rec.townDeliveredOps;  // lane outbox: now durable
         break;
     }
     }

@@ -2,6 +2,7 @@
 #include "ShopService.h"
 #include "SharedTownAdapter.h"
 #include <TownAdvancedWire.h>
+#include "TownOutbox.h"  // lane outbox
 
 #include <algorithm>
 #include <cinttypes>
@@ -495,6 +496,8 @@ void TownWireService::Buy(uint32_t sid, const PlayerView& v, InventoryPort& inv,
     (void)tag;  // mutant: no receipt lookup / record on Buy (a crash retry charges again)
     if (!store_->Commit(s.characterId, next)) return refuse(tw::ResultCode::Unavailable);
 #else
+    tag.delivery = outbox::Encode(outbox::Diff(inv, plan));  // lane outbox: what B (the snapshot) must deliver
+    tag.goldDelta = (int64_t)next.gold - (int64_t)s.wallet.gold;
     switch (store_->CommitOp(s.characterId, s.wallet, next, tag, first)) {
     case IWalletStore::OpCommit::Ok: break;
     case IWalletStore::OpCommit::Conflict: stats_.receiptConflicts++; return refuse(tw::ResultCode::Conflict);
@@ -576,6 +579,8 @@ void TownWireService::Sell(uint32_t sid, const PlayerView& v, InventoryPort& inv
     const TxResult tx = ShopService(*catalog_).Sell(next, plan, (int)req.inventorySlot, (int64_t)req.quantity);
     if (tx.status != ShopStatus::Ok) return refuse(MapStatus(tx.status));
     if (next.gold > kLegacyGoldCap) return refuse(tw::ResultCode::LimitExceeded);
+    tag.delivery = outbox::Encode(outbox::Diff(inv, plan));  // lane outbox
+    tag.goldDelta = (int64_t)next.gold - (int64_t)s.wallet.gold;
     switch (store_->CommitOp(s.characterId, s.wallet, next, tag, (int)req.inventorySlot)) {
     case IWalletStore::OpCommit::Ok: break;
     case IWalletStore::OpCommit::Conflict: stats_.receiptConflicts++; return refuse(tw::ResultCode::Conflict);

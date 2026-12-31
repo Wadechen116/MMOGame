@@ -2,6 +2,7 @@
 #include "Crypto.h"
 #include "RepoRules.h"
 
+#include "TownOutboxMark.h"  // lane outbox (R-64)
 #include "sqlite3.h"
 
 #include <bitset>
@@ -1204,6 +1205,12 @@ Result<Unit> CharacterRepo::Save(const CharacterRecord& r)
         sqlite3_reset(ie.get());
         ie.Bind(1, r.id); ie.Bind(2, int64_t(it.equipSlot)); ie.Bind(3, int64_t(it.itemId));
         if (ie.Step() != SQLITE_DONE) return MapConstraint(h, Error::InvalidInput);
+    }
+    // Lane outbox (R-64): the town deliveries this snapshot carries are marked in the same transaction.
+    switch (mmo::persistence::town::MarkTownOutboxDeliveredIn(h, r.id, r.townDeliveredOps)) {
+    case mmo::persistence::town::OutboxMarkResult::Ok: break;
+    case mmo::persistence::town::OutboxMarkResult::Io: return Error::Io;
+    default: return Error::InvalidInput;  // unknown op id / owner: nothing of this snapshot is written
     }
     if (!t.Commit()) return Error::Io;
     return Unit{};

@@ -33,12 +33,18 @@ public:
 
     std::function<int64_t()> clockMs;  // receipt created_ms; default = system clock
 
+    // Lane outbox (R-64): every CommitOp also writes the undelivered town_outbox row (tag.delivery / tag.goldDelta)
+    // in the receipt transaction. The op id of the last CommitOp that returned Ok, taken once by the caller, which
+    // adds it to the character's snapshot mark list (CharacterRecord::townDeliveredOps). Empty = none since last take.
+    std::string TakeCommittedOp() { std::string s; s.swap(committedOp_); return s; }
+
     // Receipt payload codec (exposed for tests): "<fingerprint>|slot=<n>".
     static std::string EncodePayload(const std::string& fingerprint, int slot);
     static bool DecodePayload(const std::string& payload, std::string& fingerprint, int& slot);
 
 private:
     mmo::persistence::town::TownItemStore* store_ = nullptr;
+    std::string committedOp_;
 };
 
 }  // namespace mmo::town

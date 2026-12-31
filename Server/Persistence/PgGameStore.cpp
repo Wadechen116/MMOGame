@@ -254,6 +254,8 @@ int LiveClaimIn(pg::Conn& c, CharacterId id, const persist::lease::Row& row, int
 // characters row (FOR UPDATE) -> character_leases row (FOR UPDATE) -> DB clock (separate statement) -> checks.
 Error SaveCharacterIn(pg::Conn& c, const CharacterRecord& r, const persist::CharacterFence* fence = nullptr)
 {
+    // Lane outbox (R-64): town (and its outbox) is SQLite-only; a snapshot carrying town marks is refused, unwritten.
+    if (!r.townDeliveredOps.empty()) return Error::InvalidInput;
     // Fencing against DB-side grants: lock the row, then refuse a snapshot older than the stored data_version.
     auto v = c.Exec("SELECT data_version FROM characters WHERE id=$1 FOR UPDATE", {Param::I(r.id)});
     if (!v.Ok()) return Error::Io;

@@ -408,7 +408,7 @@ static void TestPersistence()
         CHECK(sqlite3_open(p.c_str(), &db) == SQLITE_OK);
         tw::TownItemStore st;
         EQ(st.Attach(db), tw::TwStatus::Ok);
-        EQ(st.SchemaVersion(), 2);
+        EQ(st.SchemaVersion(), tw::kTownItemsSchemaVersion);  // v3 since lane outbox
         EQ(st.SaveWallet(5, tw::Wallet{10000, 1000}), tw::TwStatus::Ok);
         std::uint64_t uid = 0;
         EQ(st.AllocateUid(uid), tw::TwStatus::Ok);
@@ -460,12 +460,12 @@ static void TestPersistence()
         sqlite3* db = nullptr;
         CHECK(sqlite3_open(p.c_str(), &db) == SQLITE_OK);
         { tw::TownItemStore s; EQ(s.Attach(db), tw::TwStatus::Ok); EQ(s.SaveWallet(3, tw::Wallet{7, 8}), tw::TwStatus::Ok); }
-        CHECK(sqlite3_exec(db, "DROP TABLE town_pets; UPDATE mmo_town_items_meta SET version = 1;", nullptr, nullptr,
+        CHECK(sqlite3_exec(db, "DROP TABLE town_outbox; DROP TABLE town_pets; UPDATE mmo_town_items_meta SET version = 1;", nullptr, nullptr,
                            nullptr) == SQLITE_OK);
         CHECK(sqlite3_exec(db, "PRAGMA user_version = 16;", nullptr, nullptr, nullptr) == SQLITE_OK);
         tw::TownItemStore s;
         EQ(s.Attach(db), tw::TwStatus::Ok);
-        EQ(s.SchemaVersion(), 2);
+        EQ(s.SchemaVersion(), tw::kTownItemsSchemaVersion);  // v1 -> v3 (lane outbox)
         EQ(RawInt(db, "SELECT count(*) FROM sqlite_master WHERE name = 'town_pets'"), 1);
         EQ(RawInt(db, "PRAGMA user_version"), 16);  // main schema pin untouched
         tw::Wallet w;

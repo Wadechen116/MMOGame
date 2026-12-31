@@ -57,6 +57,10 @@ public:
         std::string opId;         // "tw1:<characterId>:<B|S>:<requestId>" (client request ids must be unique per character)
         uint16_t kind = 0;        // kOpKindBuy / kOpKindSell
         std::string fingerprint;  // canonical request fields WITHOUT contextId / instance uid (session-scoped)
+        // Lane outbox (R-64): the legacy delivery of a committed Buy / Sell (TownOutbox.h codec + gold delta), set just
+        // before CommitOp. A store with an outbox (DbWalletStore) records it with the receipt; others ignore it.
+        std::string delivery;
+        int64_t goldDelta = 0;
     };
     static constexpr uint16_t kOpKindBuy = 0x7401, kOpKindSell = 0x7402;
     enum class OpLookup : uint8_t { NotFound, Replay, Conflict, Error };

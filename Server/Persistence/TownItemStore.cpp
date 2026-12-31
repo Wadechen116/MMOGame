@@ -1,7 +1,9 @@
 // Town item model persistence (owner: Claude). Lane twpersist 2026-12-30. See TownItemStore.h.
 // Test-only mutants (never set in production): TWP_MUTANT_NO_RECEIPT (ApplyOp neither checks nor writes receipts, so a
-// replay charges again), TWP_MUTANT_GUESS_SLOT4 (legacy slot 4 is guessed as Hands instead of kept in overflow).
+// replay charges again), OUTBOX_MUTANT_DOUBLE_DELIVER (ListUndeliveredOutbox ignores the delivered flag, so a delivered
+// Buy / Sell is replayed again on every world entry), TWP_MUTANT_GUESS_SLOT4 (legacy slot 4 is guessed as Hands instead of kept in overflow).
 #include "TownItemStore.h"
+#include "TownOutboxMark.h"
 
 #include "sqlite3.h"
 
@@ -82,6 +84,22 @@ constexpr const char* kV2Ddl =
     "CREATE INDEX town_pets_owner ON town_pets(character_id);"
     "CREATE UNIQUE INDEX town_pets_one_summoned ON town_pets(character_id) WHERE summoned = 1;"
     "UPDATE mmo_town_items_meta SET version = 2 WHERE k = 1;";
+
+// v2 -> v3 (lane outbox, R-64): the delivery outbox. Runs inside the same transaction as the version check; a failure
+// of any statement rolls the whole upgrade back (version stays 2, no table).
+constexpr const char* kV3Ddl =
+    "CREATE TABLE town_outbox("
+    " op_id TEXT PRIMARY KEY CHECK (typeof(op_id) = 'text' AND length(op_id) BETWEEN 1 AND 64),"
+    " character_id INTEGER NOT NULL CHECK (typeof(character_id) = 'integer' AND character_id >= 1),"
+    " seq INTEGER NOT NULL UNIQUE CHECK (typeof(seq) = 'integer' AND seq >= 1),"
+    " kind INTEGER NOT NULL CHECK (typeof(kind) = 'integer' AND kind BETWEEN 0 AND 65535),"
+    " gold_delta INTEGER NOT NULL CHECK (typeof(gold_delta) = 'integer' AND gold_delta BETWEEN -4294967295 AND 4294967295),"
+    " delivery TEXT NOT NULL CHECK (typeof(delivery) = 'text' AND length(CAST(delivery AS BLOB)) <= 1024),"
+    " delivered INTEGER NOT NULL CHECK (delivered IN (0, 1)),"
+    " created_ms INTEGER NOT NULL CHECK (typeof(created_ms) = 'integer' AND created_ms >= 0)) WITHOUT ROWID;"
+    "CREATE INDEX town_outbox_pending ON town_outbox(character_id, delivered, seq);"
+    "UPDATE mmo_town_items_meta SET version = 3 WHERE k = 1;";
+constexpr std::int64_t kMaxOutboxGold = 4294967295LL;  // legacy gold is uint32: |delta| fits
 
 const char* const kOwnTables[] = {"town_wallets", "town_uid_counter", "town_item_instances", "town_equipment",
                                   "town_mounts", "town_legacy_migrated", "town_legacy_equip_overflow",
@@ -426,15 +444,19 @@ TwStatus TownItemStore::Upgrade_() {
         present += e ? 1 : 0;
     }
     constexpr int kAll = static_cast<int>(sizeof(kOwnTables) / sizeof(kOwnTables[0]));
-    bool pets = false;
+    bool pets = false, outbox = false;
     if (!TableExists(db_, "town_pets", pets)) return TwStatus::Io;
-    if (v == 0 && (present != 0 || pets)) return TwStatus::Corrupt;  // tables without our marker are not ours
+    if (!TableExists(db_, "town_outbox", outbox)) return TwStatus::Io;
+    if (v == 0 && (present != 0 || pets || outbox)) return TwStatus::Corrupt;  // tables without our marker are not ours
     if (v >= 1 && present != kAll) return TwStatus::Corrupt;         // marker must agree with its tables
     if (v == 1 && pets) return TwStatus::Corrupt;                    // v2 table under a v1 marker
-    if (v == 2 && !pets) return TwStatus::Corrupt;
+    if (v >= 2 && !pets) return TwStatus::Corrupt;
+    if (v <= 2 && outbox) return TwStatus::Corrupt;                  // v3 table under an older marker
+    if (v == 3 && !outbox) return TwStatus::Corrupt;
     if (v == kTownItemsSchemaVersion) return TwStatus::Ok;            // idempotent: no write
     if (v == 0 && !Exec(db_, kSchemaDdl)) return TwStatus::Io;        // v0 -> v1
-    if (!Exec(db_, kV2Ddl)) return TwStatus::Io;                      // v1 -> v2
+    if (v <= 1 && !Exec(db_, kV2Ddl)) return TwStatus::Io;           // v1 -> v2
+    if (!Exec(db_, kV3Ddl)) return TwStatus::Io;                      // v2 -> v3 (any failure: Txn rolls back)
     return t.Commit() ? TwStatus::Ok : TwStatus::Io;
 }
 
@@ -494,6 +516,17 @@ TwStatus TownItemStore::VerifyAll_() const {
                        " OR p.uid >= (SELECT next_uid FROM town_uid_counter WHERE k = 1)"
                        " OR (p.summoned = 1 AND (SELECT count(*) FROM town_pets q WHERE q.character_id = p.character_id"
                        "  AND q.summoned = 1) > 1)");
+    if (st != TwStatus::Ok) return st;
+    // v3 outbox: field shapes, and every row belongs to a receipt of the same character and kind.
+    st = CountBad(db_, "SELECT count(*) FROM town_outbox o WHERE typeof(o.op_id) != 'text' OR length(o.op_id) NOT"
+                       " BETWEEN 1 AND 64 OR typeof(o.character_id) != 'integer' OR o.character_id < 1"
+                       " OR typeof(o.seq) != 'integer' OR o.seq < 1 OR typeof(o.kind) != 'integer'"
+                       " OR o.kind NOT BETWEEN 0 AND 65535 OR typeof(o.gold_delta) != 'integer'"
+                       " OR o.gold_delta NOT BETWEEN -4294967295 AND 4294967295 OR typeof(o.delivery) != 'text'"
+                       " OR length(CAST(o.delivery AS BLOB)) > 1024 OR o.delivered NOT IN (0, 1)"
+                       " OR typeof(o.created_ms) != 'integer' OR o.created_ms < 0"
+                       " OR NOT EXISTS (SELECT 1 FROM town_op_receipts r WHERE r.op_id = o.op_id"
+                       "  AND r.character_id = o.character_id AND r.kind = o.kind)");
     if (st != TwStatus::Ok) return st;
     return CountBad(db_, "SELECT count(*) FROM town_op_receipts WHERE typeof(op_id) != 'text' OR length(op_id) NOT"
                          " BETWEEN 1 AND 64 OR typeof(character_id) != 'integer' OR character_id < 1"
@@ -833,7 +866,9 @@ TwStatus TownItemStore::ApplyOp(const OpRequest& q, OpResult& out, bool& replaye
     if (!ValidOpId(q.opId) || !ValidChar(q.characterId) || q.payload.size() > kMaxPayloadLen || q.nowMs < 0 ||
         q.upserts.size() + q.deletes.size() + q.mountGrants.size() + q.petGrants.size() > kMaxOpChanges ||
         q.goldDelta == std::numeric_limits<std::int64_t>::min() ||
-        q.pointsDelta == std::numeric_limits<std::int64_t>::min())
+        q.pointsDelta == std::numeric_limits<std::int64_t>::min() ||
+        (q.outbox && (q.outboxDelivery.size() > kMaxOutboxDeliveryLen || q.outboxGoldDelta < -kMaxOutboxGold ||
+                      q.outboxGoldDelta > kMaxOutboxGold)))
         return TwStatus::InvalidInput;
     for (const auto& i : q.upserts)
         if (!ValidInstance(i) || i.characterId != q.characterId) return TwStatus::InvalidInput;
@@ -907,9 +942,108 @@ TwStatus TownItemStore::ApplyOp(const OpRequest& q, OpResult& out, bool& replaye
     B(ins.s, 8, q.nowMs);
     if (sqlite3_step(ins.s) != SQLITE_DONE) return TwStatus::Io;
 #endif
+    if (q.outbox) {
+        // Lane outbox: the undelivered delivery row commits with the receipt (same transaction, same op id).
+        Stmt ob(db_, "INSERT INTO town_outbox(op_id, character_id, seq, kind, gold_delta, delivery, delivered, created_ms)"
+                     " VALUES (?1, ?2, (SELECT COALESCE(MAX(seq), 0) + 1 FROM town_outbox), ?3, ?4, ?5, 0, ?6)");
+        if (!ob.ok()) return TwStatus::Io;
+        sqlite3_bind_text(ob.s, 1, q.opId.data(), static_cast<int>(q.opId.size()), SQLITE_TRANSIENT);
+        BU(ob.s, 2, q.characterId); B(ob.s, 3, q.kind); B(ob.s, 4, q.outboxGoldDelta);
+        sqlite3_bind_text(ob.s, 5, q.outboxDelivery.data(), static_cast<int>(q.outboxDelivery.size()), SQLITE_TRANSIENT);
+        B(ob.s, 6, q.nowMs);
+        if (sqlite3_step(ob.s) != SQLITE_DONE) return TwStatus::Io;
+    }
     if (!t.Commit()) return TwStatus::Io;
     out = r;
     return TwStatus::Ok;
+}
+
+// ---------------------------------------------------------------- outbox (v3)
+namespace {
+constexpr const char* kOutboxCols = "op_id, character_id, seq, kind, gold_delta, delivery, delivered, created_ms";
+bool ReadOutbox(sqlite3_stmt* s, OutboxEntry& e) {
+    std::int64_t c = 0, seq = 0, k = 0, g = 0, d = 0, ms = 0;
+    if (sqlite3_column_type(s, 0) != SQLITE_TEXT || !IntCol(s, 1, c) || !IntCol(s, 2, seq) || !IntCol(s, 3, k) ||
+        !IntCol(s, 4, g) || sqlite3_column_type(s, 5) != SQLITE_TEXT || !IntCol(s, 6, d) || !IntCol(s, 7, ms))
+        return false;
+    const int idn = sqlite3_column_bytes(s, 0);
+    const int dn = sqlite3_column_bytes(s, 5);
+    if (c < 1 || seq < 1 || k < 0 || k > 65535 || g < -kMaxOutboxGold || g > kMaxOutboxGold || (d != 0 && d != 1) ||
+        ms < 0 || idn < 1 || static_cast<std::size_t>(idn) > kMaxOpIdLen || dn < 0 ||
+        static_cast<std::size_t>(dn) > kMaxOutboxDeliveryLen)
+        return false;
+    const unsigned char* id = sqlite3_column_text(s, 0);
+    const unsigned char* dv = sqlite3_column_text(s, 5);
+    e.opId.assign(id ? reinterpret_cast<const char*>(id) : "", static_cast<std::size_t>(idn));
+    e.characterId = static_cast<std::uint64_t>(c);
+    e.seq = seq;
+    e.kind = static_cast<std::uint16_t>(k);
+    e.goldDelta = g;
+    e.delivery.assign(dv ? reinterpret_cast<const char*>(dv) : "", static_cast<std::size_t>(dn));
+    e.delivered = d == 1;
+    e.createdMs = ms;
+    return true;
+}
+}  // namespace
+
+TwStatus TownItemStore::ListUndeliveredOutbox(std::uint64_t c, std::vector<OutboxEntry>& out) const {
+    out.clear();
+    if (!db_) return TwStatus::NotOpen;
+    if (!ValidChar(c)) return TwStatus::InvalidInput;
+#ifdef OUTBOX_MUTANT_DOUBLE_DELIVER
+    const std::string sql = std::string("SELECT ") + kOutboxCols +
+                            " FROM town_outbox WHERE character_id = ?1 ORDER BY seq LIMIT ?2";  // mutant: flag ignored
+#else
+    const std::string sql = std::string("SELECT ") + kOutboxCols +
+                            " FROM town_outbox WHERE character_id = ?1 AND delivered = 0 ORDER BY seq LIMIT ?2";
+#endif
+    Stmt s(db_, sql.c_str());
+    if (!s.ok()) return TwStatus::Io;
+    BU(s.s, 1, c);
+    B(s.s, 2, static_cast<std::int64_t>(kMaxRowsPerCharacter) + 1);
+    std::vector<OutboxEntry> rows;
+    for (;;) {
+        const int rc = sqlite3_step(s.s);
+        if (rc == SQLITE_DONE) break;
+        if (rc != SQLITE_ROW) return TwStatus::Io;
+        OutboxEntry e;
+        if (!ReadOutbox(s.s, e) || e.characterId != c) return TwStatus::Corrupt;
+        if (rows.size() >= kMaxRowsPerCharacter) return TwStatus::TooManyRows;
+        rows.push_back(std::move(e));
+    }
+    out.swap(rows);
+    return TwStatus::Ok;
+}
+
+TwStatus TownItemStore::LoadOutboxEntry(const std::string& opId, OutboxEntry& out, bool& found) const {
+    found = false;
+    if (!db_) return TwStatus::NotOpen;
+    if (!ValidOpId(opId)) return TwStatus::InvalidInput;
+    const std::string sql = std::string("SELECT ") + kOutboxCols + " FROM town_outbox WHERE op_id = ?1";
+    Stmt s(db_, sql.c_str());
+    if (!s.ok()) return TwStatus::Io;
+    sqlite3_bind_text(s.s, 1, opId.data(), static_cast<int>(opId.size()), SQLITE_TRANSIENT);
+    const int rc = sqlite3_step(s.s);
+    if (rc == SQLITE_DONE) return TwStatus::Ok;
+    if (rc != SQLITE_ROW) return TwStatus::Io;
+    if (!ReadOutbox(s.s, out)) return TwStatus::Corrupt;
+    found = true;
+    return TwStatus::Ok;
+}
+
+TwStatus TownItemStore::MarkOutboxDelivered(std::uint64_t c, const std::vector<std::string>& opIds) {
+    if (!db_) return TwStatus::NotOpen;
+    if (!ValidChar(c) || opIds.size() > kMaxOutboxMarksPerSave) return TwStatus::InvalidInput;
+    for (const auto& id : opIds)
+        if (!ValidOpId(id)) return TwStatus::InvalidInput;
+    Txn t(db_);
+    if (!t.began) return TwStatus::Io;
+    switch (MarkTownOutboxDeliveredIn(db_, static_cast<std::int64_t>(c), opIds)) {
+    case OutboxMarkResult::Ok: break;
+    case OutboxMarkResult::Io: return TwStatus::Io;
+    default: return TwStatus::NotFound;  // dtor rolls back every mark of this call
+    }
+    return t.Commit() ? TwStatus::Ok : TwStatus::Io;
 }
 
 }  // namespace mmo::persistence::town

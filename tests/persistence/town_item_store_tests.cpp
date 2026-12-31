@@ -263,7 +263,7 @@ static void TestSchemaAndCorruption() {
     // schema too new
     std::string p = Fresh("new.db");
     { Store s; EQ(s.Open(p), TwStatus::Ok); }
-    CHECK(Raw(p, "UPDATE mmo_town_items_meta SET version = 3"));
+    CHECK(Raw(p, "UPDATE mmo_town_items_meta SET version = 4"));  // v3 is current since lane outbox
     { Store s; EQ(s.Open(p), TwStatus::SchemaTooNew); CHECK(!s.IsOpen()); }
     // repeated opens make no change
     std::string q = Fresh("repeat.db");

@@ -84,6 +84,7 @@ static_assert(mmo::core::exp16::kWideBuild == GameplayV2Wire::Build, "Exp16 requ
 #include "../Town/DbWalletStore.h"       // lane twstore: persisted points + shop receipts (town ON + SQLite)
 #include "../Net/TownAdvDevProfile.h"     // lane server6: DevelopmentTownV2 profile (default Disabled)
 #include "../Town/TownAdvancedService.h"  // lane server6: Goddess + pets behind DevelopmentTownV2
+#include "../Town/TownOutbox.h"          // lane outbox (R-64): Buy / Sell delivery replay at world entry
 #include "TownItemStore.h"               // lane twstore: Server/Persistence town item store (own meta table)
 #include "../World/NpcRegistry.h"        // --npcs FILE
 #include "../World/DungeonCatalog.h"     // --dungeon-catalog FILE (enabled 0|1)
@@ -1112,6 +1113,14 @@ private:
     std::unique_ptr<mmo::store::CappedSqliteHandle> townDbConn;
     mmo::persistence::town::TownItemStore townItems;   // borrows townDbConn->Handle()
     mmo::town::DbWalletStore townDbWallet{ nullptr };  // set to &townItems only while attached
+    // Lane outbox (R-64): characterDbId -> town op ids whose delivery the in-memory gold + inventory contain but no
+    // ACKed snapshot has marked yet. Every snapshot (ToRecord) carries the list; CharacterRepo::Save flips the flags in
+    // the snapshot transaction; an Ok save reply removes exactly the ids it carried. Reset from the DB at world entry
+    // and after a stale reload (TownOutboxReplay). Bounded: Buy / Sell refused at kTownOutboxMarkCap.
+    std::unordered_map<int64_t, std::vector<std::string>> townOutboxMarks;
+    static constexpr size_t kTownOutboxMarkCap = 128;  // < persistence::town::kMaxOutboxMarksPerSave (256)
+    struct TownOutboxStats { uint64_t applied = 0, voided = 0, blocked = 0, invalid = 0, listErrors = 0,
+                             goldShortfall = 0, goldOverflow = 0, acked = 0; } townOutboxStats;
     mmo::town::TownWireService townSvc;
     // Lane catinfo: clears the process-wide catalog stat hook (GameData.h) if this server set it; declared after
     // townSvc so it runs before the owned catalog is destroyed.
@@ -3138,6 +3147,7 @@ private:
             if (rep.kind == mmo::persist::Reply::Kind::Save)
             {
                 saves->OnSaveReply(rep, mmo::platform::NowMs());
+                if (rep.error == mmo::persist::Error::Ok) TownOutboxAcked(rep.character.id, rep.character.townDeliveredOps);
                 continue;
             }
             if (rep.kind == mmo::persist::Reply::Kind::Reload && transferRpc.count(rep.ticket))
@@ -3472,6 +3482,7 @@ private:
             spawnRandom = savedSpawnRandom;
             if (ok)
             {
+                TownOutboxReplay(*player);  // lane outbox: the DB row lacks every undelivered town delivery
                 player->x = x;
                 player->y = y;
                 player->vitals = liveVitals;  // in-memory hp/mp (may be 0: a dead player stays dead)
@@ -3630,6 +3641,8 @@ private:
             if (p.equipment[i].itemId != 0)
                 r.equipment.push_back({ i, (int32_t)p.equipment[i].itemId });
         r.dataVersion = p.dataVersion;
+        const auto marks = townOutboxMarks.find(p.characterDbId);  // lane outbox: deliveries this snapshot contains
+        if (marks != townOutboxMarks.end()) r.townDeliveredOps = marks->second;
         return r;
     }
 
@@ -3731,6 +3744,9 @@ private:
     {
         if (!p.characterCreated || p.characterDbId == 0) return;
         if (PortalBlocksPersistence(sessionId, p.characterDbId)) return;  // the issue transaction is (or was) the save
+#ifdef MMO_GAMESERVER_TEST_SEAM
+        if (testDropSnapshots) return;  // lane outbox: models a crash before any snapshot (transaction B) is durable
+#endif
         mmo::persist::CharacterRecord rec = ToRecord(p);
         lastSaved[sessionId] = rec;
 #ifdef MMO_GAMESERVER_TEST_SEAM
@@ -3740,6 +3756,7 @@ private:
     }
 #ifdef MMO_GAMESERVER_TEST_SEAM
     uint64_t testSaveCharacterCalls = 0;
+    bool testDropSnapshots = false;  // lane outbox: SaveCharacter queues nothing (crash between A and B)
 #endif
 #ifdef MMO_GAMESERVER_TEST_SEAM
     uint64_t testMonsterHitCalls = 0;
@@ -3875,6 +3892,9 @@ private:
         LagCompEpisodeReset(session->sessionId);  // F1: world entry retires any probe context from before entry
         if (player.characterDbId > 0) PartyCharacterEntered(player.characterDbId, session->sessionId);
         DungeonContextOpen(session);  // world entry (login select or transfer finalize): a fresh dungeon context
+        // Lane outbox (R-64): deliver committed-but-undelivered town Buy / Sell (crash between A and B) BEFORE the town
+        // session takes its uid view and before the inventory is sent; the snapshot carries the marks.
+        if (TownOutboxReplay(player)) SaveCharacter(session->sessionId, player);
         TownWorldEnter(session, player);  // DevelopmentTownV1: fresh dialog / NPC view / uid state
         player.movement.Reset(mmo::platform::NowMs());
         player.skills.clear();
@@ -5027,6 +5047,61 @@ private:
             SendTownFrames(session, out);
         }
     }
+    // Lane outbox (R-64). Applies, in seq order, every undelivered outbox row of the character to its freshly loaded
+    // DB state and resets its mark list to exactly those rows (TownOutbox.h has the exactly-once argument). Precondition:
+    // `p` holds the DB row as loaded (world entry / stale reload): login is refused while an earlier snapshot of the
+    // account is unsafe, and posted ones precede the load on the serial worker, so the loaded row and the flags agree.
+    // Returns true when the mark list is non-empty (the caller queues a snapshot). Town OFF / store closed: no-op.
+    bool TownOutboxReplay(PlayerEntity& p)
+    {
+        if (!TownDevProfile::Enabled(townProfile) || !townItems.IsOpen() || p.characterDbId <= 0) return false;
+        townOutboxMarks.erase(p.characterDbId);
+        std::vector<mmo::persistence::town::OutboxEntry> rows;
+        const auto st = townItems.ListUndeliveredOutbox((uint64_t)p.characterDbId, rows);
+        if (st != mmo::persistence::town::TwStatus::Ok)
+        {
+            townOutboxStats.listErrors++;  // nothing applied, nothing marked: the rows stay for the next entry
+            printf("[TOWN] outbox: list for character %lld failed (%s): undelivered rows kept\n",
+                (long long)p.characterDbId, mmo::persistence::town::TwStatusText(st));
+            return false;
+        }
+        std::vector<std::string> marks;
+        mmo::town::ArrayInventoryPort<InventorySlot> inv(p.inventory, MAX_INVENTORY_SLOTS);
+        for (const auto& row : rows)
+        {
+            if (marks.size() >= kTownOutboxMarkCap) break;  // the rest replays at the next entry
+            const auto r = mmo::town::outbox::Apply(inv, p.gold, row.goldDelta, row.delivery);
+            switch (r.outcome)
+            {
+            case mmo::town::outbox::Outcome::Applied: townOutboxStats.applied++; marks.push_back(row.opId); break;
+            case mmo::town::outbox::Outcome::Void: townOutboxStats.voided++; marks.push_back(row.opId); break;
+            case mmo::town::outbox::Outcome::Blocked: townOutboxStats.blocked++; break;
+            default: townOutboxStats.invalid++; break;
+            }
+            townOutboxStats.goldShortfall += (uint64_t)r.goldShortfall;
+            townOutboxStats.goldOverflow += (uint64_t)r.goldOverflow;
+            printf("[TOWN] outbox: character %lld op %s seq %lld %s (gold delta %lld, shortfall %lld, overflow %lld)\n",
+                (long long)p.characterDbId, row.opId.c_str(), (long long)row.seq, mmo::town::outbox::OutcomeText(r.outcome),
+                (long long)row.goldDelta, (long long)r.goldShortfall, (long long)r.goldOverflow);
+        }
+        if (marks.empty()) return false;
+        townOutboxMarks[p.characterDbId] = std::move(marks);
+        return true;
+    }
+    // An Ok save reply: the ids it carried are durably marked (same transaction as its gold + inventory).
+    void TownOutboxAcked(int64_t characterDbId, const std::vector<std::string>& ops)
+    {
+        if (ops.empty()) return;
+        auto it = townOutboxMarks.find(characterDbId);
+        if (it == townOutboxMarks.end()) return;
+        auto& v = it->second;
+        for (const auto& id : ops)
+        {
+            const auto f = std::find(v.begin(), v.end(), id);
+            if (f != v.end()) { v.erase(f); townOutboxStats.acked++; }
+        }
+        if (v.empty()) townOutboxMarks.erase(it);
+    }
     void TownEnd(uint32_t sid, TownServicesWire::CloseReason reason)
     {
         townAdv.End(sid);  // lane server6 (no-op when absent)
@@ -5090,10 +5165,25 @@ private:
                 return true;
             }
             if (RefuseIfWorldGrantBusy(session, *player)) return true;
+            {
+                // lane outbox: too many deliveries not yet marked by a durable snapshot (saves failing): refuse.
+                const auto m = townOutboxMarks.find(player->characterDbId);
+                if (m != townOutboxMarks.end() && m->second.size() >= kTownOutboxMarkCap)
+                {
+                    SendError(session, 503, "Saving, try again");
+                    return true;
+                }
+            }
+            (void)townDbWallet.TakeCommittedOp();  // nothing stale
             if (type == TownServicesWire::kBuyOpcode)
                 townSvc.Buy(session->sessionId, v, inv, player->gold, payload, size, out, changed);
             else
                 townSvc.Sell(session->sessionId, v, inv, player->gold, payload, size, out, changed);
+            {
+                // lane outbox: the committed op's delivery is now in memory; the snapshot queued below marks it.
+                std::string op = townDbWallet.TakeCommittedOp();
+                if (!op.empty()) townOutboxMarks[player->characterDbId].push_back(std::move(op));
+            }
             break;
         default: return false;
         }

@@ -24,7 +24,11 @@ namespace mmo::persistence::town {
 
 // v1: lane twpersist. v2 (lane comp 2026-12-31): + town_pets (pet ownership, tenure, summoned flag); v1 -> v2 in
 // one BEGIN IMMEDIATE transaction (CREATE TABLE + version bump), v0 -> v2 directly.
-constexpr int kTownItemsSchemaVersion = 2;
+// v3 (lane outbox 2026-12-31, risk R-64): + town_outbox (one row per Buy / Sell receipt whose legacy delivery, gold +
+// inventory, still has to reach the character snapshot; `delivered` flips in the snapshot's own transaction,
+// TownOutboxMark.h). v2 -> v3 in one BEGIN IMMEDIATE transaction; any failure rolls back to v2 unchanged.
+constexpr int kTownItemsSchemaVersion = 3;
+constexpr std::size_t kMaxOutboxDeliveryLen = 1024;
 constexpr int kEquipStorageSlots = 20;      // storage width (Shared MAX_EQUIP_SLOTS planned 20)
 constexpr int kEquipActiveSlots = 17;       // items::kEquipSlotCount; slots 17..19 are reserved and must stay empty
 constexpr int kLegacyEquipSlots = 6;        // legacy Shared MAX_EQUIP_SLOTS
@@ -100,6 +104,24 @@ struct OpRequest {
     std::int32_t resultCode = 0;
     std::string payload;
     std::int64_t nowMs = 0;
+    // v3 outbox (lane outbox): when set, an undelivered town_outbox row is written in the SAME transaction as the
+    // receipt. outboxDelivery: caller-defined (<= kMaxOutboxDeliveryLen, Server/Town/TownOutbox.h codec);
+    // outboxGoldDelta: the legacy gold change the delivery carries (gold is NOT in town_wallets).
+    bool outbox = false;
+    std::int64_t outboxGoldDelta = 0;
+    std::string outboxDelivery;
+};
+
+// One outbox row (v3). seq: per-database commit order (1, 2, ...), the replay order.
+struct OutboxEntry {
+    std::string opId;
+    std::uint64_t characterId = 0;
+    std::int64_t seq = 0;
+    std::uint16_t kind = 0;
+    std::int64_t goldDelta = 0;
+    std::string delivery;
+    bool delivered = false;
+    std::int64_t createdMs = 0;
 };
 
 class TownItemStore {
@@ -149,6 +171,14 @@ public:
     TwStatus LookupReceipt(const std::string& opId, std::uint64_t characterId, std::uint16_t kind, OpResult& out,
                            bool& found) const;
     TwStatus ApplyOp(const OpRequest& req, OpResult& out, bool& replayed);
+
+    // Outbox (v3). ListUndeliveredOutbox: the character's rows with delivered = 0, seq ascending, bounded
+    // (kMaxRowsPerCharacter -> TooManyRows, nothing returned). LoadOutboxEntry: one row by op id.
+    // MarkOutboxDelivered: own transaction, all-or-nothing (NotFound if any id is not this character's row); the live
+    // server never calls it: it marks inside the character snapshot transaction (CharacterRecord::townDeliveredOps).
+    TwStatus ListUndeliveredOutbox(std::uint64_t characterId, std::vector<OutboxEntry>& out) const;
+    TwStatus LoadOutboxEntry(const std::string& opId, OutboxEntry& out, bool& found) const;
+    TwStatus MarkOutboxDelivered(std::uint64_t characterId, const std::vector<std::string>& opIds);
 
 private:
     TwStatus Upgrade_();

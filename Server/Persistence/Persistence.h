@@ -189,6 +189,10 @@ struct CharacterRecord {
     std::vector<InventorySlot> inventory;   // ordered by slot
     std::vector<EquipmentSlot> equipment;   // ordered by equipSlot
     int64_t dataVersion = 0;                // see characters.data_version; Save refuses older snapshots
+    // Lane outbox (R-64): town Buy / Sell op ids whose delivery (gold + inventory) this snapshot carries. Save flips
+    // their town_outbox.delivered flag in the SAME transaction (TownOutboxMark.h); empty = no town SQL at all.
+    // Never loaded (Load leaves it empty); PostgreSQL refuses a non-empty list (town is SQLite-only).
+    std::vector<std::string> townDeliveredOps;
 };
 
 class CharacterRepo {

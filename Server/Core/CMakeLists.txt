@@ -1733,3 +1733,45 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   endforeach()
 endif()
 # ---- end lane server6 ----
+
+# ---- lane outbox ----
+# Risk R-64 (2026-12-31): town Buy / Sell delivery outbox. TownItemStore v3 (town_outbox, v2 -> v3 in one transaction),
+# CharacterRepo::Save marks the deliveries a snapshot carries in the same transaction (TownOutboxMark.h), GameServer
+# replays undelivered rows at world entry (Server/Town/TownOutbox.h).
+# Mutant (WILL_FAIL): OUTBOX_MUTANT_DOUBLE_DELIVER (ListUndeliveredOutbox ignores the delivered flag).
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  foreach(_obx_variant IN ITEMS "" "DOUBLE_DELIVER")
+    if(_obx_variant STREQUAL "")
+      set(_obx_target town_outbox_tests)
+    else()
+      set(_obx_target town_outbox_mutant_double_deliver_tests)
+    endif()
+    add_executable(${_obx_target} ${MMO_ROOT}/tests/town/town_outbox_tests.cpp
+      ${MMO_ROOT}/Server/Persistence/TownItemStore.cpp)
+    target_include_directories(${_obx_target} PRIVATE ${MMO_TWIRE_INCLUDES} ${MMO_ROOT}/Server/Persistence)
+    target_link_libraries(${_obx_target} PRIVATE mmo_persistence mmo_sqlite)
+    target_compile_features(${_obx_target} PRIVATE cxx_std_17)
+    if(NOT _obx_variant STREQUAL "")
+      target_compile_definitions(${_obx_target} PRIVATE OUTBOX_MUTANT_${_obx_variant})
+    endif()
+    if(MSVC)
+      target_compile_options(${_obx_target} PRIVATE /W4 /WX /utf-8)
+    endif()
+    add_test(NAME ${_obx_target} COMMAND ${_obx_target} ${CMAKE_CURRENT_BINARY_DIR}/${_obx_target}_db)
+    set_tests_properties(${_obx_target} PROPERTIES TIMEOUT 120)
+    if(NOT _obx_variant STREQUAL "")
+      set_tests_properties(${_obx_target} PROPERTIES WILL_FAIL TRUE)
+    endif()
+  endforeach()
+
+  add_executable(gameserver_outbox_tests ${MMO_ROOT}/tests/persistence/gameserver_outbox_tests.cpp)
+  target_include_directories(gameserver_outbox_tests PRIVATE ${MMO_ROOT}/Shared)
+  target_compile_definitions(gameserver_outbox_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_link_libraries(gameserver_outbox_tests PRIVATE mmo_core mmo_sqlite)
+  if(MSVC)
+    target_compile_options(gameserver_outbox_tests PRIVATE /utf-8 /bigobj)
+  endif()
+  add_test(NAME gameserver_outbox_tests COMMAND gameserver_outbox_tests ${CMAKE_CURRENT_BINARY_DIR} ${MMO_ROOT}/Server/Data)
+  set_tests_properties(gameserver_outbox_tests PROPERTIES TIMEOUT 300)
+endif()
+# ---- end lane outbox ----
