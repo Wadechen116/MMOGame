@@ -3884,6 +3884,7 @@ private:
                 mmo::platform::CopyStr(eq.itemName, itemData.name);
             SendPacket(session, PacketType::S2C_EquipUpdate, &eq, sizeof(eq));
         }
+        TownEquipmentWorldEnter(session, player);  // lane eqsnap: town ON + (1,5) only: one S2C 1107
 
         // The owner gets its own snapshot now; nearby players see it (and it sees them) via the AOI at the next tick.
         SendPlayerEnterTo(session, session->sessionId, player);
@@ -5009,9 +5010,78 @@ private:
         SendTownFrames(session, out);
         for (const int slot : changed) SendInventorySlot(session, *player, slot);  // legacy inventory view
         if (!changed.empty()) SendPlayerUpdateIfChanged(session, *player);
+        if (!changed.empty()) TownEquipmentSnapshot(session, *player, true);  // lane eqsnap: only if equipment changed
         return true;
     }
     uint64_t townSendRefused = 0;  // outbound frames dropped by the Shared server-frame gate (must stay 0)
+
+    // ---- lane eqsnap: S2C 1107 Equipment (DevelopmentTownV1, town ON + exact (1,5) session only) ----
+    // Built from the authoritative legacy slots via TownItemRules::LegacySlotToTown (0 MainHand, 1 Chest, 2 Helmet,
+    // 3 OffHand). Legacy 4/5 map to Invalid: never guessed, never encoded (left empty), still preserved in the
+    // legacy model. Instance uid: the TownItemStore uid when the stored equipment row has the same item in the same
+    // slot; otherwise a session-scoped uid (like TownWireService inventory uids) from a disjoint range (bit 62 set)
+    // so it can never collide with store uids or inventory uids. Kept while the same item stays in the slot.
+    // quantity 1, enhance / sockets / gems / expiry 0 (legacy slots carry no instance data). Revision: per session,
+    // starts at 1, +1 per sent snapshot. Encoded only by the Shared codec (Encode refusal -> nothing sent, counted).
+    struct TownEqSnapState
+    {
+        uint64_t revision = 0;
+        std::array<uint32_t, MAX_EQUIP_SLOTS> item{};
+        std::array<uint64_t, MAX_EQUIP_SLOTS> uid{};
+        TownServicesWire::EquipmentBody last{};
+        bool sent = false;
+    };
+    std::unordered_map<uint32_t, TownEqSnapState> townEqSnap;
+    uint64_t townEqNextUid = (1ull << 62);
+    uint64_t townEqEncodeRefused = 0;  // must stay 0
+    void TownEquipmentWorldEnter(const std::shared_ptr<NetworkSession>& session, PlayerEntity& player)
+    {
+        if (!session) return;
+        townEqSnap.erase(session->sessionId);  // world entry: fresh revision / uid state
+        TownEquipmentSnapshot(session, player, false);
+    }
+    // onlyIfChanged: Buy / Sell (send only when the entries differ from the last sent snapshot).
+    void TownEquipmentSnapshot(const std::shared_ptr<NetworkSession>& session, const PlayerEntity& player, bool onlyIfChanged)
+    {
+        if (!townSvc.Configured() || !TownSessionAccepted(session)) return;  // town OFF / Build-2: never 1107
+        auto& st = townEqSnap[session->sessionId];
+        mmo::persistence::town::EquipArray stored{};
+        bool storedOk = false;
+        if (townItems.IsOpen() && player.characterDbId > 0)
+            storedOk = townItems.LoadEquipment((uint64_t)player.characterDbId, stored) ==
+                mmo::persistence::town::TwStatus::Ok;
+        TownServicesWire::Equipment eq{};
+        for (int i = 0; i < MAX_EQUIP_SLOTS; i++)
+        {
+            const uint32_t itemId = player.equipment[i].itemId;
+            const EquipSlotId slot = TownItemRules::LegacySlotToTown((uint32_t)i);
+            if (itemId == 0 || slot == EquipSlotId::Invalid) { st.item[i] = 0; st.uid[i] = 0; continue; }
+            if (st.item[i] != itemId || st.uid[i] == 0)
+            {
+                const auto& row = stored[(size_t)slot];
+                st.uid[i] = (storedOk && row.itemId == itemId && row.uid != 0) ? row.uid : townEqNextUid++;
+                st.item[i] = itemId;
+            }
+            auto& e = eq.entries[(size_t)slot];
+            e.instanceUid = st.uid[i];
+            e.itemId = itemId;
+            e.quantity = 1;
+        }
+        eq.revision = st.revision + 1;
+        TownServicesWire::EquipmentBody body{};
+        if (!TownServicesWire::Encode(eq, body)) { townEqEncodeRefused++; return; }
+        // Entries compared as encoded bytes after version(1) + revision(8): no struct padding involved.
+        if (onlyIfChanged && st.sent && std::equal(body.begin() + 9, body.end(), st.last.begin() + 9)) return;
+        st.revision = eq.revision;
+        st.last = body;
+        st.sent = true;
+        mmo::town::OutFrames out;
+        mmo::town::OutFrame f;
+        f.opcode = TownServicesWire::kEquipmentOpcode;
+        f.body.assign(body.begin(), body.end());
+        out.push_back(std::move(f));
+        SendTownFrames(session, out);  // passes the Shared server-frame gate
+    }
 
     // ---- dispatch ----
     // The connection instance's Hello was accepted with the exact DevelopmentDungeonV1 tuple.
@@ -8678,6 +8748,9 @@ private:
         SendToSubjectAndObservers(session->sessionId, PacketType::S2C_EquipUpdate, &equipUpdate, sizeof(equipUpdate));  // AOI only
 
         SendPlayerUpdateIfChanged(session, *player);
+#ifndef EQSNAP_MUTANT_SKIP_AFTER_EQUIP
+        TownEquipmentSnapshot(session, *player, false);  // lane eqsnap: S2C 1107 after every equip (town ON only)
+#endif
     }
 
     // Party chat: sender (echo) + every member of its party with a live, created session on THIS map (parties are
@@ -11823,6 +11896,7 @@ private:
         ForgetMotion(session->sessionId);
         partyPeers.erase(session->sessionId);  // Party v1 capability, request cache and limiter end with the session
         TownEnd(session->sessionId, TownServicesWire::CloseReason::Disconnected);
+        townEqSnap.erase(session->sessionId);  // lane eqsnap
         auto* player = PlayerManager::GetInstance().GetPlayer(session->sessionId);
         GuildInviteSessionEnded(session, player);  // guild invite v1: capability + every invite sent or held
         if (player)

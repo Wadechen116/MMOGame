@@ -1657,3 +1657,34 @@ if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
   endforeach()
 endif()
 # ---- end lane equipauth ----
+
+# ---- lane eqsnap ----
+# S2C 1107 Equipment (DevelopmentTownV1): world entry, after equip, after a Buy/Sell that changes equipment; town OFF
+# and Build-2 never. Mutant (WILL_FAIL): EQSNAP_MUTANT_SKIP_AFTER_EQUIP (no 1107 after equip).
+if(BUILD_TESTING OR PROJECT_IS_TOP_LEVEL)
+  foreach(_eq_variant IN ITEMS "" "SKIP_AFTER_EQUIP")
+    if(_eq_variant STREQUAL "")
+      set(_eq_target gameserver_eqsnap_tests)
+    else()
+      string(TOLOWER "${_eq_variant}" _eq_lower)
+      set(_eq_target gameserver_eqsnap_mutant_${_eq_lower}_tests)
+    endif()
+    add_executable(${_eq_target} ${MMO_ROOT}/tests/eqsnap/gameserver_eqsnap_tests.cpp)
+    target_include_directories(${_eq_target} PRIVATE ${MMO_ROOT}/Shared)
+    target_compile_definitions(${_eq_target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(${_eq_target} PRIVATE mmo_core mmo_sqlite)
+    if(NOT _eq_variant STREQUAL "")
+      target_compile_definitions(${_eq_target} PRIVATE EQSNAP_MUTANT_${_eq_variant})
+    endif()
+    if(MSVC)
+      target_compile_options(${_eq_target} PRIVATE /utf-8 /bigobj)
+    endif()
+    add_test(NAME ${_eq_target} COMMAND ${_eq_target} ${CMAKE_CURRENT_BINARY_DIR}/${_eq_target}_scratch
+      ${MMO_ROOT}/Server/Data)
+    set_tests_properties(${_eq_target} PROPERTIES TIMEOUT 300)
+    if(NOT _eq_variant STREQUAL "")
+      set_tests_properties(${_eq_target} PROPERTIES WILL_FAIL TRUE)
+    endif()
+  endforeach()
+endif()
+# ---- end lane eqsnap ----
