@@ -1060,6 +1060,67 @@ Result<AccountId> AccountRepo::VerifyLogin(const std::string& username, const st
     }
 }
 
+// ---- Split auth (lane loginpool, R-66): the DB-only halves of Create / VerifyLogin. The KDF runs on the caller's
+// thread (PersistenceService hash pool). SQL, transactions and CAS rule are the ones of Create / VerifyLogin above.
+Result<AccountRepo::Lookup> AccountRepo::LookupLogin(const std::string& username)
+{
+    Lookup out;
+    if (!ValidIdent(username, 3, 31)) return out;  // not found: the caller runs the dummy verify
+    Txn t(db_.Handle(), Txn::Mode::Read);
+    if (!t.begun()) return t.failure();
+    Stmt s(db_.Handle(), "SELECT id, password_hash FROM accounts WHERE username = ?1");
+    if (!s.valid()) return Error::Io;
+    s.Bind(1, username);
+    int rc = s.Step();
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) return Error::Io;
+    if (rc == SQLITE_ROW) {
+        out.found = true;
+        out.id = s.Int(0);
+        out.hash = s.Text(1);
+    }
+    return out;
+}
+
+Result<Unit> AccountRepo::ReplaceHash(AccountId id, const std::string& expected, const std::string& fresh)
+{
+    Txn t(db_.Handle());
+    if (!t.begun()) {
+        if (t.failure() == Error::OwnershipLost) return Error::OwnershipLost;
+        return Error::Io;  // best effort: the caller ignores Io
+    }
+    bool done = false;
+    {
+        Stmt u(db_.Handle(), "UPDATE accounts SET password_hash = ?2 WHERE id = ?1 AND password_hash = ?3");
+        if (u.valid()) {
+            u.Bind(1, id);
+            u.Bind(2, fresh);
+            u.Bind(3, expected);
+            done = u.Step() == SQLITE_DONE;
+        }
+    }
+    if (!done) return Error::Io;
+    if (!t.Commit()) return Error::Io;
+    return Unit{};
+}
+
+Result<AccountId> AccountRepo::CreateWithHash(const std::string& username, const std::string& hash)
+{
+    if (!ValidIdent(username, 3, 31) || hash.empty()) return Error::InvalidInput;
+    Txn t(db_.Handle());
+    if (!t.begun()) return t.failure();
+    AccountId id = 0;
+    {
+        Stmt s(db_.Handle(), "INSERT INTO accounts(username, password_hash) VALUES(?1, ?2)");
+        if (!s.valid()) return Error::Io;
+        s.Bind(1, username);
+        s.Bind(2, hash);
+        if (s.Step() != SQLITE_DONE) return MapConstraint(db_.Handle(), Error::UsernameTaken);
+        id = AccountId(sqlite3_last_insert_rowid(db_.Handle()));
+    }
+    if (!t.Commit()) return Error::Io;
+    return id;
+}
+
 // ---------------- CharacterRepo ----------------
 
 namespace {

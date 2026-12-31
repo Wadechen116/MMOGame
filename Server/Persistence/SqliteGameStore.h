@@ -40,6 +40,20 @@ public:
     int SchemaVersion() const override { return db_->SchemaVersion(); }
     Result<AccountId> CreateAccount(const std::string& u, const std::string& p) override { return accounts_.Create(u, p); }
     Result<AccountId> VerifyLogin(const std::string& u, const std::string& p) override { return accounts_.VerifyLogin(u, p); }
+    bool SupportsSplitAuth() const override { return true; }
+    uint32_t KdfIterations() const override { return accounts_.Iterations(); }
+    Result<LoginLookup> LookupLogin(const std::string& u) override
+    {
+        auto r = accounts_.LookupLogin(u);
+        if (!r) return r.error();
+        LoginLookup out;
+        out.found = r.value().found;
+        out.id = r.value().id;
+        out.hash = std::move(r.value().hash);
+        return out;
+    }
+    Result<Unit> ReplacePasswordHash(AccountId id, const std::string& e, const std::string& f) override { return accounts_.ReplaceHash(id, e, f); }
+    Result<AccountId> CreateAccountWithHash(const std::string& u, const std::string& h) override { return accounts_.CreateWithHash(u, h); }
     Result<CharacterId> CreateCharacter(AccountId a, const std::string& n, int32_t c) override { return chars_.Create(a, n, c); }
     Result<CharacterId> CreateCharacterAs(AccountId a, const std::string& n, int32_t c, const store::NodeIdentity& creator) override;
     Result<std::vector<CharacterRecord>> ListCharacters(AccountId a) override { return chars_.ListByAccount(a); }

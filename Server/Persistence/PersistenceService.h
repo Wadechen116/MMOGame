@@ -36,6 +36,7 @@
 //   up, the write is refused with Error::OpIdsExhausted (nothing written, never a write without an op) and the
 //   game server fail-stops, as WorldLedger::NextRequest does for its exhausted RequestId counter.
 #include "GameStore.h"
+#include "HashPool.h"
 
 #include <array>
 #include <atomic>
@@ -144,6 +145,11 @@ public:
         // 1..kMaxTransferPurgeBatch, else Start fails with InvalidInput.
         uint32_t ticketPurgeIntervalMs = 60000;
         size_t ticketPurgeLimit = kMaxTransferPurgeBatch;
+        // Lane loginpool (R-66): password KDF pool. Login / Register on a store with SupportsSplitAuth() run their
+        // PBKDF2 (verify, dummy verify, rehash, new hash) on these threads; the store worker does only the DB halves.
+        // 0 threads = HashPool::DefaultThreads() (min(4, hw-1)). A full queue falls back to the worker (no refusal).
+        size_t hashThreads = 0;
+        size_t hashQueueMax = 1024;
     };
     using SteadyTime = std::chrono::steady_clock::time_point;
     struct LeaseDeadline {
@@ -264,6 +270,11 @@ public:
     Error TicketPurgeLastError() const { return purgeLastError_.load(); }
     // Test hook: sets the per-process op counter (the next op uses seq+1). Call only while no request is in flight.
     void SetOpSeqForTest(uint32_t seq) { opSeq_ = seq; }
+    // Lane loginpool counters (any thread): KDF jobs completed on the hash pool, and Login/Register that ran their KDF
+    // on the worker because the pool queue was full or the store has no split auth.
+    uint64_t HashJobsRun() const { return hashJobs_.load(); }
+    uint64_t HashFallbacks() const { return hashFallbacks_.load(); }
+    size_t HashThreads() const { return hashPool_ ? hashPool_->Threads() : 0; }
 
 private:
     struct Request {
@@ -279,6 +290,11 @@ private:
         CharacterId target = 0;              // guild admin target
         GuildRank rank = GuildRank::Member;  // GuildSetRank
         std::vector<CharacterId> ids;        // LookupCharacterNames
+        // Lane loginpool: authStage 1 = DB half after the pool KDF (Login: account = id, b = fresh hash or empty,
+        // c = hash it replaces; Register: b = new hash). authError != Ok: the KDF refused (reply with it, no DB work).
+        uint8_t authStage = 0;
+        Error authError = Error::Ok;
+        std::string c;
         uint32_t targetMap = 0;              // TransferCharacterMap
         float x = 0, y = 0;                  // TransferCharacterMap
         TransferDestination dest;            // handoff tickets
@@ -313,8 +329,30 @@ private:
     Result<T> FencedWithRetry(IGameStore& db, CharacterFence& f, const std::string& canonical, Call&& call,
                               bool* fenceAfterIo = nullptr, CharacterOp* usedOp = nullptr);
 
+    // Lane loginpool: split auth on the hash pool.
+    bool SubmitAuthJob(Request fin, std::string password, IGameStore::LoginLookup look, uint32_t iters, bool reg);
+    void FinishAuthJob(Request fin);                    // pool thread: queue the DB half, hashPending_--
+    const std::string& DummyHash(uint32_t iters);       // pool thread; throws crypto::CryptoError
+    static void LoginKdf(Request& fin, const std::string& password, const IGameStore::LoginLookup& look,
+                         uint32_t iters, const std::string& dummy);
+    void FinishLogin(IGameStore& db, Reply& rep, const Request& fin);
+    // Per-username order (worker thread only): a Login/Register whose username (ASCII case-insensitive) has a KDF job
+    // outstanding is parked until that job's DB half ran, so Register-then-Login of one name keeps the old FIFO
+    // causality (the Login lookup sees the committed account). Different names run in parallel.
+    static std::string AuthKey(const std::string& username);
+    bool ParkIfAuthBusy(Request& r);
+    void ReleaseAuthKey(const std::string& username);
+    std::unordered_map<std::string, int> authBusy_;  // worker thread only
+    std::deque<Request> parked_;                      // worker thread only
+
     Config cfg_;
     int schemaVersion_ = 0;
+    std::unique_ptr<HashPool> hashPool_;
+    size_t hashPending_ = 0;    // guarded by mu_: KDF jobs submitted whose DB half is not queued yet
+    bool deferReply_ = false;   // worker thread only: Process handed the request to the pool
+    std::once_flag dummyOnce_;
+    std::string dummyHash_;
+    std::atomic<uint64_t> hashJobs_{0}, hashFallbacks_{0};
     std::thread worker_;
     mutable std::mutex mu_;
     std::condition_variable cv_;      // work available or stop

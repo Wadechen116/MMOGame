@@ -150,6 +150,12 @@ public:
     // On success, a hash weaker than kdfIterations is transparently upgraded.
     // Crypto backend failure -> Io (fail closed). Expensive: call from the persistence worker, never the game tick.
     Result<AccountId> VerifyLogin(const std::string& username, const std::string& password);
+    // Split auth (lane loginpool): the DB-only halves of Create / VerifyLogin; KDF done by the caller.
+    struct Lookup { bool found = false; AccountId id = 0; std::string hash; };
+    Result<Lookup> LookupLogin(const std::string& username);
+    Result<Unit> ReplaceHash(AccountId id, const std::string& expected, const std::string& fresh);
+    Result<AccountId> CreateWithHash(const std::string& username, const std::string& hash);
+    uint32_t Iterations() const { return iterations_; }
     // Test seam only: runs after the password is verified and the new hash computed, before the rehash Txn.
     void SetBeforeRehashHookForTest(std::function<void()> f) { beforeRehashForTest_ = std::move(f); }
 

@@ -203,6 +203,28 @@ public:
     virtual Result<AccountId> CreateAccount(const std::string& username, const std::string& password) = 0;
     virtual Result<AccountId> VerifyLogin(const std::string& username, const std::string& password) = 0;
 
+    // ---- Split password auth (lane loginpool, R-66). DB-only halves of CreateAccount / VerifyLogin so the PBKDF2 KDF
+    // runs on PersistenceService's hash pool instead of the store worker. Same rules and errors as the one-call forms
+    // (the caller does the KDF with crypto::HashPassword / VerifyPassword / NeedsRehash at KdfIterations()).
+    // Stores that do not override report SupportsSplitAuth() == false and PersistenceService keeps calling
+    // CreateAccount / VerifyLogin on the worker (old behaviour, unchanged).
+    struct LoginLookup {
+        bool found = false;
+        AccountId id = 0;
+        std::string hash;  // stored encoded hash (found only)
+    };
+    virtual bool SupportsSplitAuth() const { return false; }
+    virtual uint32_t KdfIterations() const { return 0; }
+    // Ok with found=false for an unknown username (the caller still runs the dummy verify). Io on read failure.
+    virtual Result<LoginLookup> LookupLogin(const std::string& username) { (void)username; return Error::Io; }
+    // Rehash compare-and-set: replaces the hash only if it is still `expected`. Ok also when 0 rows changed (a concurrent
+    // password change won). OwnershipLost must be reported as such (the login then fails, as VerifyLogin does).
+    virtual Result<Unit> ReplacePasswordHash(AccountId id, const std::string& expected, const std::string& fresh)
+    { (void)id; (void)expected; (void)fresh; return Error::Io; }
+    // CreateAccount with a hash computed by the caller from an already validated password (InvalidInput, UsernameTaken).
+    virtual Result<AccountId> CreateAccountWithHash(const std::string& username, const std::string& hash)
+    { (void)username; (void)hash; return Error::Io; }
+
     virtual Result<CharacterId> CreateCharacter(AccountId account, const std::string& name, int32_t classId) = 0;
     // CreateCharacter on behalf of node `creator`. With requireRegistration the store checks the registration of
     // `creator` INSIDE the insert transaction (registry_nodes FOR SHARE, then policy) and refuses with Unregistered

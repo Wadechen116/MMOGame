@@ -59,6 +59,10 @@ struct SessionData
     mmo::net::IngressSecurity ingressSecurity = mmo::net::IngressSecurity::Unknown;
     std::weak_ptr<TransportCore> owner;
     std::atomic<bool> authenticated{false};
+    // Lane loginpool: auth-wait accounting (game thread writes, IO timer reads), guarded by authWaitMutex.
+    std::mutex authWaitMutex;
+    uint64_t authWaitedMs = 0;
+    uint64_t authWaitSince = 0;  // 0 = not waiting
     std::atomic<bool> peerReadEnded{false};
     std::atomic<bool> wakeScheduled{false};
     std::mutex sendMutex;
@@ -156,7 +160,7 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
     {
         if (!config.maxConnections || !config.maxPendingEvents || !config.maxPendingEventBytes ||
             !config.maxSessionEvents || !config.maxSessionEventBytes || !config.maxQueuedSendBytes ||
-            !config.timerIntervalMs || !config.loginTimeoutMs || !config.idleTimeoutMs || !config.partialFrameTimeoutMs)
+            !config.timerIntervalMs || !config.loginTimeoutMs || config.loginHardCapMs < config.loginTimeoutMs || !config.idleTimeoutMs || !config.partialFrameTimeoutMs)
             return false;
         if (ingress)
         {
@@ -590,12 +594,26 @@ struct TransportCore : std::enable_shared_from_this<TransportCore>
                 const char* expired = nullptr;
                 if (state->ingressPending && NetworkPolicy::DeadlineElapsed(now, state->acceptedAt, self->ingress->handshakeTimeoutMs))
                     expired = "timeout-handshake";
-                else if (!session->data_->authenticated && NetworkPolicy::DeadlineElapsed(now, state->acceptedAt, self->config.loginTimeoutMs))
-                    expired = "timeout-login";
-                else if (NetworkPolicy::DeadlineElapsed(now, session->lastHeartbeat.load(), self->config.idleTimeoutMs))
-                    expired = "timeout-idle";
-                else if (state->hasPartialFrame && NetworkPolicy::DeadlineElapsed(now, state->partialStartedAt, self->config.partialFrameTimeoutMs))
-                    expired = "timeout-partial-frame";
+                else if (!session->data_->authenticated)
+                {
+                    uint64_t waited = 0, since = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(session->data_->authWaitMutex);
+                        waited = session->data_->authWaitedMs;
+                        since = session->data_->authWaitSince;
+                    }
+                    const auto verdict = LoginDeadline::Check(now, state->acceptedAt, waited, since,
+                        self->config.loginTimeoutMs, self->config.loginHardCapMs);
+                    if (verdict == LoginDeadline::Verdict::Expired) expired = "timeout-login";
+                    else if (verdict == LoginDeadline::Verdict::HardCap) expired = "timeout-login-hard";
+                }
+                if (!expired)
+                {
+                    if (NetworkPolicy::DeadlineElapsed(now, session->lastHeartbeat.load(), self->config.idleTimeoutMs))
+                        expired = "timeout-idle";
+                    else if (state->hasPartialFrame && NetworkPolicy::DeadlineElapsed(now, state->partialStartedAt, self->config.partialFrameTimeoutMs))
+                        expired = "timeout-partial-frame";
+                }
                 if (!session->IsLive() || expired) self->Close(state, !session->IsLive() ? "session-not-live" : expired);
             }
             for (const auto id : retired) self->states.erase(id);
@@ -669,6 +687,20 @@ AsioNetworkSession::~AsioNetworkSession() = default; // contains no socket or ow
 bool AsioNetworkSession::IsLive() const { return isConnected.load() && !closeRequested.load(); }
 mmo::net::IngressSecurity AsioNetworkSession::GetIngressSecurity() const { return data_->ingressSecurity; }
 void AsioNetworkSession::MarkAuthenticated() { if (IsLive()) data_->authenticated = true; }
+void AsioNetworkSession::SetAuthWait(bool waiting)
+{
+    const uint64_t now = mmo::platform::NowMs();
+    std::lock_guard<std::mutex> lock(data_->authWaitMutex);
+    if (waiting)
+    {
+        if (data_->authWaitSince == 0) data_->authWaitSince = now ? now : 1;
+    }
+    else if (data_->authWaitSince != 0)
+    {
+        if (now > data_->authWaitSince) data_->authWaitedMs += now - data_->authWaitSince;
+        data_->authWaitSince = 0;
+    }
+}
 
 void AsioNetworkSession::QueueSend(const void* data, size_t size)
 {

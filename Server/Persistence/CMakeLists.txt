@@ -13,7 +13,7 @@ if(UNIX)
   target_link_libraries(mmo_sqlite PUBLIC Threads::Threads ${CMAKE_DL_LIBS} m)
 endif()
 
-add_library(mmo_persistence STATIC Crypto.cpp Persistence.cpp PersistenceService.cpp SqliteGameStore.cpp WorldStore.cpp
+add_library(mmo_persistence STATIC Crypto.cpp HashPool.cpp Persistence.cpp PersistenceService.cpp SqliteGameStore.cpp WorldStore.cpp
             SocialCore.cpp SqliteSocialStore.cpp PartyAuthorityStoreCommon.cpp PartyAuthorityStore.cpp CappedOpen.cpp SchemaUpgrade.cpp)
 target_compile_features(mmo_persistence PUBLIC cxx_std_17)
 target_include_directories(mmo_persistence PUBLIC ${CMAKE_CURRENT_LIST_DIR})

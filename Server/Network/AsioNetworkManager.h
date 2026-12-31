@@ -5,6 +5,7 @@
 #include "DevFeatureIngress.h"
 #include "GatewayIngress.h"
 #include "IngressSecurity.h"
+#include "LoginDeadline.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +31,9 @@ public:
     bool IsLive() const;
     mmo::net::IngressSecurity GetIngressSecurity() const;
     void MarkAuthenticated();
+    // Lane loginpool (R-66), game thread: true while a Login/Register of this session waits for the server's password
+    // KDF; the login deadline is paused meanwhile (LoginDeadline.h). Idempotent per state; no-op once authenticated.
+    void SetAuthWait(bool waiting);
     void QueueSend(const void* data, size_t size);
     // Accepted nonempty buffers transfer their allocation and become empty.
     // Empty, closed, over-budget and allocation-failed submissions leave the
@@ -64,6 +68,7 @@ public:
         size_t maxSessionEventBytes = 256 * 1024;
         size_t maxQueuedSendBytes = NetworkPolicy::MaxQueuedSendBytes;
         uint64_t loginTimeoutMs = NetworkPolicy::LoginTimeoutMs;
+        uint64_t loginHardCapMs = LoginDeadline::DefaultHardCapMs;  // >= loginTimeoutMs; waits included
         uint64_t idleTimeoutMs = NetworkPolicy::IdleTimeoutMs;
         uint64_t partialFrameTimeoutMs = NetworkPolicy::PartialFrameTimeoutMs;
         uint32_t timerIntervalMs = 10;

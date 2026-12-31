@@ -3093,7 +3093,9 @@ private:
         {
             UntrackRequest(t);
             SendLoginResult(session, PacketType::S2C_LoginResult, false, "Server busy, try again");
+            return;
         }
+        SetAuthWait(*session, true);  // lane loginpool: the server's KDF queue does not count against the login deadline
     }
 
     void HandleRegister(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
@@ -3110,8 +3112,20 @@ private:
         {
             UntrackRequest(t);
             SendLoginResult(session, PacketType::S2C_RegisterResult, false, "Server busy, try again");
+            return;
         }
+        SetAuthWait(*session, true);  // lane loginpool: the server's KDF queue does not count against the login deadline
     }
+
+    // Lane loginpool (R-66): pauses the transport's login deadline while this session waits for the server's own
+    // password KDF (Login / Register posted, reply pending). Transports without SetAuthWait (the Legacy one, test
+    // fakes) keep the old unpaused deadline.
+    template <typename S>
+    static auto SetAuthWaitImpl(S& s, bool waiting, int) -> decltype(s.SetAuthWait(waiting), void()) { s.SetAuthWait(waiting); }
+    template <typename S>
+    static void SetAuthWaitImpl(S&, bool, long) {}
+    template <typename S>
+    static void SetAuthWait(S& s, bool waiting) { SetAuthWaitImpl(s, waiting, 0); }
 
     void HandleCreateCharacter(std::shared_ptr<NetworkSession> session, const char* data, size_t size)
     {
@@ -3225,6 +3239,8 @@ private:
             PendingRequest req = it->second;
             UntrackRequest(rep.ticket);
             auto session = req.session.lock();
+            if (session && (rep.kind == mmo::persist::Reply::Kind::Login || rep.kind == mmo::persist::Reply::Kind::Register))
+                SetAuthWait(*session, false);  // lane loginpool: the server's KDF is done, the login deadline resumes
             if (!session || NetworkManager::GetInstance().GetSession(req.sessionId) != session ||
                 !session->IsLive())
             {

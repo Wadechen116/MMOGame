@@ -3,6 +3,7 @@
 #include "Crypto.h"
 #include "SqliteGameStore.h"
 #include "GuildKickRules.h"
+#include "RepoRules.h"
 
 #include <algorithm>
 #include <cctype>
@@ -130,6 +131,7 @@ Result<std::unique_ptr<PersistenceService>> PersistenceService::Start(const Conf
     }
     std::unique_ptr<PersistenceService> svc(new PersistenceService(cfg));
     svc->marginMs_ = margin;
+    svc->hashPool_ = std::make_unique<HashPool>(cfg.hashThreads, cfg.hashQueueMax);
     std::mutex openMu;
     std::condition_variable openCv;
     bool opened = false;
@@ -154,7 +156,11 @@ PersistenceService::~PersistenceService()
         stop_ = true;
     }
     cv_.notify_all();
+    // The worker exits only when its queue is empty AND no KDF job is outstanding (hashPending_ == 0): every pool
+    // job queues its DB half first, so each accepted Login/Register still gets its reply. The pool is then idle and
+    // Shutdown only joins its threads (it would also run any job still queued).
     if (worker_.joinable()) worker_.join();
+    if (hashPool_) hashPool_->Shutdown();
 }
 
 PersistenceService::Request PersistenceService::MakeRequest(Reply::Kind kind, Ticket t, std::string a, std::string b)
@@ -461,7 +467,7 @@ void PersistenceService::RenewLeases(IGameStore& db)
 void PersistenceService::Flush()
 {
     std::unique_lock<std::mutex> lk(mu_);
-    idleCv_.wait(lk, [&] { return queue_.empty() && !busy_; });
+    idleCv_.wait(lk, [&] { return queue_.empty() && !busy_ && hashPending_ == 0; });
 }
 
 std::vector<Reply> PersistenceService::DrainReplies()
@@ -536,12 +542,14 @@ void PersistenceService::Run(std::mutex& openMu, std::condition_variable& openCv
             const bool timed = LeasesOn() || purgeOn;
             auto until = LeasesOn() ? nextRenew : nextPurge;
             if (LeasesOn() && purgeOn && nextPurge < until) until = nextPurge;
+            // Lane loginpool: a stop waits for outstanding KDF jobs (their DB half is still to come).
             if (timed)
-                cv_.wait_until(lk, until, [&] { return stop_ || !queue_.empty(); });
+                cv_.wait_until(lk, until, [&] { return (stop_ && hashPending_ == 0) || !queue_.empty(); });
             else
-                cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+                cv_.wait(lk, [&] { return (stop_ && hashPending_ == 0) || !queue_.empty(); });
             if (queue_.empty()) {
-                if (stop_) return;  // stop requested and fully drained
+                if (stop_ && hashPending_ == 0) return;  // stop requested and fully drained
+                if (stop_) continue;                      // stop: KDF jobs still outstanding
                 // Idle: low-priority purge if due (queued requests always go first), else renewal due.
                 if (!purgeOn || Clock::now() < nextPurge) continue;
                 purgeDue = true;
@@ -558,8 +566,10 @@ void PersistenceService::Run(std::mutex& openMu, std::condition_variable& openCv
         }
         Reply rep;
         try {
+            deferReply_ = false;
             rep = Process(db, req);
         } catch (...) {
+            deferReply_ = false;
             rep = Reply();
             rep.kind = req.kind;
             rep.ticket = req.ticket;
@@ -568,11 +578,130 @@ void PersistenceService::Run(std::mutex& openMu, std::condition_variable& openCv
         }
         {
             std::lock_guard<std::mutex> lk(mu_);
-            replies_.push_back(std::move(rep));
+            if (!deferReply_) replies_.push_back(std::move(rep));  // deferred: the pool job queues the DB half
             busy_ = false;
             if (queue_.empty()) idleCv_.notify_all();
         }
+        deferReply_ = false;
     }
+}
+
+// ---------------- Lane loginpool: split password auth on the hash pool ----------------
+
+const std::string& PersistenceService::DummyHash(uint32_t iters)
+{
+    // Same purpose as AccountRepo's dummy hash: unknown users / invalid names cost one full verify (no username
+    // enumeration by timing). Built once per service at the store's work factor; call_once retries after a throw.
+    std::call_once(dummyOnce_, [&] { dummyHash_ = crypto::HashPassword("dummy-password-for-timing", iters); });
+    return dummyHash_;
+}
+
+void PersistenceService::LoginKdf(Request& fin, const std::string& password, const IGameStore::LoginLookup& look,
+                                  uint32_t iters, const std::string& dummy)
+{
+    // Exactly AccountRepo::VerifyLogin's KDF decisions (constant-time compare inside crypto::VerifyPassword).
+    if (!look.found) {
+        crypto::VerifyPassword(password, dummy);
+        fin.authError = Error::InvalidCredentials;
+        return;
+    }
+    if (!crypto::VerifyPassword(password, look.hash)) {
+        fin.authError = Error::InvalidCredentials;
+        return;
+    }
+    fin.account = look.id;
+    fin.c = look.hash;
+    fin.b.clear();
+    if (crypto::NeedsRehash(look.hash, iters)) fin.b = crypto::HashPassword(password, iters);
+}
+
+std::string PersistenceService::AuthKey(const std::string& username)
+{
+    std::string k = username;
+    for (auto& ch : k)
+        if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+    return k;
+}
+
+bool PersistenceService::ParkIfAuthBusy(Request& r)
+{
+    auto it = authBusy_.find(AuthKey(r.a));
+    if (it == authBusy_.end()) return false;
+    parked_.push_back(std::move(r));
+    return true;
+}
+
+void PersistenceService::ReleaseAuthKey(const std::string& username)
+{
+    const std::string key = AuthKey(username);
+    auto it = authBusy_.find(key);
+    if (it == authBusy_.end()) return;
+    if (--it->second > 0) return;
+    authBusy_.erase(it);
+    // Re-queue this name's parked requests at the FRONT, in their original order (they arrived before anything queued
+    // now). Called while busy_ is set, so Flush cannot observe the gap.
+    std::vector<Request> again;
+    for (auto p = parked_.begin(); p != parked_.end();) {
+        if (AuthKey(p->a) == key) { again.push_back(std::move(*p)); p = parked_.erase(p); }
+        else ++p;
+    }
+    if (again.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    queue_.insert(queue_.begin(), std::make_move_iterator(again.begin()), std::make_move_iterator(again.end()));
+}
+
+void PersistenceService::FinishLogin(IGameStore& db, Reply& rep, const Request& fin)
+{
+    if (fin.authError != Error::Ok) { rep.error = fin.authError; return; }
+    if (!fin.b.empty()) {
+        // Rehash CAS (S3 / C3a.1): best effort; only OwnershipLost fails the login, as in VerifyLogin.
+        auto u = db.ReplacePasswordHash(fin.account, fin.c, fin.b);
+        if (!u && u.error() == Error::OwnershipLost) { rep.error = Error::OwnershipLost; return; }
+    }
+    rep.error = Error::Ok;
+    rep.account = fin.account;
+    auto gm = db.LoadGmLevel(rep.account);  // fail-closed: any error -> not a GM
+    rep.gmLevel = gm ? gm.value() : 0;
+}
+
+bool PersistenceService::SubmitAuthJob(Request fin, std::string password, IGameStore::LoginLookup look, uint32_t iters,
+                                       bool reg)
+{
+    fin.authStage = 1;
+    fin.b.clear();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        ++hashPending_;
+    }
+    auto job = [this, fin = std::move(fin), password = std::move(password), look = std::move(look), iters, reg]() mutable {
+        try {
+            if (reg)
+                fin.b = crypto::HashPassword(password, iters);
+            else
+                LoginKdf(fin, password, look, iters, look.found ? std::string() : DummyHash(iters));
+        } catch (...) {  // crypto backend failure: fail closed
+            fin.authError = Error::Io;
+            fin.b.clear();
+        }
+        ++hashJobs_;
+        FinishAuthJob(std::move(fin));
+    };
+    if (hashPool_ && hashPool_->Submit(std::move(job))) return true;
+    std::lock_guard<std::mutex> lk(mu_);
+    --hashPending_;
+    return false;
+}
+
+void PersistenceService::FinishAuthJob(Request fin)
+{
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        // Not a new request: inflight_ already counts it and a stop never refuses it (the reply is owed).
+        queue_.push_back(std::move(fin));
+        --hashPending_;
+    }
+    cv_.notify_one();
+    idleCv_.notify_all();
 }
 
 void PersistenceService::PurgeTickets(IGameStore& db)
@@ -650,12 +779,58 @@ Reply PersistenceService::Process(IGameStore& db, Request& r)
     rep.ticket = r.ticket;
     switch (r.kind) {
     case Reply::Kind::Register: {
+        if (r.authStage == 1) {  // lane loginpool: DB half after the pool hashed the password
+            // Release first (also if the DB half throws): unparked requests run only after this one returns.
+            ReleaseAuthKey(r.a);
+            if (r.authError != Error::Ok) rep.error = r.authError;
+            else {
+                auto res = db.CreateAccountWithHash(r.a, r.b);
+                rep.error = res.error();
+                if (res) rep.account = res.value();
+            }
+            break;
+        }
+        if (db.SupportsSplitAuth()) {
+            if (ParkIfAuthBusy(r)) { deferReply_ = true; break; }
+            // Same validation as AccountRepo::Create, before any KDF work.
+            if (!rules::ValidIdent(r.a, 3, 31) || r.b.size() < 6 || r.b.size() > 63) { rep.error = Error::InvalidInput; break; }
+            std::string pw = r.b;
+            if (SubmitAuthJob(r, std::move(pw), {}, db.KdfIterations(), true)) { ++authBusy_[AuthKey(r.a)]; deferReply_ = true; break; }
+            ++hashFallbacks_;
+        }
         auto res = db.CreateAccount(r.a, r.b);
         rep.error = res.error();
         if (res) rep.account = res.value();
         break;
     }
     case Reply::Kind::Login: {
+        if (r.authStage == 1) {  // lane loginpool: DB half after the pool KDF
+            ReleaseAuthKey(r.a);  // first: see Register
+            FinishLogin(db, rep, r);
+            break;
+        }
+        if (db.SupportsSplitAuth()) {
+            if (ParkIfAuthBusy(r)) { deferReply_ = true; break; }
+            IGameStore::LoginLookup look;  // over-long password: treated as unknown user (dummy verify), as VerifyLogin
+            if (r.b.size() <= 63) {
+                auto l = db.LookupLogin(r.a);  // invalid username -> found = false
+                if (!l) { rep.error = l.error(); break; }
+                look = std::move(l.value());
+            }
+            const uint32_t iters = db.KdfIterations();
+            std::string pw = r.b;
+            if (SubmitAuthJob(r, std::move(pw), look, iters, false)) { ++authBusy_[AuthKey(r.a)]; deferReply_ = true; break; }
+            ++hashFallbacks_;  // pool full: same KDF on this worker (slower, never refused)
+            Request fin = r;
+            try {
+                LoginKdf(fin, r.b, look, iters, look.found ? std::string() : DummyHash(iters));
+            } catch (...) {
+                rep.error = Error::Io;
+                break;
+            }
+            FinishLogin(db, rep, fin);
+            break;
+        }
         auto res = db.VerifyLogin(r.a, r.b);
         rep.error = res.error();
         if (res) {
